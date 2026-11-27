@@ -914,6 +914,7 @@ internal sealed partial class WindowsPlatformAdapter
             var paths = _clipboardContent.Files();
             ClipboardImageData? imageData = null;
             string? pendingImagePath = null;
+            byte[]? capturedPng = null;
             var imageRejected = false;
             var stagingDirectory = _clipboardStaging.Value.DirectoryPath;
             void RejectImage(ClipboardImageBudgetExceededException budget)
@@ -933,13 +934,23 @@ internal sealed partial class WindowsPlatformAdapter
                 }
                 else
                 {
-                    using var image = _clipboardContent.Image();
-                    if (image is not null)
+                    capturedPng = ClipboardImageEncoding.TryGetNativePng(nativeFormats, _captureLimits, out var pngSize);
+                    if (capturedPng is not null)
                     {
-                        ClipboardImageEncoding.CheckPixels(image.Width, image.Height, _captureLimits.MaxImagePixels);
                         pendingImagePath = files.CreatePath(stagingDirectory, ".png");
-                        _clipboardContent.SaveImage(image, pendingImagePath, _captureLimits.MaxImageBytes);
-                        imageData = new(pendingImagePath, checked((uint)image.Width), checked((uint)image.Height));
+                        _clipboardContent.WriteFormat(pendingImagePath, capturedPng);
+                        imageData = new(pendingImagePath, checked((uint)pngSize.Width), checked((uint)pngSize.Height));
+                    }
+                    else
+                    {
+                        using var image = _clipboardContent.Image();
+                        if (image is not null)
+                        {
+                            ClipboardImageEncoding.CheckPixels(image.Width, image.Height, _captureLimits.MaxImagePixels);
+                            pendingImagePath = files.CreatePath(stagingDirectory, ".png");
+                            _clipboardContent.SaveImage(image, pendingImagePath, _captureLimits.MaxImageBytes);
+                            imageData = new(pendingImagePath, checked((uint)image.Width), checked((uint)image.Height));
+                        }
                     }
                 }
             }
@@ -977,7 +988,7 @@ internal sealed partial class WindowsPlatformAdapter
                     paths.Length,
                     text,
                     nativeFormats,
-                    source);
+                    source, capturedPng);
                 _log.Write("info", "clipboard.capture_completed", null,
                     new Dictionary<string, object?>
                     {
@@ -986,6 +997,7 @@ internal sealed partial class WindowsPlatformAdapter
                         ["image_compatibility_fallback_added"] = compatibilityFallbackAdded,
                         ["native_format_count"] = nativeFormats.Count,
                         ["has_image"] = imageData is not null,
+                        ["image_png_reused"] = capturedPng is not null,
                         ["file_count"] = paths.Length,
                         ["has_text"] = !string.IsNullOrEmpty(text),
                         ["source_process_name"] = source.ProcessName
@@ -1020,7 +1032,7 @@ internal sealed partial class WindowsPlatformAdapter
             int fileCount,
             string? text,
             List<CapturedClipboardNativeFormat> nativeFormats,
-            ForegroundContext source)
+            ForegroundContext source, byte[]? capturedPng)
         {
             var hasText = !string.IsNullOrEmpty(text);
             if (imageData is null ||
@@ -1033,7 +1045,7 @@ internal sealed partial class WindowsPlatformAdapter
             {
                 return false;
             }
-            var actualSequence = NativeMethods.GetClipboardSequenceNumber();
+            var actualSequence = _clipboardCapture.Sequence();
             if (actualSequence != expectedSequence)
             {
                 _log.Write("info", "clipboard.image_fallback_skipped", null,
@@ -1046,10 +1058,10 @@ internal sealed partial class WindowsPlatformAdapter
                 return false;
             }
 
-            var pngData = File.ReadAllBytes(imageData.StagingPath);
-            var fallbackPath = ClipboardImageFallbackStore.Persist(imageData.StagingPath);
+            var pngData = capturedPng ?? File.ReadAllBytes(imageData.StagingPath);
+            var fallbackPath = _clipboardContent.PersistImageFallback(imageData.StagingPath);
             _suppressNextClipboardUpdate = true;
-            if (NativeClipboardFormats.TryRewriteWithImageFallbacks(
+            if (_clipboardContent.RewriteImage(
                     Handle,
                     nativeFormats,
                     pngData,
@@ -1065,7 +1077,7 @@ internal sealed partial class WindowsPlatformAdapter
                     new Dictionary<string, object?>
                     {
                         ["sequence_before"] = expectedSequence,
-                        ["sequence_after"] = NativeMethods.GetClipboardSequenceNumber(),
+                        ["sequence_after"] = _clipboardCapture.Sequence(),
                         ["png_bytes"] = pngData.Length,
                         ["file_drop_added"] = true,
                         ["source_process_name"] = source.ProcessName

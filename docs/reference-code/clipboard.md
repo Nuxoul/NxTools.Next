@@ -6,6 +6,8 @@ Current framework lookup follows [Kit0.10.0/defaultpre0.3.12](gpui-kit-0100.md):
 
 Additional references inspected2026-10-19: [ClipKeep and TieZ source index](clipboard-clipkeep-tiez.md), with [current comparison and proposed candidates](../audits/2026-10-19-clipboard-reference-comparison.md). These supplement legacy behavior; no UI/feature/lifecycle change or phase reorder is approved by the research.
 
+Image memory reference comparison2026-11-27: [CopyQ, Ditto and EcoPaste](clipboard-image-memory.md) records fixed-revision local clones and capture/storage/paste ownership. Next reuses validated captured PNG bytes and fills canonical DIBV5/DIB without a third full-size pixel array; the same note records allocation measurements and isolated regressions. The capture-time compatibility contract remains unchanged.
+
 ## Behavioral contract
 
 - The clipboard is a shortcut-opened popup, not a page in the main window.

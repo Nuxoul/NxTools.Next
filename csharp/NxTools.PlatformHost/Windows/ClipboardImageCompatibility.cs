@@ -52,9 +52,9 @@ internal static class ClipboardImageCompatibility
                 graphics.DrawImageUnscaled(source, 0, 0);
             }
 
-            var pixels = ReadBgraPixels(bitmap, rowBytes, pixelBytes);
-            var dibV5 = CreateDibV5(bitmap.Width, bitmap.Height, pixels);
-            var dib = CreateDib(bitmap.Width, bitmap.Height, pixels);
+            var dibV5 = CreateDibV5(bitmap.Width, bitmap.Height, pixelBytes);
+            var dib = CreateDib(bitmap.Width, bitmap.Height, pixelBytes);
+            CopyBgraPixels(bitmap, rowBytes, dibV5, dib);
             dibV5Data = dibV5;
             dibData = dib;
             return true;
@@ -82,9 +82,8 @@ internal static class ClipboardImageCompatibility
 
     }
 
-    private static byte[] ReadBgraPixels(Bitmap bitmap, int rowBytes, int pixelBytes)
+    private static void CopyBgraPixels(Bitmap bitmap, int rowBytes, byte[] dibV5, byte[] dib)
     {
-        var pixels = new byte[pixelBytes];
         var rectangle = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         var locked = bitmap.LockBits(
             rectangle,
@@ -98,8 +97,8 @@ internal static class ClipboardImageCompatibility
                 var sourceRow = locked.Stride >= 0 ? row : bitmap.Height - row - 1;
                 Marshal.Copy(
                     IntPtr.Add(locked.Scan0, sourceRow * stride),
-                    pixels,
-                    row * rowBytes,
+                    dibV5,
+                    DibV5HeaderSize + row * rowBytes,
                     rowBytes);
             }
         }
@@ -108,40 +107,38 @@ internal static class ClipboardImageCompatibility
             bitmap.UnlockBits(locked);
         }
 
-        return pixels;
+        Buffer.BlockCopy(dibV5, DibV5HeaderSize, dib, DibHeaderSize, dib.Length - DibHeaderSize);
     }
 
-    private static byte[] CreateDib(int width, int height, byte[] pixels)
+    private static byte[] CreateDib(int width, int height, int pixelBytes)
     {
-        var data = new byte[checked(DibHeaderSize + pixels.Length)];
+        var data = new byte[checked(DibHeaderSize + pixelBytes)];
         WriteUInt32(data, 0, DibHeaderSize);
         WriteInt32(data, 4, width);
         WriteInt32(data, 8, -height);
         WriteUInt16(data, 12, 1);
         WriteUInt16(data, 14, 32);
         WriteUInt32(data, 16, 0);
-        WriteUInt32(data, 20, checked((uint)pixels.Length));
-        Buffer.BlockCopy(pixels, 0, data, DibHeaderSize, pixels.Length);
+        WriteUInt32(data, 20, checked((uint)pixelBytes));
         return data;
     }
 
-    private static byte[] CreateDibV5(int width, int height, byte[] pixels)
+    private static byte[] CreateDibV5(int width, int height, int pixelBytes)
     {
-        var data = new byte[checked(DibV5HeaderSize + pixels.Length)];
+        var data = new byte[checked(DibV5HeaderSize + pixelBytes)];
         WriteUInt32(data, 0, DibV5HeaderSize);
         WriteInt32(data, 4, width);
         WriteInt32(data, 8, -height);
         WriteUInt16(data, 12, 1);
         WriteUInt16(data, 14, 32);
         WriteUInt32(data, 16, 3);
-        WriteUInt32(data, 20, checked((uint)pixels.Length));
+        WriteUInt32(data, 20, checked((uint)pixelBytes));
         WriteUInt32(data, 40, 0x00FF0000);
         WriteUInt32(data, 44, 0x0000FF00);
         WriteUInt32(data, 48, 0x000000FF);
         WriteUInt32(data, 52, 0xFF000000);
         WriteUInt32(data, 56, 0x73524742);
         WriteUInt32(data, 108, 4);
-        Buffer.BlockCopy(pixels, 0, data, DibV5HeaderSize, pixels.Length);
         return data;
     }
 

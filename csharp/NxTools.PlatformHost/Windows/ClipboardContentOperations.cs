@@ -4,6 +4,10 @@ using System.Windows.Forms;
 namespace NxTools.PlatformHost.Windows;
 
 internal delegate string? ClipboardSourceIcon(uint processId, out string? error);
+internal delegate bool ClipboardImageRewrite(
+    IntPtr owner, IReadOnlyList<CapturedClipboardNativeFormat> formats, byte[] pngData,
+    string imagePathFallback, uint expectedSequence,
+    out IReadOnlyList<CapturedClipboardNativeFormat> rewrittenFormats, out string? error, out int hresult);
 
 // Windows reads and fallible file writes; capture ordering/ownership stays in EventWindow.
 internal sealed record ClipboardContentOperations(
@@ -15,6 +19,9 @@ internal sealed record ClipboardContentOperations(
     Action<string, byte[]> WriteFormat,
     ClipboardSourceIcon SourceIcon)
 {
+    internal Func<string, string> PersistImageFallback { get; init; } = ClipboardImageFallbackStore.Persist;
+    internal ClipboardImageRewrite RewriteImage { get; init; } = NativeClipboardFormats.TryRewriteWithImageFallbacks;
+
     internal static ClipboardContentOperations Windows(ForegroundContextProvider foreground) => new(
         NativeClipboardFormats.Capture,
         () => Clipboard.ContainsFileDropList() ? Clipboard.GetFileDropList().Cast<string>()

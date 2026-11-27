@@ -605,8 +605,9 @@ live runs and legacy flat staging are retained; no age-based or whole-Temp clean
 
 Recovery start/completion share one correlation and expose only counts/elapsed time; cleanup
 failure diagnostics never include paths or payload and cannot change capture results.
-`ClipboardContentOperations` substitutes native reads/file writers only for isolated fixtures;
-the production capture order, real publication tail and filesystem remain under test. Preserve
+`ClipboardContentOperations` substitutes native reads, file writes, direct-paste fallback persistence
+and clipboard publication for isolated fixtures; production defaults retain their original native
+functions. Capture order, the real publication tail and owned filesystem stay under test. Preserve
 existing Rust policy rejection/serialized persistence cleanup and the unchanged wire contract.
 These fixtures do not authorize live clipboard/listener/global input, product launch or packaging.
 Publication tails capture the pause owner's epoch. Closing that gate retires the epoch, so
@@ -628,18 +629,30 @@ performs the original full validation only for admitted dimensions. Known budget
 not materialize another native bitmap or repeat text-path image promotion. Preserve independent
 file/text representations, source files and existing capture-owned partial-output cleanup.
 
-All production PNG writes use SavePng with the current encoded-byte setting. Its private output
-stream rejects Write/Seek/Position/SetLength beyond that budget; a rejected codec write stays
-rejected even if GDI+ wraps or consumes its exception. No scaling, truncation, new setting,
-dependency or format parser. Successful captures preserve their original dimensions/pixels.
+PNG encoding uses SavePng with the current encoded-byte setting. Its private output stream rejects
+Write/Seek/Position/SetLength beyond that budget; a rejected codec write stays rejected even if
+GDI+ wraps or consumes its exception. Already captured PNG/image/png bytes use TryGetNativePng:
+recognize PNG, probe dimensions, check pixels and original encoded length, then retain codec full
+validation before staging the original bytes. Invalid bytes fall back to native Image/SavePng;
+known budget rejection does not. File promotion keeps its original precedence. Own the PNG path
+before writing, reuse the captured byte array only within the current capture/compatibility
+rewrite, and keep the original publication-tail owner/epoch and exact downstream file handoff.
+The existing capture_completed event adds only image_png_reused:boolean; no payload logging.
+No scaling, truncation, new setting, dependency, forced GC or buffer pool is introduced.
+
 Canonical DIB conversion checks its existing32MiB pixel-buffer budget from the dimension probe
-before full validation and bitmap/DIB allocation; publish both arrays only on success.
+before full validation and bitmap/DIB allocation. Copy locked bitmap rows into DIBV5, then copy
+its pixel region into DIB; no third full-size BGRA array. Publish both arrays only on success.
+Top-down layout, channel/alpha masks, capture-time PixPin/browser correction and native ownership
+remain unchanged. Evidence: `repo:csharp/NxTools.PlatformHost.Tests/ClipboardImageAllocationTests.cs`.
 
 Limits: the initial Windows Image call, GDI+ dimension probe, full validation and codec buffers
-can allocate internally. The32MiB canonical limit bounds one pixel buffer, not aggregate process
-commit. These controls are not a process-wide decoder memory cap. Isolated fixtures use at most
-1001x1000 bitmaps and640x640 PNG noise to cover early rejection, actual output caps, exact allowed
-boundaries, lossless roundtrip, malformed input and conversion failure without live clipboard IO.
+can allocate internally. The32MiB canonical limit bounds one representation, not aggregate process
+commit. These controls are not a process-wide decoder memory cap. Isolated fixtures use owned
+images through1024x1024 and640x640 PNG noise to cover byte/pixel boundaries, original-byte capture,
+invalid-format fallback, partial-write/queue/pause/stop cleanup, pixel equivalence and actual
+thread-local managed allocation without forced GC. Native clipboard/installed memory acceptance
+is separate from these fixtures.
 
 ## Clipboard publication-tail byte admission
 

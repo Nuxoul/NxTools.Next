@@ -26,6 +26,7 @@ Current framework lookup follows [GPUI Kit0.10.0/defaultpre0.3.12](gpui-kit-0100
 | --- | --- | --- |
 | Clipboard capture, image compatibility and paste | [clipboard.md](clipboard.md) | Indexed |
 | Clipboard candidates: ClipKeep and TieZ | [clipboard-clipkeep-tiez.md](clipboard-clipkeep-tiez.md) | Both cloned/source-reviewed at fixed revisions; [comparison](../audits/2026-10-19-clipboard-reference-comparison.md); no runtime/benchmark/direct visual acceptance |
+| Clipboard image memory: CopyQ, Ditto and EcoPaste | [image memory comparison](clipboard-image-memory.md) | Three fixed-revision clones; Windows capture/format conversion/storage/paste ownership and EcoPaste locked native dependency reviewed; source only, no memory ranking |
 | Currency catalog, aliases and searchable target | [currency.md](currency.md) | User-requested fawazahmed0 paired catalog/CNY schema, CC0 snapshots and official searchable Select verified; source/test evidence, not installed acceptance |
 | Download manager | [download.md](download.md) | Indexed; phase 0 contracts and test fixture complete |
 | Quick Launch / Finder | [quick-launch-research.md](quick-launch-research.md) | Investigation in progress |
