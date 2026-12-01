@@ -1265,18 +1265,36 @@ impl MainWindow {
                     status.indexed_items
                 ))
                 .into_any_element(),
-            (QuickLaunchSettingsPage::Index, 2) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(file_index_badge_color)
-                        .child(format!("{file_index_state} · {file_index_badge}")),
-                )
-                .child(refresh_volumes_control)
-                .into_any_element(),
+            (QuickLaunchSettingsPage::Index, 2) => {
+                let summary_text = format!("{file_index_state} · {file_index_badge}");
+                let tooltip_text = summary_text.clone();
+                div()
+                    .max_w(px(420.0))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("quick-launch-file-index-summary")
+                            .debug_selector(|| "quick-launch-file-index-summary".into())
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_text.clone()).build(window, cx)
+                            })
+                            .child(
+                                gpui_kit::component::label::Label::new(summary_text)
+                                    .text_sm()
+                                    .text_color(file_index_badge_color)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(div().flex_none().child(refresh_volumes_control))
+                    .into_any_element()
+            }
             (QuickLaunchSettingsPage::Index, 3) => index_volumes_control,
             (QuickLaunchSettingsPage::Index, _) => index_exclusions_control,
             (QuickLaunchSettingsPage::Commands, _) => custom_commands_control,

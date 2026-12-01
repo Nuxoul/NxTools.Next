@@ -1377,3 +1377,148 @@ fn drawer_drag_over_and_move_do_not_show_status_banners_or_shift_viewport(cx: &m
         "real operation errors must remain visible on the basket panel"
     );
 }
+
+#[gpui_kit::test]
+fn drawer_category_filter_shows_only_when_multiple_types_exist_and_filters_entries(
+    cx: &mut TestAppContext,
+) {
+    let (view, owner, directory, basket, _endpoint, surface) = mount(cx);
+
+    // Only shortcuts -> category bar must stay hidden.
+    owner.update(surface, |app, cx| {
+        app.snapshots.insert(
+            basket,
+            super::super::application::Snapshot {
+                generation: 2,
+                entries: vec![
+                    Entry {
+                        name: "Chrome.lnk".into(),
+                        path: directory.path().join("Chrome.lnk"),
+                        is_directory: false,
+                    },
+                    Entry {
+                        name: "Docs.url".into(),
+                        path: directory.path().join("Docs.url"),
+                        is_directory: false,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("shortcuts-only frame");
+    assert!(
+        surface
+            .debug_bounds("desktop-drawer-category-bar")
+            .is_none(),
+        "single-category basket must not show category filter buttons"
+    );
+
+    // Shortcuts + files -> category bar appears with 全部 / 快捷方式 / 文件 (and no 文件夹).
+    owner.update(surface, |app, cx| {
+        app.snapshots.insert(
+            basket,
+            super::super::application::Snapshot {
+                generation: 3,
+                entries: vec![
+                    Entry {
+                        name: "Chrome.lnk".into(),
+                        path: directory.path().join("Chrome.lnk"),
+                        is_directory: false,
+                    },
+                    Entry {
+                        name: "notes.txt".into(),
+                        path: directory.path().join("notes.txt"),
+                        is_directory: false,
+                    },
+                    Entry {
+                        name: "report.pdf".into(),
+                        path: directory.path().join("report.pdf"),
+                        is_directory: false,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("mixed shortcut+file frame");
+    assert!(
+        surface
+            .debug_bounds("desktop-drawer-category-bar")
+            .is_some(),
+        "mixed-category basket must show category filter bar"
+    );
+    let find_button = |surface: &mut VisualTestContext, label: &str| {
+        surface.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.label() == Some(label) && node.role() == Some(gpui_kit::Role::Button)
+                })
+                .map(|node| node.bounds())
+        })
+    };
+    let shortcuts_btn = find_button(surface, "快捷方式").expect("快捷方式 filter button");
+    let files_btn = find_button(surface, "文件").expect("文件 filter button");
+    assert!(find_button(surface, "全部").is_some());
+    assert!(
+        find_button(surface, "文件夹").is_none(),
+        "absent folder category must not be shown"
+    );
+
+    // Click 快捷方式 -> only Chrome.lnk remains visible.
+    surface.simulate_click(shortcuts_btn.center(), Modifiers::default());
+    surface.run_until_parked();
+    surface.refresh().expect("filtered shortcuts");
+    assert!(surface.debug_bounds("desktop-drawer-item-0").is_some());
+    assert!(surface.debug_bounds("desktop-drawer-item-1").is_none());
+    assert_eq!(
+        view.read_with(surface, |view, _| view.active_category),
+        Some(EntryCategory::Shortcut)
+    );
+
+    // Click 文件 -> only notes.txt + report.pdf remain visible.
+    surface.simulate_click(files_btn.center(), Modifiers::default());
+    surface.run_until_parked();
+    surface.refresh().expect("filtered files");
+    assert!(surface.debug_bounds("desktop-drawer-item-0").is_some());
+    assert!(surface.debug_bounds("desktop-drawer-item-1").is_some());
+    assert!(surface.debug_bounds("desktop-drawer-item-2").is_none());
+    assert_eq!(
+        view.read_with(surface, |view, _| view.active_category),
+        Some(EntryCategory::File)
+    );
+
+    // Remove files so only shortcuts remain -> category bar hides and filter resets to None.
+    owner.update(surface, |app, cx| {
+        app.snapshots.insert(
+            basket,
+            super::super::application::Snapshot {
+                generation: 4,
+                entries: vec![Entry {
+                    name: "Chrome.lnk".into(),
+                    path: directory.path().join("Chrome.lnk"),
+                    is_directory: false,
+                }],
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("back to single category");
+    assert!(
+        surface
+            .debug_bounds("desktop-drawer-category-bar")
+            .is_none()
+    );
+    assert_eq!(
+        view.read_with(surface, |view, _| view.active_category),
+        None
+    );
+    assert!(surface.debug_bounds("desktop-drawer-item-0").is_some());
+}

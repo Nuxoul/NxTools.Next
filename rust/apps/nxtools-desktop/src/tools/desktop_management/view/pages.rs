@@ -20,7 +20,7 @@ impl DrawerView {
     pub(super) fn reconcile_pages(
         &mut self,
         basket: &nxtools_core::DesktopBasket,
-        snapshot: Option<(u64, usize, bool)>,
+        snapshot: Option<(u64, usize, bool, Option<EntryCategory>)>,
         count: usize,
         cx: &App,
     ) {
@@ -86,7 +86,8 @@ impl DrawerView {
         let Some(snapshot) = app.snapshots().get(&self.basket) else {
             return;
         };
-        let count = snapshot.entries.len();
+        let filtered = self.filtered_entries_from(&snapshot.entries);
+        let count = filtered.len();
         let page = self.page_layout.clamp(requested, count);
         if page == self.page {
             return;
@@ -100,7 +101,7 @@ impl DrawerView {
         self.suppress_click = true;
         if crate::ui::motion::motion_allowed(cx) {
             self.page_transition = Some(PageTransition {
-                entries: snapshot.entries[old_range.clone()].to_vec(),
+                entries: filtered[old_range.clone()].to_vec(),
                 start: old_range.start,
                 direction: if page > old_page { 1. } else { -1. },
             });

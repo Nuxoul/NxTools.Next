@@ -12,7 +12,7 @@ use gpui_kit::base::{ElementExt as _, StyledExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size as ControlSize,
     alert::Alert,
-    button::{Button, ButtonVariants as _, Toggle, ToggleVariants as _},
+    button::{Button, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     label::Label,
     list::ListItem,
@@ -34,7 +34,7 @@ use super::{
     application::{
         DRAWER_ENTER_DURATION_MS, DRAWER_EXIT_DURATION_MS, DesktopManagementApplication, Edit,
     },
-    storage::Entry,
+    storage::{Entry, EntryCategory},
 };
 
 #[derive(Clone)]
@@ -62,12 +62,13 @@ pub(crate) struct DrawerView {
     page_layout: PageLayout,
     page_budget: Size<Pixels>,
     page_settings: Option<nxtools_core::DesktopBasket>,
-    page_snapshot: Option<(u64, usize, bool)>,
+    page_snapshot: Option<(u64, usize, bool, Option<EntryCategory>)>,
     page_transition: Option<PageTransition>,
     page_timer: Option<Task<()>>,
     page_epoch: u64,
     last_wheel: Option<std::time::Instant>,
     page_presentation: Option<(Uuid, bool, bool)>,
+    active_category: Option<EntryCategory>,
     requested_icons: Vec<PathBuf>,
     icons_snapshot_gen: Option<u64>,
     icons_page: usize,
@@ -120,6 +121,7 @@ impl DrawerView {
             page_timer: None,
             page_epoch: 0,
             page_presentation: None,
+            active_category: None,
             last_wheel: None,
             requested_icons: Vec::new(),
             icons_snapshot_gen: None,
@@ -205,11 +207,20 @@ impl DrawerView {
             return;
         };
         let snapshot = app.snapshots().get(&self.basket);
-        let count = snapshot.map_or(0, |snapshot| snapshot.entries.len());
+        let all_entries = snapshot.map_or(&[][..], |snapshot| snapshot.entries.as_slice());
+        self.sync_active_category(all_entries);
+        let filtered_count = self.filtered_entry_count(all_entries);
         self.reconcile_pages(
             basket,
-            snapshot.map(|snapshot| (snapshot.generation, count, snapshot.loading)),
-            count,
+            snapshot.map(|snapshot| {
+                (
+                    snapshot.generation,
+                    filtered_count,
+                    snapshot.loading,
+                    self.active_category,
+                )
+            }),
+            filtered_count,
             cx,
         );
         // Only retry icon extraction when the visible snapshot/page changed or an extractor
@@ -256,6 +267,65 @@ impl DrawerView {
         }
     }
 
+    fn present_categories(entries: &[Entry]) -> Vec<EntryCategory> {
+        EntryCategory::ALL
+            .into_iter()
+            .filter(|category| entries.iter().any(|entry| entry.category() == *category))
+            .collect()
+    }
+
+    fn sync_active_category(&mut self, entries: &[Entry]) {
+        let present = Self::present_categories(entries);
+        if present.len() < 2
+            || self
+                .active_category
+                .is_some_and(|category| !present.contains(&category))
+        {
+            self.active_category = None;
+        }
+    }
+
+    fn filtered_entry_count(&self, entries: &[Entry]) -> usize {
+        match self.active_category {
+            Some(category) => entries
+                .iter()
+                .filter(|entry| entry.category() == category)
+                .count(),
+            None => entries.len(),
+        }
+    }
+
+    pub(super) fn filtered_entries_from(&self, entries: &[Entry]) -> Vec<Entry> {
+        match self.active_category {
+            Some(category) => entries
+                .iter()
+                .filter(|entry| entry.category() == category)
+                .cloned()
+                .collect(),
+            None => entries.to_vec(),
+        }
+    }
+
+    fn set_active_category(&mut self, next: Option<EntryCategory>, cx: &mut Context<Self>) {
+        if self.active_category == next {
+            return;
+        }
+        self.active_category = next;
+        self.page = 0;
+        self.cancel_page_transition();
+        self.press = None;
+        self.toggle_on_click = false;
+        self.requested_icons.clear();
+        tracing::info!(
+            event = "desktop_management.category_filter.changed",
+            correlation_id = %Uuid::new_v4(),
+            basket_id = %self.basket,
+            category = next.map_or("all", EntryCategory::id),
+            "desktop basket category filter changed"
+        );
+        cx.notify();
+    }
+
     fn entries(&self, cx: &App) -> Vec<Entry> {
         self.owner
             .upgrade()
@@ -264,7 +334,7 @@ impl DrawerView {
                     .read(cx)
                     .snapshots()
                     .get(&self.basket)
-                    .map(|s| s.entries.clone())
+                    .map(|s| self.filtered_entries_from(&s.entries))
             })
             .unwrap_or_default()
     }
@@ -904,13 +974,23 @@ impl Render for DrawerView {
         let snapshot = app.snapshots().get(&self.basket);
         let loading = snapshot.is_none_or(|snapshot| snapshot.loading);
         let list_error = snapshot.and_then(|snapshot| snapshot.error.clone());
-        let count = snapshot.map_or(0, |snapshot| snapshot.entries.len());
-        let snapshot_key = snapshot.map(|snapshot| (snapshot.generation, count, snapshot.loading));
+        let all_entries = snapshot.map_or(&[][..], |snapshot| snapshot.entries.as_slice());
+        let total_count = all_entries.len();
+        self.sync_active_category(all_entries);
+        let present_categories = Self::present_categories(all_entries);
+        let filtered_entries = self.filtered_entries_from(all_entries);
+        let count = filtered_entries.len();
+        let snapshot_key = snapshot.map(|snapshot| {
+            (
+                snapshot.generation,
+                count,
+                snapshot.loading,
+                self.active_category,
+            )
+        });
         self.reconcile_pages(&basket, snapshot_key, count, cx);
         let range = self.page_layout.range(self.page, count);
-        let entries = snapshot
-            .map(|snapshot| snapshot.entries[range.clone()].to_vec())
-            .unwrap_or_default();
+        let entries = filtered_entries[range.clone()].to_vec();
         let app_error = app.error().map(str::to_owned);
         let busy = app.file_operation_busy();
         let pinned = app.drawer_pinned(self.basket);
@@ -1019,14 +1099,22 @@ impl Render for DrawerView {
                         .font_semibold()
                         .truncate(),
                 )
-                .when(!loading && list_error.is_none() && count > 0, |title| {
-                    title.child(
-                        Label::new(format!("{count}"))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .flex_shrink_0(),
-                    )
-                });
+                .when(
+                    !loading && list_error.is_none() && total_count > 0,
+                    |title| {
+                        let count_text = if self.active_category.is_some() {
+                            format!("{count}/{total_count}")
+                        } else {
+                            format!("{total_count}")
+                        };
+                        title.child(
+                            Label::new(count_text)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .flex_shrink_0(),
+                        )
+                    },
+                );
             let header = div()
                 .id("desktop-drawer-header")
                 .debug_selector(|| "desktop-drawer-header".into())
@@ -1196,6 +1284,58 @@ impl Render for DrawerView {
             let measured_budget = self.page_budget;
             let measure_epoch = self.page_epoch;
             let resize_handles = self.render_resize_handles(basket.edge, cx);
+            let show_categories = !self.settings_open
+                && !loading
+                && list_error.is_none()
+                && present_categories.len() >= 2;
+            let category_bar =
+                show_categories.then(|| {
+                    let mut options: Vec<(String, &'static str, Option<EntryCategory>)> =
+                        Vec::with_capacity(present_categories.len() + 1);
+                    options.push(("desktop-drawer-category-all".into(), "全部", None));
+                    for category in &present_categories {
+                        options.push((
+                            format!("desktop-drawer-category-{}", category.id()),
+                            category.label(),
+                            Some(*category),
+                        ));
+                    }
+                    let active_category = self.active_category;
+                    let choice_values: Vec<Option<EntryCategory>> =
+                        options.iter().map(|(_, _, value)| *value).collect();
+                    div()
+                        .id("desktop-drawer-category-bar")
+                        .debug_selector(|| "desktop-drawer-category-bar".into())
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.35))
+                        .flex()
+                        .items_center()
+                        .child(
+                            ToggleGroup::new("desktop-drawer-category-filter")
+                                .segmented()
+                                .single()
+                                .outline()
+                                .with_size(ControlSize::XSmall)
+                                .children(options.into_iter().map(|(id, label, value)| {
+                                    Toggle::new(gpui_kit::SharedString::from(id))
+                                        .label(label)
+                                        .tooltip(label)
+                                        .checked(active_category == value)
+                                }))
+                                .on_click(cx.listener(move |view, next: &Vec<bool>, _, cx| {
+                                    if let Some(selected) = choice_values.iter().zip(next).find_map(
+                                        |(&value, &checked)| {
+                                            (checked && value != active_category).then_some(value)
+                                        },
+                                    ) {
+                                        view.set_active_category(selected, cx);
+                                    }
+                                })),
+                        )
+                });
             let panel = apply_edge_frame(
                 div()
                     .id("desktop-drawer-panel")
@@ -1209,6 +1349,7 @@ impl Render for DrawerView {
                     .border_color(frame_border)
                     .text_color(cx.theme().foreground)
                     .child(header)
+                    .when_some(category_bar, |panel, bar| panel.child(bar))
                     .when(has_status, |panel| {
                         panel.child(
                             div()

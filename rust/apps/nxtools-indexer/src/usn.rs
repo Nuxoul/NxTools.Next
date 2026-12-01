@@ -29,6 +29,9 @@ const MAX_METADATA_READS_PER_POLL: usize = 256;
 const MIN_OVERLAY_REBUILD_ENTRIES: usize = 4_096;
 const OVERLAY_REBUILD_BASE_DIVISOR: usize = 10;
 const MAX_RECURSIVE_WORK_UNITS_PER_BATCH: usize = 4_096;
+const ERROR_INVALID_PARAMETER_CODE: u32 = 87;
+const ERROR_JOURNAL_DELETE_IN_PROGRESS_CODE: u32 = 1178;
+const ERROR_JOURNAL_NOT_ACTIVE_CODE: u32 = 1179;
 const ERROR_JOURNAL_ENTRY_DELETED_CODE: u32 = 1181;
 
 #[derive(Clone, Debug)]
@@ -692,15 +695,25 @@ pub(crate) fn poll_snapshot(_snapshot: &MftSnapshot) -> Result<JournalPoll> {
 }
 
 fn classify_usn_read_failure(mount_point: &str, code: u32) -> Result<JournalPoll> {
-    if code == ERROR_JOURNAL_ENTRY_DELETED_CODE {
-        return Ok(JournalPoll::RebuildRequired(JournalRebuild {
+    match code {
+        ERROR_JOURNAL_ENTRY_DELETED_CODE => Ok(JournalPoll::RebuildRequired(JournalRebuild {
             reason: nxtools_protocol::IndexRebuildReason::JournalWrapped,
             native_error_code: Some(code),
-        }));
+        })),
+        // NTFS FSCTL_READ_USN_JOURNAL returns ERROR_INVALID_PARAMETER (87) when the persisted or
+        // deferred StartUsn is no longer a valid journal record boundary (for example after volume
+        // journal truncation/recreation between query and read), and 1178/1179 when the journal is
+        // being deleted or recreated. Recover via scoped volume rebuild instead of sticking PARTIAL.
+        ERROR_INVALID_PARAMETER_CODE
+        | ERROR_JOURNAL_DELETE_IN_PROGRESS_CODE
+        | ERROR_JOURNAL_NOT_ACTIVE_CODE => Ok(JournalPoll::RebuildRequired(JournalRebuild {
+            reason: nxtools_protocol::IndexRebuildReason::CursorInvalid,
+            native_error_code: Some(code),
+        })),
+        _ => Err(anyhow::anyhow!(
+            "read USN journal for {mount_point} failed with Win32 {code}"
+        )),
     }
-    Err(anyhow::anyhow!(
-        "read USN journal for {mount_point} failed with Win32 {code}"
-    ))
 }
 
 #[cfg(windows)]
@@ -751,12 +764,20 @@ mod windows {
         };
         let handle = open_volume(&snapshot.mount_point)?;
         let journal = query_journal(handle.0)?;
-        if journal.UsnJournalID != journal_id
-            || start_usn < journal.LowestValidUsn
-            || start_usn > journal.NextUsn
-        {
+        let lowest_valid_usn = journal.LowestValidUsn.max(journal.FirstUsn);
+        if journal.UsnJournalID != journal_id || start_usn > journal.NextUsn {
             return Ok(JournalPoll::RebuildRequired(super::JournalRebuild::new(
                 nxtools_protocol::IndexRebuildReason::CursorInvalid,
+            )));
+        }
+        if start_usn < lowest_valid_usn {
+            let reason = if start_usn < journal.FirstUsn {
+                nxtools_protocol::IndexRebuildReason::JournalWrapped
+            } else {
+                nxtools_protocol::IndexRebuildReason::CursorInvalid
+            };
+            return Ok(JournalPoll::RebuildRequired(super::JournalRebuild::new(
+                reason,
             )));
         }
         if start_usn == journal.NextUsn {
@@ -830,7 +851,7 @@ mod windows {
             snapshot,
             JournalBatch {
                 journal_id,
-                lowest_valid_usn: journal.LowestValidUsn,
+                lowest_valid_usn,
                 next_usn: cursor,
                 records,
             },
@@ -1104,6 +1125,22 @@ mod tests {
             JournalPoll::RebuildRequired(reason)
                 if reason.reason == nxtools_protocol::IndexRebuildReason::JournalWrapped && reason.native_error_code == Some(1181)
         ));
+
+        for code in [87_u32, 1178, 1179] {
+            let recovered = classify_usn_read_failure(r"D:\", code)
+                .expect("invalid or inactive USN cursor must recover via scoped rebuild");
+            assert!(matches!(
+                recovered,
+                JournalPoll::RebuildRequired(reason)
+                    if reason.reason == nxtools_protocol::IndexRebuildReason::CursorInvalid
+                        && reason.native_error_code == Some(code)
+            ));
+        }
+
+        assert!(
+            classify_usn_read_failure(r"D:\", 5).is_err(),
+            "access denied remains a real poll failure"
+        );
     }
 
     fn snapshot() -> MftSnapshot {

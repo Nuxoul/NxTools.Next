@@ -120,6 +120,13 @@ pub(crate) fn layers(cx: &App) -> Layers {
     Layers::new(tint, dark, state.tuning)
 }
 
+/// Estimated opaque card surface tone for a frosted card fill composited over the active
+/// scheme's canvas tint. Prevents translucent light lifts (for example dark-mode white @ 5%)
+/// from painting a pale grey strip over clipped text instead of dissolving into the card.
+pub(crate) fn frosted_card_surface(card: Rgba, cx: &App) -> Rgba {
+    over(card.into(), layers(cx).opaque).to_rgb()
+}
+
 /// Frosted windows sit on the host backdrop (Windows 10) rather than system acrylic.
 pub(crate) fn host_backdrop(cx: &App) -> bool {
     cx.try_global::<super::UiThemeState>()

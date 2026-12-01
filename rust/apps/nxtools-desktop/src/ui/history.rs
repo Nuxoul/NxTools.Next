@@ -918,6 +918,19 @@ impl RenderOnce for HistoryText {
     }
 }
 
+pub(super) const BODY_FEATHER_HEIGHT: f32 = 20.0;
+const FROSTED_BODY_FEATHER_ALPHA: f32 = 0.92;
+
+fn feather_color(theme: Theme, card_fill: gpui_kit::Rgba, cx: &App) -> gpui_kit::Rgba {
+    if theme.canvas.a == 0.0 {
+        let mut blended = crate::theme::material::frosted_card_surface(card_fill, cx);
+        blended.a = FROSTED_BODY_FEATHER_ALPHA;
+        blended
+    } else {
+        theme.surface_on_canvas(card_fill)
+    }
+}
+
 fn body_feather(
     document: Entity<super::markdown_document::MarkdownDocument>,
     selected: bool,
@@ -932,22 +945,26 @@ fn body_feather(
     } else {
         kit.colors.accent
     };
-    let normal = theme.surface_on_canvas(if selected {
-        selected_background.to_rgb()
-    } else {
-        surface
-    });
+    let normal = feather_color(
+        theme,
+        if selected {
+            selected_background.to_rgb()
+        } else {
+            surface
+        },
+        cx,
+    );
     let hovered = if selected {
         normal
     } else {
-        theme.surface_on_canvas(kit.tokens.list_hover.to_rgb())
+        feather_color(theme, kit.tokens.list_hover.to_rgb(), cx)
     };
     div()
         .absolute()
         .bottom_0()
         .left_0()
         .w_full()
-        .h(px(14.0))
+        .h(px(BODY_FEATHER_HEIGHT))
         .text_color(normal)
         .group_hover(group, move |style| style.text_color(hovered))
         .child(

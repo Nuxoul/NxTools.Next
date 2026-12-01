@@ -1968,7 +1968,9 @@ fn body_feather_quads(surface: &mut VisualTestContext) -> Vec<gpui_kit::Quad> {
             .filter(|quad| {
                 let gradient = serde_json::to_value(quad.background).expect("gradient");
                 gradient["gradient_angle_or_pattern_height"] == 180.0
-                    && (quad.bounds.size.height.0 / scale - 14.0).abs() < 0.5
+                    && (quad.bounds.size.height.0 / scale - super::history::BODY_FEATHER_HEIGHT)
+                        .abs()
+                        < 0.5
                     && quad.background.as_solid().is_none()
             })
             .collect()
@@ -2719,17 +2721,25 @@ fn material_feather_preserves_translucent_card_coverage(cx: &mut TestAppContext)
         serde_json::to_value(fades[0].background).expect("serialize actual feather background");
     let end: gpui_kit::Hsla = serde_json::from_value(serialized["colors"][1]["color"].clone())
         .expect("decode actual feather endpoint");
-    let expected = surface.read(|cx| Theme::active(cx).surface);
+    let expected = surface.read(|cx| {
+        let mut card = crate::theme::material::frosted_card_surface(Theme::active(cx).surface, cx);
+        card.a = 0.92;
+        card
+    });
     let expected: gpui_kit::Hsla = serde_json::from_value(
-        serde_json::to_value(expected).expect("serialize expected surface role"),
+        serde_json::to_value(expected).expect("serialize expected frosted card tone"),
     )
-    .expect("decode expected surface role");
+    .expect("decode expected frosted card tone");
     assert!(
-        end.a > 0.0 && end.a < 1.0,
-        "no invisible fade or opaque strip"
+        end.a >= 0.85 && end.a < 1.0,
+        "frosted feather must attenuate clipped text cleanly while remaining translucent: {end:?}"
+    );
+    assert!(
+        end.l < 0.35,
+        "dark frosted feather must match the dark card tone instead of a white lift strip: {end:?}"
     );
     assert_eq!(
         end, expected,
-        "serialized feather preserves the public card role"
+        "serialized feather matches the composited frosted card tone"
     );
 }

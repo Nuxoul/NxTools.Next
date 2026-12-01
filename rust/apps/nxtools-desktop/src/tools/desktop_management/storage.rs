@@ -5,11 +5,61 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EntryCategory {
+    Shortcut,
+    File,
+    Folder,
+}
+
+impl EntryCategory {
+    pub(crate) const ALL: [Self; 3] = [Self::Shortcut, Self::File, Self::Folder];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Shortcut => "快捷方式",
+            Self::File => "文件",
+            Self::Folder => "文件夹",
+        }
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Shortcut => "shortcut",
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub is_directory: bool,
+}
+
+impl Entry {
+    pub(crate) fn category(&self) -> EntryCategory {
+        if self.is_directory {
+            EntryCategory::Folder
+        } else if is_shortcut_name(&self.name) {
+            EntryCategory::Shortcut
+        } else {
+            EntryCategory::File
+        }
+    }
+}
+
+fn is_shortcut_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("lnk")
+                || ext.eq_ignore_ascii_case("url")
+                || ext.eq_ignore_ascii_case("website")
+        })
 }
 
 pub(super) struct DirectoryScan(fs::ReadDir);
