@@ -5,10 +5,10 @@ use crate::ui::components::settings::{
     FeatureSettingsWindowIds, FeatureSettingsWindowSpec, feature_settings_window,
 };
 use gpui_kit::component::{
+    button::{Toggle, ToggleGroup, ToggleVariants as _},
     form::{Field, Form},
     group_box::{GroupBox, GroupBoxVariants as _},
     label::Label,
-    switch::Switch,
 };
 use gpui_kit::{AnyElement, Role};
 use nxtools_core::{AppConfig, MarkdownReaderSettings};
@@ -62,6 +62,19 @@ pub(super) fn preferences(cx: &App) -> MarkdownReaderSettings {
 
 pub(crate) fn enabled(cx: &App) -> bool {
     preferences(cx).enabled
+}
+
+pub(crate) fn request_enabled(
+    enabled: bool,
+    platform: Option<&PlatformBridge>,
+    source: AnyWindowHandle,
+    cx: &mut App,
+) {
+    if enabled {
+        save(Change::Enabled(true), source, cx);
+    } else {
+        association_request(platform, Intent::CheckDisable, source, cx);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -317,14 +330,17 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::theme::observe_theme(window, cx);
+        let theme = Theme::active(cx);
         let settings = preferences(cx);
         let state = cx.try_global::<Settings>();
         let busy = state.is_some_and(|state| state.saving.is_some() || state.request.is_some());
         let association = state.and_then(|state| state.association.as_ref());
         let registered =
             association.is_some_and(|state| state.md.registered || state.markdown.registered);
-        let mut defaults = Form::horizontal().small().label_width(px(264.));
+        let label_width = settings_label_width(window);
+        let mut defaults = Form::horizontal().small().label_width(label_width);
         let font = settings.font_size;
         let fonts = div()
             .flex()
@@ -337,7 +353,7 @@ impl Render for SettingsView {
                 Change::Font(font.saturating_sub(1)),
                 busy || font <= MarkdownReaderSettings::MIN_FONT_SIZE,
             ))
-            .child(Label::new(font.to_string()))
+            .child(Label::new(format!("{font} px")).text_sm())
             .child(preference_button(
                 "markdown-font-default-larger",
                 "+",
@@ -345,35 +361,74 @@ impl Render for SettingsView {
                 Change::Font(font.saturating_add(1)),
                 busy || font >= MarkdownReaderSettings::MAX_FONT_SIZE,
             ));
+        let wide_options = [
+            ("markdown-pref-wide-standard", "标准", false),
+            ("markdown-pref-wide-expanded", "宽版", true),
+        ];
+        let wide_selector = ToggleGroup::new("markdown-pref-wide")
+            .segmented()
+            .single()
+            .outline()
+            .small()
+            .disabled(busy)
+            .children(wide_options.map(|(id, label, wide)| {
+                Toggle::new(id)
+                    .label(label)
+                    .tooltip(label)
+                    .checked(wide == settings.wide_body)
+            }))
+            .on_click(move |next, window, cx| {
+                if let Some((_, _, selected)) =
+                    wide_options.iter().zip(next).find_map(|(item, &checked)| {
+                        (checked && item.2 != settings.wide_body).then_some(*item)
+                    })
+                {
+                    window.defer(cx, move |window, cx| {
+                        save(Change::Wide(selected), window.window_handle(), cx)
+                    });
+                }
+            });
+        let outline_options = [
+            ("markdown-pref-outline-collapsed", "默认收起", false),
+            ("markdown-pref-outline-pinned", "宽窗固定", true),
+        ];
+        let outline_selector = ToggleGroup::new("markdown-pref-outline")
+            .segmented()
+            .single()
+            .outline()
+            .small()
+            .disabled(busy)
+            .children(outline_options.map(|(id, label, show)| {
+                Toggle::new(id)
+                    .label(label)
+                    .tooltip(label)
+                    .checked(show == settings.show_outline)
+            }))
+            .on_click(move |next, window, cx| {
+                if let Some((_, _, selected)) =
+                    outline_options
+                        .iter()
+                        .zip(next)
+                        .find_map(|(item, &checked)| {
+                            (checked && item.2 != settings.show_outline).then_some(*item)
+                        })
+                {
+                    window.defer(cx, move |window, cx| {
+                        save(Change::Outline(selected), window.window_handle(), cx)
+                    });
+                }
+            });
         defaults = defaults
             .child(preference_field("markdown-default-font", "默认字号", fonts))
             .child(preference_field(
                 "markdown-default-wide",
-                "宽版正文",
-                Switch::new("markdown-pref-wide")
-                    .accessibility_label("宽版正文")
-                    .checked(settings.wide_body)
-                    .disabled(busy)
-                    .on_change(|value, window, cx| {
-                        let value = *value;
-                        window.defer(cx, move |window, cx| {
-                            save(Change::Wide(value), window.window_handle(), cx)
-                        });
-                    }),
+                "正文版宽",
+                wide_selector,
             ))
             .child(preference_field(
                 "markdown-default-outline",
-                "宽窗默认固定大纲",
-                Switch::new("markdown-pref-outline")
-                    .accessibility_label("宽窗默认固定大纲")
-                    .checked(settings.show_outline)
-                    .disabled(busy)
-                    .on_change(|value, window, cx| {
-                        let value = *value;
-                        window.defer(cx, move |window, cx| {
-                            save(Change::Outline(value), window.window_handle(), cx)
-                        });
-                    }),
+                "大纲面板",
+                outline_selector,
             ));
         let association_rows = div()
             .flex()
@@ -382,7 +437,7 @@ impl Render for SettingsView {
             .child(
                 Form::horizontal()
                     .small()
-                    .label_width(px(264.))
+                    .label_width(label_width)
                     .child(association_row(
                         "markdown-assoc-md",
                         ".md",
@@ -449,24 +504,36 @@ impl Render for SettingsView {
                 association_rows.into_any_element(),
             ))
             .child(
-                div().flex_none().flex().child(
-                    Button::new("markdown-settings-preview")
-                        .debug_selector(|| "markdown-settings-preview".into())
-                        .label("打开预览…")
-                        .small()
-                        .outline()
-                        .disabled(!settings.enabled)
-                        .on_click(move |_, window, cx| {
-                            let platform = preview_platform.clone();
-                            window.defer(cx, move |_, cx| {
-                                show(platform, cx);
-                            });
-                        }),
-                ),
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        Label::new("打开独立预览窗即可查看当前排版效果")
+                            .text_xs()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        Button::new("markdown-settings-preview")
+                            .debug_selector(|| "markdown-settings-preview".into())
+                            .label("打开预览…")
+                            .small()
+                            .outline()
+                            .disabled(!settings.enabled)
+                            .on_click(move |_, window, cx| {
+                                let platform = preview_platform.clone();
+                                window.defer(cx, move |_, cx| {
+                                    show(platform, cx);
+                                });
+                            }),
+                    ),
             );
         let toggle_platform = self.platform.clone();
         feature_settings_window(
-            Theme::active(cx),
+            theme,
             FeatureSettingsWindowSpec {
                 ids: FeatureSettingsWindowIds {
                     root: "markdown-settings",
@@ -486,18 +553,21 @@ impl Render for SettingsView {
                 let enabled = *value;
                 let platform = toggle_platform.clone();
                 window.defer(cx, move |window, cx| {
-                    let source = window.window_handle();
-                    if enabled {
-                        save(Change::Enabled(true), source, cx);
-                    } else {
-                        association_request(platform.as_deref(), Intent::CheckDisable, source, cx);
-                    }
+                    request_enabled(enabled, platform.as_deref(), window.window_handle(), cx);
                 });
             },
             |_, window, _| window.remove_window(),
             body.into_any_element(),
         )
     }
+}
+
+fn settings_label_width(window: &Window) -> gpui_kit::Pixels {
+    let rem = window.rem_size();
+    let max_label = crate::ui::metrics::ordinary_rem(220.0).to_pixels(rem);
+    let controls = crate::ui::metrics::ordinary_rem(184.0).to_pixels(rem);
+    let insets = crate::ui::metrics::ordinary_rem(56.0).to_pixels(rem);
+    max_label.min((window.viewport_size().width - insets - px(4.0) - controls).max(px(120.0)))
 }
 
 fn preference_button(

@@ -39,6 +39,7 @@ pub mod storage;
 mod storage_calls;
 mod strict_json;
 mod trust;
+pub mod workflow;
 pub use broker::{BrokerClient, BrokerError, BrokerEvent, BrokerRun, BrokerStart};
 pub use bundled::bundled_previews;
 pub use credential_transport::BrokerSecretStore;
@@ -140,6 +141,9 @@ pub enum DeclarativeAction {
     },
     Script {
         entry_file: String,
+    },
+    Workflow {
+        definition: workflow::WorkflowDefinition,
     },
 }
 
@@ -281,7 +285,9 @@ impl Manifest {
                     return Err(PackageError::InvalidManifest);
                 }
             }
-            handler.action.validate(false)?;
+            if !matches!(handler.action, DeclarativeAction::Workflow { .. }) {
+                handler.action.validate(false)?;
+            }
             if let Some(accepts) = &handler.accepts
                 && (!accepts.validate()
                     || handler.entry != "action"
@@ -291,6 +297,12 @@ impl Manifest {
             }
             if let DeclarativeAction::Script { entry_file } = &handler.action {
                 if self.runtime.is_none() || !self.files.contains(entry_file) {
+                    return Err(PackageError::InvalidManifest);
+                }
+            } else if let DeclarativeAction::Workflow { definition } = &handler.action {
+                let role = workflow::WorkflowRole::from_entry(&handler.feature, &handler.entry)
+                    .ok_or(PackageError::InvalidManifest)?;
+                if self.runtime.is_some() || definition.compile_for(role).is_err() {
                     return Err(PackageError::InvalidManifest);
                 }
             } else if handler.entry != "command" && handler.feature != "tools" {
@@ -353,6 +365,7 @@ impl DeclarativeAction {
                     && command_template::validate_template(argument_template).is_ok()
             }
             Self::Script { entry_file } => !nested && script::relative_code_path(entry_file),
+            Self::Workflow { definition } => !nested && definition.compile().is_ok(),
             Self::Folder { path } => valid_text(path, 32_768),
             Self::Items { items } => {
                 if nested || items.is_empty() || items.len() > MAX_ITEMS {

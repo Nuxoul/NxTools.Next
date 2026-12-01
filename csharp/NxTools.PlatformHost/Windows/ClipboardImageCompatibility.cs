@@ -20,20 +20,21 @@ internal static class ClipboardImageCompatibility
     private const int MaximumCanonicalBitmapBytes = 32 * 1024 * 1024;
 
     public static bool TryCreateCanonicalBitmapFormats(
-        byte[] pngData,
-        out byte[]? dibV5Data,
-        out byte[]? dibData)
+        ReadOnlyMemory<byte> pngData,
+        ClipboardNativeBuffers buffers,
+        out ReadOnlyMemory<byte> dibV5Data,
+        out ReadOnlyMemory<byte> dibData)
     {
-        dibV5Data = null;
-        dibData = null;
-        if (pngData.Length == 0)
+        dibV5Data = default;
+        dibData = default;
+        if (pngData.IsEmpty)
         {
             return false;
         }
 
         try
         {
-            using var stream = new MemoryStream(pngData, writable: false);
+            using var stream = ClipboardNativeBuffers.OpenRead(pngData);
             var size = ClipboardImageEncoding.ReadDimensions(stream);
             var sourcePixelBytes = checked((long)size.Width * size.Height * 4L);
             if (size.Width <= 0 || size.Height <= 0 || sourcePixelBytes <= 0 ||
@@ -52,9 +53,9 @@ internal static class ClipboardImageCompatibility
                 graphics.DrawImageUnscaled(source, 0, 0);
             }
 
-            var dibV5 = CreateDibV5(bitmap.Width, bitmap.Height, pixelBytes);
-            var dib = CreateDib(bitmap.Width, bitmap.Height, pixelBytes);
-            CopyBgraPixels(bitmap, rowBytes, dibV5, dib);
+            var dibV5 = CreateDibV5(buffers, bitmap.Width, bitmap.Height, pixelBytes);
+            var dib = CreateDib(buffers, bitmap.Width, bitmap.Height, pixelBytes);
+            CopyBgraPixels(bitmap, rowBytes, dibV5.Span, dib.Span);
             dibV5Data = dibV5;
             dibData = dib;
             return true;
@@ -82,7 +83,7 @@ internal static class ClipboardImageCompatibility
 
     }
 
-    private static void CopyBgraPixels(Bitmap bitmap, int rowBytes, byte[] dibV5, byte[] dib)
+    private static void CopyBgraPixels(Bitmap bitmap, int rowBytes, Span<byte> dibV5, Span<byte> dib)
     {
         var rectangle = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         var locked = bitmap.LockBits(
@@ -95,11 +96,9 @@ internal static class ClipboardImageCompatibility
             for (var row = 0; row < bitmap.Height; row++)
             {
                 var sourceRow = locked.Stride >= 0 ? row : bitmap.Height - row - 1;
-                Marshal.Copy(
+                ClipboardNativeBuffers.CopyFrom(
                     IntPtr.Add(locked.Scan0, sourceRow * stride),
-                    dibV5,
-                    DibV5HeaderSize + row * rowBytes,
-                    rowBytes);
+                    dibV5.Slice(DibV5HeaderSize + row * rowBytes, rowBytes));
             }
         }
         finally
@@ -107,49 +106,53 @@ internal static class ClipboardImageCompatibility
             bitmap.UnlockBits(locked);
         }
 
-        Buffer.BlockCopy(dibV5, DibV5HeaderSize, dib, DibHeaderSize, dib.Length - DibHeaderSize);
+        dibV5[DibV5HeaderSize..].CopyTo(dib[DibHeaderSize..]);
     }
 
-    private static byte[] CreateDib(int width, int height, int pixelBytes)
+    private static Memory<byte> CreateDib(ClipboardNativeBuffers buffers, int width, int height, int pixelBytes)
     {
-        var data = new byte[checked(DibHeaderSize + pixelBytes)];
-        WriteUInt32(data, 0, DibHeaderSize);
-        WriteInt32(data, 4, width);
-        WriteInt32(data, 8, -height);
-        WriteUInt16(data, 12, 1);
-        WriteUInt16(data, 14, 32);
-        WriteUInt32(data, 16, 0);
-        WriteUInt32(data, 20, checked((uint)pixelBytes));
+        var data = buffers.Allocate(checked(DibHeaderSize + pixelBytes));
+        var header = data.Span[..DibHeaderSize];
+        header.Clear();
+        WriteUInt32(header, 0, DibHeaderSize);
+        WriteInt32(header, 4, width);
+        WriteInt32(header, 8, -height);
+        WriteUInt16(header, 12, 1);
+        WriteUInt16(header, 14, 32);
+        WriteUInt32(header, 16, 0);
+        WriteUInt32(header, 20, checked((uint)pixelBytes));
         return data;
     }
 
-    private static byte[] CreateDibV5(int width, int height, int pixelBytes)
+    private static Memory<byte> CreateDibV5(ClipboardNativeBuffers buffers, int width, int height, int pixelBytes)
     {
-        var data = new byte[checked(DibV5HeaderSize + pixelBytes)];
-        WriteUInt32(data, 0, DibV5HeaderSize);
-        WriteInt32(data, 4, width);
-        WriteInt32(data, 8, -height);
-        WriteUInt16(data, 12, 1);
-        WriteUInt16(data, 14, 32);
-        WriteUInt32(data, 16, 3);
-        WriteUInt32(data, 20, checked((uint)pixelBytes));
-        WriteUInt32(data, 40, 0x00FF0000);
-        WriteUInt32(data, 44, 0x0000FF00);
-        WriteUInt32(data, 48, 0x000000FF);
-        WriteUInt32(data, 52, 0xFF000000);
-        WriteUInt32(data, 56, 0x73524742);
-        WriteUInt32(data, 108, 4);
+        var data = buffers.Allocate(checked(DibV5HeaderSize + pixelBytes));
+        var header = data.Span[..DibV5HeaderSize];
+        header.Clear();
+        WriteUInt32(header, 0, DibV5HeaderSize);
+        WriteInt32(header, 4, width);
+        WriteInt32(header, 8, -height);
+        WriteUInt16(header, 12, 1);
+        WriteUInt16(header, 14, 32);
+        WriteUInt32(header, 16, 3);
+        WriteUInt32(header, 20, checked((uint)pixelBytes));
+        WriteUInt32(header, 40, 0x00FF0000);
+        WriteUInt32(header, 44, 0x0000FF00);
+        WriteUInt32(header, 48, 0x000000FF);
+        WriteUInt32(header, 52, 0xFF000000);
+        WriteUInt32(header, 56, 0x73524742);
+        WriteUInt32(header, 108, 4);
         return data;
     }
 
-    private static void WriteUInt16(byte[] data, int offset, ushort value) =>
-        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(offset, sizeof(ushort)), value);
+    private static void WriteUInt16(Span<byte> data, int offset, ushort value) =>
+        BinaryPrimitives.WriteUInt16LittleEndian(data.Slice(offset, sizeof(ushort)), value);
 
-    private static void WriteUInt32(byte[] data, int offset, uint value) =>
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(offset, sizeof(uint)), value);
+    private static void WriteUInt32(Span<byte> data, int offset, uint value) =>
+        BinaryPrimitives.WriteUInt32LittleEndian(data.Slice(offset, sizeof(uint)), value);
 
-    private static void WriteInt32(byte[] data, int offset, int value) =>
-        BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(offset, sizeof(int)), value);
+    private static void WriteInt32(Span<byte> data, int offset, int value) =>
+        BinaryPrimitives.WriteInt32LittleEndian(data.Slice(offset, sizeof(int)), value);
 
     public static bool RequiresPngFallback(
         bool hasImage,
@@ -255,13 +258,13 @@ internal static class ClipboardImageCompatibility
     public static void ReplaceWithCanonicalImageFormats(
         List<CapturedClipboardNativeFormat> nativeFormats,
         uint pngFormatId,
-        byte[] pngData,
+        ReadOnlyMemory<byte> pngData,
         string imagePath,
-        byte[]? dibV5Data,
-        byte[]? dibData)
+        ReadOnlyMemory<byte> dibV5Data,
+        ReadOnlyMemory<byte> dibData)
     {
         var canonical = new List<CapturedClipboardNativeFormat>(capacity: nativeFormats.Count + 4);
-        if (dibV5Data is { Length: > 0 })
+        if (!dibV5Data.IsEmpty)
         {
             canonical.Add(new CapturedClipboardNativeFormat(
                 DibV5FormatId,
@@ -269,7 +272,7 @@ internal static class ClipboardImageCompatibility
                 dibV5Data,
                 checked((uint)canonical.Count)));
         }
-        if (dibData is { Length: > 0 })
+        if (!dibData.IsEmpty)
         {
             canonical.Add(new CapturedClipboardNativeFormat(
                 DibFormatId,
@@ -277,7 +280,7 @@ internal static class ClipboardImageCompatibility
                 dibData,
                 checked((uint)canonical.Count)));
         }
-        if (pngData.Length > 0)
+        if (!pngData.IsEmpty)
         {
             canonical.Add(new CapturedClipboardNativeFormat(
                 pngFormatId,

@@ -11,7 +11,7 @@
 //! `ICompositorDesktopInterop::CreateDesktopWindowTarget` accepts only windows of the calling
 //! process, so this lives in the GPUI process on the window's (GPUI's) thread, whose message
 //! loop services the dispatcher queue.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -22,7 +22,8 @@ use windows::Graphics::Effects::{
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionBrush, CompositionEffectSourceParameter, Compositor, SpriteVisual,
+    CompositionBrush, CompositionEffectSourceParameter, CompositionGeometricClip,
+    CompositionRoundedRectangleGeometry, Compositor, SpriteVisual,
 };
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -173,6 +174,9 @@ struct Host {
     _target: DesktopWindowTarget,
     visual: SpriteVisual,
     recipe: Option<Recipe>,
+    clip_geometry: Option<CompositionRoundedRectangleGeometry>,
+    clip: Option<CompositionGeometricClip>,
+    clip_key: Option<(i32, i32, i32)>,
 }
 
 thread_local! {
@@ -180,6 +184,22 @@ thread_local! {
     static QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
     static COMPOSITOR: RefCell<Option<Compositor>> = const { RefCell::new(None) };
     static HOSTS: RefCell<HashMap<isize, Host>> = RefCell::new(HashMap::new());
+    static GEOMETRIC_CLIP_SUPPORTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// True on Windows 10 1809+ (build 17763+) where `CompositionRoundedRectangleGeometry` and
+/// `CompositionGeometricClip` are available for GPU-antialiased rounded host-backdrop clipping.
+pub(super) fn supports_geometric_clip() -> bool {
+    GEOMETRIC_CLIP_SUPPORTED.with(|cached| {
+        if let Some(supported) = cached.get() {
+            return supported;
+        }
+        let supported = compositor()
+            .and_then(|c| c.CreateRoundedRectangleGeometry())
+            .is_ok();
+        cached.set(Some(supported));
+        supported
+    })
 }
 
 fn compositor() -> windows::core::Result<Compositor> {
@@ -217,15 +237,90 @@ fn create(hwnd: *mut c_void, compositor: &Compositor) -> windows::core::Result<S
                 _target: target,
                 visual: visual.clone(),
                 recipe: None,
+                clip_geometry: None,
+                clip: None,
+                clip_key: None,
             },
         )
     });
     Ok(visual)
 }
 
+/// Applies or clears GPU-antialiased rounded-rectangle clipping on an existing host-backdrop
+/// visual. `clip` carries `(width_px, height_px, radius_px)`.
+pub(super) fn sync_clip(hwnd: *mut c_void, clip: Option<(i32, i32, i32)>) -> Result<(), i32> {
+    let code = |error: windows::core::Error| error.code().0;
+    let normalized = clip.filter(|&(w, h, r)| w > 0 && h > 0 && r > 0);
+    let existing = HOSTS.with(|hosts| {
+        hosts.borrow().get(&(hwnd as isize)).map(|host| {
+            (
+                host.visual.clone(),
+                host.clip_geometry.clone(),
+                host.clip.clone(),
+                host.clip_key,
+            )
+        })
+    });
+    let Some((visual, existing_geom, existing_clip, current_key)) = existing else {
+        return Ok(());
+    };
+    if current_key == normalized {
+        return Ok(());
+    }
+    match normalized {
+        Some((width, height, radius)) => {
+            let (geom, geo_clip, created) = match (existing_geom, existing_clip) {
+                (Some(g), Some(c)) => (g, c, false),
+                _ => {
+                    let compositor = compositor().map_err(code)?;
+                    let g = compositor.CreateRoundedRectangleGeometry().map_err(code)?;
+                    let c = compositor
+                        .CreateGeometricClipWithGeometry(&g)
+                        .map_err(code)?;
+                    (g, c, true)
+                }
+            };
+            let clamped = (radius as f32).min((width.min(height) as f32) * 0.5);
+            geom.SetSize(Vector2 {
+                X: width as f32,
+                Y: height as f32,
+            })
+            .map_err(code)?;
+            geom.SetCornerRadius(Vector2 {
+                X: clamped,
+                Y: clamped,
+            })
+            .map_err(code)?;
+            if created || current_key.is_none() {
+                visual.SetClip(&geo_clip).map_err(code)?;
+            }
+            HOSTS.with(|hosts| {
+                if let Some(host) = hosts.borrow_mut().get_mut(&(hwnd as isize)) {
+                    host.clip_geometry = Some(geom);
+                    host.clip = Some(geo_clip);
+                    host.clip_key = Some((width, height, radius));
+                }
+            });
+        }
+        None => {
+            visual.SetClip(None).map_err(code)?;
+            HOSTS.with(|hosts| {
+                if let Some(host) = hosts.borrow_mut().get_mut(&(hwnd as isize)) {
+                    host.clip_key = None;
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Shows the acrylic visual with `recipe`, creating it on first show, or hides it for `None`.
 /// Errors carry the HRESULT.
-pub(super) fn show(hwnd: *mut c_void, recipe: Option<Recipe>) -> Result<(), i32> {
+pub(super) fn show(
+    hwnd: *mut c_void,
+    recipe: Option<Recipe>,
+    clip: Option<(i32, i32, i32)>,
+) -> Result<(), i32> {
     let code = |error: windows::core::Error| error.code().0;
     let existing = HOSTS.with(|hosts| {
         hosts
@@ -254,6 +349,7 @@ pub(super) fn show(hwnd: *mut c_void, recipe: Option<Recipe>) -> Result<(), i32>
             }
         });
     }
+    sync_clip(hwnd, clip)?;
     visual.SetIsVisible(true).map_err(code)
 }
 

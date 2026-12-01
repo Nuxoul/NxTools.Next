@@ -14,6 +14,8 @@ mod heading_flash_motion_tests;
 mod history;
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod link_tests;
 mod material;
 #[cfg(test)]
 mod material_tests;
@@ -22,10 +24,13 @@ mod outline;
 mod outline_pointer_tests;
 mod presentation;
 mod settings;
+mod source_preview;
+#[cfg(test)]
+mod source_preview_tests;
 mod split;
 #[cfg(test)]
 mod split_tests;
-pub(crate) use settings::{SettingsView, enabled, install_settings};
+pub(crate) use settings::{SettingsView, enabled, install_settings, request_enabled};
 #[cfg(test)]
 mod tests;
 mod viewport;
@@ -62,6 +67,7 @@ use crate::{theme::Theme, ui::components::titlebar::caption_window_options};
 use document::{Document, Heading};
 
 const MAX_TABS: usize = PickMarkdownDocumentResult::MAX_PATHS;
+pub(super) const LARGE_DOCUMENT_BYTES: usize = 32 * 1024;
 
 #[derive(Default)]
 pub(crate) struct ReaderWindow(Option<AnyWindowHandle>);
@@ -229,6 +235,7 @@ struct TabDocument {
     view: Entity<TextViewState>,
     outline: Entity<TreeState>,
     draft: edit::Draft,
+    source_preview: Option<source_preview::SourcePreview>,
     navigation: viewport::Navigation,
     _content: Subscription,
     problem: Option<&'static str>,
@@ -470,15 +477,7 @@ impl Reader {
         let started = Instant::now();
         tracing::info!(event = "markdown.read.started", correlation_id = %correlation, count = paths.len());
         let worker = cx.background_spawn(async move {
-            paths
-                .into_iter()
-                .map(|path| {
-                    document::read(path).map(|document| {
-                        let recorded = history::observe(&document, "opened", correlation);
-                        (document, recorded)
-                    })
-                })
-                .collect::<Vec<_>>()
+            paths.into_iter().map(document::read).collect::<Vec<_>>()
         });
         self.load = Some(cx.spawn_in(window, async move |owner, cx| {
             let results = worker.await;
@@ -486,12 +485,20 @@ impl Reader {
                 this.load = None;
                 let mut opened = 0;
                 let mut failed = 0;
+                let mut to_record = Vec::new();
                 for result in results {
                     match result {
-                        Ok((document, recorded)) => {
-                            if !recorded { this.problem = Some("文档已打开，但未能写入版本历史。"); }
-                            if this.add_document(document, cx) { opened += 1; }
-                            else { failed += 1; }
+                        Ok(document) => {
+                            let snapshot = (!cfg!(test))
+                                .then(|| (document.path.clone(), document.original()));
+                            if this.add_document(document, cx) {
+                                opened += 1;
+                                if let Some(snapshot) = snapshot {
+                                    to_record.push(snapshot);
+                                }
+                            } else {
+                                failed += 1;
+                            }
                         }
                         Err(error) => {
                             failed += 1;
@@ -500,26 +507,61 @@ impl Reader {
                         }
                     }
                 }
+                if !to_record.is_empty() {
+                    let background = cx.background_executor().clone();
+                    cx.spawn_in(window, async move |owner, cx| {
+                        let recorded_all = background
+                            .spawn(async move {
+                                let mut all_ok = true;
+                                for (path, bytes) in to_record {
+                                    all_ok &=
+                                        history::observe_bytes(&path, &bytes, "opened", correlation);
+                                }
+                                all_ok
+                            })
+                            .await;
+                        if !recorded_all {
+                            let _ = owner.update_in(cx, |this, _, cx| {
+                                this.problem = Some("文档已打开，但未能写入版本历史。");
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 if let Some(anchor) = target { this.reveal_heading(&anchor, cx); }
                 this.update_find(false, cx);
                 this.start_watch(window, cx);
                 tracing::info!(event = "markdown.read.finished", correlation_id = %correlation, opened, failed, elapsed_ms = started.elapsed().as_millis());
-                if enabled(cx) {
-                    if let Some((path, operation)) = this.pending_opens.pop_front() {
-                        this.open_paths(vec![path], None, operation, window, cx);
-                    }
-                } else {
-                    for (_, operation) in this.pending_opens.drain(..) {
-                        tracing::info!(event = "markdown.read.finished", correlation_id = %operation, outcome = "disabled");
-                    }
-                }
+                this.continue_pending_opens(window, cx);
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
+    fn continue_pending_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if enabled(cx) {
+            if let Some((path, operation)) = self.pending_opens.pop_front() {
+                self.open_paths(vec![path], None, operation, window, cx);
+            }
+        } else {
+            for (_, operation) in self.pending_opens.drain(..) {
+                tracing::info!(event = "markdown.read.finished", correlation_id = %operation, outcome = "disabled");
+            }
+        }
+    }
+
     fn add_document(&mut self, document: Document, cx: &mut Context<Self>) -> bool {
+        self.add_document_tab(document, None, cx)
+    }
+
+    fn add_document_tab(
+        &mut self,
+        document: Document,
+        source_preview: Option<source_preview::SourcePreview>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(index) = self
             .tabs
             .iter()
@@ -532,7 +574,23 @@ impl Reader {
             self.problem = Some("已打开 32 个标签页，请先关闭不使用的文档。");
             return false;
         }
-        let view = cx.new(|cx| TextViewState::markdown(&document.text, cx));
+        let large = source_preview.is_none() && document.text.len() >= LARGE_DOCUMENT_BYTES;
+        let view = cx.new(|cx| {
+            let state = TextViewState::markdown(
+                if source_preview.is_some() {
+                    ""
+                } else {
+                    &document.text
+                },
+                cx,
+            );
+            if large {
+                state
+                    .list_state()
+                    .set_estimated_item_height(px(self.font * 2.5));
+            }
+            state
+        });
         let outline = cx.new(|cx| TreeState::new(cx).items(outline_items(&document.headings)));
         let id = self.next_tab;
         self.next_tab += 1;
@@ -555,6 +613,7 @@ impl Reader {
             outline,
             problem: None,
             draft: edit::Draft::default(),
+            source_preview,
             navigation: viewport::Navigation::default(),
             _content: subscription,
         });
@@ -581,6 +640,9 @@ impl Reader {
                 self.dismiss_outline();
             }
             self.active = index;
+            if self.tabs[index].source_preview.is_some() {
+                self.find_visible = false;
+            }
             self.update_find(false, cx);
             cx.notify();
         }
@@ -614,8 +676,8 @@ impl Reader {
         self.watch = Some(cx.spawn_in(window, async move |owner, cx| {
             loop {
                 background.timer(Duration::from_secs(1)).await;
-                let Ok(sources) = owner.update_in(cx, |this, _, _| this.tabs.iter().map(|tab| (tab.id, tab.document.path.clone(), tab.watch_stamp)).collect::<Vec<_>>()) else { break };
-                if sources.is_empty() { break; }
+                let Ok(sources) = owner.update_in(cx, |this, _, _| this.tabs.iter().filter(|tab| tab.source_preview.is_none()).map(|tab| (tab.id, tab.document.path.clone(), tab.watch_stamp)).collect::<Vec<_>>()) else { break };
+                if sources.is_empty() { continue; }
                 let results = background.spawn(async move {
                     sources.into_iter().filter_map(|(id, path, base)| {
                         if document::stamp(&path).ok() == Some(base) { return None; }
@@ -648,8 +710,13 @@ impl Reader {
                                     tab.navigation.content_changed();
                                 }
                                 tab.draft.refresh_clean(&document.text, window, cx);
+                                tab.draft.clear_pending_preview();
                                 let position = tab.view.read(cx).list_state().logical_scroll_top();
+                                let font = this.font;
                                 tab.view.update(cx, |view, cx| {
+                                    if document.text.len() >= LARGE_DOCUMENT_BYTES {
+                                        view.list_state().set_estimated_item_height(px(font * 2.5));
+                                    }
                                     // The same viewport and selection owner survives a file refresh.
                                     view.set_text(&document.text, cx);
                                     view.list_state().scroll_to(position);
@@ -690,6 +757,11 @@ impl Reader {
     }
 
     fn update_find(&mut self, query_changed: bool, cx: &mut Context<Self>) {
+        if self.find_visible
+            && let Some(id) = self.active_tab().map(|tab| tab.id)
+        {
+            self.sync_preview_draft(id, cx);
+        }
         let Some(view) = self
             .active_tab()
             .map(|tab| tab.view.clone())
@@ -840,6 +912,9 @@ impl Render for Reader {
         let page = presentation::paper(cx);
         let owner = cx.weak_entity();
         let focused = self.active_tab().is_some();
+        let source_tab = self
+            .active_tab()
+            .is_some_and(|tab| tab.source_preview.is_some());
         div()
             .id("markdown-reader")
             .debug_selector(|| "markdown-reader".into())
@@ -848,7 +923,10 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &OpenDocument, window, cx| this.pick(window, cx)))
             .on_action(cx.listener(|this, _: &SaveDocument, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &FindDocument, window, cx| {
-                if this.active_tab().is_some() {
+                if this
+                    .active_tab()
+                    .is_some_and(|tab| tab.source_preview.is_none())
+                {
                     this.set_find_visible(true, window, cx);
                 }
             }))
@@ -897,7 +975,7 @@ impl Render for Reader {
                                     .id("markdown-file-tabs")
                                     .debug_selector(|| "markdown-file-tabs".into())
                                     .min_w_0()
-                                    .max_w(gpui_kit::relative(0.5))
+                                    .max_w(gpui_kit::relative(0.78))
                                     .child(
                                         TabBar::new("markdown-reader-tabs")
                                             .folder()
@@ -916,72 +994,115 @@ impl Render for Reader {
                                 .id("caption-drag-region")
                                 .debug_selector(|| "caption-drag-region".into())
                                 .h_full()
-                                .min_w(px(12.))
+                                .min_w(px(48.))
                                 .flex_1()
                                 .window_control_area(gpui_kit::WindowControlArea::Drag),
-                        )
-                        .child(self.mode_actions(cx))
-                        .child(
-                            Button::new("markdown-font-smaller")
-                                .debug_selector(|| "markdown-font-smaller".into())
-                                .label("A−")
-                                .small()
-                                .outline()
-                                .disabled(!focused || self.font <= 12.)
-                                .accessibility_label("减小字号")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.font -= 1.;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("markdown-font-larger")
-                                .debug_selector(|| "markdown-font-larger".into())
-                                .label("A+")
-                                .small()
-                                .outline()
-                                .disabled(!focused || self.font >= 28.)
-                                .accessibility_label("增大字号")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.font += 1.;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("markdown-measure")
-                                .label(if self.measure == presentation::STANDARD_MEASURE {
-                                    "宽版"
-                                } else {
-                                    "窄版"
-                                })
-                                .small()
-                                .outline()
-                                .disabled(!focused)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.measure = if this.measure == presentation::STANDARD_MEASURE
-                                    {
-                                        presentation::WIDE_MEASURE
-                                    } else {
-                                        presentation::STANDARD_MEASURE
-                                    };
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("markdown-find")
-                                .debug_selector(|| "markdown-find".into())
-                                .label("查找")
-                                .small()
-                                .outline()
-                                .disabled(!focused)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_find_visible(!this.find_visible, window, cx)
-                                })),
-                        )
-                        .child(self.export_menu(cx))
-                        .child(self.history_button(cx)),
+                        ),
                     close,
                 ),
+            )
+            .child(
+                div()
+                    .id("markdown-reader-toolbar")
+                    .debug_selector(|| "markdown-reader-toolbar".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .bg(page.background)
+                    .border_b_1()
+                    .border_color(page.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(self.mode_actions(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("markdown-font-smaller")
+                                    .debug_selector(|| "markdown-font-smaller".into())
+                                    .label("A−")
+                                    .small()
+                                    .outline()
+                                    .disabled(!focused || self.font <= 12.)
+                                    .accessibility_label("减小字号")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.font -= 1.;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                gpui_kit::component::label::Label::new(format!(
+                                    "{}px",
+                                    self.font as u32
+                                ))
+                                .text_xs()
+                                .text_color(page.muted),
+                            )
+                            .child(
+                                Button::new("markdown-font-larger")
+                                    .debug_selector(|| "markdown-font-larger".into())
+                                    .label("A+")
+                                    .small()
+                                    .outline()
+                                    .disabled(!focused || self.font >= 28.)
+                                    .accessibility_label("增大字号")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.font += 1.;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!source_tab, |bar| {
+                                bar.child(
+                                    Button::new("markdown-measure")
+                                        .label(if self.measure == presentation::STANDARD_MEASURE {
+                                            "宽版"
+                                        } else {
+                                            "窄版"
+                                        })
+                                        .small()
+                                        .outline()
+                                        .disabled(!focused)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.measure =
+                                                if this.measure == presentation::STANDARD_MEASURE {
+                                                    presentation::WIDE_MEASURE
+                                                } else {
+                                                    presentation::STANDARD_MEASURE
+                                                };
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(!source_tab, |bar| {
+                                bar.child(
+                                    Button::new("markdown-find")
+                                        .debug_selector(|| "markdown-find".into())
+                                        .label("查找")
+                                        .small()
+                                        .outline()
+                                        .disabled(!focused)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_find_visible(!this.find_visible, window, cx)
+                                        })),
+                                )
+                            })
+                            .when(!source_tab, |bar| {
+                                bar.child(self.export_menu(cx))
+                                    .child(self.history_button(cx))
+                            }),
+                    ),
             )
             .when(self.find_visible, |body| body.child(self.render_find(cx)))
             .when_some(
@@ -1180,17 +1301,27 @@ impl Reader {
                                             || link.starts_with("http://")
                                         {
                                             cx.open_url(&link);
-                                        } else if let Some(target) =
-                                            document::relative_path(&path, &link)
+                                        } else if let Some((target, line)) =
+                                            document::link_location(&path, &link)
                                         {
-                                            this.open_paths(
-                                                vec![target],
-                                                link.split_once('#')
-                                                    .map(|(_, anchor)| anchor.to_owned()),
-                                                Uuid::new_v4(),
-                                                window,
-                                                cx,
-                                            );
+                                            if document::supported(&target) {
+                                                this.open_paths(
+                                                    vec![target],
+                                                    link.split_once('#')
+                                                        .map(|(_, anchor)| anchor.to_owned()),
+                                                    Uuid::new_v4(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.open_source_link(
+                                                    target,
+                                                    line.unwrap_or(1),
+                                                    id,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }
                                     });
                                 });

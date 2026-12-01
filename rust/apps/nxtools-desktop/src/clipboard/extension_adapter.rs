@@ -326,6 +326,17 @@ pub(crate) struct ClipboardExtensionCopyCompleted {
     pub native_error_code: Option<i32>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ClipboardExtensionCopyFailure {
+    pub(crate) native_error_code: Option<i32>,
+}
+impl std::fmt::Display for ClipboardExtensionCopyFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("clipboard native copy failed")
+    }
+}
+impl std::error::Error for ClipboardExtensionCopyFailure {}
+
 pub(super) struct PendingExtensionCopy {
     reply: Sender<Result<ClipboardExtensionCopyCompleted>>,
     cancelled: Arc<AtomicBool>,
@@ -335,7 +346,6 @@ pub(super) struct PendingExtensionCopy {
 }
 
 impl ClipboardApplication {
-    #[cfg(test)]
     pub(crate) fn extension_adapter(&self) -> ClipboardExtensionAdapter {
         ClipboardExtensionAdapter::new(self.history_worker.clone())
     }
@@ -465,16 +475,17 @@ impl ClipboardApplication {
         };
         let cancelled = pending.cancelled.load(Ordering::Acquire);
         tracing::info!(event = "clipboard.extension_copy.completed", %operation_id, root_operation_id = %pending.root_operation_id, success = result.success, cancelled, native_error_code = ?result.native_error_code, elapsed_ms = pending.started_at.elapsed().as_millis() as u64, "extension copy terminal");
-        let terminal = if cancelled {
-            Err(anyhow::anyhow!("clipboard operation cancelled"))
-        } else if result.success {
+        let terminal = if result.success {
             Ok(ClipboardExtensionCopyCompleted {
                 operation_id,
                 root_operation_id: pending.root_operation_id,
                 native_error_code: result.native_error_code,
             })
         } else {
-            Err(anyhow::anyhow!("clipboard native copy failed"))
+            Err(ClipboardExtensionCopyFailure {
+                native_error_code: result.native_error_code,
+            }
+            .into())
         };
         cx.defer(move |_| {
             let _ = pending.reply.try_send(terminal);

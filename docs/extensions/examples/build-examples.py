@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-PACKAGES = ("github-public-proxy", "download-link-list", "clipboard-text-tools")
+PACKAGES = ("github-public-proxy", "download-link-list", "clipboard-text-tools", "workflow-starters")
 OUTPUT = ROOT.parents[2] / "artifacts" / "extension-examples"
 STAMP = (1980, 1, 1, 0, 0, 0)
 
@@ -59,7 +59,7 @@ def archive_bytes(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", action="store_true", help="write only the three example ZIPs under artifacts/extension-examples")
+    parser.add_argument("--build", action="store_true", help="write example ZIPs under artifacts/extension-examples")
     args = parser.parse_args()
     if not args.build:
         parser.error("explicit --build is required; no files written")

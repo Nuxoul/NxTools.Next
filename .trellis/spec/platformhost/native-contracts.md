@@ -619,6 +619,7 @@ covers pause, pause/resume, stop and count-budget rejection with real tiny tempo
 Evidence: `repo:csharp/NxTools.PlatformHost/Windows/ClipboardImageEncoding.cs`,
 `repo:csharp/NxTools.PlatformHost/Windows/ClipboardImagePromotion.cs`,
 `repo:csharp/NxTools.PlatformHost/Windows/ClipboardImageCompatibility.cs`,
+`repo:csharp/NxTools.PlatformHost/Windows/ClipboardNativeBuffers.cs`,
 `repo:csharp/NxTools.PlatformHost.Tests/ClipboardImageBudgetTests.cs`.
 
 Keep the existing ClipboardCaptureLimits settings/defaults/clamps. Pixels and encoded PNG bytes
@@ -635,14 +636,22 @@ GDI+ wraps or consumes its exception. Already captured PNG/image/png bytes use T
 recognize PNG, probe dimensions, check pixels and original encoded length, then retain codec full
 validation before staging the original bytes. Invalid bytes fall back to native Image/SavePng;
 known budget rejection does not. File promotion keeps its original precedence. Own the PNG path
-before writing, reuse the captured byte array only within the current capture/compatibility
+before writing, reuse the captured snapshot buffer only within the current capture/compatibility
 rewrite, and keep the original publication-tail owner/epoch and exact downstream file handoff.
 The existing capture_completed event adds only image_png_reused:boolean; no payload logging.
 No scaling, truncation, new setting, dependency, forced GC or buffer pool is introduced.
 
+Clipboard payload bytes stay off the managed heap. `ClipboardNativeBuffers` is the per-capture
+native owner: the format snapshot, a re-read staged PNG and canonical DIB/DIBV5 are allocated in
+it; ReadClipboardContent detaches it into the publication tail next to the capture files, and
+tail retirement (published, rejected, paused/stopped or failed) frees every buffer after staging.
+Early returns and capture exceptions dispose it at the read boundary. History writeback reads
+staged files into its own call-scoped owner and copies spans directly into HGLOBAL.
+
 Canonical DIB conversion checks its existing32MiB pixel-buffer budget from the dimension probe
 before full validation and bitmap/DIB allocation. Copy locked bitmap rows into DIBV5, then copy
-its pixel region into DIB; no third full-size BGRA array. Publish both arrays only on success.
+its pixel region into DIB; no third full-size buffer and no managed full-size array. Header bytes
+outside the written fields are cleared. Publish both outputs only on success.
 Top-down layout, channel/alpha masks, capture-time PixPin/browser correction and native ownership
 remain unchanged. Evidence: `repo:csharp/NxTools.PlatformHost.Tests/ClipboardImageAllocationTests.cs`.
 

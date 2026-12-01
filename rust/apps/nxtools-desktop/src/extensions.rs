@@ -7,10 +7,15 @@ pub(crate) mod feature_adapters;
 pub(crate) mod manual_actions;
 mod manual_notifications;
 pub(crate) mod manual_runs;
+pub(crate) mod resolver_test;
 mod runtime_environment;
 pub(crate) mod service;
 pub(crate) mod storage_management;
 pub(crate) mod ui_host;
+#[cfg(test)]
+mod workflow_integration_tests;
+mod workflow_sources;
+pub(crate) mod workflow_trials;
 use gpui_kit::{Context, Entity, Global, WeakEntity};
 use nxtools_core::AppConfig;
 use nxtools_extensions::{ImportPreview, PackageRegistry};
@@ -56,6 +61,8 @@ pub(crate) struct ExtensionApplication {
     pending_manual:
         std::collections::HashMap<uuid::Uuid, (String, tokio::sync::watch::Sender<bool>)>,
     manual_runs: manual_runs::ManualRuns,
+    workflow_trials: std::collections::HashMap<uuid::Uuid, workflow_trials::TrialLease>,
+    workflow_sources: workflow_sources::WorkflowSources,
     generation: u64,
     pending_import_validation: Option<u64>,
     pub(crate) import_failure: Option<String>,
@@ -87,6 +94,10 @@ impl gpui_kit::EventEmitter<SettingsRequested> for ExtensionApplication {}
 
 pub(crate) type ImportCandidateIdentity = (u64, String, String, String);
 impl ExtensionApplication {
+    pub(crate) fn window_platform(&self) -> Option<Rc<PlatformBridge>> {
+        self.platform.clone()
+    }
+
     pub(crate) fn new(
         config: AppConfig,
         config_path: PathBuf,
@@ -109,6 +120,8 @@ impl ExtensionApplication {
             pending_directory: None,
             pending_manual: Default::default(),
             manual_runs: Default::default(),
+            workflow_trials: Default::default(),
+            workflow_sources: Default::default(),
             generation: 0,
             pending_import_validation: None,
             import_failure: None,
@@ -298,6 +311,9 @@ impl ExtensionApplication {
         notification: PlatformNotification,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_workflow_source_notification(&notification, cx) {
+            return;
+        }
         if let PlatformNotification::CommandResult {
             correlation_id,
             result,
@@ -703,6 +719,7 @@ impl ExtensionApplication {
                 match outcome {
                     Ok(Ok((config, applied))) => {
                         app.packages = config.extensions;
+                        app.retire_stale_trials();
                         app.refresh_committed_storage_metadata();
                         app.last_commit = Some(("settings", true, applied));
                         app.notify_operation(
@@ -784,11 +801,11 @@ impl ExtensionApplication {
             .iter()
             .find(|package| package.enabled && package.manifest.id == package_id)
             .and_then(|package| {
-                package
-                    .manifest
-                    .handlers
-                    .iter()
-                    .find(|handler| handler.id == handler_id && handler.feature == "tools")
+                package.manifest.handlers.iter().find(|handler| {
+                    handler.id == handler_id
+                        && handler.feature == "tools"
+                        && handler.entry == "action"
+                })
             })
             .and_then(|handler| match (&handler.action, item_id) {
                 (nxtools_extensions::DeclarativeAction::Items { items }, Some(id)) => items
@@ -810,12 +827,16 @@ impl ExtensionApplication {
             cx.notify();
             return;
         };
-        if matches!(action, nxtools_extensions::DeclarativeAction::Script { .. }) {
+        if matches!(
+            action,
+            nxtools_extensions::DeclarativeAction::Script { .. }
+                | nxtools_extensions::DeclarativeAction::Workflow { .. }
+        ) {
             self.invoke_manual(
                 package_id.to_owned(),
                 handler_id.to_owned(),
                 "tools",
-                serde_json::json!({}),
+                serde_json::json!({"input": ""}),
                 cx,
             );
             return;
@@ -1007,9 +1028,12 @@ impl ExtensionApplication {
         if self.pending_manual.len() >= 4 {
             return Err("扩展调用繁忙，请稍后重试");
         }
-        let Some(package) = self.packages.packages.iter().find(|package| {
-            package.enabled && package.trust.is_some() && package.manifest.id == package_id
-        }) else {
+        let Some(package) = self
+            .packages
+            .packages
+            .iter()
+            .find(|package| package.enabled && package.manifest.id == package_id)
+        else {
             return Err("扩展未启用或未信任；请到扩展管理检查");
         };
         let Some(handler) = package.manifest.handlers.iter().find(|handler| {
@@ -1019,6 +1043,14 @@ impl ExtensionApplication {
         }) else {
             return Err("扩展动作已失效，请重新选择");
         };
+        let builtin_role = service::builtin_workflow_role(package, handler);
+        if package.trust.is_none() && builtin_role.is_none() {
+            return Err("扩展未信任；请到扩展管理检查");
+        }
+        let workflow_input = builtin_role
+            .map(|role| nxtools_extensions::workflow::WorkflowInput::from_host(role, &context))
+            .transpose()
+            .map_err(|_| "此动作的入口样本或所选身份无效，请重新选择")?;
         if handler
             .accepts
             .as_ref()
@@ -1029,6 +1061,7 @@ impl ExtensionApplication {
         let package_name = package.manifest.name.clone();
         let action_name = handler.title.clone();
         let hash = package.content_hash.clone();
+        let builtin = workflow_input.is_some();
         let Some(service) = self.service.clone() else {
             return Err("扩展运行通道不可用，请检查后重试");
         };
@@ -1036,11 +1069,14 @@ impl ExtensionApplication {
         let (cancel, cancellation) = tokio::sync::watch::channel(false);
         self.pending_manual.insert(id, (package_id.clone(), cancel));
         self.begin_manual_run(id, package_id.clone(), package_name, action_name);
+        if builtin {
+            self.workflow_sources.freeze_target(id);
+        }
         service
             .manual_effects
             .begin(id, &package_id, &handler_id, &hash);
         info!(event="extension.manual.accepted", correlation_id=%id, "manual extension invocation accepted");
-        let task = service.invoke(nxtools_extensions::InvokeRequest {
+        let request = nxtools_extensions::InvokeRequest {
             package_id,
             handler_id,
             correlation_id: id,
@@ -1049,7 +1085,12 @@ impl ExtensionApplication {
             causality: nxtools_extensions::Causality::root(id),
             cancellation,
             batches: None,
-        });
+        };
+        let task = if let Some(input) = workflow_input {
+            service.invoke_current_workflow_with_context(request, hash, input)
+        } else {
+            service.invoke(request)
+        };
         cx.spawn(async move |this, cx| {
             let outcome = task
                 .await
@@ -1060,6 +1101,90 @@ impl ExtensionApplication {
         cx.notify();
         Ok(id)
     }
+    #[cfg(test)]
+    pub(crate) fn save_workflow(
+        &mut self,
+        package_id: String,
+        expected_hash: Option<String>,
+        name: String,
+        description: String,
+        definition: nxtools_extensions::workflow::WorkflowDefinition,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit(
+            "workflow",
+            move |path| {
+                AppConfig::save_extension_workflow_checked(
+                    path,
+                    &package_id,
+                    expected_hash.as_deref(),
+                    name,
+                    description,
+                    definition,
+                )
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_workflow_trial_query(
+        &self,
+        query: String,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+        reply: async_channel::Sender<nxtools_extensions::HostReply>,
+        cx: &mut Context<Self>,
+    ) {
+        let quick = self.quick_launch.clone();
+        let correlation = uuid::Uuid::new_v4();
+        let started = Instant::now();
+        info!(event="extensions.workflow.candidate.query.accepted", correlation_id=%correlation);
+        let (native_reply, result) = async_channel::bounded(1);
+        cx.defer(move |cx| {
+            let failure = native_reply.clone();
+            if quick
+                .update(cx, |quick, cx| {
+                    quick.extension_set_query(query, cancellation, native_reply, cx)
+                })
+                .is_err()
+            {
+                let _ = failure.try_send(nxtools_extensions::HostReply::error("ui_unavailable"));
+            }
+        });
+        cx.spawn(async move |_, _| {
+            let result = result.recv().await.unwrap_or_else(|_| nxtools_extensions::HostReply::error("ui_unavailable"));
+            info!(event="extensions.workflow.candidate.query.terminal", correlation_id=%correlation, success=result.success, elapsed_ms=started.elapsed().as_millis() as u64);
+            let _ = reply.try_send(result);
+        }).detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_workflow_handler(
+        &mut self,
+        package_id: String,
+        expected_hash: Option<String>,
+        expected_handler_id: Option<String>,
+        name: String,
+        description: String,
+        handler: nxtools_extensions::Handler,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit(
+            "workflow",
+            move |path| {
+                AppConfig::save_extension_workflow_handler_checked(
+                    path,
+                    &package_id,
+                    expected_hash.as_deref(),
+                    expected_handler_id.as_deref(),
+                    name,
+                    description,
+                    handler,
+                )
+            },
+            cx,
+        );
+    }
+
     fn commit(
         &mut self,
         action: &'static str,
@@ -1127,6 +1252,7 @@ impl ExtensionApplication {
                     Ok((config, applied, cleanup)) => {
                         let cleanup_pending = matches!(cleanup, DataCleanup::Pending);
                         app.packages = config.extensions;
+                        app.retire_stale_trials();
                         app.refresh_committed_storage_metadata();
                         app.preview = None;
                         app.last_commit = Some((action, true, applied));

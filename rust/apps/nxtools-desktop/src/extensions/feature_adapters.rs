@@ -3,6 +3,8 @@ mod pages;
 #[cfg(test)]
 #[path = "pages_tests.rs"]
 mod pages_tests;
+#[path = "workflow_access.rs"]
+pub(crate) mod workflow_access;
 use crate::clipboard::extension_adapter::{
     ClipboardExtensionAdapter, ClipboardExtensionContent, ClipboardExtensionSnapshot,
     ClipboardExtensionSnapshotContent,
@@ -20,6 +22,7 @@ use tokio::sync::Semaphore;
 
 pub(crate) struct UiHostCall {
     pub identity: nxtools_extensions::InvocationIdentity,
+    pub workflow_role: Option<nxtools_extensions::workflow::WorkflowRole>,
     pub method: String,
     pub params: Value,
     pub causality: nxtools_extensions::Causality,
@@ -33,6 +36,7 @@ pub(crate) struct FeatureAdapters {
     ui: Option<async_channel::Sender<UiHostCall>>,
     blocking: Arc<Semaphore>,
     pub(super) manual_effects: super::manual_runs::ManualEffects,
+    pub(crate) workflow_access: workflow_access::WorkflowAccess,
     clipboard_writes: Arc<Semaphore>,
     cursors: Arc<std::sync::Mutex<nxtools_extensions::PageCursors>>,
 }
@@ -48,14 +52,16 @@ impl FeatureAdapters {
             ui,
             blocking: Arc::new(Semaphore::new(4)),
             manual_effects: Default::default(),
+            workflow_access: Default::default(),
             clipboard_writes: Arc::new(Semaphore::new(4)),
             cursors: Default::default(),
         }
     }
     async fn dispatch(&self, context: &HostContext, method: &str, params: Value) -> HostReply {
-        if *context.cancellation.borrow() {
-            return HostReply::error("cancelled");
-        }
+        let workflow_role = match self.workflow_access.authorize(context, method) {
+            Ok(role) => role,
+            Err(reply) => return reply,
+        };
         if method == "clipboard.query_page" {
             return self.clipboard_page(context, params).await;
         }
@@ -140,6 +146,8 @@ impl FeatureAdapters {
                 | "common.program"
                 | "common.copy"
                 | "common.notify"
+                | "workflow.notify"
+                | "workflow.read_text"
                 | "clipboard.copy"
                 | "quick_launch.query"
                 | "quick_launch.search"
@@ -153,6 +161,7 @@ impl FeatureAdapters {
         let (reply, receiver) = async_channel::bounded(1);
         let request = UiHostCall {
             identity: context.identity.clone(),
+            workflow_role,
             method: method.into(),
             params,
             causality: context.causality.clone(),
@@ -328,7 +337,16 @@ impl FeatureAdapter for FeatureAdapters {
         method: &'a str,
         params: Value,
     ) -> HostFuture<'a> {
-        Box::pin(self.dispatch(context, method, params))
+        Box::pin(async move {
+            let reply = self.dispatch(context, method, params).await;
+            if reply.success
+                && matches!(method, "clipboard.get" | "downloads.get")
+                && let Err(stale) = self.workflow_access.authorize(context, method)
+            {
+                return stale;
+            }
+            reply
+        })
     }
 }
 struct CancelDownloadOnDrop(nxtools_download::DownloadResolutionControl);
@@ -1114,5 +1132,72 @@ mod tests {
             "unsupported"
         );
         worker.shutdown().expect("owned shutdown");
+    }
+}
+
+#[cfg(test)]
+mod workflow_authorization_tests {
+    use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn production_adapter_denies_calculation_effects_and_retires_exact_draft_grants() {
+        use nxtools_extensions::{
+            Causality, InvocationIdentity, PackageRegistry, workflow::WorkflowRole,
+        };
+        let root = tempfile::tempdir().expect("owned adapter root");
+        let engine = DownloadEngine::open(root.path().join("downloads.db")).expect("engine");
+        let adapter = FeatureAdapters::new(engine, None, None);
+        adapter.workflow_access.publish(PackageRegistry::default());
+        let (_cancel, cancellation) = tokio::sync::watch::channel(false);
+        let id = uuid::Uuid::new_v4();
+        let mut context = HostContext {
+            identity: InvocationIdentity {
+                run_id: uuid::Uuid::new_v4(),
+                correlation_id: id,
+                generation: 7,
+                package_id: "draft.fixture".into(),
+                handler_id: "trial".into(),
+                content_hash: "draft-revision-7".into(),
+            },
+            feature: "quick_launch".into(),
+            entry: "provider".into(),
+            causality: Causality::root(id),
+            cancellation: cancellation.clone(),
+            blobs: None,
+        };
+        adapter.workflow_access.begin_trial(
+            context.identity.clone(),
+            WorkflowRole::QuickLaunchProvider,
+            None,
+            cancellation,
+        );
+        for method in [
+            "common.open",
+            "common.program",
+            "common.copy",
+            "downloads.cancel",
+            "downloads.submit",
+            "downloads.probe",
+        ] {
+            let reply = adapter.call(&context, method, serde_json::json!({})).await;
+            assert!(!reply.success);
+            assert_eq!(reply.value["code"], "unsupported");
+        }
+        context.identity.generation += 1;
+        assert_eq!(
+            adapter
+                .call(&context, "clipboard.get", serde_json::json!({"item_id":1}))
+                .await
+                .value["code"],
+            "stale_or_cancelled"
+        );
+        context.identity.generation -= 1;
+        adapter.workflow_access.finish_trial(id);
+        assert_eq!(
+            adapter
+                .call(&context, "clipboard.get", serde_json::json!({"item_id":1}))
+                .await
+                .value["code"],
+            "stale_or_cancelled"
+        );
     }
 }

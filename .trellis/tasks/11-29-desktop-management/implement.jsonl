@@ -1,0 +1,14 @@
+{"file":".trellis/tasks/11-29-desktop-management/prd.md","reason":"Confirmed real-move, draggable-tab, file and folder requirements and observable acceptance."}
+{"file":".trellis/tasks/11-29-desktop-management/design.md","reason":"Selected storage, one-gesture native ownership, official component recipe and drawer lifecycle."}
+{"file":".trellis/tasks/11-29-desktop-management/implement.md","reason":"Canonical phase order, red-capable fixture entry and verification decisions."}
+{"file":".trellis/tasks/11-29-desktop-management/research/reference-and-boundaries.md","reason":"Verified legacy/Next source chains, current Copy-only drag gaps and deferred native experiments."}
+{"file":".trellis/spec/shared/architecture.md","reason":"Rust state/layout, GPUI rendering, C# native seam and deferred leased-entity callbacks."}
+{"file":".trellis/spec/shared/engineering.md","reason":"Shared persistence, errors, diagnostics and resource contracts."}
+{"file":".trellis/spec/nxtools-desktop/backend/index.md","reason":"Desktop owner pre-development checklist and UI/native integration contracts."}
+{"file":".trellis/spec/nxtools-core/backend/index.md","reason":"Core configuration and section persistence owner guidance."}
+{"file":".trellis/spec/nxtools-protocol/backend/index.md","reason":"Typed versioned command/event identities and framing owner guidance."}
+{"file":".trellis/spec/platformhost/index.md","reason":"Native Windows/STA/OLE effects, fixture classification and verification guidance."}
+{"file":".trellis/spec/shared/ui-component-selection.md","reason":"Mandatory compound-first controls, requested tile shape and Toolbar parent transformations."}
+{"file":"docs/reference-code/gpui-kit-0100.md","reason":"Current coherent release and narrow approved framework/editor patch scope."}
+{"file":"docs/reference-code/gpui-kit-component-table.md","reason":"Required official control selection and distinction between native drawers and Sheet/Dock."}
+{"file":"docs/reference-code/assistant.md","reason":"Reference-first passive window, edge, incoming-drop and lifecycle evidence."}

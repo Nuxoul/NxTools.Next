@@ -58,3 +58,26 @@ Match the 600-DIP pane-local inset switch and outline clearance, 1.50 body leadi
 - Keep file-open/admission, tab selection, visibility and Windows foreground activation as distinct results. One explicit Shell operation may activate only its reader HWND, including restore from minimized. Read back actual foreground identity through the owning Windows boundary; preserve the same correlation ID across protected redirect, single-instance forwarding and activation. Decide the foreground handoff boundary from the cold/warm reproduction; reuse the native adapter where applicable. Do not add a synthetic input workaround, persistent topmost behavior, global focus-policy changes, or post-action retries that steal focus after a later user gesture.
 
 Reference provenance: [Markdown reader](../../../docs/reference-code/markdown-reader.md). Requirements and checks: [PRD](prd.md), [implementation plan](implement.md).
+
+## Linked source preview
+
+Explicit local source-file links, including a trailing positive one-based `:line`,
+open a read-only code tab in the same reader. Reuse official Folder/Small TabBar,
+the original tab/close owner and Kit0.10.0 `Editor::readonly(true).bordered(false)`
+with `EditorState::line_number(true)` and released language selection. Code tabs
+show a compact read-only label instead of Markdown mode/save controls. They do not
+expose Markdown export, history, body-width or rendered-find commands.
+
+Parse the terminal numeric line separately from the Windows drive colon, then use
+the existing absolute/relative document path resolver. Read on the existing reader
+load slot/worker with the same regular-file, UTF-8 and4MiB boundaries; do not parse
+source as Markdown or record it in Markdown history. A source tab is an explicit-read
+snapshot, not a new watcher. A repeated link reuses its canonical tab and refreshes
+that snapshot before navigating. Missing/failed reads preserve current tabs/drafts.
+
+Capture the original active tab ID for the load result. A retired/switched origin
+cannot activate a late source tab. After the official editor has committed layout,
+defer `set_cursor_position(Position::new(row,0))` outside the render/entity lease.
+Clamp the requested row to the last line and verify both cursor row and visible
+target bounds. Native show/hide/focus/placement, code execution, association, editor
+dependencies and the original Markdown draft/undo/scroll owner remain unchanged.

@@ -151,13 +151,14 @@ internal static class ClipboardImageBudgetTests
             }, limits: Limits);
         Assert(failed is null && !fixture.PayloadFiles().Any() && File.Exists(source), "codec failure cleans partial output without deleting input");
         var png = File.ReadAllBytes(source);
-        Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(png, out var v5, out var dib), "valid small PNG retains canonical conversion");
-        Assert(v5 is { Length: 140 } && dib is { Length: 56 }, "canonical output retains 124/40-byte headers and 32bpp pixels");
-        Assert(dib!.AsSpan(40, 4).SequenceEqual(new byte[] { 51, 34, 17, 255 }), "canonical BGRA pixel remains unchanged");
+        using var buffers = new ClipboardNativeBuffers();
+        Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(png, buffers, out var v5, out var dib), "valid small PNG retains canonical conversion");
+        Assert(v5.Length == 140 && dib.Length == 56, "canonical output retains 124/40-byte headers and 32bpp pixels");
+        Assert(dib.Span.Slice(40, 4).SequenceEqual(new byte[] { 51, 34, 17, 255 }), "canonical BGRA pixel remains unchanged");
         File.WriteAllBytes(source, [137, 80, 78, 71]);
         Assert(ClipboardImagePromotion.TryPromote([source], null, fixture.Run.DirectoryPath, limits: Limits) is null,
             "corrupt image input is rejected by the existing codec");
-        Assert(!ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats([137, 80, 78, 71], out v5, out dib) && v5 is null && dib is null,
+        Assert(!ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(new byte[] { 137, 80, 78, 71 }, buffers, out v5, out dib) && v5.IsEmpty && dib.IsEmpty,
             "failed canonical conversion has no partial outputs");
         Assert(File.Exists(source) && !fixture.PayloadFiles().Any(), "invalid input creates no staging and remains borrowed");
         return Task.CompletedTask;

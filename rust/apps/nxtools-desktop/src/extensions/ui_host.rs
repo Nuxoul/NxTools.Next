@@ -123,15 +123,50 @@ impl ExtensionApplication {
             }
         })
         .detach();
+        let mut changed = service.runtime.subscribe_workflow_progress();
+        cx.spawn(async move |this, cx| {
+            while changed.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     pub(crate) fn handle_host_call(&mut self, call: UiHostCall, cx: &mut Context<Self>) {
-        let current = self.packages.packages.iter().any(|package| {
+        if call.method == "workflow.read_text" {
+            self.begin_workflow_source(call, cx);
+            return;
+        }
+        let package = self.packages.packages.iter().find(|package| {
             package.enabled
-                && package.trust.is_some()
                 && package.manifest.id == call.identity.package_id
                 && package.content_hash == call.identity.content_hash
         });
-        if !current || *call.cancellation.borrow() {
+        let role = package
+            .and_then(|package| {
+                package
+                    .manifest
+                    .handlers
+                    .iter()
+                    .find(|handler| handler.id == call.identity.handler_id)
+                    .and_then(|handler| super::service::builtin_workflow_role(package, handler))
+            })
+            .or_else(|| {
+                self.workflow_trials
+                    .get(&call.identity.correlation_id)
+                    .filter(|_| self.trial_accepts(&call.identity))
+                    .map(|lease| lease.role)
+            });
+        let builtin = role.is_some() && role == call.workflow_role;
+        let current = (call.workflow_role.is_none()
+            && package.is_some_and(|package| package.trust.is_some()))
+            || (builtin
+                && role.is_some_and(|role| {
+                    super::feature_adapters::workflow_access::allows(role, &call.method)
+                }));
+        if !current || *call.cancellation.borrow() || (call.method == "workflow.notify" && !builtin)
+        {
             respond(call.reply, HostReply::error("stale_or_cancelled"), cx);
             return;
         }
@@ -251,7 +286,8 @@ impl ExtensionApplication {
                         clipboard, content, causality, cancelled, cx,
                     );
                 cx.spawn(async move |_, cx| {
-                    let outcome = futures_copy(receiver, &mut cancellation, cancel_flag).await;
+                    let outcome =
+                        futures_copy(receiver, &mut cancellation, cancel_flag, builtin).await;
                     if let Some(monitor) = monitor {
                         monitor.abort();
                     }
@@ -263,10 +299,36 @@ impl ExtensionApplication {
                 })
                 .detach();
             }
-            "common.notify" => {
-                let Ok(input) = serde_json::from_value::<Notice>(call.params) else {
-                    respond(call.reply, HostReply::error("invalid_params"), cx);
-                    return;
+            "common.notify" | "workflow.notify" => {
+                let (input, level) = if call.method == "workflow.notify" && builtin {
+                    let Ok(input) = serde_json::from_value::<WorkflowNotice>(call.params) else {
+                        respond(call.reply, HostReply::error("invalid_params"), cx);
+                        return;
+                    };
+                    let level = match input.level {
+                        nxtools_extensions::workflow::NotificationLevel::Info => {
+                            crate::notifications::NotificationLevel::Info
+                        }
+                        nxtools_extensions::workflow::NotificationLevel::Success => {
+                            crate::notifications::NotificationLevel::Success
+                        }
+                        nxtools_extensions::workflow::NotificationLevel::Error => {
+                            crate::notifications::NotificationLevel::Error
+                        }
+                    };
+                    (
+                        Notice {
+                            title: input.title,
+                            message: input.message,
+                        },
+                        level,
+                    )
+                } else {
+                    let Ok(input) = serde_json::from_value::<Notice>(call.params) else {
+                        respond(call.reply, HostReply::error("invalid_params"), cx);
+                        return;
+                    };
+                    (input, crate::notifications::NotificationLevel::Info)
                 };
                 if input.title.len() > 256 || input.message.len() > 4096 {
                     respond(call.reply, HostReply::error("invalid_params"), cx);
@@ -282,10 +344,13 @@ impl ExtensionApplication {
                         return;
                     }
                     notifications.update(cx, |owner, cx| {
-                        owner.show_info(
-                            format!("extension:{call_id}"),
-                            input.title,
-                            input.message,
+                        owner.push(
+                            crate::notifications::AppNotification::new(
+                                format!("extension:{call_id}"),
+                                level,
+                                input.title,
+                                input.message,
+                            ),
                             cx,
                         )
                     });
@@ -345,10 +410,11 @@ async fn futures_copy(
     >,
     cancellation: &mut tokio::sync::watch::Receiver<bool>,
     cancelled: Arc<AtomicBool>,
+    preserve_applied: bool,
 ) -> HostReply {
     // GPUI executor is not Tokio; use its async channel as the completion future.
     let outcome = receiver.recv().await;
-    if *cancellation.borrow() {
+    if *cancellation.borrow() && !preserve_applied {
         cancelled.store(true, Ordering::Release);
         return HostReply::error("cancelled");
     }
@@ -357,10 +423,19 @@ async fn futures_copy(
             success: true,
             value: serde_json::json!({"operation_id":result.operation_id}),
         },
+        Ok(Err(error)) => {
+            let mut reply = HostReply::error("clipboard_copy_failed");
+            if let Some(native) = error
+                .downcast_ref::<crate::clipboard::extension_adapter::ClipboardExtensionCopyFailure>(
+            ) {
+                reply.value["native_error_code"] = native.native_error_code.into();
+            }
+            reply
+        }
         _ => HostReply::error("clipboard_copy_failed"),
     }
 }
-fn respond(
+pub(super) fn respond(
     reply: async_channel::Sender<HostReply>,
     outcome: HostReply,
     cx: &mut Context<ExtensionApplication>,
@@ -424,6 +499,13 @@ struct Notice {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkflowNotice {
+    level: nxtools_extensions::workflow::NotificationLevel,
+    title: String,
+    message: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Query {
     query: String,
 }
@@ -482,6 +564,7 @@ mod tests {
         sender
             .try_send(UiHostCall {
                 identity: identity.clone(),
+                workflow_role: None,
                 method: "common.program".into(),
                 params: serde_json::json!({"executable":"C:\\fixture.exe","arguments":["one"]}),
                 causality: nxtools_extensions::Causality::root(identity.correlation_id),
@@ -535,6 +618,7 @@ mod tests {
             sender
                 .try_send(UiHostCall {
                     identity: stale,
+                    workflow_role: None,
                     method: "common.open".into(),
                     params: serde_json::json!({"target":"https://fixture.test"}),
                     causality: nxtools_extensions::Causality::root(identity.correlation_id),

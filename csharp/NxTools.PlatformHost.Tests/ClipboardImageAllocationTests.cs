@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -19,7 +20,7 @@ internal static class ClipboardImageAllocationTests
             var encodes = 0;
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, formatName, png, 0)],
+                Formats = (_, _) => [new(49_201, formatName, png, 0)],
                 Image = () => { reads++; return new Bitmap(2, 2); },
                 SaveImage = (image, path, maximum) => { encodes++; ClipboardImageEncoding.SavePng(image, path, maximum); }
             });
@@ -43,29 +44,34 @@ internal static class ClipboardImageAllocationTests
             FileStream? heldPng = null;
             var fallbackPath = "";
             var rewriteCalls = 0;
+            ReadOnlyMemory<byte> canonicalV5 = default;
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, "PNG", png, 0), new(49_202, marker, [1, 2], 1)],
+                Formats = (_, _) => [new(49_201, "PNG", png, 0), new(49_202, marker, [1, 2], 1)],
                 Text = () => null,
                 Image = () => throw new InvalidOperationException("native PNG must not acquire another bitmap"),
                 WriteFormat = (path, bytes) =>
                 {
-                    File.WriteAllBytes(path, bytes);
+                    File.WriteAllBytes(path, bytes.ToArray());
                     if (Path.GetExtension(path) == ".png")
                         heldPng = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
                 },
                 PersistImageFallback = _ => { File.WriteAllBytes(fallbackPath, png); return fallbackPath; },
-                RewriteImage = (IntPtr owner, IReadOnlyList<CapturedClipboardNativeFormat> formats, byte[] data,
-                    string path, uint sequence, out IReadOnlyList<CapturedClipboardNativeFormat> rewrittenFormats,
+                RewriteImage = (IntPtr owner, IReadOnlyList<CapturedClipboardNativeFormat> formats, ReadOnlyMemory<byte> data,
+                    string path, uint sequence, ClipboardNativeBuffers buffers, out IReadOnlyList<CapturedClipboardNativeFormat> rewrittenFormats,
                     out string? error, out int hresult) =>
                 {
                     rewriteCalls++;
-                    Assert(ReferenceEquals(data, png) && sequence == 1 && path == fallbackPath,
+                    Assert(MemoryMarshal.TryGetArray(data, out var reused) && ReferenceEquals(reused.Array, png) &&
+                        sequence == 1 && path == fallbackPath,
                         "actual pure-image compatibility branch reuses the captured array and original sequence");
                     Assert(ClipboardImageCompatibility.RequiresCanonicalRewrite(true, false, 0, formats),
                         "private screenshot and browser metadata retain canonical rewrite admission");
-                    Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(data, out var v5, out var dib),
+                    Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(data, buffers, out var v5, out var dib),
                         "canonical conversion accepts the reused PNG while its staging file is exclusively held");
+                    Assert(ClipboardNativeBuffers.IsNative(v5) && ClipboardNativeBuffers.IsNative(dib),
+                        "canonical bitmaps are allocated in the capture-owned native buffers");
+                    canonicalV5 = v5;
                     var canonical = formats.ToList();
                     ClipboardImageCompatibility.ReplaceWithCanonicalImageFormats(canonical, 49_201, data, path, v5, dib);
                     rewrittenFormats = canonical;
@@ -83,6 +89,9 @@ internal static class ClipboardImageAllocationTests
                 "pure-image capture reaches the compatibility writer exactly once");
             Assert(capture.NativeFormats!.Select(format => format.FormatId).Order().SequenceEqual(new uint[] { 8, 15, 17, 49_201 }),
                 "compatibility publication retains PNG/DIB/DIBV5/file fallback and strips source-private metadata");
+            Assert(File.ReadAllBytes(capture.NativeFormats!.Single(format => format.FormatId == 17).DataPath).Length == 124 + 17 * 9 * 4,
+                "staged DIBV5 carries the complete native canonical payload");
+            Assert(Released(canonicalV5), "publication retirement releases the native canonical bitmaps");
             Assert(File.ReadAllBytes(capture.Image!.StagingPath).SequenceEqual(png), "compatibility rewrite preserves original history PNG");
             WindowsPlatformAdapter.CleanupClipboardCapturedStaging(capture);
             Assert(!fixture.PayloadFiles().Any() && File.Exists(fallbackPath), "capture cleanup does not retire the separate direct-paste fallback");
@@ -101,7 +110,7 @@ internal static class ClipboardImageAllocationTests
             var encodes = 0;
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, "PNG", invalid, 0)],
+                Formats = (_, _) => [new(49_201, "PNG", invalid, 0)],
                 Image = () => { reads++; return new Bitmap(3, 2); },
                 SaveImage = (image, path, maximum) => { encodes++; ClipboardImageEncoding.SavePng(image, path, maximum); }
             });
@@ -125,7 +134,7 @@ internal static class ClipboardImageAllocationTests
             var encodes = 0;
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, "PNG", png, 0)],
+                Formats = (_, _) => [new(49_201, "PNG", png, 0)],
                 Image = () => { reads++; return new Bitmap(2, 2); },
                 SaveImage = (image, path, maximum) => { encodes++; ClipboardImageEncoding.SavePng(image, path, maximum); }
             }, limits: Limits);
@@ -150,7 +159,7 @@ internal static class ClipboardImageAllocationTests
         {
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, "PNG", png, 0)],
+                Formats = (_, _) => [new(49_201, "PNG", png, 0)],
                 Image = () => throw new InvalidOperationException("native PNG must not acquire another bitmap")
             }, limits: Limits with { MaxImageBytes = (ulong)png.Length - (accepted ? 0UL : 1UL) });
             fixture.Capture();
@@ -171,16 +180,16 @@ internal static class ClipboardImageAllocationTests
         {
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, "PNG", png, 0)],
+                Formats = (_, _) => [new(49_201, "PNG", png, 0)],
                 Text = () => failure == "text" ? throw new IOException("fixture post-PNG read failure") : "fixture",
                 WriteFormat = (path, bytes) =>
                 {
                     if (failure == "write" && Path.GetExtension(path) == ".png")
                     {
-                        File.WriteAllBytes(path, bytes[..2]);
+                        File.WriteAllBytes(path, bytes[..2].ToArray());
                         throw new IOException("fixture partial PNG write");
                     }
-                    File.WriteAllBytes(path, bytes);
+                    File.WriteAllBytes(path, bytes.ToArray());
                 }
             });
             if (failure == "queue")
@@ -208,7 +217,7 @@ internal static class ClipboardImageAllocationTests
             using var release = new ManualResetEventSlim();
             using var fixture = new ClipboardStagingTests.Fixture(content => content with
             {
-                Formats = _ => [new(49_201, "PNG", png, 0)],
+                Formats = (_, _) => [new(49_201, "PNG", png, 0)],
                 Image = () => throw new InvalidOperationException("native PNG must not acquire another bitmap"),
                 WriteFormat = (path, bytes) =>
                 {
@@ -217,7 +226,7 @@ internal static class ClipboardImageAllocationTests
                         entered.Set();
                         if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("fixture tail release");
                     }
-                    File.WriteAllBytes(path, bytes);
+                    File.WriteAllBytes(path, bytes.ToArray());
                 }
             });
             try
@@ -249,37 +258,113 @@ internal static class ClipboardImageAllocationTests
         for (var index = 0; index < colors.Length; index++) source.SetPixel(index % 3, index / 3, colors[index]);
         using var stream = new MemoryStream();
         source.Save(stream, ImageFormat.Png);
-        Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(stream.ToArray(), out var v5, out var dib), "canonical conversion succeeds");
-        Assert(v5 is { Length: 148 } && dib is { Length: 64 }, "canonical buffers keep their exact 124/40-byte headers");
-        Assert(v5!.AsSpan(124).SequenceEqual(dib!.AsSpan(40)), "DIB and DIBV5 carry identical top-down BGRA pixels");
+        using var buffers = new ClipboardNativeBuffers();
+        Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(stream.ToArray(), buffers, out var v5, out var dib), "canonical conversion succeeds");
+        Assert(v5.Length == 148 && dib.Length == 64, "canonical buffers keep their exact 124/40-byte headers");
+        Assert(v5.Span[124..].SequenceEqual(dib.Span[40..]), "DIB and DIBV5 carry identical top-down BGRA pixels");
         using var expected = new Bitmap(3, 2, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(expected)) graphics.DrawImageUnscaled(source, 0, 0);
         for (var index = 0; index < colors.Length; index++)
         {
             var color = expected.GetPixel(index % 3, index / 3);
-            Assert(dib.AsSpan(40 + index * 4, 4).SequenceEqual(new byte[] { color.B, color.G, color.R, color.A }),
+            Assert(dib.Span.Slice(40 + index * 4, 4).SequenceEqual(new byte[] { color.B, color.G, color.R, color.A }),
                 "every row preserves channel order, alpha and original GDI+ normalization");
         }
-        Assert(BitConverter.ToInt32(dib!, 8) == -2 && BitConverter.ToInt32(v5!, 8) == -2, "both headers remain top-down");
-        Assert(BitConverter.ToUInt32(v5!, 40) == 0x00FF0000 && BitConverter.ToUInt32(v5!, 52) == 0xFF000000, "DIBV5 keeps its RGB/alpha masks");
+        Assert(BinaryPrimitives.ReadInt32LittleEndian(dib.Span[8..]) == -2 &&
+            BinaryPrimitives.ReadInt32LittleEndian(v5.Span[8..]) == -2, "both headers remain top-down");
+        Assert(BinaryPrimitives.ReadUInt32LittleEndian(v5.Span[40..]) == 0x00FF0000 &&
+            BinaryPrimitives.ReadUInt32LittleEndian(v5.Span[52..]) == 0xFF000000, "DIBV5 keeps its RGB/alpha masks");
+        Assert(dib.Span[24..40].IndexOfAnyExcept((byte)0) < 0 && v5.Span[24..40].IndexOfAnyExcept((byte)0) < 0 &&
+            v5.Span[60..108].IndexOfAnyExcept((byte)0) < 0 && v5.Span[112..124].IndexOfAnyExcept((byte)0) < 0,
+            "uninitialized native header fields are cleared to the zero values Windows expects");
         return Task.CompletedTask;
     }
 
     public static Task CanonicalAllocation()
     {
+        using var buffers = new ClipboardNativeBuffers();
         var warmup = Png(2, 2);
-        Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(warmup, out _, out _), "warm up the actual codec/conversion boundary");
+        Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(warmup, buffers, out _, out _), "warm up the actual codec/conversion boundary");
         var png = Png(1024, 1024);
         const int pixelBytes = 1024 * 1024 * 4;
         var before = GC.GetAllocatedBytesForCurrentThread();
-        var converted = ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(png, out var v5, out var dib);
+        var converted = ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(png, buffers, out var v5, out var dib);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Console.WriteLine($"Canonical bitmap managed allocation: {allocated} bytes; output pixels: {2L * pixelBytes} bytes.");
-        Assert(converted && v5!.Length == pixelBytes + 124 && dib!.Length == pixelBytes + 40, "allocation measurement includes both complete canonical outputs");
-        Assert(allocated < 2L * pixelBytes + 512 * 1024, "canonical conversion must not allocate a third full-size BGRA array");
-        GC.KeepAlive(v5);
-        GC.KeepAlive(dib);
+        Console.WriteLine($"Canonical bitmap managed allocation: {allocated} bytes; native output pixels: {2L * pixelBytes} bytes.");
+        Assert(converted && v5.Length == pixelBytes + 124 && dib.Length == pixelBytes + 40, "allocation measurement includes both complete canonical outputs");
+        Assert(ClipboardNativeBuffers.IsNative(v5) && ClipboardNativeBuffers.IsNative(dib), "canonical outputs live outside the managed heap");
+        Assert(allocated < 64 * 1024, "canonical conversion must not allocate any large-object-heap array");
+        buffers.Dispose();
+        Assert(Released(v5) && Released(dib), "owner disposal frees both canonical buffers");
         return Task.CompletedTask;
+    }
+
+    public static async Task NativePayloadLifetime()
+    {
+        var expected = new byte[256 * 1024];
+        new Random(23).NextBytes(expected);
+        foreach (var mode in new[] { "accepted", "full", "stop", "read_failure" })
+        {
+            ReadOnlyMemory<byte> snapshot = default;
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim(mode != "stop");
+            using var fixture = new ClipboardStagingTests.Fixture(content => content with
+            {
+                Formats = (_, buffers) =>
+                {
+                    var owned = buffers.Allocate(expected.Length);
+                    expected.CopyTo(owned.Span);
+                    snapshot = owned;
+                    return [new(0xC001, "fixture.bytes", owned, 0)];
+                },
+                Text = () => mode == "read_failure" ? throw new IOException("fixture post-snapshot read failure") : "fixture",
+                WriteFormat = (path, bytes) =>
+                {
+                    entered.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("fixture tail release");
+                    ClipboardNativeBuffers.WriteFile(path, bytes);
+                }
+            });
+            if (mode == "full")
+                fixture.Events.Writer.TryWrite(new ClipboardCapturedEvent("occupied", null, [], null,
+                    ClipboardStagingTests.Fixture.Source, 1, []));
+            var failed = false;
+            try
+            {
+                try { fixture.Capture(); }
+                catch (IOException) { failed = true; }
+                Assert(failed == (mode == "read_failure"), "only the injected read failure reaches the capture boundary");
+                Assert(ClipboardNativeBuffers.IsNative(snapshot), "snapshot bytes are copied into capture-owned native memory");
+                if (mode == "stop")
+                {
+                    Assert(entered.Wait(TimeSpan.FromSeconds(5)), "native snapshot reaches the original publication tail");
+                    Assert(!Released(snapshot), "pending publication keeps its native snapshot alive");
+                    fixture.Window.StopClipboardCapture();
+                }
+            }
+            finally { release.Set(); }
+            await Drain(fixture);
+            Assert(Released(snapshot), "every capture outcome frees its native snapshot after retirement");
+            if (mode == "accepted")
+            {
+                var capture = Take(fixture);
+                Assert(File.ReadAllBytes(capture.NativeFormats!.Single().DataPath).SequenceEqual(expected),
+                    "staged native format carries the complete snapshot bytes");
+                WindowsPlatformAdapter.CleanupClipboardCapturedStaging(capture);
+            }
+            else if (mode == "full")
+                Assert(fixture.Events.Reader.TryRead(out var item) && item is ClipboardCapturedEvent { Text: "occupied" },
+                    "rejected publication leaves the earlier event unchanged");
+            else
+                Assert(!fixture.Events.Reader.TryRead(out _), "retired or failed capture never publishes");
+            Assert(!fixture.PayloadFiles().Any(), "every outcome releases owned staging files");
+        }
+    }
+
+    private static bool Released(ReadOnlyMemory<byte> data)
+    {
+        try { return data.Span.Length < 0; }
+        catch (ObjectDisposedException) { return true; }
     }
 
     private static byte[] Png(int width, int height)

@@ -15,8 +15,9 @@ use windows::{
             DirectWrite::*,
             Dxgi::{Common::*, *},
         },
+        UI::WindowsAndMessaging::GetPropW,
     },
-    core::{HSTRING, Interface},
+    core::{HSTRING, Interface, w},
 };
 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
@@ -119,6 +120,8 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    corner_clip: Option<IDCompositionRectangleClip>,
+    applied_clip: (u32, u32, u32),
 }
 
 impl DirectXRendererDevices {
@@ -243,6 +246,11 @@ impl DirectXRenderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
+        if let Some(composition) = self.direct_composition.as_mut() {
+            composition
+                .sync_corner_clip(self.hwnd, self.width, self.height)
+                .log_err();
+        }
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -521,6 +529,11 @@ impl DirectXRenderer {
             devices
                 .device_context
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+        }
+        if let Some(composition) = self.direct_composition.as_mut() {
+            composition
+                .sync_corner_clip(self.hwnd, width, height)
+                .log_err();
         }
 
         Ok(())
@@ -1023,6 +1036,8 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            corner_clip: None,
+            applied_clip: (0, 0, 0),
         })
     }
 
@@ -1032,6 +1047,52 @@ impl DirectComposition {
             self.comp_target.SetRoot(&self.comp_visual)?;
             self.comp_device.Commit()?;
         }
+        Ok(())
+    }
+
+    /// Applies GPU-antialiased DirectComposition rounded-rectangle clipping for windows that
+    /// publish a non-zero device-pixel radius in the `NxTools.DCompCornerRadiusPx` HWND property
+    /// (Windows 10 framed windows where DWM attribute 33 is unavailable).
+    pub fn sync_corner_clip(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<()> {
+        let raw_radius =
+            unsafe { GetPropW(hwnd, w!("NxTools.DCompCornerRadiusPx")).0 as usize } as u32;
+        let radius = raw_radius.min(width.min(height) / 2);
+        let key = (width, height, radius);
+        if key == self.applied_clip {
+            return Ok(());
+        }
+        unsafe {
+            if radius > 0 && width > 0 && height > 0 {
+                let clip = match self.corner_clip.as_ref() {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let created = self.comp_device.CreateRectangleClip()?;
+                        self.corner_clip = Some(created.clone());
+                        created
+                    }
+                };
+                let r = radius as f32;
+                clip.SetLeft2(0.0)?;
+                clip.SetTop2(0.0)?;
+                clip.SetRight2(width as f32)?;
+                clip.SetBottom2(height as f32)?;
+                clip.SetTopLeftRadiusX2(r)?;
+                clip.SetTopLeftRadiusY2(r)?;
+                clip.SetTopRightRadiusX2(r)?;
+                clip.SetTopRightRadiusY2(r)?;
+                clip.SetBottomLeftRadiusX2(r)?;
+                clip.SetBottomLeftRadiusY2(r)?;
+                clip.SetBottomRightRadiusX2(r)?;
+                clip.SetBottomRightRadiusY2(r)?;
+                self.comp_visual
+                    .SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+                self.comp_visual.SetClip(&clip)?;
+            } else {
+                self.comp_visual.SetClip(None::<&IDCompositionClip>)?;
+            }
+            self.comp_device.Commit()?;
+        }
+        self.applied_clip = key;
         Ok(())
     }
 }

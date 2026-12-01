@@ -7,23 +7,32 @@ use crate::ui::components::settings::{
 };
 use crate::ui::metrics::{FEATURE_WINDOW_TITLE_LANE_HEIGHT, ordinary_rem};
 use gpui_kit::component::IndexPath;
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::{
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, size,
 };
 use nxtools_core::LinkPanelPosition;
 mod currency_settings;
+mod desktop_management_settings;
 pub(super) mod floating_assistant_settings;
+mod mouse_gestures_settings;
+
+/// Horizontal tool card footprint in the Other Tools grid (2 columns at 920px, 3 at 1060px).
+pub(crate) const TOOL_CARD_WIDTH: f32 = 272.0;
+pub(crate) const TOOL_CARD_HEIGHT: f32 = 132.0;
 
 /// Stable tool identity and copy shared by the workspace and settings window.
 #[derive(Clone, Copy)]
 struct ToolCard {
     id: &'static str,
     title: &'static str,
+    summary: &'static str,
     description: &'static str,
     icon: MaterialIcon,
 }
@@ -133,6 +142,165 @@ fn tool_status(theme: Theme, enabled: bool, selector: &'static str) -> AnyElemen
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_tool_card(
+    card: ToolCard,
+    accessibility_label: &'static str,
+    action_label: &'static str,
+    enabled: bool,
+    focus: &gpui_kit::FocusHandle,
+    theme: Theme,
+    window: &Window,
+    cx: &mut Context<MainWindow>,
+    on_toggle_card: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_toggle_switch: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = card.id;
+    let item_id = format!("{id}-item");
+    let switch_id = format!("{id}-switch");
+    let switch_wrap_id = format!("{id}-switch-wrap");
+    let configure_id = format!("{id}-configure");
+    let status_dot_id: &'static str = match id {
+        "tool-link-detector" => "tool-link-detector-status-dot",
+        "tool-currency" => "tool-currency-status-dot",
+        "tool-floating-assistant" => "tool-floating-assistant-status-dot",
+        "tool-desktop-management" => "tool-desktop-management-status-dot",
+        "tool-mouse-gestures" => "tool-mouse-gestures-status-dot",
+        _ => "tool-markdown-reader-status-dot",
+    };
+    focused_action(id, focus, theme, false, window, cx, on_toggle_card)
+        .debug_selector(move || format!("{id}-card"))
+        .tooltip(move |window, cx| Tooltip::new(card.description).build(window, cx))
+        .w(px(TOOL_CARD_WIDTH))
+        .h(px(TOOL_CARD_HEIGHT))
+        .flex_none()
+        .child(
+            ListItem::new(gpui_kit::SharedString::from(item_id))
+                .accessibility_label(accessibility_label)
+                .size_full()
+                .rounded_lg()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .p_3()
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .debug_selector(move || format!("{id}-icon"))
+                                                .size(px(28.0))
+                                                .flex_none()
+                                                .rounded_md()
+                                                .bg(theme.surface_hover)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    Icon::new(card.icon).size(px(18.0)).text_color(
+                                                        if enabled {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.text_secondary
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(move || format!("{id}-title"))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    Label::new(card.title)
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .truncate(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui_kit::SharedString::from(switch_wrap_id))
+                                        .debug_selector(move || format!("{id}-switch"))
+                                        .flex_none()
+                                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(
+                                            Switch::new(gpui_kit::SharedString::from(switch_id))
+                                                .small()
+                                                .checked(enabled)
+                                                .accessibility_label(format!("启用{}", card.title))
+                                                .on_change(on_toggle_switch),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("{id}-description"))
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .text_xs()
+                                .line_height(px(16.0))
+                                .text_color(theme.text_muted)
+                                .child(card.summary),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .debug_selector(move || format!("{id}-status"))
+                                        .child(tool_status(theme, enabled, status_dot_id)),
+                                )
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(configure_id))
+                                        .debug_selector(move || format!("{id}-configure"))
+                                        .label(action_label)
+                                        .small()
+                                        .outline()
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            cx.stop_propagation();
+                                            cx.defer_in(window, move |this, _, cx| {
+                                                open_tool_settings_window(this, card, cx);
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn render_tools(
     this: &mut MainWindow,
     window: &mut Window,
@@ -147,6 +315,7 @@ pub(crate) fn render_tools(
     let card = ToolCard {
         id: "tool-link-detector",
         title: "链接识别",
+        summary: "复制后自动识别网址与文件路径，快捷打开或单独复制",
         description: "复制内容后识别网页链接及现有文件路径；点击打开，也可单独复制链接或路径",
         icon: MaterialIcon::Language,
     };
@@ -161,65 +330,39 @@ pub(crate) fn render_tools(
             }
         });
     });
-    // Body and Configure have distinct single activation owners.
-    let entry = focused_action(card.id, &focus, theme, false, window, cx, toggle_enabled)
-        .debug_selector(|| "tool-link-detector-card".into())
-        .tooltip(move |window, cx| Tooltip::new(card.description).build(window, cx))
-        .w(px(180.0))
-        .h(px(160.0))
-        .flex_none()
-        .child(
-            ListItem::new("tool-link-detector-item")
-                .accessibility_label("链接识别工具")
-                .size_full()
-                .rounded_lg()
-                .bg(theme.surface)
-                .child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .debug_selector(|| "tool-link-detector-icon".into())
-                                .size(px(32.0))
-                                .child(
-                                    Icon::new(card.icon)
-                                        .size(px(32.0))
-                                        .text_color(theme.text_secondary),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "tool-link-detector-title".into())
-                                .child(Label::new(card.title)),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "tool-link-detector-status".into())
-                                .child(tool_status(
-                                    theme,
-                                    enabled,
-                                    "tool-link-detector-status-dot",
-                                )),
-                        )
-                        .child(
-                            Button::new("tool-link-detector-configure")
-                                .debug_selector(|| "tool-link-detector-configure".into())
-                                .label("配置…")
-                                .small()
-                                .outline()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    open_tool_settings_window(this, card, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        );
+    let switch_enabled = cx.listener(move |this, requested: &bool, _, cx| {
+        let requested = *requested;
+        let clipboard = this.clipboard.clone();
+        cx.defer(move |cx| {
+            if let Some(clipboard) = clipboard.upgrade() {
+                clipboard.update(cx, |application, cx| {
+                    application.set_link_detector_enabled(requested, cx);
+                });
+            }
+        });
+    });
+    let entry = render_tool_card(
+        card,
+        "链接识别工具",
+        "配置…",
+        enabled,
+        &focus,
+        theme,
+        window,
+        cx,
+        toggle_enabled,
+        switch_enabled,
+    );
+    let viewport_width = f32::from(window.viewport_size().width);
+    let rem_px = f32::from(window.rem_size());
+    let horizontal_padding = rem_px * 2.0; // p_4 on both left and right
+    let content_width = (viewport_width - 176.0 - horizontal_padding).max(TOOL_CARD_WIDTH);
+    let card_width = TOOL_CARD_WIDTH;
+    let card_gap = rem_px * 0.75; // gap_3
+    let card_count = 6_usize;
+    let columns = (((content_width + card_gap) / (card_width + card_gap)).floor() as usize)
+        .clamp(1, card_count);
+    let grid_width = columns as f32 * card_width + (columns - 1) as f32 * card_gap;
     div()
         .id("tools-page")
         .debug_selector(|| "tools-page".into())
@@ -248,17 +391,21 @@ pub(crate) fn render_tools(
                 .track_scroll(&this.tools_scroll)
                 .p_4()
                 .child(
-                    div()
-                        .debug_selector(|| "tools-grid".into())
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap_3()
-                        .child(entry)
-                        .child(currency_settings::render_card(this, window, cx))
-                        .child(floating_assistant_settings::render_card(this, window, cx))
-                        .child(markdown_reader_card(theme, cx)),
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .debug_selector(|| "tools-grid".into())
+                            .w(px(grid_width))
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_3()
+                            .child(entry)
+                            .child(currency_settings::render_card(this, window, cx))
+                            .child(floating_assistant_settings::render_card(this, window, cx))
+                            .child(desktop_management_settings::render_card(this, window, cx))
+                            .child(mouse_gestures_settings::render_card(this, window, cx))
+                            .child(markdown_reader_card(this, window, cx)),
+                    ),
                 ),
         )
         .into_any_element()
@@ -267,55 +414,56 @@ pub(crate) fn render_tools(
 const MARKDOWN_READER_CARD: ToolCard = ToolCard {
     id: "tool-markdown-reader",
     title: "Markdown 阅读器",
+    summary: "独立窗口预览与分栏编辑 Markdown，支持关联 .md 文件",
     description: "配置 Markdown 阅读器、默认排版与 Windows 文件关联",
     icon: MaterialIcon::TextFields,
 };
 
-fn markdown_reader_card(theme: Theme, cx: &mut Context<MainWindow>) -> ListItem {
+fn markdown_reader_card(
+    this: &MainWindow,
+    window: &Window,
+    cx: &mut Context<MainWindow>,
+) -> AnyElement {
+    let theme = this.theme;
     let enabled = crate::tools::markdown_reader::enabled(cx);
-    ListItem::new(MARKDOWN_READER_CARD.id)
-        .debug_selector(|| "tool-markdown-reader-card".into())
-        .tooltip(|window, cx| Tooltip::new(MARKDOWN_READER_CARD.description).build(window, cx))
-        .accessibility_label("Markdown 阅读器")
-        .w(px(180.0))
-        .h(px(160.0))
-        .flex_none()
-        .rounded_lg()
-        .bg(theme.surface)
-        .child(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    Icon::new(MARKDOWN_READER_CARD.icon)
-                        .size(px(32.0))
-                        .text_color(theme.text_secondary),
-                )
-                .child(Label::new(MARKDOWN_READER_CARD.title))
-                .child(tool_status(
-                    theme,
-                    enabled,
-                    "tool-markdown-reader-status-dot",
-                ))
-                .child(
-                    Button::new("tool-markdown-reader-configure")
-                        .debug_selector(|| "tool-markdown-reader-configure".into())
-                        .label("配置…")
-                        .accessibility_label("配置 Markdown 阅读器")
-                        .small()
-                        .outline()
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            cx.stop_propagation();
-                            cx.defer_in(window, |this, _, cx| {
-                                open_tool_settings_window(this, MARKDOWN_READER_CARD, cx);
-                            });
-                        })),
-                ),
-        )
+    let platform = this.platform.clone();
+    let toggle_platform = platform.clone();
+    let toggle_card = cx.listener(move |_, _, window, cx| {
+        let next = !crate::tools::markdown_reader::enabled(cx);
+        let platform = toggle_platform.clone();
+        window.defer(cx, move |window, cx| {
+            crate::tools::markdown_reader::request_enabled(
+                next,
+                platform.as_deref(),
+                window.window_handle(),
+                cx,
+            );
+        });
+    });
+    let switch_toggle = cx.listener(move |_, requested: &bool, window, cx| {
+        let requested = *requested;
+        let platform = platform.clone();
+        window.defer(cx, move |window, cx| {
+            crate::tools::markdown_reader::request_enabled(
+                requested,
+                platform.as_deref(),
+                window.window_handle(),
+                cx,
+            );
+        });
+    });
+    render_tool_card(
+        MARKDOWN_READER_CARD,
+        "Markdown 阅读器",
+        "配置…",
+        enabled,
+        &this.markdown_reader_tool_focus,
+        theme,
+        window,
+        cx,
+        toggle_card,
+        switch_toggle,
+    )
 }
 
 /// Settings for the tool opened from the grid card.
@@ -595,7 +743,32 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
         .unwrap_or((false, 6, LinkPanelPosition::default()));
     let clipboard = this.clipboard.clone();
     let platform = this.platform.clone();
-    let window_size = size(px(460.0), px(320.0));
+    let is_desktop_management = card.id == desktop_management_settings::CARD.id;
+    let is_mouse_gestures = card.id == mouse_gestures_settings::CARD.id;
+    let is_floating_assistant = card.id == floating_assistant_settings::CARD.id;
+    let is_markdown_reader = card.id == MARKDOWN_READER_CARD.id;
+    let window_size = if is_mouse_gestures {
+        size(px(800.0), px(620.0))
+    } else if is_desktop_management {
+        size(px(560.0), px(460.0))
+    } else if is_floating_assistant {
+        size(px(560.0), px(520.0))
+    } else if is_markdown_reader {
+        size(px(520.0), px(440.0))
+    } else {
+        size(px(460.0), px(320.0))
+    };
+    let min_size = if is_mouse_gestures {
+        size(px(640.0), px(460.0))
+    } else if is_desktop_management {
+        size(px(460.0), px(360.0))
+    } else if is_floating_assistant {
+        size(px(480.0), px(420.0))
+    } else if is_markdown_reader {
+        size(px(460.0), px(380.0))
+    } else {
+        window_size
+    };
     let window_bounds = WindowBounds::centered(window_size, cx);
     let opened = cx.open_window(
         WindowOptions {
@@ -605,12 +778,15 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
             show: this.platform.is_none(),
             kind: WindowKind::Normal,
             is_movable: true,
-            is_resizable: false,
+            is_resizable: is_desktop_management
+                || is_mouse_gestures
+                || is_floating_assistant
+                || is_markdown_reader,
             is_minimizable: true,
             display_id: None,
             window_background: WindowBackgroundAppearance::Transparent,
             app_id: Some(format!("NxTools.ToolSettings.{}", card.id)),
-            window_min_size: Some(window_size),
+            window_min_size: Some(min_size),
             window_decorations: Some(WindowDecorations::Client),
             app_owns_titlebar_drag: false,
             inactive_frame_interval: None,
@@ -623,6 +799,12 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
                 let body = cx.new(|cx| {
                     currency_settings::CurrencySettingsBody::new(clipboard.clone(), window, cx)
                 });
+                cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
+            } else if card.id == desktop_management_settings::CARD.id {
+                let body = cx.new(desktop_management_settings::DesktopManagementSettingsBody::new);
+                cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
+            } else if card.id == mouse_gestures_settings::CARD.id {
+                let body = cx.new(mouse_gestures_settings::MouseGesturesSettingsBody::new);
                 cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
             } else if card.id == floating_assistant_settings::CARD.id {
                 let body = cx.new(|cx| {

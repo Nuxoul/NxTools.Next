@@ -7,3 +7,5 @@ Read [architecture](../../shared/architecture.md), [engineering](../../shared/en
 
 ## Quality Check
 Actual import/registry/config/Finder/GPUI/native fixture seams; extension tests plus affected owners, scoped strict lint/workspace test compilation/fmt/source/spec per [verification](../../shared/verification.md). No installed scripts/native user state/package/service operations implied. See owning task evidence for delivered versus planned methods.
+
+Built-in Clipboard workflows use the [typed workflow and draft lifecycle contract](quality-guidelines.md#scenario-built-in-text-workflows-and-draft-trials). Definitions/compiler/editor commands remain host-neutral; saved/draft invocation shares the existing runtime admission and actual effect cleanup. Authoring and resolve-only download composition are documented in [AUTHORING](../../../../docs/extensions/AUTHORING.md).

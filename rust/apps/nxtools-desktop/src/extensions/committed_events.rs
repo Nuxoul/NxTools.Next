@@ -269,15 +269,13 @@ fn dispatch(
     let Ok(registry) = runtime.snapshot() else {
         return;
     };
-    for package in registry
-        .packages
-        .iter()
-        .filter(|package| package.enabled && package.trust.is_some())
-    {
+    for package in registry.packages.iter().filter(|package| package.enabled) {
         for handler in package.manifest.handlers.iter().filter(|handler| {
             handler.feature == feature
                 && handler.entry == entry
                 && package.enabled_events.contains(&handler.id)
+                && (package.trust.is_some()
+                    || super::service::builtin_workflow_role(package, handler).is_some())
         }) {
             let admitted = control
                 .guard
@@ -523,5 +521,112 @@ mod compile_closeout_tests {
             .expect("explicit circuit retry");
         assert!(!control.is_paused("fixture.transport", "event"));
         assert_eq!(control.recent().len(), 3, "retry never replays old events");
+    }
+}
+
+#[cfg(test)]
+mod workflow_dispatch_tests {
+    use super::*;
+    use nxtools_extensions::{
+        ImportPreview, PackageRegistry,
+        workflow::{WorkflowDefinition, WorkflowRole},
+    };
+
+    #[test]
+    fn all_builtin_event_roles_dispatch_only_after_optin_and_keep_dedup_and_pause() {
+        for role in [
+            WorkflowRole::ClipboardCommitted,
+            WorkflowRole::DownloadCreated,
+            WorkflowRole::DownloadCompleted,
+            WorkflowRole::DownloadFailed,
+        ] {
+            let (feature, entry) = role.entry();
+            let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"id":"fixture.workflow-event","name":"Event","version":"1",
+                "handlers":[{"id":"event","title":"Event","feature":feature,"entry":entry,"action":{"type":"workflow","definition":WorkflowDefinition::default()}}]})).expect("manifest");
+            let mut registry = PackageRegistry::default();
+            registry
+                .install(
+                    ImportPreview::from_json(&bytes).expect("event workflow"),
+                    "owned".into(),
+                    false,
+                )
+                .expect("install");
+            registry
+                .set_enabled("fixture.workflow-event", true, &[])
+                .expect("enable");
+            let root = tempfile::tempdir().expect("owned event root");
+            let engine = nxtools_download::DownloadEngine::open(root.path().join("downloads.db"))
+                .expect("engine");
+            let (service, _) = ExtensionService::new(&engine, registry.clone(), None, false)
+                .expect("production service");
+            let control = EventControl::default();
+            let id = Uuid::new_v4();
+            let context = if role == WorkflowRole::ClipboardCommitted {
+                serde_json::json!({"item_id":1,"kind":"text"})
+            } else {
+                serde_json::json!({"task_id":Uuid::new_v4(),"status":entry,"generation":3,"sequence":8})
+            };
+            service.executor().block_on(async {
+                dispatch(
+                    service.runtime.clone(),
+                    control.clone(),
+                    (feature, entry),
+                    id,
+                    Causality::root(id),
+                    context.clone(),
+                    3,
+                );
+            });
+            assert!(control.recent().is_empty(), "enable is not event optin");
+            registry.packages[0].enabled_events.insert("event".into());
+            service
+                .publish_registry(registry)
+                .expect("optin publication");
+            service.executor().block_on(async {
+                dispatch(
+                    service.runtime.clone(),
+                    control.clone(),
+                    (feature, entry),
+                    id,
+                    Causality::root(id),
+                    context.clone(),
+                    3,
+                );
+                dispatch(
+                    service.runtime.clone(),
+                    control.clone(),
+                    (feature, entry),
+                    id,
+                    Causality::root(id),
+                    context.clone(),
+                    3,
+                );
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while control.recent().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("real event terminal");
+            });
+            assert_eq!(control.recent().len(), 1);
+            assert!(control.recent()[0].outcome.success());
+            let paused = EventControl::default();
+            paused.pause_for_test("fixture.workflow-event", "event");
+            let next = Uuid::new_v4();
+            service.executor().block_on(async {
+                dispatch(
+                    service.runtime.clone(),
+                    paused.clone(),
+                    (feature, entry),
+                    next,
+                    Causality::root(next),
+                    context,
+                    3,
+                );
+            });
+            assert!(paused.recent().is_empty(), "paused event cannot dispatch");
+            service.shutdown_and_wait().expect("cleanup");
+        }
     }
 }

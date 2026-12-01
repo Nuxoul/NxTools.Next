@@ -204,6 +204,14 @@ impl CommandRouter {
             {
                 None
             }
+            // Native geometry can wait for the renderer's window procedure.
+            // Its retained native slot is released only by return or disconnect.
+            Message::PlatformCommand(PlatformCommand::DesktopManagement(
+                nxtools_protocol::desktop_management::DesktopManagementCommand::Move(_)
+                | nxtools_protocol::desktop_management::DesktopManagementCommand::ApplyClientBounds(
+                    _,
+                ),
+            )) => None,
             Message::PlatformCommand(PlatformCommand::OpenShellTarget(command))
                 if matches!(
                     command.action,
@@ -222,7 +230,8 @@ impl CommandRouter {
                 PlatformCommand::RawNumberedJoin(_)
                 | PlatformCommand::InvokeShellAction(_)
                 | PlatformCommand::EnsureIndexerService
-                | PlatformCommand::BeginFileDrag(_),
+                | PlatformCommand::BeginFileDrag(_)
+                | PlatformCommand::MoveDesktopTab(_),
             ) => None,
             Message::PlatformCommand(
                 PlatformCommand::ArchivePicker(_)
@@ -948,12 +957,14 @@ pub enum PlatformBridgeError {
 pub fn dispatch(message: &Envelope) -> Option<Envelope> {
     let response = match &message.message {
         Message::Hello(hello) => {
-            const SUPPORTED_CAPABILITIES: [&str; 37] = [
+            const SUPPORTED_CAPABILITIES: [&str; 39] = [
                 "archive_read_v1",
                 "archive_job_large_count_v1",
                 "clipboard_file_drop_read_v1",
                 "archive_create_destination_v1",
                 nxtools_protocol::archive_picker::ARCHIVE_MULTI_FOLDER_PICKER_CAPABILITY,
+                nxtools_protocol::desktop_management::CAPABILITY,
+                nxtools_protocol::desktop_management::ENVIRONMENT_CAPABILITY,
                 "foreground_context",
                 "clipboard_text_capture",
                 "clipboard_image_capture",
@@ -1428,7 +1439,64 @@ mod tests {
                 PlatformCommand::BeginFileDrag(BeginFileDragCommand {
                     path: "C:/fixture/file.bin".into(),
                     source_window_handle: 42,
+                    paths: Vec::new(),
+                    prefer_move: false,
                 }),
+            ),
+            (
+                "desktop_management_move",
+                PlatformCommand::DesktopManagement(
+                    nxtools_protocol::desktop_management::DesktopManagementCommand::Move(
+                        nxtools_protocol::desktop_management::DesktopMoveCommand {
+                            version: 1,
+                            operation_id: uuid::Uuid::new_v4(),
+                            session_id: uuid::Uuid::new_v4(),
+                            generation: 1,
+                            source_window_handle: 42,
+                            source_process_id: 27,
+                            paths: vec!["C:/fixture/file.bin".into()],
+                            destination_directory: "C:/fixture/basket".into(),
+                        },
+                    ),
+                ),
+            ),
+            (
+                "desktop_client_bounds",
+                PlatformCommand::DesktopManagement(
+                    nxtools_protocol::desktop_management::DesktopManagementCommand::ApplyClientBounds(
+                        nxtools_protocol::desktop_management::DesktopClientBoundsCommand {
+                            version: 1,
+                            operation_id: uuid::Uuid::new_v4(),
+                            session_id: uuid::Uuid::new_v4(),
+                            generation: 1,
+                            source_window_handle: 42,
+                            source_process_id: 27,
+                            bounds: nxtools_protocol::desktop_management::DesktopRect {
+                                left: -1200,
+                                top: -100,
+                                right: -960,
+                                bottom: -52,
+                            },
+                        },
+                    ),
+                ),
+            ),
+            (
+                "desktop_tab_move",
+                PlatformCommand::MoveDesktopTab(
+                    nxtools_protocol::desktop_management::tab_move::DesktopTabMoveCommand {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4(),
+                        session_id: uuid::Uuid::new_v4(),
+                        generation: 1,
+                        source_window_handle: 42,
+                        source_process_id: 27,
+                        resize_edges: 0,
+                        min_width: None,
+                        min_height: None,
+                        max_bounds: None,
+                    },
+                ),
             ),
         ]
     }
@@ -2551,5 +2619,30 @@ mod opt07_tests {
         assert_eq!(bridge.archive_multi_folder_picker_available(), Some(false));
         endpoint.set_connected_for_contract_test(false);
         assert_eq!(bridge.archive_multi_folder_picker_available(), None);
+    }
+}
+
+#[cfg(test)]
+mod desktop_management_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_management_hello_accepts_progress_and_topology_capabilities() {
+        let capabilities = vec![
+            nxtools_protocol::desktop_management::CAPABILITY.to_owned(),
+            nxtools_protocol::desktop_management::ENVIRONMENT_CAPABILITY.to_owned(),
+        ];
+        let request = Envelope::new(Message::Hello(nxtools_protocol::Hello {
+            client_name: "platform_host".into(),
+            client_version: "0.1.0".into(),
+            capabilities: capabilities.clone(),
+        }));
+        let Message::HelloAck(ack) = dispatch(&request)
+            .expect("desktop management hello acknowledgement")
+            .message
+        else {
+            panic!("hello acknowledgement")
+        };
+        assert_eq!(ack.accepted_capabilities, capabilities);
     }
 }

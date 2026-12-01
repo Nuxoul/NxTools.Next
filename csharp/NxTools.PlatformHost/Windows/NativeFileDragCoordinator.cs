@@ -16,7 +16,7 @@ internal delegate WindowsCommandResult NativeFileDragOperation(
 internal sealed class NativeFileDragCoordinator
 {
     private readonly IPlatformLog _log;
-    private readonly NativeFileDragOperation _operation;
+    private readonly NativeFileDragOperation? _operation;
     private readonly object _activeGate = new();
     private Guid? _activeCorrelationId;
     private long _activeStartedTimestamp;
@@ -26,7 +26,7 @@ internal sealed class NativeFileDragCoordinator
         NativeFileDragOperation? operation = null)
     {
         _log = log ?? NullPlatformLog.Instance;
-        _operation = operation ?? ExecuteNativeDrag;
+        _operation = operation;
     }
 
     public Task<WindowsCommandResult> BeginAsync(
@@ -68,106 +68,79 @@ internal sealed class NativeFileDragCoordinator
                     ["active_correlation_id"] = activeCorrelationId.Value,
                     ["active_elapsed_ms"] = activeElapsedMilliseconds
                 });
-            return Task.FromResult(new WindowsCommandResult(
-                false,
-                "A native file drag operation is already active."));
+            return Task.FromResult(NativeFileDragService.DragResult("failed", 0, "A native file drag operation is already active."));
         }
 
-        var completion = new TaskCompletionSource<WindowsCommandResult>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (command.Paths is { } paths) command = command with { Paths = paths.ToArray() };
+        var completion = new TaskCompletionSource<WindowsCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
+            WindowsCommandResult? result = null;
             try
             {
-                WriteStage(
-                    command,
-                    correlationId,
-                    "worker_started",
-                    new Dictionary<string, object?>
-                    {
-                        ["managed_thread_id"] = Environment.CurrentManagedThreadId,
-                        ["apartment_state"] = Thread.CurrentThread.GetApartmentState().ToString(),
-                        ["is_thread_pool_thread"] = Thread.CurrentThread.IsThreadPoolThread
-                    });
+                WriteStage(command, correlationId, "worker_started", new Dictionary<string, object?>
+                {
+                    ["managed_thread_id"] = Environment.CurrentManagedThreadId,
+                    ["apartment_state"] = Thread.CurrentThread.GetApartmentState().ToString(),
+                    ["is_thread_pool_thread"] = Thread.CurrentThread.IsThreadPoolThread
+                });
                 if (cancellationToken.IsCancellationRequested)
                 {
                     WriteStage(command, correlationId, "worker_cancelled_before_operation");
-                    completion.TrySetCanceled(cancellationToken);
                     return;
                 }
-                completion.TrySetResult(_operation(
-                    command,
-                    correlationId,
-                    (stage, fields) =>
-                        WriteStage(command, correlationId, stage, fields)));
+                void Report(string stage, IReadOnlyDictionary<string, object?>? fields) =>
+                    WriteStage(command, correlationId, stage, fields);
+                result = _operation is null
+                    ? ExecuteNativeDrag(command, cancellationToken, Report)
+                    : _operation(command, correlationId, Report);
             }
-            catch (Exception error)
+            catch (Exception exception)
             {
-                WriteStage(
-                    command,
-                    correlationId,
-                    "worker_faulted",
-                    new Dictionary<string, object?>
-                    {
-                        ["exception_type"] = error.GetType().FullName,
-                        ["exception_message"] = error.Message
-                    });
-                completion.TrySetResult(new WindowsCommandResult(false, error.Message));
+                result = ReportFault("worker_faulted", exception);
             }
             finally
             {
                 NativeFileDragService.ReleaseOleForCurrentThread();
-                lock (_activeGate)
+                WriteStage(command, correlationId, "worker_exited", new Dictionary<string, object?>
                 {
-                    if (_activeCorrelationId == correlationId)
-                    {
-                        _activeCorrelationId = null;
-                        _activeStartedTimestamp = 0;
-                    }
-                }
-                WriteStage(
-                    command,
-                    correlationId,
-                    "worker_exited",
-                    new Dictionary<string, object?>
-                    {
-                        ["elapsed_ms"] = Stopwatch
-                            .GetElapsedTime(startedTimestamp)
-                            .TotalMilliseconds
-                    });
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "NxTools.NativeFileDrag"
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        try
-        {
-            thread.Start();
-        }
-        catch (Exception error)
-        {
-            lock (_activeGate)
-            {
-                if (_activeCorrelationId == correlationId)
+                    ["elapsed_ms"] = Stopwatch.GetElapsedTime(startedTimestamp).TotalMilliseconds
+                });
+                lock (_activeGate)
                 {
                     _activeCorrelationId = null;
                     _activeStartedTimestamp = 0;
+                    if (result is not null) completion.TrySetResult(result);
+                    else completion.TrySetCanceled(cancellationToken);
                 }
             }
-            WriteStage(
-                command,
-                correlationId,
-                "worker_start_failed",
-                new Dictionary<string, object?>
-                {
-                    ["exception_type"] = error.GetType().FullName,
-                    ["exception_message"] = error.Message
-                });
-            completion.TrySetResult(new WindowsCommandResult(false, error.Message));
+        }) { IsBackground = true, Name = "NxTools.NativeFileDrag" };
+        try
+        {
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+        }
+        catch (Exception exception)
+        {
+            var failure = ReportFault("worker_start_failed", exception);
+            lock (_activeGate)
+            {
+                _activeCorrelationId = null;
+                _activeStartedTimestamp = 0;
+                completion.TrySetResult(failure);
+            }
         }
         return completion.Task;
+
+        WindowsCommandResult ReportFault(string stage, Exception exception)
+        {
+            WriteStage(command, correlationId, stage, new Dictionary<string, object?>
+            {
+                ["exception_type"] = exception.GetType().FullName,
+                ["native_error_code"] = exception.HResult,
+            });
+            return NativeFileDragService.DragResult("failed", 0, "The native file drag worker failed.", exception.HResult);
+        }
     }
 
     private void WriteStage(
@@ -182,6 +155,8 @@ internal sealed class NativeFileDragCoordinator
             {
                 ["stage"] = stage,
                 ["source_window_handle"] = command.SourceWindowHandle,
+                ["prefer_move"] = command.PreferMove,
+                ["item_count"] = command.Paths?.Length ?? 1,
             };
             if (details is not null)
             {
@@ -204,37 +179,17 @@ internal sealed class NativeFileDragCoordinator
 
     private static WindowsCommandResult ExecuteNativeDrag(
         BeginFileDragCommand command,
-        Guid correlationId,
+        CancellationToken cancellationToken,
         NativeFileDragDiagnostic reportDiagnostic)
     {
-        _ = correlationId;
-        var path = Path.GetFullPath(command.Path);
-        if (!File.Exists(path))
+        var paths = command.PreferMove ? command.Paths ?? [] : [command.Path];
+        var result = NativeFileDragService.TryDragFiles(paths, command.PreferMove, command.SourceWindowHandle,
+            cancellationToken, reportDiagnostic);
+        reportDiagnostic("operation_completed", new Dictionary<string, object?>
         {
-            reportDiagnostic("source_file_missing");
-            return new WindowsCommandResult(
-                false,
-                "The completed download file no longer exists.");
-        }
-        var dragged = NativeFileDragService.TryDragFile(
-            path,
-            command.SourceWindowHandle,
-            out var effect,
-            out var error,
-            out var terminalStatus,
-            reportDiagnostic);
-        reportDiagnostic(
-            "operation_completed",
-            new Dictionary<string, object?>
-            {
-                ["success"] = dragged,
-                ["drop_effect"] = effect,
-                ["terminal_status"] = terminalStatus,
-                ["error"] = error
-            });
-        return new WindowsCommandResult(
-            dragged,
-            dragged ? null : error,
-            Data: System.Text.Json.JsonSerializer.Serialize(new { status = terminalStatus, drop_effect = effect }));
+            ["success"] = result.Success,
+            ["native_error_code"] = result.NativeErrorCode,
+        });
+        return result;
     }
 }

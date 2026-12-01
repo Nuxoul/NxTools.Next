@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Threading.Channels;
 using System.Text;
 using System.Text.Json;
@@ -19,6 +20,43 @@ internal static class Program
     {
         var tests = new (string Name, Func<Task> Run)[]
         {
+            ("mouse gesture fixture short right-click preserves menu and jitter ignored", MouseGestureTests.ShortRightClickPreservesMenuAndSmallJitterNeverTriggers),
+            ("mouse gesture fixture multi-segment polyline commits once at 144 DPI", MouseGestureTests.MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling),
+            ("mouse gesture fixture exclusions fullscreen and recording pass through", MouseGestureTests.ExclusionsFullscreenAndRecordingPassThroughWithoutSwallowing),
+            ("mouse gesture fixture escape cancel suppresses trailing right-up", MouseGestureTests.EscapeAndLeftClickCancelSuppressTrailingRightUp),
+            ("mouse gesture fixture strict wire and virtual key mapping", MouseGestureTests.StrictWireAndVirtualKeyMapping),
+            ("desktop management drawer fixture strict client wire", DesktopDrawerPrerequisiteTests.StrictClientWire),
+            ("desktop management drawer fixture owned client readback and peer", DesktopDrawerPrerequisiteTests.OwnedClientReadbackAndPeer),
+            ("desktop management drawer fixture bottom desktop z-order without topmost", DesktopDrawerPrerequisiteTests.AppliesBottomDesktopZOrderWithoutTopmost),
+            ("desktop management drawer fixture serial reader and retained apply", DesktopDrawerPrerequisiteTests.SerialReaderAndRetainedApply),
+            ("desktop management drawer fixture topology notification route", DesktopDrawerPrerequisiteTests.TopologyNotificationRoute),
+            ("desktop management drawer fixture disconnect hides registered drawers only", DesktopDrawerPrerequisiteTests.DisconnectHidesOnlyRegisteredDrawers),
+            ("desktop management drawer fixture disconnect drains apply before final hide", DesktopDrawerPrerequisiteTests.DisconnectDrainsApplyBeforeFinalHide),
+            ("desktop management drag fixture owned COM receiving target", DesktopManagementDragTests.OwnedComTargetRoutesBasketAndExternalDrops),
+            ("desktop management tab fixture serial reader and disconnect drainage", DesktopTabMoveTests.SerialReaderRemainsResponsiveAndDisconnectDrains),
+            ("desktop management tab fixture strict wire", DesktopTabMoveTests.StrictWire),
+            ("desktop management tab fixture retained slot and cancellation", DesktopTabMoveTests.RetainedSlotAndCancellation),
+            ("desktop management tab fixture native receiver completion and client readback", DesktopTabMoveTests.NativeReceiverCompletionAndClientReadback),
+            ("desktop management tab fixture released pointer never starts native move", DesktopTabMoveTests.ReleasedPointerNeverStartsNativeMove),
+            ("desktop management tab fixture capture loss cancels changed geometry", DesktopTabMoveTests.CaptureLossCancelsChangedGeometry),
+            ("desktop management tab fixture native resize clamps and cancels on escape", DesktopTabMoveTests.NativeResizeTracksPointerClampsAndRestoresOnEscape),
+            ("desktop management drag fixture separate basket and download wire", DesktopManagementDragTests.DragWireSeparatesBasketAndDownload),
+            ("desktop management drag fixture OLE basket vector and legacy Copy", DesktopManagementDragTests.OleOffersBasketVectorAndLegacyCopy),
+            ("desktop management drag fixture connection cancel retains STA until OLE exit", DesktopManagementDragTests.ConnectionCancelRetainsStaUntilOleExit),
+            ("desktop management drag fixture released gesture never enters OLE", DesktopManagementDragTests.ReleasedGestureDoesNotEnterOle),
+            ("desktop management move fixture retained STA slot and exact cancellation", DesktopManagementMoveTests.RetainedStaSlotAndExactCancellation),
+            ("desktop management move fixture Shell moves files shortcut and directory", DesktopManagementMoveTests.ShellMovesFilesShortcutAndDirectory),
+            ("desktop management move fixture Shell moves verbatim prefix shortcut", DesktopManagementMoveTests.ShellMovesVerbatimPrefixShortcutAndDirectory),
+            ("desktop management move fixture Shell collision skips without overwriting", DesktopManagementMoveTests.ShellCollisionSkipsWithoutOverwriting),
+            ("desktop management move fixture Shell held file reports actual partial", DesktopManagementMoveTests.ShellHeldFileReportsActualPartial),
+            ("desktop management move fixture Shell cancels remaining after commit", DesktopManagementMoveTests.ShellCancelsRemainingAfterCommit),
+            ("desktop management move fixture Shell late collision preserves both entries", DesktopManagementMoveTests.ShellLateCollisionPreservesBothEntries),
+            ("desktop management session fixture strict Rust wire", DesktopManagementSessionTests.StrictWire),
+            ("desktop management session fixture peer ownership responsive partial terminal", DesktopManagementSessionTests.NativePeerAndResponsiveRoute),
+            ("desktop management session fixture stop drains native worker", DesktopManagementSessionTests.StopDrainsRealWorker),
+            ("desktop management session fixture negotiated progress coalescing", DesktopManagementSessionTests.ProgressNegotiationAndCoalescing),
+            ("desktop management session fixture read-only native environment", DesktopManagementSessionTests.ReadOnlyEnvironmentQuery),
+            ("desktop management session fixture terminal frame admission budget", DesktopManagementSessionTests.TerminalFrameBudget),
             ("window material publication fixture actual command route", MaterialPublicationTests.ActualPipeRouteUsesBoundOwner),
             ("window material fixture strict wire and receipt", WindowMaterialTests.StrictWireAndReceipt),
             ("window material fixture preference and session facts", WindowMaterialTests.PreferenceAndSessionFacts),
@@ -658,6 +696,7 @@ internal static class Program
             ("download icon recovery fixture extracts a completed executable", ArchiveTypeIconTests.CompletedExecutableUsesOwnedCache),
             ("download icon resolution fixture selects 48px for tiny jumbo artwork", ArchiveTypeIconTests.SmallArtworkOnJumboCanvasUsesExtraLarge),
             ("download icon cache fixture refreshes disk recency on hit", ArchiveTypeIconTests.CacheHitRefreshesDiskRecency),
+            ("shell icon STA burst above 8 queues cleanly instead of failing unavailable", ArchiveTypeIconTests.ConcurrentBurstQueuesWithoutStaUnavailable),
             ("icon cache reuses identical content keys", IconCacheReusesIdenticalKeys),
             ("icon cache separates size and selector keys", IconCacheSeparatesSizeAndSelectorKeys),
             ("icon cache bounds the memory LRU", IconCacheBoundsMemoryLru),
@@ -719,6 +758,10 @@ internal static class Program
         };
 
         return tests.Select(test => TestEffects.Create(test.Name, test.Run)).Concat(new[] {
+            new TestCase("selected text fixture wire target and results", SelectedTextTests.WireTargetAndResults,
+                TestEffect.Fixture, "Injected window identity and provider on the actual MTA read boundary; no live HWND, UIA or clipboard access"),
+            new TestCase("selected text fixture detached timeout and cancellation", SelectedTextTests.DetachedTimeoutAndCancellationRetainOccupancy,
+                TestEffect.Fixture, "Original dispatcher and one reader slot with a gated injected provider; no live HWND, UIA or clipboard access"),
             new TestCase("native allocation fixture archive second allocation failure", NativeAllocationTests.ArchiveSecondAllocationFailure,
                 TestEffect.Fixture, "Reviewed: actual OutputNative.Open with a tiny first HGlobal and injected second allocation exception; exact-pointer cleanup, no files/process/UI/registry/service effects"),
             new TestCase("native allocation fixture spawn second allocation failure", NativeAllocationTests.SpawnSecondAllocationFailure,
@@ -774,7 +817,9 @@ internal static class Program
             new TestCase("clipboard image allocation fixture canonical pixels", ClipboardImageAllocationTests.CanonicalPixels,
                 TestEffect.Fixture, "Reviewed: actual canonical conversion of owned 3x2 PNG, all rows/channels/alpha and headers; no clipboard or external state"),
             new TestCase("clipboard image allocation fixture canonical allocation", ClipboardImageAllocationTests.CanonicalAllocation,
-                TestEffect.Fixture, "Reviewed: actual warmed canonical conversion of synthetic 1024x1024 PNG and thread-local allocation observation; no forced GC, clipboard, hooks or user data"),
+                TestEffect.Fixture, "Reviewed: actual warmed canonical conversion of synthetic 1024x1024 PNG into owned native buffers and thread-local allocation observation; no forced GC, clipboard, hooks or user data"),
+            new TestCase("clipboard image allocation fixture native payload lifetime", ClipboardImageAllocationTests.NativePayloadLifetime,
+                TestEffect.Fixture, "Reviewed: original capture/publication tail with injected native snapshot buffers through accepted, full-queue, stop and post-read failure retirement; owned scratch only, no clipboard, hooks or user data"),
             new TestCase("clipboard image budget fixture native pixels before encoding", ClipboardImageBudgetTests.NativePixelsBeforeEncoding,
                 TestEffect.Fixture, "Reviewed: original capture with a 1001x1000 owned bitmap, configured 1MP limit and encoder observation; session scratch only, no clipboard, HWND, hooks, registry or service"),
             new TestCase("clipboard image budget fixture file pixels before encoding", ClipboardImageBudgetTests.FilePixelsBeforeEncoding,
@@ -6810,7 +6855,7 @@ internal static class Program
 
         Assert(formats.Any(format => format.FormatName == "PNG"));
         var fileDrop = formats.Single(format => format.FormatId == 15);
-        Assert(Encoding.Unicode.GetString(fileDrop.Data, 20, fileDrop.Data.Length - 20)
+        Assert(Encoding.Unicode.GetString(fileDrop.Data.Span[20..])
             == "C:\\images\\capture.png\0\0");
         return Task.CompletedTask;
     }
@@ -6830,10 +6875,10 @@ internal static class Program
         ClipboardImageCompatibility.ReplaceWithCanonicalImageFormats(
             formats,
             pngFormatId: 49_201,
-            pngData: [8, 9],
+            pngData: new byte[] { 8, 9 },
             imagePath: @"C:\images\capture.png",
-            dibV5Data: [10, 11],
-            dibData: [12, 13]);
+            dibV5Data: new byte[] { 10, 11 },
+            dibData: new byte[] { 12, 13 });
 
         Assert(formats.Select(format => format.FormatId).SequenceEqual([17u, 8u, 49_201u, 15u, 50_123u]));
         Assert(formats.All(format => format.Data.Length > 0));
@@ -6866,10 +6911,10 @@ internal static class Program
         ClipboardImageCompatibility.ReplaceWithCanonicalImageFormats(
             formats,
             pngFormatId: 49_201,
-            pngData: [8, 9],
+            pngData: new byte[] { 8, 9 },
             imagePath: @"C:\images\capture.png",
-            dibV5Data: [10, 11],
-            dibData: [12, 13]);
+            dibV5Data: new byte[] { 10, 11 },
+            dibData: new byte[] { 12, 13 });
 
         Assert(formats.Select(format => format.FormatId).SequenceEqual([17u, 8u, 49_201u, 15u]));
         Assert(!formats.Any(format =>
@@ -6909,19 +6954,21 @@ internal static class Program
         using var stream = new MemoryStream();
         bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
 
+        using var buffers = new ClipboardNativeBuffers();
         Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(
             stream.ToArray(),
+            buffers,
             out var dibV5,
             out var dib));
-        Assert(dibV5 is not null && dib is not null);
-        Assert(BitConverter.ToUInt32(dibV5!, 0) == 124);
-        Assert(BitConverter.ToInt32(dibV5!, 4) == 3);
-        Assert(BitConverter.ToInt32(dibV5!, 8) == -2);
-        Assert(BitConverter.ToUInt16(dibV5!, 14) == 32);
-        Assert(BitConverter.ToUInt32(dib!, 0) == 40);
-        Assert(BitConverter.ToInt32(dib!, 8) == -2);
-        Assert(dibV5!.Length == 124 + 3 * 2 * 4);
-        Assert(dib!.Length == 40 + 3 * 2 * 4);
+        Assert(!dibV5.IsEmpty && !dib.IsEmpty);
+        Assert(BinaryPrimitives.ReadUInt32LittleEndian(dibV5.Span) == 124);
+        Assert(BinaryPrimitives.ReadInt32LittleEndian(dibV5.Span[4..]) == 3);
+        Assert(BinaryPrimitives.ReadInt32LittleEndian(dibV5.Span[8..]) == -2);
+        Assert(BinaryPrimitives.ReadUInt16LittleEndian(dibV5.Span[14..]) == 32);
+        Assert(BinaryPrimitives.ReadUInt32LittleEndian(dib.Span) == 40);
+        Assert(BinaryPrimitives.ReadInt32LittleEndian(dib.Span[8..]) == -2);
+        Assert(dibV5.Length == 124 + 3 * 2 * 4);
+        Assert(dib.Length == 40 + 3 * 2 * 4);
         return Task.CompletedTask;
     }
 

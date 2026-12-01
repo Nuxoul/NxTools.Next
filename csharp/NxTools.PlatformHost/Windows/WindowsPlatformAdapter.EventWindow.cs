@@ -8,6 +8,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
+using NxTools.PlatformHost.Windows.DesktopManagement;
 
 namespace NxTools.PlatformHost.Windows;
 
@@ -96,6 +97,7 @@ internal sealed partial class WindowsPlatformAdapter
         private readonly SystemMaterialPreference _systemMaterial = new(new WindowsSystemMaterialReader());
         private readonly WindowMaterialOwner? _windowMaterials;
         private readonly PendingMaterialPublication _pendingMaterial = new();
+        private readonly DesktopEnvironmentNotifier? _desktopEnvironment;
         private readonly FileDialogRecognitionRetry _fileDialogRecognitionRetry =
             new(FileDialogRecognitionMaxAttempts);
         private readonly FileDialogRecognitionRetry _directorySourceRecognitionRetry =
@@ -265,6 +267,7 @@ internal sealed partial class WindowsPlatformAdapter
             _fileDialogNameHook = InstallOptionalWindowEventHook(EventObjectNameChange);
             _directoryOpusFocusHook = InstallOptionalWindowEventHook(EventObjectFocus);
             _taskbarOverlayMoveSizeEndHook = InstallOptionalWindowEventHook(EventSystemMoveSizeEnd);
+            _desktopEnvironment = new((value, token) => _events.WriteAsync(value, token), _log);
             SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
             SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
             SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
@@ -909,12 +912,13 @@ internal sealed partial class WindowsPlatformAdapter
             // Keep the gate at the actual native read boundary as well as update/retry dispatch.
             if (Volatile.Read(ref _clipboardCaptureStopped) || !_clipboardPause.MayReadSequence(sequenceBefore)) return;
             using var files = new ClipboardCaptureFiles(_log);
+            using var buffers = new ClipboardNativeBuffers();
             var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var nativeFormats = _clipboardContent.Formats(Handle).ToList();
+            var nativeFormats = _clipboardContent.Formats(Handle, buffers).ToList();
             var paths = _clipboardContent.Files();
             ClipboardImageData? imageData = null;
             string? pendingImagePath = null;
-            byte[]? capturedPng = null;
+            ReadOnlyMemory<byte>? capturedPng = null;
             var imageRejected = false;
             var stagingDirectory = _clipboardStaging.Value.DirectoryPath;
             void RejectImage(ClipboardImageBudgetExceededException budget)
@@ -938,7 +942,7 @@ internal sealed partial class WindowsPlatformAdapter
                     if (capturedPng is not null)
                     {
                         pendingImagePath = files.CreatePath(stagingDirectory, ".png");
-                        _clipboardContent.WriteFormat(pendingImagePath, capturedPng);
+                        _clipboardContent.WriteFormat(pendingImagePath, capturedPng.Value);
                         imageData = new(pendingImagePath, checked((uint)pngSize.Width), checked((uint)pngSize.Height));
                     }
                     else
@@ -988,7 +992,7 @@ internal sealed partial class WindowsPlatformAdapter
                     paths.Length,
                     text,
                     nativeFormats,
-                    source, capturedPng);
+                    source, capturedPng, buffers);
                 _log.Write("info", "clipboard.capture_completed", null,
                     new Dictionary<string, object?>
                     {
@@ -1002,7 +1006,7 @@ internal sealed partial class WindowsPlatformAdapter
                         ["has_text"] = !string.IsNullOrEmpty(text),
                         ["source_process_name"] = source.ProcessName
                     });
-                QueueCapturedEvent(text, imageData, paths, nativeFormats, source, capturedAt, files);
+                QueueCapturedEvent(text, imageData, paths, nativeFormats, source, capturedAt, files, buffers);
             }
             else
             {
@@ -1032,7 +1036,7 @@ internal sealed partial class WindowsPlatformAdapter
             int fileCount,
             string? text,
             List<CapturedClipboardNativeFormat> nativeFormats,
-            ForegroundContext source, byte[]? capturedPng)
+            ForegroundContext source, ReadOnlyMemory<byte>? capturedPng, ClipboardNativeBuffers buffers)
         {
             var hasText = !string.IsNullOrEmpty(text);
             if (imageData is null ||
@@ -1058,7 +1062,7 @@ internal sealed partial class WindowsPlatformAdapter
                 return false;
             }
 
-            var pngData = capturedPng ?? File.ReadAllBytes(imageData.StagingPath);
+            var pngData = capturedPng ?? buffers.ReadFile(imageData.StagingPath);
             var fallbackPath = _clipboardContent.PersistImageFallback(imageData.StagingPath);
             _suppressNextClipboardUpdate = true;
             if (_clipboardContent.RewriteImage(
@@ -1067,6 +1071,7 @@ internal sealed partial class WindowsPlatformAdapter
                     pngData,
                     fallbackPath,
                     expectedSequence,
+                    buffers,
                     out var rewrittenFormats,
                     out var error,
                     out var hresult))
@@ -1115,7 +1120,7 @@ internal sealed partial class WindowsPlatformAdapter
             var bytes = StringBytes(text) + StringBytes(image?.StagingPath) +
                 StringBytes(source.ProcessName) + StringBytes(source.WindowTitle);
             foreach (var path in paths) bytes += StringBytes(path);
-            foreach (var format in formats) bytes += format.Data.LongLength + StringBytes(format.FormatName);
+            foreach (var format in formats) bytes += format.Data.Length + StringBytes(format.FormatName);
             return bytes;
         }
 
@@ -1148,9 +1153,11 @@ internal sealed partial class WindowsPlatformAdapter
         internal void QueueCapturedEvent(
             string? text, ClipboardImageData? imageData, string[] paths,
             IReadOnlyList<CapturedClipboardNativeFormat> nativeFormats,
-            ForegroundContext source, long capturedAt, ClipboardCaptureFiles? captureFiles = null)
+            ForegroundContext source, long capturedAt, ClipboardCaptureFiles? captureFiles = null,
+            ClipboardNativeBuffers? captureBuffers = null)
         {
             using var files = captureFiles?.Detach() ?? new ClipboardCaptureFiles(_log);
+            using var buffers = captureBuffers?.Detach() ?? new ClipboardNativeBuffers();
             if (imageData is not null) files.Own(imageData.StagingPath);
             var epoch = _clipboardPause.PublicationEpoch;
             if (!MayPublishClipboardCapture(epoch)) return;
@@ -1180,10 +1187,13 @@ internal sealed partial class WindowsPlatformAdapter
                 ReleaseClipboardPublication(payloadBytes);
             }
             ClipboardCaptureFiles? scheduledOwnership = null;
+            ClipboardNativeBuffers? scheduledBuffers = null;
             try
             {
                 var owned = files.Detach();
                 scheduledOwnership = owned;
+                var ownedBuffers = buffers.Detach();
+                scheduledBuffers = ownedBuffers;
                 _capturePublishTail = _capturePublishTail.ContinueWith(_ =>
                 {
                     try
@@ -1219,12 +1229,16 @@ internal sealed partial class WindowsPlatformAdapter
                             }
                         }
                     }
-                    finally { RetirePayload(); }
+                    finally
+                    {
+                        RetirePayload();
+                        ownedBuffers.Dispose();
+                    }
                 }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
             }
             catch
             {
-                try { scheduledOwnership?.Dispose(); files.Dispose(); }
+                try { scheduledOwnership?.Dispose(); files.Dispose(); scheduledBuffers?.Dispose(); }
                 finally { RetirePayload(); }
                 throw;
             }
@@ -1232,7 +1246,7 @@ internal sealed partial class WindowsPlatformAdapter
 
         internal IReadOnlyList<ClipboardNativeFormatData> StageNativeFormats(
             IReadOnlyList<CapturedClipboardNativeFormat> formats, string? stagingDirectory = null,
-            Action<string, byte[]>? write = null, ClipboardCaptureFiles? ownership = null)
+            Action<string, ReadOnlyMemory<byte>>? write = null, ClipboardCaptureFiles? ownership = null)
         {
             using var files = new ClipboardCaptureFiles(_log);
             var staged = new List<ClipboardNativeFormatData>(formats.Count);
@@ -1244,13 +1258,13 @@ internal sealed partial class WindowsPlatformAdapter
                 try
                 {
                     (write ?? _clipboardContent.WriteFormat)(path, format.Data);
-                    staged.Add(new(format.FormatId, format.FormatName, path, checked((ulong)format.Data.LongLength), format.SortOrder));
+                    staged.Add(new(format.FormatId, format.FormatName, path, checked((ulong)format.Data.Length), format.SortOrder));
                 }
                 catch (Exception error)
                 {
                     files.Remove(path);
                     _log.Write("warning", "clipboard.native_format_stage_failed", null,
-                        new Dictionary<string, object?> { ["format_id"] = format.FormatId, ["size_bytes"] = format.Data.LongLength,
+                        new Dictionary<string, object?> { ["format_id"] = format.FormatId, ["size_bytes"] = format.Data.Length,
                             ["exception_type"] = error.GetType().FullName, ["hresult"] = $"0x{error.HResult:X8}" });
                 }
             }
@@ -2327,13 +2341,17 @@ internal sealed partial class WindowsPlatformAdapter
             }
         }
 
-        private void OnSystemDisplaySettingsChanged(object? sender, EventArgs eventArgs) =>
+        private void OnSystemDisplaySettingsChanged(object? sender, EventArgs eventArgs)
+        {
+            _desktopEnvironment?.Signal();
             RequestTaskbarOverlayReposition();
+        }
 
         private void OnSystemUserPreferenceChanged(
             object? sender,
             UserPreferenceChangedEventArgs eventArgs)
         {
+            _desktopEnvironment?.Signal();
             RequestTaskbarOverlayReposition();
             // SystemEvents owns a broadcast window; marshal motion/theme reads to our STA.
             if (!_systemMotionStopped)
@@ -3293,6 +3311,7 @@ internal sealed partial class WindowsPlatformAdapter
             StopFileDropReads();
             CancelExplorerDirectoryCapture("stopped", stop: true);
             ConfigureTrayIcon(false, string.Empty);
+            _desktopEnvironment?.Dispose();
             _systemMotionStopped = true;
             _pendingMotion.Stop();
             _pendingTheme.Stop();

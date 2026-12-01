@@ -180,7 +180,7 @@ impl DownloadSettingsView {
 }
 
 impl DownloadApplication {
-    fn save_queue_completion_draft(
+    pub(super) fn save_queue_completion_draft(
         &mut self,
         queue_id: &str,
         baseline: DownloadCompletionIntention,

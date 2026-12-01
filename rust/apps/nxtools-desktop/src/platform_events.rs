@@ -141,6 +141,8 @@ impl PlatformEventDispatcher {
         crate::notifications::screen::handle(notification.clone(), cx);
         crate::notifications::copy::handle(notification.clone(), cx);
         crate::tools::floating_assistant::handle(notification.clone(), cx);
+        crate::tools::desktop_management::handle(notification.clone(), cx);
+        crate::tools::mouse_gestures::handle(notification.clone(), cx);
         crate::tools::raw_join::handle(notification.clone(), cx);
         match &notification {
             PlatformNotification::Connected => {

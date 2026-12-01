@@ -40,10 +40,39 @@ class ProxyTests(unittest.TestCase):
     def test_release_rewrite_clears_all_credentials(self):
         value = self.result(invoke(), "handled")
         self.assertEqual(value["url"], "https://ghproxy.net/" + URL)
-        self.assertEqual(value["headers"], [])
-        self.assertIsNone(value["cookie"])
-        self.assertIsNone(value["referrer"])
+        self.assertEqual(value["context"], {"headers": [], "cookie": None, "referrer": None})
+        self.assertEqual(set(value), {"url", "context", "valid_for_ms"})
         self.assertTrue(0 < value["valid_for_ms"] <= 60000)
+
+    def test_manual_download_default_user_agent_is_discarded(self):
+        url = "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.43/SarasaUiSC-TTF-1.0.43.7z"
+        headers = [{"name": "User-Agent", "value": "Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko"}]
+        value = self.result(invoke(url, headers=headers), "handled")
+        self.assertEqual(value["url"], "https://ghproxy.net/" + url)
+        self.assertEqual(value["context"], {"headers": [], "cookie": None, "referrer": None})
+        self.assertNotIn("Mozilla", json.dumps(value))
+
+    def test_user_agent_names_and_duplicates_are_discarded(self):
+        headers = [{"name": name, "value": "custom agent"} for name in ("user-agent", "USER-AGENT")]
+        value = self.result(invoke(headers=headers), "handled")
+        self.assertEqual(value["context"]["headers"], [])
+
+    def test_user_agent_does_not_allow_other_headers_or_credentials(self):
+        agent = {"name": "User-Agent", "value": "ordinary agent"}
+        for request in (
+                {"headers": [agent, {"name": name, "value": "SECRET"}]}
+                for name in ("Authorization", "Cookie", "Referer", "X-Token", "Accept")):
+            value = self.result(invoke(**request), "not_handled")
+            self.assertNotIn("SECRET", json.dumps(value))
+        for request in ({"cookie": "SECRET"}, {"referrer": "https://secret.org/SECRET"}):
+            value = self.result(invoke(headers=[agent], **request), "not_handled")
+            self.assertNotIn("SECRET", json.dumps(value))
+        self.result(invoke(headers=[agent], settings={"third_party_opt_in": False}), "not_handled")
+
+    def test_malformed_headers_remain_not_handled(self):
+        for headers in ({}, [None], [{}], [{"name": "User-Agent"}],
+                        [{"name": "User-Agent", "value": None}], [{"name": 1, "value": "x"}]):
+            self.result(invoke(headers=headers), "not_handled")
 
     def test_archive_and_raw(self):
         for url in ("https://github.com/o/r/archive/refs/heads/main.zip", "https://raw.githubusercontent.com/o/r/main/a.txt"):

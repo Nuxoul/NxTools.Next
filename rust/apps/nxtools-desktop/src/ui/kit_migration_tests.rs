@@ -1113,3 +1113,64 @@ fn extension_feedback_escape_closes_only_dialog_not_clipboard_panel(cx: &mut Tes
         );
     });
 }
+
+#[gpui_kit::test]
+fn clipboard_category_editor_fits_min_window_height_and_submits_on_enter(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    let mut surface = VisualTestContext::from_window(f.window, cx);
+    surface.simulate_resize(size(px(280.0), px(280.0)));
+    surface.refresh().expect("min-size clipboard frame");
+    f.panel.update_in(&mut surface, |panel, window, cx| {
+        panel.begin_category_editor(None, window, cx);
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("min-size category editor frame");
+    let editor = surface
+        .debug_bounds("clipboard-category-editor")
+        .expect("category editor at 280x280");
+    let footer = surface
+        .debug_bounds("clipboard-category-editor-footer")
+        .expect("category editor footer at 280x280");
+    assert!(
+        editor.top() >= px(0.0) && editor.bottom() <= px(280.0),
+        "category editor must stay inside 280px min window height: {editor:?}"
+    );
+    assert!(
+        footer.bottom() <= editor.bottom() && footer.bottom() <= px(280.0),
+        "category editor footer must stay reachable inside 280px min window height: {footer:?}"
+    );
+    f.panel.update_in(&mut surface, |panel, window, cx| {
+        panel.category_name_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("快捷键分类", window, cx);
+        });
+    });
+    surface.refresh().expect("focused category name input");
+    surface.simulate_keystrokes("enter");
+    for _ in 0..200 {
+        surface.run_until_parked();
+        if f.panel
+            .read_with(&surface, |panel, _| panel.category_editor.is_none())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    surface.run_until_parked();
+    assert!(
+        f.panel
+            .read_with(&surface, |panel, _| panel.category_editor.is_none()),
+        "PressEnter inside category name input must save and close editor"
+    );
+    let history =
+        nxtools_clipboard::ClipboardHistory::open(f._directory.path().join("clipboard.db"))
+            .expect("category readback");
+    assert!(
+        history
+            .categories()
+            .expect("saved categories")
+            .iter()
+            .any(|category| category.name == "快捷键分类"),
+        "Enter-submitted category must persist"
+    );
+}

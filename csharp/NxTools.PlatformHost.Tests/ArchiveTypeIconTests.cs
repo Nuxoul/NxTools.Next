@@ -272,6 +272,22 @@ internal static class ArchiveTypeIconTests
         return Task.CompletedTask;
     }
 
+    internal static async Task ConcurrentBurstQueuesWithoutStaUnavailable()
+    {
+        var tasks = Enumerable.Range(0, 16)
+            .Select(index => Task.Run(() => ShellIconExtractor.ExtractOnSta(
+                new ExtractShellIconCommand($"nxtools-file-type:.t{index}", 32),
+                _ =>
+                {
+                    Thread.Sleep(25);
+                    return new WindowsCommandResult(true, Data: $"ok-{index}");
+                })))
+            .ToArray();
+        var results = await Task.WhenAll(tasks);
+        Assert(results.All(result => result.Success),
+            $"All 16 concurrent icon extractions must queue cleanly without shell_icon_sta_unavailable, got errors: {string.Join(", ", results.Where(r => !r.Success).Select(r => r.Error))}");
+    }
+
     private static void Assert(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);

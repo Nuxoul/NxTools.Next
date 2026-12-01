@@ -2,7 +2,7 @@
 use super::*;
 use crate::extensions::storage_management::StorageChange;
 use gpui_kit::component::{
-    Size, WindowExt,
+    ActiveTheme as _, Size, StyledExt as _, WindowExt,
     dialog::{DialogAction, DialogClose, DialogFooter},
 };
 use nxtools_extensions::storage::RetainedStorageEntry;
@@ -58,6 +58,17 @@ impl ExtensionManagerView {
         let mut items = Vec::new();
         for (index, entry) in state.page.items.iter().cloned().enumerate() {
             let reviewed = state.reviewed.clone();
+            let name = app
+                .packages
+                .packages
+                .iter()
+                .find(|package| package.manifest.id == entry.package)
+                .map(|package| package.manifest.name.clone())
+                .unwrap_or_else(|| entry.package.clone());
+            let size = crate::main_window::download_page::format_download_bytes(
+                entry.storage.bytes as u64,
+            );
+            let muted = cx.theme().muted_foreground;
             let restore_allowed = !entry.storage.cleanup_pending
                 && app.packages.packages.iter().any(|package| {
                     package.manifest.id == entry.package
@@ -85,22 +96,20 @@ impl ExtensionManagerView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(format!(
-                        "{} · 修订 {} · {} 字节 · {}",
-                        entry.package,
-                        entry.storage.revision,
-                        entry.storage.bytes,
+                    .child(div().font_semibold().child(name.clone()))
+                    .child(div().text_sm().child(format!(
+                        "{} · {}",
+                        size,
                         if entry.storage.cleanup_pending {
-                            "待清理（不可恢复）"
+                            "待清理，无法恢复"
                         } else {
                             "已保留"
                         }
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("数据代次：{}", entry.storage.namespace)),
-                    )
+                    )))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "修订 {} · 数据标识 {}",
+                        entry.storage.revision, entry.storage.namespace
+                    )))
                     .child(
                         div()
                             .flex()
@@ -167,11 +176,11 @@ impl ExtensionManagerView {
                 view.clone(),
                 |view, _, _| view.storage_open = false,
             ))
-            .child(div().flex_1().child("保留的扩展数据"))
+            .child(div().flex_1().font_semibold().child("扩展数据管理"))
             .child(
                 extensions_settings::app_button(
                     "extension-storage-refresh",
-                    "刷新首批",
+                    "刷新",
                     busy,
                     owner.clone(),
                     {
@@ -184,7 +193,7 @@ impl ExtensionManagerView {
             .child(
                 extensions_settings::app_button(
                     "extension-storage-next",
-                    "下一批",
+                    "下一页",
                     busy || !current || next.is_none(),
                     owner.clone(),
                     {
@@ -219,7 +228,7 @@ impl ExtensionManagerView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child("选择保留数据进行恢复或清理。")
+                .child("管理扩展留下的数据：需要继续使用时恢复，不再需要时清理。")
                 .when(pending, |body| {
                     body.child(if cancelling {
                         "已请求取消；等待实际工作结束。"
@@ -255,7 +264,7 @@ impl ExtensionManagerView {
                     .small(),
                 );
             } else if !pending && empty {
-                status = status.child("当前批次没有保留数据。");
+                status = status.child("当前没有保留的数据，无需处理。");
             }
             status
         }));

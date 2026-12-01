@@ -21,7 +21,7 @@ internal static class ClipboardStagingTests
                 var result = window.StageNativeFormats([new(8, "", [1, 2, 3, 4], 0)], root,
                     (path, bytes) =>
                     {
-                        File.WriteAllBytes(path, bytes[..2]);
+                        File.WriteAllBytes(path, bytes[..2].ToArray());
                         throw new IOException("fixture partial write");
                     });
                 Assert(result.Count == 0, "failed format must not be handed to the consumer");
@@ -92,7 +92,7 @@ internal static class ClipboardStagingTests
             {
                 using var fixture = new Fixture(content => content with
                 {
-                    Formats = _ => [new(8, "", [1, 2, 3], 0)],
+                    Formats = (_, _) => [new(8, "", [1, 2, 3], 0)],
                     SourceIcon = (uint _, out string? error) => { error = null; return shared; }
                 });
                 if (!accepted) fixture.Events.Writer.TryWrite(new ClipboardCapturedEvent("occupied", null, [], null, Fixture.Source, 1, []));
@@ -125,12 +125,12 @@ internal static class ClipboardStagingTests
             using var release = new ManualResetEventSlim();
             using var fixture = new Fixture(content => content with
             {
-                Formats = _ => [new(8, "", [1, 2], 0)],
+                Formats = (_, _) => [new(8, "", [1, 2], 0)],
                 WriteFormat = (path, bytes) =>
                 {
                     entered.Set();
                     if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("fixture release");
-                    File.WriteAllBytes(path, bytes);
+                    File.WriteAllBytes(path, bytes.ToArray());
                 }
             });
             try
@@ -248,8 +248,8 @@ internal static class ClipboardStagingTests
             ClipboardCaptureLimits? limits = null, long? publicationByteLimit = null)
         {
             Run = ClipboardStagingDirectory.Create(Root, Environment.ProcessId);
-            var content = new ClipboardContentOperations(_ => [], () => [], () => new System.Drawing.Bitmap(2, 2),
-                () => "fixture", ClipboardImageEncoding.SavePng, File.WriteAllBytes,
+            var content = new ClipboardContentOperations((_, _) => [], () => [], () => new System.Drawing.Bitmap(2, 2),
+                () => "fixture", ClipboardImageEncoding.SavePng, ClipboardNativeBuffers.WriteFile,
                 (uint _, out string? error) => { error = null; return null; });
             Window = new(Events.Writer, log ?? NullPlatformLog.Instance, new ClipboardCaptureOperations(
                 () => 0, () => 1, () => Source, (_, _) => { }, () => { }, () => { }), change?.Invoke(content) ?? content, Run, limits, publicationByteLimit);

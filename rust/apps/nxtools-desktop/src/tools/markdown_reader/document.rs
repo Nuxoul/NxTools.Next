@@ -111,6 +111,14 @@ pub(super) fn read(path: PathBuf) -> Result<Document, ReadError> {
     if !supported(&path) {
         return Err(ReadError::Unsupported);
     }
+    read_text(path, true)
+}
+
+pub(super) fn read_source(path: PathBuf) -> Result<Document, ReadError> {
+    read_text(path, false)
+}
+
+fn read_text(path: PathBuf, markdown: bool) -> Result<Document, ReadError> {
     let path = fs::canonicalize(path)?;
     let before = stamp(&path)?;
     if before.len > MAX_DOCUMENT_BYTES {
@@ -126,16 +134,29 @@ pub(super) fn read(path: PathBuf) -> Result<Document, ReadError> {
     if before != stamp(&path)? || bytes.len() as u64 != before.len {
         return Err(ReadError::Changed);
     }
-    prepare(path, bytes, before)
+    prepare_text(path, bytes, before, markdown)
 }
 
 fn prepare(path: PathBuf, bytes: Vec<u8>, stamp: Stamp) -> Result<Document, ReadError> {
+    prepare_text(path, bytes, stamp, true)
+}
+
+fn prepare_text(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    stamp: Stamp,
+    markdown: bool,
+) -> Result<Document, ReadError> {
     let mut text = String::from_utf8(bytes).map_err(|_| ReadError::Encoding)?;
     let bom = text.starts_with('\u{feff}');
     if bom {
         text.drain(..3);
     }
-    let (headings, images) = project(&path, &text);
+    let (headings, images) = if markdown {
+        project(&path, &text)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
     Ok(Document {
         path,
         text,
@@ -280,6 +301,33 @@ pub(super) fn project(path: &Path, text: &str) -> (Vec<Heading>, HashMap<String,
     (headings, images)
 }
 
+pub(super) fn link_location(document: &Path, target: &str) -> Option<(PathBuf, Option<usize>)> {
+    let file = target.split_once('#').map_or(target, |(file, _)| file);
+    let (file, line) = match file.rsplit_once(':') {
+        Some((file, line))
+            if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            let line = line.parse::<usize>().ok().filter(|&line| line > 0)?;
+            (file, Some(line))
+        }
+        _ => (file, None),
+    };
+    link_path(document, file).map(|path| (path, line))
+}
+
+pub(super) fn link_path(document: &Path, target: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let [drive, b':', b'/' | b'\\', ..] = target.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return url::Url::parse(&format!("file:///{}", target.replace('\\', "/")))
+            .ok()?
+            .to_file_path()
+            .ok();
+    }
+    relative_path(document, target)
+}
+
 pub(super) fn relative_path(document: &Path, target: &str) -> Option<PathBuf> {
     if target.is_empty() || target.starts_with(['/', '\\']) || target.contains(':') {
         return None;
@@ -304,6 +352,84 @@ pub(super) fn relative_path(document: &Path, target: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn source_locations_keep_drive_colon_and_relative_navigation() {
+        let source = Path::new(r"D:\Docs\main.md");
+        for target in ["D:/Docs/BattleUnit.cs:2427", "./BattleUnit.cs:2427"] {
+            assert_eq!(
+                link_location(source, target),
+                Some((PathBuf::from(r"D:\Docs\BattleUnit.cs"), Some(2427)))
+            );
+        }
+        assert_eq!(
+            link_location(source, "../src/Unit.cs:12"),
+            Some((PathBuf::from(r"D:\src\Unit.cs"), Some(12)))
+        );
+        assert_eq!(
+            link_location(source, "next.md#section"),
+            Some((PathBuf::from(r"D:\Docs\next.md"), None))
+        );
+        assert!(link_location(source, "Unit.cs:0").is_none());
+        assert!(link_location(source, "Unit.cs:99999999999999999999999999999").is_none());
+    }
+
+    #[test]
+    fn source_reads_share_bounds_without_markdown_projection() {
+        let directory = tempfile::tempdir().expect("owned source read boundaries");
+        let path = directory.path().join("sample.cs");
+        let text = "# not a Markdown heading\n![not an image](missing.png)\n";
+        fs::write(&path, text).expect("synthetic source syntax");
+        let source = read_source(path.clone()).expect("read source snapshot");
+        assert_eq!(source.text, text);
+        assert!(source.headings.is_empty() && source.images.is_empty());
+        assert!(matches!(read(path.clone()), Err(ReadError::Unsupported)));
+        fs::write(&path, [0xff, 0xfe]).expect("owned unsupported encoding");
+        assert!(matches!(
+            read_source(path.clone()),
+            Err(ReadError::Encoding)
+        ));
+        File::create(&path)
+            .expect("owned oversized fixture")
+            .set_len(MAX_DOCUMENT_BYTES + 1)
+            .expect("set owned fixture size");
+        assert!(matches!(read_source(path), Err(ReadError::TooLarge)));
+        assert!(matches!(
+            read_source(directory.path().into()),
+            Err(ReadError::Io(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn markdown_reader_drive_document_links_decode_without_expanding_image_policy() {
+        let source = Path::new(r"D:\Design\总卷.md");
+        let expected = PathBuf::from(r"D:\Design\技能 扩展.md");
+        for target in [
+            "D:/Design/技能%20扩展.md",
+            r"D:\Design\技能%20扩展.md",
+            "D:/Design/技能%20扩展.md#section",
+        ] {
+            assert_eq!(link_path(source, target), Some(expected.clone()));
+            assert_eq!(
+                relative_path(source, target),
+                None,
+                "images remain relative-only"
+            );
+        }
+        assert_eq!(
+            link_path(source, "next.md"),
+            Some(PathBuf::from(r"D:\Design\next.md"))
+        );
+        for target in [
+            "D:relative.md",
+            "https://example.invalid/page",
+            "mailto:reader@example.invalid",
+        ] {
+            assert_eq!(link_path(source, target), None);
+        }
+    }
 
     #[test]
     fn markdown_reader_reads_headings_duplicates_and_local_images() {

@@ -20,6 +20,8 @@ type SettingsPayload = (
     BTreeMap<String, Option<String>>,
 );
 
+#[path = "extensions_page/chain_editor.rs"]
+mod chain_editor;
 #[path = "extensions_page/setting_paths.rs"]
 mod setting_paths;
 
@@ -205,7 +207,10 @@ pub(super) struct ChainDraft {
     route: Vec<HandlerReference>,
     candidates: Vec<HandlerReference>,
     choice: Entity<SelectState<Vec<String>>>,
-    saved_hosts: Entity<SelectState<Vec<String>>>,
+    host: String,
+    custom: bool,
+    testing: Option<(uuid::Uuid, tokio::sync::watch::Sender<bool>)>,
+    test_result: Option<Result<crate::extensions::resolver_test::ResolverTestResult, String>>,
 }
 
 pub(super) fn current_trust(package: &InstalledPackage) -> bool {
@@ -214,25 +219,6 @@ pub(super) fn current_trust(package: &InstalledPackage) -> bool {
         .trust
         .as_ref()
         .is_some_and(|trust| trust.content_hash == package.content_hash)
-}
-
-fn candidates(registry: &PackageRegistry) -> Vec<HandlerReference> {
-    registry
-        .packages
-        .iter()
-        .filter(|package| current_trust(package))
-        .flat_map(|package| {
-            package
-                .manifest
-                .handlers
-                .iter()
-                .filter(|handler| handler.feature == "downloads" && handler.entry == "resolve")
-                .map(move |handler| HandlerReference {
-                    package_id: package.manifest.id.clone(),
-                    handler_id: handler.id.clone(),
-                })
-        })
-        .collect()
 }
 
 fn reference_label(reference: &HandlerReference) -> String {
@@ -309,7 +295,7 @@ fn warning_item() -> SettingItem {
 }
 
 impl ExtensionManagerView {
-    pub(super) fn reconcile_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reconcile_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.application.read(cx);
         self.parked_settings.retain(|id, _| {
             state
@@ -334,12 +320,25 @@ impl ExtensionManagerView {
             && !state.busy
         {
             if matches!(state.last_commit, Some(("settings", true, _))) {
+                self.focus_detail_sheet(window, cx);
                 self.settings_draft = None;
+                self.detail_initial_page = 0;
             } else if let Some(draft) = &mut self.settings_draft {
                 draft.submitted = false;
             }
         }
     }
+    fn focus_detail_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_sheet_open
+            && self.should_show_detail(cx)
+            && window.has_active_sheet(cx)
+            && !window.has_active_dialog(cx)
+            && let Some(scope) = gpui_kit::base::active_focus_trap(window, cx)
+        {
+            scope.focus(window, cx);
+        }
+    }
+
     pub(super) fn detail_content(
         &self,
         cx: &mut Context<Self>,
@@ -355,29 +354,29 @@ impl ExtensionManagerView {
             .clone();
         let busy = state.busy;
         let view = cx.entity().downgrade();
-        let page = self.detail_initial_page;
         let has_commands = package
             .manifest
             .handlers
             .iter()
-            .any(|h| matches!(h.feature.as_str(), "quick_launch" | "tools"));
-        let has_automation =
-            package.manifest.handlers.iter().any(|h| {
-                usage::is_event(h) || (h.feature == "quick_launch" && h.entry == "provider")
-            });
-        let pages = [
-            (0, "怎么用", true),
-            (1, "命令与工具", has_commands),
-            (2, "插件设置", !package.manifest.settings.is_empty()),
-            (3, "自动化", has_automation),
+            .any(|handler| matches!(handler.feature.as_str(), "quick_launch" | "tools"));
+        let has_automation = package.manifest.handlers.iter().any(|handler| {
+            usage::is_event(handler)
+                || (handler.feature == "quick_launch" && handler.entry == "provider")
+        });
+        let routes = [
+            (0, "使用", true),
+            (2, "设置", !package.manifest.settings.is_empty()),
+            (3, "触发方式", has_automation),
             (4, "来源", true),
-        ];
-        let routes = pages
-            .into_iter()
-            .filter(|(_, _, available)| *available)
-            .collect::<Vec<_>>();
-        let page = if routes.iter().any(|(route, _, _)| *route == page) {
-            page
+        ]
+        .into_iter()
+        .filter(|(_, _, available)| *available)
+        .collect::<Vec<_>>();
+        let page = if routes
+            .iter()
+            .any(|(route, _, _)| *route == self.detail_initial_page)
+        {
+            self.detail_initial_page
         } else {
             0
         };
@@ -398,17 +397,20 @@ impl ExtensionManagerView {
                 };
                 let tab_view = tab_view.clone();
                 let id = tab_id.clone();
-                window.defer(cx, move |_, cx| {
+                window.defer(cx, move |window, cx| {
                     let _ = tab_view.update(cx, |view, cx| {
                         if view.selected_package.as_deref() == Some(id.as_str()) {
-                            view.detail_initial_page = route;
+                            if route == 2 {
+                                view.open_settings(id, window, cx);
+                            } else {
+                                view.detail_initial_page = route;
+                            }
                             cx.notify();
                         }
                     });
                 });
             });
         let groups = match page {
-            1 => vec![self.package_commands(&package, busy, cx)],
             2 => {
                 let mut groups = Vec::new();
                 if self
@@ -417,33 +419,20 @@ impl ExtensionManagerView {
                     .is_some_and(|draft| draft.id == id)
                 {
                     groups.push(self.settings_form(&package, busy, cx));
-                } else {
-                    let edit_view = view.clone();
-                    let edit_id = id.to_owned();
-                    groups.push(
-                        SettingGroup::new().item(SettingItem::render(move |_, _, _| {
-                            view_button(
-                                "extension-settings-edit",
-                                "编辑设置",
-                                busy,
-                                edit_view.clone(),
-                                {
-                                    let id = edit_id.clone();
-                                    move |view, window, cx| {
-                                        view.open_settings(id.clone(), window, cx)
-                                    }
-                                },
-                            )
-                        })),
-                    );
                 }
-                groups.push(self.storage_entry_group(&package, cx));
+                if package
+                    .manifest
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.protocol_version == 2)
+                {
+                    groups.push(self.storage_entry_group(&package, cx));
+                }
                 groups
             }
             3 => vec![self.handler_controls(&package, busy, cx)],
             4 => {
-                let mut groups =
-                    vec![SettingGroup::new().item(self.package_actions(&package, busy, cx))];
+                let mut groups = Vec::new();
                 if package.manifest.runtime.is_some() {
                     groups.push(SettingGroup::new().item(warning_item()));
                     groups.push(self.package_environment(&package, cx));
@@ -451,7 +440,13 @@ impl ExtensionManagerView {
                 groups.push(package_metadata(&package));
                 groups
             }
-            _ => vec![self.package_usage(&package, cx)],
+            _ => {
+                let mut groups = vec![self.package_usage(&package, cx)];
+                if has_commands {
+                    groups.push(self.package_commands(&package, busy, cx));
+                }
+                groups
+            }
         };
         let hidden = gpui_kit::StyleRefinement {
             display: Some(gpui_kit::Display::None),
@@ -489,7 +484,12 @@ impl ExtensionManagerView {
         if let Some(message) = self.draft_error.clone() {
             body = body.child(Alert::error("extension-operation-validation", message).small());
         }
-        let mut footer = div().w_full().flex().justify_end().items_center().gap_2();
+        let mut footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2();
         if page == 2
             && self
                 .settings_draft
@@ -498,51 +498,95 @@ impl ExtensionManagerView {
         {
             footer = footer.child(self.settings_actions(&package, busy, cx));
         } else {
-            footer = footer.child(view_button(
-                "extension-detail-back",
-                "关闭",
-                false,
-                view.clone(),
-                |view, _, _| view.selected_package = None,
-            ));
-            if page == 0 {
-                let action_id = id.to_owned();
-                let key = format!("extension-next-{id}");
-                let action = match self.attention_reason(&package, cx) {
-                    Some(catalog::AttentionReason::Trust) => Some(view_button(
-                        key,
-                        "检查信任",
-                        busy,
-                        view,
-                        move |view, window, cx| view.open_trust(action_id.clone(), window, cx),
-                    )),
-                    Some(catalog::AttentionReason::Settings) => Some(view_button(
-                        key,
-                        "去设置",
-                        busy,
-                        view,
-                        move |view, window, cx| view.open_settings(action_id.clone(), window, cx),
-                    )),
-                    Some(catalog::AttentionReason::Paused) => Some(view_button(
-                        key,
-                        "查看自动触发",
-                        busy,
-                        view,
-                        |view, _, _| view.detail_initial_page = 3,
-                    )),
-                    _ if !package.enabled => Some(app_button(
-                        key,
-                        "启用扩展",
+            let reason = self.attention_reason(&package, cx);
+            let status = if busy {
+                "正在处理…"
+            } else if reason == Some(catalog::AttentionReason::Paused) {
+                "自动触发已暂停"
+            } else {
+                usage::readiness(&package)
+            };
+            let action_id = id.to_owned();
+            let key = format!("extension-next-{id}");
+            let action = match reason {
+                Some(catalog::AttentionReason::Trust) => view_button(
+                    key,
+                    "检查信任",
+                    busy,
+                    view.clone(),
+                    move |view, window, cx| view.open_trust(action_id.clone(), window, cx),
+                )
+                .primary(),
+                Some(catalog::AttentionReason::Settings) => view_button(
+                    key,
+                    "去设置",
+                    busy,
+                    view.clone(),
+                    move |view, window, cx| view.open_settings(action_id.clone(), window, cx),
+                )
+                .primary(),
+                Some(catalog::AttentionReason::Paused) => {
+                    view_button(key, "查看原因", busy, view.clone(), |view, _, _| {
+                        view.detail_initial_page = 3
+                    })
+                    .primary()
+                }
+                _ => {
+                    let enabled = package.enabled;
+                    let selector = if page == 0 && !enabled {
+                        key
+                    } else {
+                        "extension-detail-toggle".into()
+                    };
+                    let button = app_button(
+                        selector,
+                        if enabled { "停用" } else { "启用" },
                         busy,
                         self.application.downgrade(),
-                        move |app, cx| app.set_enabled(action_id.clone(), true, cx),
-                    )),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    footer = footer.child(action.primary());
+                        move |app, cx| app.set_enabled(action_id.clone(), !enabled, cx),
+                    );
+                    if enabled { button } else { button.primary() }
                 }
-            }
+            };
+            footer = footer
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .line_clamp(2)
+                        .debug_selector(|| format!("extension-detail-status:{status}"))
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .when(
+                            package.manifest.handlers.iter().any(|handler| {
+                                matches!(
+                                    handler.action,
+                                    nxtools_extensions::DeclarativeAction::Workflow { .. }
+                                )
+                            }),
+                            |row| {
+                                let id = package.manifest.id.clone();
+                                row.child(view_button(
+                                    "extension-edit-workflow",
+                                    "编辑流程",
+                                    busy,
+                                    view.clone(),
+                                    move |view, window, cx| {
+                                        view.open_workflow(Some(id.clone()), window, cx);
+                                    },
+                                ))
+                            },
+                        )
+                        .child(self.package_menu(&package, busy, cx))
+                        .child(action),
+                );
         }
         Some((
             package.manifest.name,
@@ -551,72 +595,72 @@ impl ExtensionManagerView {
         ))
     }
 
-    fn package_actions(
+    fn package_menu(
         &self,
         package: &InstalledPackage,
         busy: bool,
         cx: &Context<Self>,
-    ) -> SettingItem {
-        let owner = self.application.downgrade();
-        let view = cx.entity().downgrade();
+    ) -> AnyElement {
+        use gpui_kit::component::menu::PopupMenuItem;
         let package = package.clone();
-        SettingItem::render(move |_, _, _| {
-            let id = package.manifest.id.clone();
-            let mut actions = div().w_full().flex().flex_wrap().gap_2();
-            if package.manifest.runtime.is_some() {
-                let trust_id = id.clone();
-                actions = actions.child(view_button(
-                    "extension-trust-edit",
-                    "查看并确认信任",
-                    busy,
-                    view.clone(),
-                    move |view, window, cx| {
-                        view.open_trust(trust_id.clone(), window, cx);
-                    },
-                ));
-                let revoke_id = id.clone();
-                actions = actions.child(app_button(
-                    "extension-revoke",
-                    "撤销信任并停用",
-                    busy || package.trust.is_none(),
-                    owner.clone(),
-                    move |app, cx| app.revoke(revoke_id.clone(), cx),
-                ));
-            }
-            let enabled = package.enabled;
-            let toggle_id = id;
-            actions = actions.child(app_button(
-                "extension-detail-toggle",
-                if enabled {
-                    "停用插件"
-                } else {
-                    "启用插件"
-                },
-                busy || (!enabled && package.manifest.runtime.is_some() && package.trust.is_none()),
-                owner.clone(),
-                move |app, cx| app.set_enabled(toggle_id.clone(), !enabled, cx),
-            ));
-            let remove_id = package.manifest.id.clone();
-            actions = actions.child(view_button(
-                format!("extension-remove-{remove_id}"),
-                "移除扩展",
-                busy,
-                view.clone(),
-                move |view, window, cx| view.confirm_removal(remove_id.clone(), window, cx),
-            ));
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(actions)
-                .child(if package.manifest.runtime.is_some() {
-                    "信任不会自动启用插件；启用后仍保留资源与取消限制。"
-                } else {
-                    "声明式动作：启用与导入分开；请先检查来源和动作。"
-                })
-        })
-        .keywords(["信任", "启用", "设置", "撤销"])
+        let view = cx.entity().downgrade();
+        let has_blocker = self.attention_reason(&package, cx).is_some();
+        Button::new("extension-detail-more")
+            .debug_selector(|| "extension-detail-more".into())
+            .label("更多")
+            .outline()
+            .disabled(busy)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (action, label, visible, disabled) in [
+                    (0, "检查信任", package.manifest.runtime.is_some(), false),
+                    (
+                        1,
+                        "撤销信任并停用",
+                        package.manifest.runtime.is_some(),
+                        package.trust.is_none(),
+                    ),
+                    (2, "停用", package.enabled && has_blocker, false),
+                    (3, "移除扩展", true, false),
+                ] {
+                    if !visible {
+                        continue;
+                    }
+                    let view = view.clone();
+                    let id = package.manifest.id.clone();
+                    menu = menu.item(PopupMenuItem::new(label).disabled(disabled).on_click(
+                        move |_, window, cx| {
+                            let view = view.clone();
+                            let id = id.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.selected_package.as_deref() != Some(id.as_str()) {
+                                        return;
+                                    }
+                                    match action {
+                                        0 => view.open_trust(id, window, cx),
+                                        3 => view.confirm_removal(id, window, cx),
+                                        _ => {
+                                            let owner = view.application.downgrade();
+                                            cx.defer(move |cx| {
+                                                let _ = owner.update(cx, |app, cx| {
+                                                    if action == 1 {
+                                                        app.revoke(id, cx);
+                                                    } else {
+                                                        app.set_enabled(id, false, cx);
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     // Trust confirmation is a real Dialog; see extensions_page/trust_confirmation.rs.
@@ -632,9 +676,19 @@ impl ExtensionManagerView {
             .as_ref()
             .expect("selected settings draft");
         let view = cx.entity().downgrade();
-        let mut items = vec![SettingItem::render(|_, _, _| {
-            Alert::new("extension-secret-disclosure", "密码保存到 Windows 凭据管理器；受信任插件可按接口读取您配置的密码。密码不预载，留空保持不变；清除必须明确选择。取消不写入。").small()
-        })];
+        let mut items = Vec::new();
+        if draft
+            .fields
+            .iter()
+            .any(|setting| matches!(setting.field, SettingType::Password))
+        {
+            items.push(SettingItem::render(|_, _, _| {
+                div()
+                    .w_full()
+                    .debug_selector(|| "extension-secret-disclosure".into())
+                    .child(Alert::new("extension-secret-disclosure", "密码保存到 Windows 凭据管理器；受信任插件可按接口读取您配置的密码。密码不预载，留空保持不变；清除必须明确选择。取消不写入。").small())
+            }));
+        }
         // Independent public items are searchable; persistent entities are never rebuilt on render.
         for setting in &draft.fields {
             let key = setting.key.clone();
@@ -831,7 +885,7 @@ impl ExtensionManagerView {
             }
         }
         let _ = package;
-        SettingGroup::new().title("插件设置草稿").items(items)
+        SettingGroup::new().items(items)
     }
 
     fn settings_actions(
@@ -852,63 +906,68 @@ impl ExtensionManagerView {
             .flex_shrink_0()
             .p_2()
             .flex()
+            .justify_end()
             .flex_wrap()
             .gap_2()
             .child(view_button(
-                "extension-settings-save",
-                "保存设置",
-                busy || submitted || !content_current,
-                view_for_footer.clone(),
-                |view, _, cx| {
-                    let Some(draft) = &view.settings_draft else {
-                        return;
-                    };
-                    if draft.submitted {
-                        return;
-                    }
-                    let current =
-                        view.application
-                            .read(cx)
-                            .packages
-                            .packages
-                            .iter()
-                            .any(|package| {
-                                package.manifest.id == draft.id
-                                    && package.content_hash == draft.content_hash
-                            });
-                    if !current {
-                        view.draft_error =
-                            Some("插件内容已变更；请取消并重新编辑，未写入任何值".into());
-                        return;
-                    }
-                    match draft.payload(cx) {
-                        Ok((values, secrets)) => {
-                            let id = draft.id.clone();
-                            let owner = view.application.downgrade();
-                            view.draft_error = None;
-                            if let Some(draft) = &mut view.settings_draft {
-                                draft.submitted = true;
-                            }
-                            cx.defer(move |cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.save_settings(id, values, secrets, cx)
-                                });
-                            });
-                        }
-                        Err(message) => view.draft_error = Some(message),
-                    }
-                },
-            ))
-            .child(view_button(
                 "extension-settings-cancel",
-                "取消设置",
+                "取消",
                 busy,
                 view_for_footer.clone(),
-                |view, _, _| {
+                |view, window, cx| {
+                    view.focus_detail_sheet(window, cx);
                     view.settings_draft = None;
                     view.draft_error = None;
+                    view.detail_initial_page = 0;
                 },
             ))
+            .child(
+                view_button(
+                    "extension-settings-save",
+                    "保存",
+                    busy || submitted || !content_current,
+                    view_for_footer.clone(),
+                    |view, _, cx| {
+                        let Some(draft) = &view.settings_draft else {
+                            return;
+                        };
+                        if draft.submitted {
+                            return;
+                        }
+                        let current =
+                            view.application
+                                .read(cx)
+                                .packages
+                                .packages
+                                .iter()
+                                .any(|package| {
+                                    package.manifest.id == draft.id
+                                        && package.content_hash == draft.content_hash
+                                });
+                        if !current {
+                            view.draft_error = Some("扩展已更新，请取消后重新编辑".into());
+                            return;
+                        }
+                        match draft.payload(cx) {
+                            Ok((values, secrets)) => {
+                                let id = draft.id.clone();
+                                let owner = view.application.downgrade();
+                                view.draft_error = None;
+                                if let Some(draft) = &mut view.settings_draft {
+                                    draft.submitted = true;
+                                }
+                                cx.defer(move |cx| {
+                                    let _ = owner.update(cx, |app, cx| {
+                                        app.save_settings(id, values, secrets, cx)
+                                    });
+                                });
+                            }
+                            Err(message) => view.draft_error = Some(message),
+                        }
+                    },
+                )
+                .primary(),
+            )
             .into_any_element()
     }
 
@@ -941,9 +1000,25 @@ impl ExtensionManagerView {
             let id = package.manifest.id.clone();
             let handler_id = handler.id.clone();
             let label = usage::handler_heading(handler);
+            let trigger_label = if event {
+                usage::entry_label(handler)
+            } else {
+                "参与速启搜索"
+            };
             let scopes = self.control_scopes.clone();
             let paused = event && self.application.read(cx).event_paused(&id, &handler_id);
             let latest = self.application.read(cx).latest_event(&id, &handler_id);
+            let failure = latest
+                .as_ref()
+                .map(|event| event.outcome)
+                .filter(|outcome| {
+                    matches!(
+                        outcome,
+                        crate::extensions::event_history::EventOutcome::InvalidSettings
+                            | crate::extensions::event_history::EventOutcome::Untrusted
+                            | crate::extensions::event_history::EventOutcome::Unavailable
+                    )
+                });
             let retry_owner = owner.clone();
             let retry_id = id.clone();
             let retry_handler = handler_id.clone();
@@ -974,11 +1049,7 @@ impl ExtensionManagerView {
                             .child(
                                 Switch::new(format!("extension-opt-in-{id}-{handler_id}"))
                                     .checked(checked)
-                                    .label(if event {
-                                        "自动事件（默认关闭）"
-                                    } else {
-                                        "普通查询提供者（单独选择加入）"
-                                    })
+                                    .label(trigger_label)
                                     .disabled(busy)
                                     .accessibility_label(label.clone())
                                     .on_change(move |requested, _, cx| {
@@ -1001,9 +1072,20 @@ impl ExtensionManagerView {
                                     }),
                             )
                             .when_some(latest.as_ref(), |row, latest| row.child(div().text_sm().child(latest.summary())))
-                            .when(latest.as_ref().is_some_and(|item| !item.outcome.success()), |row| {
+                            .when_some(failure, |row, outcome| {
                                 let id = recovery_id.clone();
-                                row.child(view_button(format!("extension-event-environment-{retry_id}-{retry_handler}"), "检查运行环境", busy, recovery_view.clone(), move |view, window, cx| view.open_environment(Some(id.clone()), window, cx)))
+                                let label = match outcome {
+                                    crate::extensions::event_history::EventOutcome::InvalidSettings => "去设置",
+                                    crate::extensions::event_history::EventOutcome::Untrusted => "检查信任",
+                                    _ => "检查运行环境",
+                                };
+                                row.child(view_button(format!("extension-event-environment-{retry_id}-{retry_handler}"), label, busy, recovery_view.clone(), move |view, window, cx| {
+                                    match outcome {
+                                        crate::extensions::event_history::EventOutcome::InvalidSettings => view.open_settings(id.clone(), window, cx),
+                                        crate::extensions::event_history::EventOutcome::Untrusted => view.open_trust(id.clone(), window, cx),
+                                        _ => view.open_environment(Some(id.clone()), window, cx),
+                                    }
+                                }))
                             })
                             .when(paused, |row| {
                                 row.child(
@@ -1011,7 +1093,7 @@ impl ExtensionManagerView {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child("一分钟内连续失败三次，自动事件已暂停")
+                                        .child("连续失败，自动触发已暂停")
                                         .child(app_button(
                                             format!(
                                                 "extension-event-retry-{retry_id}-{retry_handler}"
@@ -1031,350 +1113,19 @@ impl ExtensionManagerView {
                             })
                     }),
                 )
-                .description(format!("{} 仅保存独立参与意图；停用或撤销信任时不会运行。自动事件暂停后可手动恢复，不重放旧事件。", usage::trigger(package, handler))),
+                .description(if package.enabled { "" } else { "启用扩展后生效" }),
             );
         }
         if items.is_empty() {
             items.push(SettingItem::render(|_, _, _| {
-                div().child("此插件未声明自动事件或普通查询提供者。")
+                div().child("没有自动运行功能")
             }));
         }
-        SettingGroup::new()
-            .title("自动事件与普通提供者")
-            .items(items)
+        SettingGroup::new().title("触发方式").items(items)
     }
 
     pub(super) fn open_chain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self;
-        let registry = view.application.read(cx).packages.clone();
-        let candidates = candidates(&registry);
-        let labels = candidates.iter().map(reference_label).collect::<Vec<_>>();
-        let choice = cx.new(|cx| SelectState::new(labels, None, window, cx));
-        let hosts = registry
-            .resolver_chains
-            .keys()
-            .chain(registry.resolver_preferences.keys())
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let saved_hosts = cx.new(|cx| SelectState::new(hosts, None, window, cx));
-        view.chain_draft = Some(ChainDraft {
-            route: Vec::new(),
-            candidates,
-            choice,
-            saved_hosts,
-        });
-        view.draft_error = None;
-        view.chain_host.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
-        });
-    }
-
-    pub(super) fn render_chain(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let draft = self.chain_draft.as_ref().expect("chain editor");
-        let registry = self.application.read(cx).packages.clone();
-        let busy = self.application.read(cx).busy;
-        let view = cx.entity().downgrade();
-        let host = self.chain_host.clone();
-        let choice = draft.choice.clone();
-        let saved_hosts = draft.saved_hosts.clone();
-        let route = draft.route.clone();
-        let available = candidates(&registry);
-        let error = self.draft_error.clone();
-        let scopes = self.control_scopes.clone();
-        let content = move |window: &mut Window, cx: &mut App| {
-            let mut stages = div().w_full().flex().flex_col().gap_2();
-            for (index, reference) in route.iter().enumerate() {
-                let unavailable = !available.contains(reference);
-                let label = format!(
-                    "{}. {}{}",
-                    index + 1,
-                    reference_label(reference),
-                    if unavailable {
-                        " · 不可用（停用 / 未信任 / 已移除）"
-                    } else {
-                        ""
-                    }
-                );
-                let mut row = div().flex().flex_wrap().gap_2();
-                for (suffix, title, delta) in [
-                    ("up", "上移", -1isize),
-                    ("down", "下移", 1isize),
-                    ("remove", "移除", 0isize),
-                ] {
-                    let disabled = busy
-                        || (delta < 0 && index == 0)
-                        || (delta > 0 && index + 1 == route.len());
-                    let selector = format!("extension-chain-{suffix}-{index}");
-                    let scope = window
-                        .use_keyed_state(format!("scope-{selector}"), cx, |_, cx| cx.focus_handle())
-                        .read(cx)
-                        .clone();
-                    scopes.borrow_mut().insert(selector.clone(), scope.clone());
-                    row = row.child(
-                        div()
-                            .id(format!("scope-root-{selector}"))
-                            .track_focus(&scope)
-                            .tab_stop(false)
-                            .child(view_button(
-                                selector,
-                                title,
-                                disabled,
-                                view.clone(),
-                                move |view, _, _| {
-                                    if let Some(draft) = &mut view.chain_draft {
-                                        if index >= draft.route.len() {
-                                            return;
-                                        }
-                                        if delta == 0 {
-                                            draft.route.remove(index);
-                                        } else {
-                                            let other = index as isize + delta;
-                                            if other >= 0 && (other as usize) < draft.route.len() {
-                                                draft.route.swap(index, other as usize);
-                                            }
-                                        }
-                                    }
-                                },
-                            )),
-                    );
-                }
-                stages = stages.child(
-                    ListItem::new(format!("extension-chain-stage-{index}"))
-                        .accessibility_label(label.clone())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(label)
-                                .child(row),
-                        ),
-                );
-            }
-            if route.is_empty() {
-                stages =
-                    stages.child("未配置阶段：保存空链将移除该域名的显式链，恢复默认单一选择。");
-            }
-            let saved_choice = saved_hosts.clone();
-            let form = Form::new()
-                .child(
-                    Field::new().label("已保存的域名").child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Select::new(&saved_hosts)
-                                    .accessibility_label("已保存的解析链域名")
-                                    .disabled(busy),
-                            )
-                            .child(view_button(
-                                "extension-chain-open-saved",
-                                "打开所选配置",
-                                busy,
-                                view.clone(),
-                                move |view, window, cx| {
-                                    let Some(host) =
-                                        saved_choice.read(cx).selected_value().cloned()
-                                    else {
-                                        view.draft_error = Some("请选择一个已保存的域名".into());
-                                        return;
-                                    };
-                                    let registry = &view.application.read(cx).packages;
-                                    let route = registry
-                                        .resolver_chains
-                                        .get(&host)
-                                        .cloned()
-                                        .or_else(|| {
-                                            registry
-                                                .resolver_preferences
-                                                .get(&host)
-                                                .cloned()
-                                                .map(|item| vec![item])
-                                        })
-                                        .unwrap_or_default();
-                                    if let Some(draft) = &mut view.chain_draft {
-                                        draft.route = route;
-                                    }
-                                    view.chain_host
-                                        .update(cx, |input, cx| input.set_value(host, window, cx));
-                                    view.draft_error = None;
-                                },
-                            )),
-                    ),
-                )
-                .child(
-                    Field::new()
-                        .label("明确的域名")
-                        .child(Input::new(&host).aria_label("解析链域名").disabled(busy)),
-                )
-                .child(
-                    Field::new()
-                        .label("读取已保存的链 / 单一偏好")
-                        .child(view_button(
-                            "extension-chain-load",
-                            "读取此域名",
-                            busy,
-                            view.clone(),
-                            |view, _, cx| {
-                                let host =
-                                    view.chain_host.read(cx).value().trim().to_ascii_lowercase();
-                                let registry = &view.application.read(cx).packages;
-                                let route = registry
-                                    .resolver_chains
-                                    .get(&host)
-                                    .cloned()
-                                    .or_else(|| {
-                                        registry
-                                            .resolver_preferences
-                                            .get(&host)
-                                            .cloned()
-                                            .map(|reference| vec![reference])
-                                    })
-                                    .unwrap_or_default();
-                                if let Some(draft) = &mut view.chain_draft {
-                                    draft.route = route;
-                                }
-                                view.draft_error = None;
-                            },
-                        )),
-                )
-                .child(
-                    Field::new()
-                        .label("加入具有当前信任记录的解析处理器（执行仍要求启用）")
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Select::new(&choice)
-                                        .accessibility_label("可选解析处理器")
-                                        .disabled(busy),
-                                )
-                                .child(view_button(
-                                    "extension-chain-add",
-                                    "添加阶段",
-                                    busy || route.len() >= 8,
-                                    view.clone(),
-                                    |view, _, cx| {
-                                        if let Some(draft) = &mut view.chain_draft {
-                                            let selected =
-                                                draft.choice.read(cx).selected_value().cloned();
-                                            let ready =
-                                                candidates(&view.application.read(cx).packages);
-                                            let reference = selected
-                                                .and_then(|label| {
-                                                    draft.candidates.iter().find(|reference| {
-                                                        reference_label(reference) == label
-                                                            && ready.contains(reference)
-                                                    })
-                                                })
-                                                .cloned();
-                                            if let Some(reference) = reference {
-                                                if draft.route.len() < 8
-                                                    && !draft.route.contains(&reference)
-                                                {
-                                                    draft.route.push(reference);
-                                                } else {
-                                                    view.draft_error = Some(
-                                                        "最多 8 阶段，且不能重复同一处理器".into(),
-                                                    );
-                                                }
-                                            } else {
-                                                view.draft_error =
-                                                    Some("请先选择一个可用处理器".into());
-                                            }
-                                        }
-                                    },
-                                )),
-                        ),
-                )
-                .footer(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(view_button(
-                            "extension-chain-save",
-                            "保存解析链",
-                            busy,
-                            view.clone(),
-                            |view, _, cx| {
-                                let host =
-                                    view.chain_host.read(cx).value().trim().to_ascii_lowercase();
-                                if host.is_empty()
-                                    || host.len() > 253
-                                    || host.contains(['/', ':', '\\', ' '])
-                                    || url::Host::parse(&host).is_err()
-                                {
-                                    view.draft_error =
-                                        Some("请输入有效域名，不含协议、端口或路径".into());
-                                    return;
-                                }
-                                let Some(draft) = &view.chain_draft else {
-                                    return;
-                                };
-                                let route = draft.route.clone();
-                                let owner = view.application.downgrade();
-                                view.draft_error = None;
-                                cx.defer(move |cx| {
-                                    let _ = owner.update(cx, |app, cx| {
-                                        app.set_resolver_chain(host, route, cx)
-                                    });
-                                });
-                            },
-                        ))
-                        .child(view_button(
-                            "extension-chain-cancel",
-                            "取消链编辑",
-                            busy,
-                            view.clone(),
-                            |view, _, _| {
-                                view.chain_draft = None;
-                                view.draft_error = None;
-                            },
-                        )),
-                );
-            let mut body = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(form)
-                .child(stages)
-                .child(
-                    "阶段必须已启用且受信任；不可用引用保留供修复，不会静默切换或绕过失败阶段。",
-                );
-            if let Some(error) = &error {
-                body = body.child(Alert::error("extension-chain-error", error.clone()).small());
-            }
-            body
-        };
-        div()
-            .size_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .child(
-                gpui_kit::component::toolbar::Toolbar::new("extension-chain-header")
-                    .with_size(gpui_kit::component::Size::Medium)
-                    .content("下载解析链 · 按顺序执行，失败即停止"),
-            )
-            .child(
-                div()
-                    .id("extension-chain-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(content(window, cx)),
-            )
-            .into_any_element()
+        self.initialize_chain(window, cx);
     }
 }
 
@@ -1387,6 +1138,8 @@ fn package_metadata(package: &InstalledPackage) -> SettingGroup {
                 .columns(1)
                 .bordered(false)
                 .item("来源", package.source.clone(), 1)
+                .item("使用位置", usage::locations(&package).join("、"), 1)
+                .item("完整说明", package.manifest.description.clone(), 1)
                 .item(
                     "版本 / 标识",
                     format!("{} / {}", package.manifest.version, package.manifest.id),
@@ -1463,7 +1216,28 @@ fn package_metadata(package: &InstalledPackage) -> SettingGroup {
                                     .item("处理器", handler.id.clone(), 1)
                                     .item("功能", handler.feature.to_string(), 1)
                                     .item("入口", handler.entry.clone(), 1)
-                                    .item("动作", action_description(&handler.action), 1),
+                                    .item("动作", action_description(&handler.action), 1)
+                                    .item(
+                                        "匹配规则",
+                                        handler
+                                            .url_matches
+                                            .iter()
+                                            .map(|rule| {
+                                                format!(
+                                                    "{}{} {}",
+                                                    rule.host,
+                                                    if rule.include_subdomains {
+                                                        "（含子域名）"
+                                                    } else {
+                                                        ""
+                                                    },
+                                                    rule.path
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("；"),
+                                        1,
+                                    ),
                             ),
                     ),
                 );
@@ -1811,15 +1585,15 @@ pub(super) mod tests {
             window.activate_window();
             window.draw(cx).clear(cx);
         });
-        let activity = window.update(|window, _| {
-            gpui_kit::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.label() == Some("调用记录"))
-                .expect("actual activity tab")
-                .bounds()
-        });
-        assert!(activity.top() >= px(0.0) && activity.bottom() <= px(430.0));
-        window.simulate_click(activity.center(), Modifiers::default());
+        let activity_tab = window
+            .update(|window, _| {
+                gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.label() == Some("调用记录"))
+                    .map(|node| node.bounds())
+            })
+            .expect("call history is a top-level sibling tab");
+        window.simulate_click(activity_tab.center(), gpui_kit::Modifiers::default());
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
         let empty = window
@@ -1829,6 +1603,18 @@ pub(super) mod tests {
         assert!(application.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
         assert!(!window.update(|window, cx| window.has_active_dialog(cx)));
         assert!(!window.update(|window, cx| window.has_active_sheet(cx)));
+        let installed_tab = window
+            .update(|window, _| {
+                gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.label() == Some("已安装 0"))
+                    .map(|node| node.bounds())
+            })
+            .expect("installed sibling tab stays visible while viewing activity");
+        window.simulate_click(installed_tab.center(), gpui_kit::Modifiers::default());
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(window.debug_bounds("extension-catalog-search").is_some());
     }
 
     #[gpui_kit::test]
@@ -1846,9 +1632,7 @@ pub(super) mod tests {
         });
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
-            window
-                .debug_bounds("extension-remove-fixture.manager")
-                .is_some(),
+            window.debug_bounds("extension-detail-more").is_some(),
             "management is reachable before metadata"
         );
         let mut last_reachable = false;
@@ -2112,10 +1896,16 @@ pub(super) mod tests {
             "official Toolbar content still roves real descendant focus"
         );
         window.simulate_keystrokes("right");
+        let third = window
+            .update(|window, cx| window.focused(cx))
+            .expect("third header action");
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        window.simulate_keystrokes("right");
         assert_eq!(
             window.update(|window, cx| window.focused(cx)),
             Some(first),
-            "two header actions wrap within the toolbar"
+            "three header actions wrap within the toolbar"
         );
     }
 
@@ -2159,14 +1949,14 @@ pub(super) mod tests {
         window.simulate_resize(size(px(744.0), px(430.0)));
         let _ = view;
         for keyboard in [false, true] {
-            super::click_management(window, "打开插件目录", keyboard);
+            super::click_management(window, "打开扩展目录", keyboard);
             let command = endpoint
                 .try_receive_command_for_contract_test()
                 .expect("actual button dispatch");
             assert!(
                 matches!(command.message, nxtools_protocol::Message::PlatformCommand(nxtools_protocol::PlatformCommand::OpenShellTarget(open)) if std::path::Path::new(&open.target) == temp.path().join("extensions"))
             );
-            super::click_management(window, "打开插件目录", false);
+            super::click_management(window, "打开扩展目录", false);
             assert!(
                 endpoint.try_receive_command_for_contract_test().is_err(),
                 "pending disabled control is inert"
@@ -2208,7 +1998,7 @@ pub(super) mod tests {
         config.save_to(&path).expect("config");
         let original = std::fs::read(&path).expect("original");
         let (_, _, window) = mount(config, path.clone(), cx);
-        click(window, "extension-attention-open");
+        select_workspace_tab(window, "待处理 1");
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
             window
@@ -2326,12 +2116,18 @@ pub(super) mod tests {
         click(window, "extension-manage-fixture.use");
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(window.debug_bounds("extension-usage-guide").is_some());
-        assert!(window.debug_bounds("extension-detail-trigger-search:快速启动 → 输入关键词（可在空格后附查询）：findme").is_some());
+        assert!(
+            window
+                .debug_bounds(
+                    "extension-detail-trigger-search:在速启中输入 findme，可在空格后附查询。"
+                )
+                .is_some()
+        );
         assert!(
             owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()),
             "guide must not execute or guess input"
         );
-        click(window, "extension-detail-back");
+        window.simulate_keystrokes("escape");
     }
 
     // Added before the presentation change. Parent owns serialized Cargo/red verification.
@@ -2376,16 +2172,12 @@ pub(super) mod tests {
             .expect("first detail page must begin with purpose, not just access controls");
         let instruction = window
             .debug_bounds(
-                "extension-detail-trigger-clean:剪贴板历史 → 条目菜单 → 扩展处理 → 整理文本",
+                "extension-detail-trigger-clean:在剪贴板历史中选中条目，右键选择「扩展处理」。",
             )
             .expect("first detail page must show the human trigger");
         assert!(purpose.bottom() <= instruction.top());
         select_page(window, "来源");
-        assert!(
-            window
-                .debug_bounds("extension-remove-fixture.manager")
-                .is_some()
-        );
+        assert!(window.debug_bounds("extension-detail-more").is_some());
     }
 
     #[gpui_kit::test]
@@ -2435,7 +2227,6 @@ pub(super) mod tests {
         click(window, "extension-empty-action");
         click(window, "extension-manage-fixture.manager");
         select_page(window, "插件设置");
-        click(window, "extension-settings-edit");
         let input = window.read(|cx| {
             view.read(cx).settings_draft.as_ref().expect("draft").inputs["name"].entity_id()
         });
@@ -2484,7 +2275,6 @@ pub(super) mod tests {
         let (application, view, window) = mount(config, path.clone(), cx);
         click(window, "extension-manage-fixture.manager");
         select_page(window, "插件设置");
-        click(window, "extension-settings-edit");
         let input_id = view.update_in(window, |view, window, cx| {
             let draft = view.settings_draft.as_ref().expect("draft");
             assert_eq!(
@@ -2559,7 +2349,6 @@ pub(super) mod tests {
         });
         click(window, "extension-manage-fixture.manager");
         select_page(window, "插件设置");
-        click(window, "extension-settings-edit");
         view.read_with(window, |view, cx| {
             let draft = view.settings_draft.as_ref().expect("draft");
             assert!(draft.choices["mode"].read(cx).selected_value().is_none());
@@ -2575,7 +2364,498 @@ pub(super) mod tests {
         assert_eq!(std::fs::read(&path).expect("cancel unchanged"), before);
     }
 
+    #[gpui_kit::test]
+    fn simple_usage_resolver_has_short_instructions_without_rules_or_generic_notes(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned resolver UI");
+        let mut config = fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("before");
+        let package = &mut config.extensions.packages[0];
+        package.manifest.description = "通过代理下载公开文件。".into();
+        package.manifest.handlers.truncate(1);
+        package.manifest.handlers[0].url_matches = vec![nxtools_extensions::UrlMatch {
+            host: "github.com".into(),
+            include_subdomains: false,
+            path: "/*/*/releases/download/*".into(),
+            priority: 0,
+        }];
+        let (owner, _, window) = mount(config, path.clone(), cx);
+        click(window, "extension-manage-fixture.manager");
+        select_page(window, "使用");
+        assert!(
+            window
+                .debug_bounds("extension-detail-trigger-one:添加匹配的下载链接时自动处理。")
+                .is_some()
+        );
+        assert!(window.debug_bounds("extension-enablement-note").is_none());
+        assert!(window.debug_bounds("extension-detail-readiness").is_none());
+        let labels = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|node| node.label().map(str::to_owned))
+                .collect::<Vec<_>>()
+        });
+        assert!(labels.iter().any(|label| label == "使用"));
+        assert!(
+            !labels
+                .iter()
+                .any(|label| matches!(label.as_str(), "自动化" | "触发方式" | "命令与工具"))
+        );
+        assert_eq!(std::fs::read(path).expect("browse does not save"), before);
+        assert!(owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn simple_usage_catalog_search_and_two_line_purpose_fit_real_content_width(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned catalog bounds");
+        let mut config = fixture(&temp);
+        config.extensions.packages[0].manifest.description =
+            "整理所选文本并保留原文，使用剪贴板条目菜单中的扩展动作。支持在当前记录上选择操作，并在处理后保留原始内容以便比较。".into();
+        let (_, view, window) = mount(config, temp.path().join("unused.json"), cx);
+        for width in [744.0, 884.0] {
+            window.simulate_resize(size(px(width), px(430.0)));
+            window.run_until_parked();
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            let search = window
+                .debug_bounds("extension-catalog-search")
+                .expect("official Input frame container");
+            assert!(
+                search.size.width >= px(220.0),
+                "usable search at {width}: {search:?}"
+            );
+            assert!(search.left() >= px(0.0) && search.right() <= px(width));
+            let purpose = window.debug_bounds("extension-overview-purpose-fixture.manager:整理所选文本并保留原文，使用剪贴板条目菜单中的扩展动作。支持在当前记录上选择操作，并在处理后保留原始内容以便比较。")
+                .expect("actual catalog purpose");
+            assert!(
+                purpose.size.height >= px(28.0),
+                "purpose wraps to two bounded lines: {purpose:?}"
+            );
+            assert_eq!(
+                view.read_with(window, |view, _| view.catalog_columns),
+                if width < 800.0 { 2 } else { 3 }
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn simple_usage_proxy_settings_keep_consent_without_unrelated_password_help(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned proxy settings UI");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/extensions/examples/github-public-proxy");
+        let preview = nxtools_extensions::ImportPreview::from_directory(&source)
+            .expect("bundled proxy")
+            .stage_into(&temp.path().join("packages"))
+            .expect("owned staged proxy");
+        let mut config = nxtools_core::AppConfig::default();
+        config
+            .extensions
+            .install(preview, "owned proxy".into(), false)
+            .expect("install");
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("before");
+        let (owner, view, window) = mount(config, path.clone(), cx);
+        click(window, "extension-manage-example.github-public-proxy");
+        assert!(
+            window
+                .debug_bounds("extension-setting-third_party_opt_in")
+                .is_some(),
+            "automatic download extensions open editable settings in one activation"
+        );
+        assert!(
+            window
+                .debug_bounds("extension-package-storage-open")
+                .is_none(),
+            "v1 proxy settings must not advertise unsupported persistent storage"
+        );
+        assert!(window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|node| {
+                    node.label() == Some("HTTPS 代理地址")
+                        && node.value() == Some("https://ghproxy.net/")
+                })
+        }));
+        assert!(
+            window
+                .debug_bounds("extension-setting-third_party_opt_in")
+                .is_some()
+        );
+        assert!(window.debug_bounds("extension-secret-disclosure").is_none());
+        assert!(!view.read_with(window, |view, _| {
+            view.settings_draft.as_ref().expect("draft").bools["third_party_opt_in"]
+        }));
+        click(window, "extension-settings-cancel");
+        assert_eq!(std::fs::read(path).expect("cancel does not save"), before);
+        assert!(owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn proxy_consent_switch_keeps_sheet_closeable_and_saves_requested_value(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        let temp = tempfile::tempdir().expect("owned consent lifecycle");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/extensions/examples/github-public-proxy");
+        let preview = nxtools_extensions::ImportPreview::from_directory(&source)
+            .expect("bundled proxy")
+            .stage_into(&temp.path().join("packages"))
+            .expect("owned stage");
+        let mut config = nxtools_core::AppConfig::default();
+        config
+            .extensions
+            .install(preview, "owned proxy".into(), false)
+            .expect("install");
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("before edit");
+        let (owner, view, window) = mount_in_main_window(config, path.clone(), cx);
+        click(window, "extension-manage-example.github-public-proxy");
+        select_page(window, "设置");
+        click(window, "extension-setting-third_party_opt_in");
+        assert!(
+            view.read_with(window, |view, _| {
+                view.settings_draft.as_ref().expect("draft").bools["third_party_opt_in"]
+            }),
+            "the actual Switch must write its requested value to the draft"
+        );
+        assert_eq!(std::fs::read(&path).expect("draft only"), before);
+        for _ in 0..40 {
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            window.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        window.update(|window, _| {
+            let switch = gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui_kit::Role::Switch)
+                        && node.path().iter().any(|id| {
+                            id == &gpui_kit::ElementId::from("extension-setting-third_party_opt_in")
+                        })
+                })
+                .expect("actual consent Switch after repaint");
+            assert_eq!(switch.checked(), Some(true));
+            assert_eq!(switch.focused(), Some(true));
+        });
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        window.refresh().expect("Escape after consent toggle");
+        assert!(
+            !window.update(|window, cx| window.has_active_sheet(cx)),
+            "Escape from the consent Switch must dismiss the Sheet"
+        );
+        assert_eq!(std::fs::read(&path).expect("Escape does not save"), before);
+        click(window, "extension-manage-example.github-public-proxy");
+        select_page(window, "设置");
+        click(window, "extension-setting-third_party_opt_in");
+        click(window, "extension-setting-third_party_opt_in");
+        for _ in 0..40 {
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            window.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let close = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui_kit::Role::Button) && node.label() == Some("Close")
+                })
+                .expect("official Sheet Close after toggling consent")
+                .bounds()
+        });
+        window.simulate_click(close.center(), Modifiers::default());
+        window.run_until_parked();
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        window.refresh().expect("close after consent toggle");
+        assert!(
+            !window.update(|window, cx| window.has_active_sheet(cx)),
+            "toggling consent must not prevent pointer Close"
+        );
+        assert!(
+            view.read_with(window, |view, _| view.selected_package.is_none()
+                && !view.detail_sheet_open)
+        );
+        assert_eq!(std::fs::read(&path).expect("close does not save"), before);
+        click(window, "extension-manage-example.github-public-proxy");
+        select_page(window, "设置");
+        assert!(view.read_with(window, |view, _| {
+            view.settings_draft.as_ref().expect("parked draft").bools["third_party_opt_in"]
+        }));
+        click(window, "extension-setting-third_party_opt_in");
+        click(window, "extension-setting-third_party_opt_in");
+        click(window, "extension-settings-save");
+        idle(&owner, window);
+        let saved = nxtools_core::AppConfig::load_from(&path).expect("saved configuration");
+        assert_eq!(
+            saved.extensions.packages[0].settings["third_party_opt_in"],
+            serde_json::json!(true),
+            "Save must persist the requested consent"
+        );
+        let dismiss_after_completion = |window: &mut VisualTestContext,
+                                        completion: &str,
+                                        keyboard: bool| {
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                window.update(|window, cx| gpui_kit::base::active_focus_trap(window, cx)
+                    .is_some_and(|scope| scope.contains_focused(window, cx))),
+                "{completion} must restore focus before settings controls unmount"
+            );
+            if keyboard {
+                window.simulate_keystrokes("escape");
+            } else {
+                let close = window.update(|window, _| {
+                    gpui_kit::base::test_support::snapshots(window)
+                        .into_iter()
+                        .find(|node| {
+                            node.role() == Some(gpui_kit::Role::Button)
+                                && node.label() == Some("Close")
+                                && node
+                                    .path()
+                                    .iter()
+                                    .any(|id| id == &gpui_kit::ElementId::from("sheet-content"))
+                        })
+                        .expect("official Sheet Close after leaving Settings")
+                        .bounds()
+                });
+                window.simulate_click(close.center(), Modifiers::default());
+            }
+            window.run_until_parked();
+            assert!(
+                !window.update(|window, cx| window.has_active_sheet(cx)),
+                "{completion} must leave the detail Sheet closeable from the former Switch focus"
+            );
+        };
+        dismiss_after_completion(window, "Save", false);
+        let after_save = std::fs::read(&path).expect("saved bytes");
+        click(window, "extension-manage-example.github-public-proxy");
+        select_page(window, "设置");
+        click(window, "extension-setting-third_party_opt_in");
+        click(window, "extension-settings-cancel");
+        dismiss_after_completion(window, "Cancel", true);
+        assert_eq!(
+            std::fs::read(&path).expect("cancel does not save"),
+            after_save
+        );
+        assert!(owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn simple_usage_mixed_resolvers_keep_automatic_and_chain_entries_separate(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned mixed resolver UI");
+        let mut config = fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("before");
+        let package = &mut config.extensions.packages[0];
+        package.manifest.handlers.truncate(2);
+        package.manifest.handlers[0].url_matches = vec![nxtools_extensions::UrlMatch {
+            host: "github.com".into(),
+            include_subdomains: false,
+            path: "/*/*/releases/download/*".into(),
+            priority: 0,
+        }];
+        let (owner, _, window) = mount(config, path.clone(), cx);
+        click(window, "extension-manage-fixture.manager");
+        select_page(window, "使用");
+        assert!(
+            window
+                .debug_bounds("extension-detail-trigger-one:添加匹配的下载链接时自动处理。")
+                .is_some()
+        );
+        assert!(
+            window
+                .debug_bounds(
+                    "extension-detail-trigger-two:在「下载链接处理顺序」中指定后，添加下载链接时使用。"
+                )
+                .is_some()
+        );
+        assert!(
+            window
+                .debug_bounds("extension-resolver-chain-open")
+                .is_some()
+        );
+        assert_eq!(std::fs::read(path).expect("browse does not save"), before);
+        assert!(owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn extension_detail_close_button_dismisses_sheet_and_keeps_parked_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        let temp = tempfile::tempdir().expect("owned sheet close fixture");
+        let config = fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("before");
+        let (owner, view, window) = mount(config, path.clone(), cx);
+        for page in ["使用", "设置", "来源"] {
+            click(window, "extension-manage-fixture.manager");
+            if page == "使用" {
+                window.update(|window, cx| window.draw(cx).clear(cx));
+                window
+                    .executor()
+                    .advance_clock(std::time::Duration::from_millis(250));
+                window.refresh().expect("settled initial Sheet");
+            } else {
+                select_page(window, page);
+            }
+            if page == "设置" {
+                view.update_in(window, |view, window, cx| {
+                    view.settings_draft.as_ref().expect("draft").inputs["name"].update(
+                        cx,
+                        |input, cx| {
+                            input.set_value("unsaved-close", window, cx);
+                            input.focus(window, cx);
+                        },
+                    );
+                });
+            }
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            let close = window.update(|window, _| {
+                gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(gpui_kit::Role::Button) && node.label() == Some("Close")
+                    })
+                    .expect("actual official Sheet close button")
+                    .bounds()
+            });
+            window.simulate_click(close.center(), Modifiers::default());
+            window.run_until_parked();
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            window.refresh().expect("closed detail");
+            assert!(
+                !window.update(|window, cx| window.has_active_sheet(cx)),
+                "pointer Close must dismiss the actual Sheet on {page}"
+            );
+            assert!(
+                view.read_with(window, |view, _| view.selected_package.is_none()
+                    && !view.detail_sheet_open),
+                "Close must retire the detail state on {page}"
+            );
+            assert_eq!(std::fs::read(&path).expect("close does not save"), before);
+        }
+        click(window, "extension-manage-fixture.manager");
+        select_page(window, "设置");
+        assert_eq!(
+            view.read_with(window, |view, cx| view
+                .settings_draft
+                .as_ref()
+                .expect("retained draft")
+                .inputs["name"]
+                .read(cx)
+                .value()
+                .to_string()),
+            "unsaved-close"
+        );
+        assert!(owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn simple_usage_settings_tab_is_immediately_editable_and_cancel_returns_to_use(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned direct settings");
+        let config = fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("before");
+        let (_, view, window) = mount(config, path.clone(), cx);
+        click(window, "extension-manage-fixture.manager");
+        select_page(window, "插件设置");
+        assert!(
+            view.read_with(window, |view, _| view.settings_draft.is_some()),
+            "one tab click must reveal editable fields"
+        );
+        assert!(window.debug_bounds("extension-settings-edit").is_none());
+        assert!(window.debug_bounds("extension-secret-disclosure").is_some());
+        view.update_in(window, |view, window, cx| {
+            view.settings_draft.as_ref().expect("draft").inputs["name"]
+                .update(cx, |input, cx| input.set_value("unsaved", window, cx));
+        });
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        click(window, "extension-manage-fixture.manager");
+        select_page(window, "插件设置");
+        assert_eq!(
+            view.read_with(window, |view, cx| view
+                .settings_draft
+                .as_ref()
+                .expect("parked draft")
+                .inputs["name"]
+                .read(cx)
+                .value()
+                .to_string()),
+            "unsaved"
+        );
+        click(window, "extension-settings-cancel");
+        assert!(view.read_with(window, |view, _| view.settings_draft.is_none()));
+        assert_eq!(
+            view.read_with(window, |view, _| view.detail_initial_page),
+            0
+        );
+        assert_eq!(std::fs::read(path).expect("cancel does not save"), before);
+    }
+
+    #[gpui_kit::test]
+    fn simple_usage_tool_actions_are_on_first_page_and_never_run_on_open(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().expect("owned tools UI");
+        let mut config = nxtools_core::AppConfig::default();
+        config.extensions.install(nxtools_extensions::ImportPreview::from_json(br#"{"schema_version":1,"id":"fixture.tool","name":"Tool","version":"1","handlers":[{"id":"open","title":"Open site","feature":"tools","entry":"action","action":{"type":"website","url_template":"https://example.invalid"}}]}"#).expect("manifest"), "owned".into(), false).expect("install");
+        let (owner, _, window) = mount(config, temp.path().join("unused.json"), cx);
+        click(window, "extension-manage-fixture.tool");
+        assert!(
+            window
+                .debug_bounds("extension-run-fixture.tool-open-action")
+                .is_some(),
+            "tool action is on first page"
+        );
+        assert!(owner.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn simple_usage_catalog_exposes_all_locations_and_one_attention_count(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().expect("owned mixed catalog");
+        let config = fixture(&temp);
+        let (_, _, window) = mount(config, temp.path().join("unused.json"), cx);
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            window
+                .debug_bounds("extension-locations-fixture.manager:剪贴板、下载，另 1 处")
+                .is_some()
+        );
+        assert!(
+            window.debug_bounds("extension-attention-open").is_none(),
+            "attention tab count does not need a duplicate banner"
+        );
+    }
+
     fn fixture(temp: &tempfile::TempDir) -> nxtools_core::AppConfig {
+        fixture_with_protocol(temp, 1)
+    }
+
+    fn fixture_with_protocol(
+        temp: &tempfile::TempDir,
+        protocol_version: u16,
+    ) -> nxtools_core::AppConfig {
         let source = temp.path().join("source");
         std::fs::create_dir(&source).expect("owned source");
         std::fs::write(
@@ -2604,6 +2884,18 @@ pub(super) mod tests {
                 {"id":"committed","title":"Committed","feature":"clipboard","entry":"committed","action":{"type":"script","entry_file":"fixture.exe"}},
                 {"id":"provider","title":"Provider","feature":"quick_launch","entry":"provider","action":{"type":"script","entry_file":"fixture.exe"}}]}
         "#).expect("manifest");
+        if protocol_version != 1 {
+            let manifest_path = source.join("extension.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&manifest_path).expect("owned manifest"))
+                    .expect("manifest JSON");
+            manifest["runtime"]["protocol_version"] = serde_json::json!(protocol_version);
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_vec(&manifest).expect("manifest bytes"),
+            )
+            .expect("storage-capable manifest");
+        }
         let preview = nxtools_extensions::ImportPreview::from_directory(&source)
             .expect("preview")
             .stage_into(&temp.path().join("packages"))
@@ -2614,6 +2906,60 @@ pub(super) mod tests {
             .install(preview, "owned fixture".into(), false)
             .expect("install");
         config
+    }
+
+    fn mount_in_main_window(
+        config: nxtools_core::AppConfig,
+        path: PathBuf,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ExtensionApplication>,
+        Entity<ExtensionManagerView>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.executor().allow_parking();
+        let center = cx.new(|_| crate::notifications::NotificationCenter::default());
+        cx.update(|cx| crate::notifications::register(&center, cx));
+        let application =
+            cx.new(|_| ExtensionApplication::new(config, path, None, WeakEntity::new_invalid()));
+        application.update(cx, |app, cx| {
+            app.bind_ui(WeakEntity::new_invalid(), center.clone(), cx)
+        });
+        let owner = application.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let retained = slot.clone();
+        let (_, window) = cx.add_window_view(move |window, cx| {
+            let main = cx.new(|cx| {
+                let mut main = crate::main_window::MainWindow::new(
+                    WeakEntity::new_invalid(),
+                    WeakEntity::new_invalid(),
+                    WeakEntity::new_invalid(),
+                    crate::main_window::MainWindowShellContext {
+                        settings: None,
+                        platform: None,
+                        system_settings: Rc::new(RefCell::new(
+                            nxtools_core::SystemSettings::default(),
+                        )),
+                    },
+                    center,
+                    window,
+                    cx,
+                );
+                main.extension_application = Some(owner.clone());
+                main.shell
+                    .activate(crate::main_window::MainModule::Extensions);
+                let manager = cx.new(|cx| ExtensionManagerView::new(owner, window, cx));
+                *retained.borrow_mut() = Some(manager.clone());
+                main.extension_manager = Some(manager);
+                main
+            });
+            gpui_kit::base::Root::new(main, window, cx)
+        });
+        window.simulate_resize(size(px(1060.0), px(650.0)));
+        let view = slot.borrow().clone().expect("main-window manager");
+        (application, view, window)
     }
 
     fn mount(
@@ -2667,8 +3013,10 @@ pub(super) mod tests {
     ) {
         let label = match label {
             "信任与启用" => "来源",
-            "用途与启用" => "怎么用",
+            "用途与启用" | "命令与工具" | "怎么用" => "使用",
             "来源与能力" | "运行环境" => "来源",
+            "插件设置" => "设置",
+            "自动化" => "触发方式",
             other => other,
         };
         window.update(|window, cx| window.draw(cx).clear(cx));
@@ -2681,12 +3029,59 @@ pub(super) mod tests {
         });
         window.simulate_click(bounds.center(), Modifiers::default());
         window.run_until_parked();
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(250));
         window.refresh().expect("selected actual package page");
     }
 
+    fn select_workspace_tab(window: &mut VisualTestContext, label: &str) {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.label() == Some(label))
+                .expect("actual workspace tab")
+                .bounds()
+        });
+        window.simulate_click(bounds.center(), Modifiers::default());
+        window.run_until_parked();
+    }
+
+    pub(in crate::main_window::extensions_page) fn click_more(
+        window: &mut VisualTestContext,
+        label: &str,
+    ) {
+        click(window, "extension-detail-more");
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.label() == Some(label) && node.role() == Some(gpui_kit::Role::MenuItem)
+                })
+                .expect("actual More menu item")
+                .bounds()
+        });
+        window.simulate_click(bounds.center(), Modifiers::default());
+        window.run_until_parked();
+    }
+
     fn click(window: &mut VisualTestContext, selector: &'static str) {
+        if selector == "extension-trust-edit" {
+            click_more(window, "检查信任");
+            return;
+        }
+        if selector == "extension-revoke" {
+            click_more(window, "撤销信任并停用");
+            return;
+        }
+        if selector.starts_with("extension-remove-fixture.") {
+            click_more(window, "移除扩展");
+            return;
+        }
         if selector == "extension-chain-edit" {
-            super::click_management(window, "下载解析链", false);
+            super::click_management(window, "下载链接处理顺序", false);
             return;
         }
         window.update(|window, cx| window.draw(cx).clear(cx));
@@ -2699,23 +3094,19 @@ pub(super) mod tests {
         window.update(|window, cx| window.draw(cx).clear(cx));
         // Real scrolling and current bounds, not mere cached selector presence.
         top(window);
+        let viewport_size = window.update(|window, _| window.viewport_size());
         for _ in 0..40 {
             window.update(|window, cx| window.draw(cx).clear(cx));
             if let Some(bounds) = window.debug_bounds(selector)
                 && bounds.top() >= px(0.0)
-                && bounds.bottom() <= px(430.0)
+                && bounds.bottom() <= viewport_size.height
                 && bounds.left() >= px(0.0)
-                && bounds.right() <= px(744.0)
+                && bounds.right() <= viewport_size.width
                 && (!(selector.starts_with("extension-opt-in-")
                     || selector.starts_with("extension-secret-clear-")
                     || selector.starts_with("extension-setting-")
                     || selector == "extension-package-storage-open"
-                    || selector.starts_with("extension-event-retry-")
-                    || selector.starts_with("extension-remove-fixture.")
-                    || matches!(
-                        selector,
-                        "extension-trust-edit" | "extension-detail-toggle" | "extension-revoke"
-                    ))
+                    || selector.starts_with("extension-event-retry-"))
                     || window
                         .debug_bounds("extension-detail-settings-viewport")
                         .is_some_and(|viewport| {
@@ -2890,7 +3281,6 @@ pub(super) mod tests {
         let (application, view, window) = mount(config, path.clone(), cx);
         click(window, "extension-manage-fixture.manager");
         select_page(window, "插件设置");
-        click(window, "extension-settings-edit");
         view.update_in(window, |view, window, cx| {
             let draft = view.settings_draft.as_ref().expect("draft");
             assert!(draft.inputs["token"].read(cx).value().is_empty());
@@ -2918,7 +3308,8 @@ pub(super) mod tests {
             assert!(
                 bounds.top() >= px(0.0)
                     && bounds.bottom() <= px(430.0)
-                    && bounds.right() <= px(744.0)
+                    && bounds.right() <= px(744.0),
+                "{selector} must stay inside 744x430: {bounds:?}"
             );
         }
         assert_eq!(
@@ -2954,7 +3345,7 @@ pub(super) mod tests {
         );
         assert!(window.read(|cx| view.read(cx).settings_draft.is_none()));
         top(window);
-        click(window, "extension-settings-edit");
+        select_page(window, "设置");
         click(window, "extension-setting-flag");
         window.simulate_keystrokes("space");
         window.simulate_event(KeyUpEvent {
@@ -3090,6 +3481,369 @@ pub(super) mod tests {
         );
     }
 
+    fn download_chain_fixture(
+        temp: &tempfile::TempDir,
+    ) -> (nxtools_core::AppConfig, Vec<HandlerReference>) {
+        let mut config = fixture(temp);
+        let package = &mut config.extensions.packages[0];
+        let executable = package
+            .code_directory
+            .as_ref()
+            .expect("owned code")
+            .join("fixture.exe");
+        package.trust = Some(nxtools_extensions::TrustApproval {
+            content_hash: package.content_hash.clone(),
+            runtime: nxtools_extensions::RuntimeIdentity::inspect(&executable)
+                .expect("owned runtime identity"),
+        });
+        package.enabled = false;
+        let route = ["one", "two"]
+            .into_iter()
+            .map(|handler| HandlerReference {
+                package_id: "fixture.manager".into(),
+                handler_id: handler.into(),
+            })
+            .collect::<Vec<_>>();
+        config
+            .extensions
+            .set_resolver_chain("example.test".into(), route.clone())
+            .expect("owned resolver route");
+        (config, route)
+    }
+
+    fn open_download_chain(view: &Entity<ExtensionManagerView>, window: &mut VisualTestContext) {
+        window.simulate_resize(size(px(1060.0), px(650.0)));
+        click(window, "extension-chain-edit");
+        view.update_in(window, |view, window, cx| {
+            view.chain_host.update(cx, |input, cx| {
+                input.set_value("https://example.test/example?fixture=1", window, cx)
+            });
+        });
+        click(window, "extension-chain-load");
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn download_chain_menu(window: &mut VisualTestContext, row: &'static str, label: &str) {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = window.debug_bounds(row).expect("actual resolver row");
+        // The label strip avoids the row's nested Up/Down/Remove Buttons.
+        let position = gpui_kit::point(bounds.left() + px(24.0), bounds.top() + px(12.0));
+        let viewport = window.update(|window, _| window.viewport_size());
+        assert!(position.y >= px(0.0) && position.y < viewport.height);
+        window.simulate_mouse_down(position, gpui_kit::MouseButton::Right, Modifiers::default());
+        window.simulate_mouse_up(position, gpui_kit::MouseButton::Right, Modifiers::default());
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let item = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui_kit::Role::MenuItem) && node.label() == Some(label)
+                })
+                .expect("actual resolver context-menu item")
+        });
+        assert_ne!(
+            item.disabled(),
+            Some(true),
+            "resolver menu action is enabled"
+        );
+        window.simulate_click(item.bounds().center(), Modifiers::default());
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn drag_download_chain(
+        window: &mut VisualTestContext,
+        row: &'static str,
+        destination: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = window
+            .debug_bounds(row)
+            .expect("actual dragged resolver row");
+        let from = gpui_kit::point(bounds.left() + px(24.0), bounds.top() + px(12.0));
+        let modifiers = Modifiers::default();
+        window.simulate_mouse_down(from, gpui_kit::MouseButton::Left, modifiers);
+        window.simulate_mouse_move(
+            from + gpui_kit::point(px(10.0), px(0.0)),
+            gpui_kit::MouseButton::Left,
+            modifiers,
+        );
+        window.simulate_mouse_move(destination, gpui_kit::MouseButton::Left, modifiers);
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            window.read(|cx| cx.has_active_drag()),
+            "the production GPUI drag must start before release"
+        );
+        window.simulate_mouse_up(destination, gpui_kit::MouseButton::Left, modifiers);
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!window.read(|cx| cx.has_active_drag()));
+    }
+
+    #[gpui_kit::test]
+    fn workflow_download_pointer_drag_reorders_exact_refs_and_outside_drop_does_not_commit(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned download drag");
+        let (config, original) = download_chain_fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("saved route bytes");
+        let (application, view, window) = mount(config, path.clone(), cx);
+        open_download_chain(&view, window);
+        let target = window
+            .debug_bounds("extension-chain-insert-2")
+            .expect("production trailing insertion line")
+            .center();
+        assert!(target.y < px(650.0), "drop target is inside the viewport");
+        drag_download_chain(window, "extension-chain-stage-0", target);
+        let reversed = vec![original[1].clone(), original[0].clone()];
+        view.read_with(window, |view, _| {
+            let draft = view.chain_draft.as_ref().expect("dragged route");
+            assert_eq!(draft.route, reversed);
+            assert_eq!(draft.host, "example.test");
+            assert!(draft.custom);
+        });
+        // Dropping on the header is outside every insertion target.
+        let outside = window
+            .debug_bounds("extension-chain-load")
+            .expect("site load Button")
+            .center();
+        drag_download_chain(window, "extension-chain-stage-0", outside);
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("route")
+                .route
+                .clone()),
+            reversed
+        );
+        assert_eq!(std::fs::read(&path).expect("drag never saves"), before);
+        assert!(application.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+        click(window, "extension-chain-cancel");
+        assert!(view.read_with(window, |view, _| view.chain_draft.is_none()));
+        open_download_chain(&view, window);
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("reopened route")
+                .route
+                .clone()),
+            original
+        );
+        assert_eq!(std::fs::read(&path).expect("cancel never saves"), before);
+    }
+
+    #[gpui_kit::test]
+    fn workflow_download_right_click_moves_removes_and_help_returns_procedure_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned resolver menu");
+        let (config, original) = download_chain_fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("saved route bytes");
+        let (application, view, window) = mount(config, path.clone(), cx);
+        open_download_chain(&view, window);
+        download_chain_menu(window, "extension-chain-stage-1", "上移");
+        let reversed = vec![original[1].clone(), original[0].clone()];
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("moved route")
+                .route
+                .clone()),
+            reversed
+        );
+        download_chain_menu(window, "extension-chain-stage-1", "处理器帮助");
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("help keeps route")
+                .route
+                .clone()),
+            reversed
+        );
+        // Help dismissal restores the persistent procedure scope and the right-clicked reference.
+        window.simulate_keystrokes("ctrl-up");
+        window.run_until_parked();
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("keyboard after help")
+                .route
+                .clone()),
+            original
+        );
+        download_chain_menu(window, "extension-chain-stage-0", "下移");
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("down route")
+                .route
+                .clone()),
+            reversed
+        );
+        download_chain_menu(window, "extension-chain-stage-1", "移除");
+        assert_eq!(
+            view.read_with(window, |view, _| view
+                .chain_draft
+                .as_ref()
+                .expect("remaining exact reference")
+                .route
+                .clone()),
+            vec![original[1].clone()]
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("context edits never save"),
+            before
+        );
+        assert!(application.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn workflow_download_settings_sheet_close_restores_parked_route_and_refreshes_availability(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("owned resolver Settings return");
+        let (config, original) = download_chain_fixture(&temp);
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("owned config");
+        let before = std::fs::read(&path).expect("saved route bytes");
+        let (application, view, window) = mount(config, path.clone(), cx);
+        open_download_chain(&view, window);
+        download_chain_menu(window, "extension-chain-stage-0", "下移");
+        let reversed = vec![original[1].clone(), original[0].clone()];
+        let (host_input, old_choice) = view.update_in(window, |view, window, cx| {
+            let draft = view.chain_draft.as_ref().expect("unsaved route");
+            draft.choice.update(cx, |choice, cx| {
+                choice.set_selected_index(Some(IndexPath::default().row(1)), window, cx)
+            });
+            (view.chain_host.entity_id(), draft.choice.entity_id())
+        });
+        download_chain_menu(
+            window,
+            "extension-chain-stage-0",
+            "扩展全局设置（保留顺序）",
+        );
+        view.read_with(window, |view, _| {
+            assert!(view.chain_draft.is_none());
+            let parked = view
+                .parked_chain_draft
+                .as_ref()
+                .expect("original draft parked");
+            assert_eq!(parked.route, reversed);
+            assert_eq!(parked.host, "example.test");
+            assert!(parked.custom);
+            assert_eq!(parked.choice.entity_id(), old_choice);
+            assert_eq!(view.selected_package.as_deref(), Some("fixture.manager"));
+            assert!(view.detail_sheet_open);
+        });
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let input = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui_kit::Role::TextInput) && node.label() == Some("Name")
+                })
+                .expect("real package-global Settings Input")
+        });
+        window.simulate_click(input.bounds().center(), Modifiers::default());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window.simulate_keystrokes("ctrl-a");
+        window.simulate_input("unsaved global package value");
+        window.run_until_parked();
+        view.read_with(window, |view, cx| {
+            assert_eq!(
+                view.settings_draft
+                    .as_ref()
+                    .expect("global settings draft")
+                    .inputs["name"]
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "unsaved global package value"
+            );
+        });
+        // Model a current registry publication while the route is parked; no settings are saved.
+        application.update(window, |app, cx| {
+            app.packages.packages[0].enabled = true;
+            cx.notify();
+        });
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        let close = window.update(|window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui_kit::Role::Button) && node.label() == Some("Close")
+                })
+                .expect("official Sheet close Button")
+                .bounds()
+        });
+        window.simulate_click(close.center(), Modifiers::default());
+        window.run_until_parked();
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        view.update_in(window, |view, window, cx| {
+            assert!(view.parked_chain_draft.is_none());
+            assert!(!view.detail_sheet_open);
+            assert!(view.selected_package.is_none());
+            let draft = view
+                .chain_draft
+                .as_ref()
+                .expect("same route resumed on Sheet close");
+            assert_eq!(draft.route, reversed);
+            assert_eq!(draft.host, "example.test");
+            assert!(draft.custom);
+            assert!(draft.testing.is_none());
+            assert!(draft.test_result.is_none());
+            assert_eq!(draft.candidates, original);
+            assert_ne!(draft.choice.entity_id(), old_choice);
+            assert_eq!(
+                draft.choice.read(cx).selected_value().map(String::as_str),
+                Some("Manager fixture · Second · 可用")
+            );
+            assert_eq!(view.chain_host.entity_id(), host_input);
+            assert_eq!(
+                view.chain_host.read(cx).value().as_ref(),
+                "https://example.test/example?fixture=1"
+            );
+            assert!(view.chain_host.read(cx).focus_handle(cx).is_focused(window));
+        });
+        assert!(
+            window.update(|window, _| {
+                gpui_kit::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|node| node.label() == Some("1. Manager fixture · Second · 可用"))
+            }),
+            "resumed production rows use current availability"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("Sheet close commits neither draft"),
+            before
+        );
+        assert_eq!(
+            application.read_with(window, |app, _| {
+                app.packages.resolver_chains["example.test"].clone()
+            }),
+            original
+        );
+        assert!(application.read_with(window, |app, _| app.recent_manual_runs().is_empty()));
+    }
+
     #[gpui_kit::test]
     fn w9_manager_chain_exact_refs_reorder_cancel_and_save_owned_config(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().expect("fixture");
@@ -3125,22 +3879,18 @@ pub(super) mod tests {
         let (application, view, window) = mount(config, path.clone(), cx);
         click(window, "extension-chain-edit");
         view.update_in(window, |view, window, cx| {
-            view.chain_draft
-                .as_ref()
-                .expect("chain draft")
-                .saved_hosts
-                .update(cx, |select, cx| {
-                    select.set_selected_value(&"example.test".to_owned(), window, cx)
-                });
+            view.chain_host.update(cx, |input, cx| {
+                input.set_value("https://example.test/example", window, cx)
+            });
         });
-        click(window, "extension-chain-open-saved");
+        click(window, "extension-chain-load");
         assert_eq!(
             view.read_with(window, |view, cx| view
                 .chain_host
                 .read(cx)
                 .value()
                 .to_string()),
-            "example.test"
+            "https://example.test/example"
         );
         click(window, "extension-chain-up-1");
         assert_eq!(
@@ -3171,7 +3921,7 @@ pub(super) mod tests {
         view.update_in(window, |view, window, cx| {
             let choice = view.chain_draft.as_ref().expect("chain").choice.clone();
             choice.update(cx, |choice, cx| {
-                choice.set_selected_value(&"fixture.manager / two".to_owned(), window, cx)
+                choice.set_selected_index(Some(IndexPath::default().row(1)), window, cx)
             });
         });
         click(window, "extension-chain-add");
@@ -3270,7 +4020,7 @@ pub(super) mod tests {
     ) {
         let temp = tempfile::tempdir().expect("owned data settings navigation");
         let path = temp.path().join("config.json");
-        let config = fixture(&temp);
+        let config = fixture_with_protocol(&temp, 2);
         config.save_to(&path).expect("config");
         let before = std::fs::read(&path).expect("before");
         let engine = nxtools_download::DownloadEngine::open(temp.path().join("downloads.db"))

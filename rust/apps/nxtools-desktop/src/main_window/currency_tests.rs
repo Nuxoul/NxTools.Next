@@ -102,10 +102,31 @@ fn currency_tool_card_settings_keyboard_persistence_bounds_and_reuse(cx: &mut Te
     let card = window
         .debug_bounds("tool-currency-card")
         .expect("currency tile");
-    assert_eq!(card.size, size(px(180.0), px(160.0)));
+    assert_eq!(
+        card.size,
+        size(
+            px(tools_page::TOOL_CARD_WIDTH),
+            px(tools_page::TOOL_CARD_HEIGHT),
+        )
+    );
     assert!(
         window.debug_bounds("tool-currency-status-dot").is_some(),
         "currency has the same enabled-state indicator as link recognition"
+    );
+    let switch = window
+        .debug_bounds("tool-currency-switch")
+        .expect("explicit currency switch");
+    window.simulate_click(switch.center(), gpui_kit::Modifiers::default());
+    window.run_until_parked();
+    assert!(
+        window.read(|cx| clipboard.read(cx).currency_status().enabled),
+        "clicking explicit Switch toggles once without double-firing parent card"
+    );
+    window.simulate_click(switch.center(), gpui_kit::Modifiers::default());
+    window.run_until_parked();
+    assert!(
+        !window.read(|cx| clipboard.read(cx).currency_status().enabled),
+        "second Switch click disables cleanly"
     );
     window.simulate_click(card.center(), gpui_kit::Modifiers::default());
     window.run_until_parked();

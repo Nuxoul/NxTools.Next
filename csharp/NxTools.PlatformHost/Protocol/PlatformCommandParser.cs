@@ -109,7 +109,7 @@ internal sealed record SetWindowPositionCommand(long WindowHandle, int X, int Y)
 internal sealed record ActivateWindowCommand(long WindowHandle);
 internal sealed record BeginWindowResizeCommand(long WindowHandle);
 internal sealed record BeginWindowMoveCommand(long WindowHandle);
-internal sealed record BeginFileDragCommand(string Path, long SourceWindowHandle);
+internal sealed record BeginFileDragCommand(string Path, long SourceWindowHandle, string[]? Paths = null, bool PreferMove = false);
 internal sealed record NativeContextMenuItem(uint Id, string Label, bool Enabled, bool Checked, bool Separator,
     IReadOnlyList<NativeContextMenuItem> Children);
 internal sealed record ShowContextMenuCommand(long SourceWindowHandle, uint SourceProcessId, int X, int Y,
@@ -467,11 +467,21 @@ public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envel
     public static BeginWindowMoveCommand ParseBeginWindowMove(ProtocolEnvelope envelope) =>
         Parse<BeginWindowMoveCommand>(envelope, "begin_window_move", "Move command payload was empty.");
 
-    public static BeginFileDragCommand ParseBeginFileDrag(ProtocolEnvelope envelope) =>
-        Parse<BeginFileDragCommand>(
-            envelope,
-            "begin_file_drag",
-            "File-drag command payload was empty.");
+    public static BeginFileDragCommand ParseBeginFileDrag(ProtocolEnvelope envelope)
+    {
+        BeginFileDragCommand command;
+        try { command = Parse<BeginFileDragCommand>(envelope, "begin_file_drag", "File-drag command payload was empty."); }
+        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            throw new InvalidDataException("Invalid file-drag payload.");
+        }
+        static bool ValidPath(string? path) => !string.IsNullOrWhiteSpace(path) && !path.Contains('\0');
+        if (command.SourceWindowHandle <= 0 || (command.PreferMove
+                ? command.Paths is not { Length: > 0 } paths || !paths.All(ValidPath)
+                : command.Paths is not null || !ValidPath(command.Path)))
+            throw new InvalidDataException("Invalid file-drag source or path selection.");
+        return command with { Path = command.Path ?? string.Empty };
+    }
 
     public static SetWindowPositionCommand ParseSetWindowPosition(ProtocolEnvelope envelope) =>
         Parse<SetWindowPositionCommand>(envelope, "set_window_position", "Window position payload was empty.");

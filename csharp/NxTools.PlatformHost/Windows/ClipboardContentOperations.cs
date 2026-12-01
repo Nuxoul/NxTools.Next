@@ -5,18 +5,19 @@ namespace NxTools.PlatformHost.Windows;
 
 internal delegate string? ClipboardSourceIcon(uint processId, out string? error);
 internal delegate bool ClipboardImageRewrite(
-    IntPtr owner, IReadOnlyList<CapturedClipboardNativeFormat> formats, byte[] pngData,
-    string imagePathFallback, uint expectedSequence,
+    IntPtr owner, IReadOnlyList<CapturedClipboardNativeFormat> formats, ReadOnlyMemory<byte> pngData,
+    string imagePathFallback, uint expectedSequence, ClipboardNativeBuffers buffers,
     out IReadOnlyList<CapturedClipboardNativeFormat> rewrittenFormats, out string? error, out int hresult);
 
 // Windows reads and fallible file writes; capture ordering/ownership stays in EventWindow.
+// Formats copies the clipboard snapshot into the capture's native buffer owner.
 internal sealed record ClipboardContentOperations(
-    Func<IntPtr, IReadOnlyList<CapturedClipboardNativeFormat>> Formats,
+    Func<IntPtr, ClipboardNativeBuffers, IReadOnlyList<CapturedClipboardNativeFormat>> Formats,
     Func<string[]> Files,
     Func<Image?> Image,
     Func<string?> Text,
     Action<Image, string, ulong> SaveImage,
-    Action<string, byte[]> WriteFormat,
+    Action<string, ReadOnlyMemory<byte>> WriteFormat,
     ClipboardSourceIcon SourceIcon)
 {
     internal Func<string, string> PersistImageFallback { get; init; } = ClipboardImageFallbackStore.Persist;
@@ -28,5 +29,5 @@ internal sealed record ClipboardContentOperations(
             .Where(path => !string.IsNullOrWhiteSpace(path)).Take(1024).ToArray() : [],
         () => Clipboard.ContainsImage() ? Clipboard.GetImage() : null,
         () => Clipboard.ContainsText(TextDataFormat.UnicodeText) ? Clipboard.GetText(TextDataFormat.UnicodeText) : null,
-        ClipboardImageEncoding.SavePng, File.WriteAllBytes, foreground.TryStageProcessIcon);
+        ClipboardImageEncoding.SavePng, ClipboardNativeBuffers.WriteFile, foreground.TryStageProcessIcon);
 }

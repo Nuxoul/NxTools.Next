@@ -8,6 +8,7 @@ use gpui_kit::component::select::SearchableVec;
 pub(super) const CARD: ToolCard = ToolCard {
     id: "tool-currency",
     title: "汇率换算",
+    summary: "复制金额或短列表时在本地即时换算为目标币种",
     description: "复制独立金额或短列表后通知换算结果；仅本地计算，不改写剪贴板。$ 按 USD 处理。",
     icon: MaterialIcon::Calculate,
 };
@@ -32,56 +33,30 @@ pub(super) fn render_card(
             }
         });
     });
-    focused_action(
-        CARD.id,
+    let switch_toggle = cx.listener(|this, requested: &bool, _, cx| {
+        let requested = *requested;
+        let clipboard = this.clipboard.clone();
+        cx.defer(move |cx| {
+            if let Some(owner) = clipboard.upgrade() {
+                owner.update(cx, |owner, cx| {
+                    let status = owner.currency_status();
+                    owner.set_currency_settings(requested, status.target, cx);
+                });
+            }
+        });
+    });
+    render_tool_card(
+        CARD,
+        "汇率换算工具",
+        "配置…",
+        enabled,
         &this.currency_tool_focus,
         theme,
-        false,
         window,
         cx,
         toggle,
+        switch_toggle,
     )
-    .debug_selector(|| "tool-currency-card".into())
-    .tooltip(|window, cx| Tooltip::new(CARD.description).build(window, cx))
-    .w(px(180.0))
-    .h(px(160.0))
-    .flex_none()
-    .child(
-        ListItem::new("tool-currency-item")
-            .accessibility_label("汇率换算工具")
-            .size_full()
-            .rounded_lg()
-            .bg(theme.surface)
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(CARD.icon)
-                            .size(px(32.0))
-                            .text_color(theme.text_secondary),
-                    )
-                    .child(Label::new(CARD.title))
-                    .child(tool_status(theme, enabled, "tool-currency-status-dot"))
-                    .child(
-                        Button::new("tool-currency-configure")
-                            .debug_selector(|| "tool-currency-configure".into())
-                            .label("配置…")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                open_tool_settings_window(this, CARD, cx);
-                                cx.notify();
-                            })),
-                    ),
-            ),
-    )
-    .into_any_element()
 }
 #[derive(Clone)]
 struct CurrencyChoice {

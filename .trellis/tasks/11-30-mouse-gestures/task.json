@@ -1,0 +1,34 @@
+{
+  "id": "mouse-gestures",
+  "name": "mouse-gestures",
+  "title": "Right-button mouse gestures under Other Tools",
+  "description": "Standalone right-button 4-direction polyline mouse gestures with short-click passthrough, non-activating HUD hint, fullscreen/process exclusion, and simple direct action bindings",
+  "status": "completed",
+  "dev_type": "fullstack",
+  "scope": "mouse-gestures",
+  "package": "nxtools-desktop",
+  "priority": "P2",
+  "creator": "XFiend",
+  "assignee": "XFiend",
+  "createdAt": "2026-11-30",
+  "completedAt": "2026-12-01",
+  "branch": "main",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    ".trellis/tasks/11-30-mouse-gestures/prd.md",
+    ".trellis/tasks/11-30-mouse-gestures/design.md",
+    ".trellis/tasks/11-30-mouse-gestures/implement.md",
+    ".trellis/tasks/11-30-mouse-gestures/verification.md"
+  ],
+  "notes": "Delivered standalone Other Tools -> Mouse Gestures (Release 132), Quicker-style UI/trail refactor (Release 133), and per-card inherit toggles, dedicated Blacklist tab, unclipped app header layout, modifier passthrough, OEM/ScanCode shortcuts, customizable trail colors, continuation hints, and freeform custom single-stroke gestures in Release 134 (bd765351-5040-4c07-9b2b-8af14517ff40).",
+  "meta": {
+    "release_sequence": 134,
+    "release_id": "bd765351-5040-4c07-9b2b-8af14517ff40"
+  }
+}

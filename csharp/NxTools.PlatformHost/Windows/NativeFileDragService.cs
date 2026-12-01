@@ -20,6 +20,7 @@ internal static class NativeFileDragService
     private const int DragDropCancel = 0x00040101;
     private const int DragDropUseDefaultCursors = 0x00040102;
     private const int DropEffectCopy = 1;
+    private const int DropEffectMove = 2;
     private const int LeftButtonMask = 0x0001;
     private const int VirtualKeyLeftButton = 0x01;
     private const int ClipboardFormatDropFiles = 15;
@@ -29,7 +30,6 @@ internal static class NativeFileDragService
     private const int DataViewFormatEtc = unchecked((int)0x80040064);
     private const int DataViewTymed = unchecked((int)0x80040069);
     private const int NotImplemented = unchecked((int)0x80004001);
-    private const int RpcChangedMode = unchecked((int)0x80010106);
     private const uint WmCancelMode = 0x001F;
     private const uint SendMessageAbortIfHung = 0x0002;
     private const uint SourceCaptureReleaseTimeoutMilliseconds = 250;
@@ -43,133 +43,115 @@ internal static class NativeFileDragService
     [ThreadStatic]
     private static bool _oleInitialized;
 
-    public static bool TryDragFile(
-        string path,
-        long sourceWindowHandle,
-        out int effect,
-        out string? error,
-        out string terminalStatus,
-        NativeFileDragDiagnostic? reportDiagnostic = null)
+    internal static WindowsCommandResult TryDragFiles(
+        IReadOnlyList<string> paths, bool preferMove, long sourceWindowHandle,
+        CancellationToken cancellationToken, NativeFileDragDiagnostic? reportDiagnostic = null)
     {
-        effect = 0;
-        error = null;
-        terminalStatus = "failed";
+        if (paths.Count == 0 || (!preferMove && paths.Count != 1))
+            return Failure("invalid_path_selection", "Invalid file-drag path selection.");
 
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        var fullPaths = new string[paths.Count];
+        for (var i = 0; i < paths.Count; i++)
         {
-            error = "The completed download file no longer exists.";
-            ReportDiagnostic(reportDiagnostic, "source_file_missing");
-            return false;
+            if (cancellationToken.IsCancellationRequested) return CancelledBeforeOle(reportDiagnostic);
+            if (string.IsNullOrWhiteSpace(paths[i]))
+                return Failure("invalid_source_path", "Invalid file-drag source path.");
+            try { fullPaths[i] = Path.GetFullPath(paths[i]); }
+            catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
+            {
+                return Failure("invalid_source_path", "Invalid file-drag source path.", exception.HResult);
+            }
+            if (!File.Exists(fullPaths[i]) && (!preferMove || !Directory.Exists(fullPaths[i])))
+                return Failure("source_item_missing", preferMove ? "A selected item no longer exists." :
+                    "The completed download file no longer exists.");
         }
+
         var sourceWindow = new IntPtr(sourceWindowHandle);
         if (sourceWindow == IntPtr.Zero || !IsWindow(sourceWindow))
-        {
-            error = "The completed download window is no longer available.";
-            ReportDiagnostic(
-                reportDiagnostic,
-                "source_window_invalid",
-                new Dictionary<string, object?>
-                {
-                    ["is_zero"] = sourceWindow == IntPtr.Zero,
-                    ["is_window"] = sourceWindow != IntPtr.Zero && IsWindow(sourceWindow)
-                });
-            return false;
-        }
+            return Failure("source_window_invalid", "The file-drag source window is no longer available.");
         ReportDiagnostic(reportDiagnostic, "source_validated");
-        if (!EnsureOleInitialized(out error))
-        {
-            ReportDiagnostic(
-                reportDiagnostic,
-                "ole_initialization_failed",
-                new Dictionary<string, object?> { ["error"] = error });
-            return false;
-        }
-        if (!TryAttachSourceInputQueue(
-                sourceWindow,
-                reportDiagnostic,
-                out var inputQueueLease,
-                out error))
-        {
-            return false;
-        }
+        var initCode = EnsureOleInitialized();
+        if (initCode < 0)
+            return Failure("ole_initialization_failed", "Windows could not initialize OLE file dragging.", initCode);
+        if (!TryAttachSourceInputQueue(sourceWindow, reportDiagnostic, out var inputQueueLease, out var error, out var code))
+            return DragResult("failed", 0, error, code);
+
         using var inputQueueScope = inputQueueLease;
-        ReportInputSnapshot(
-            reportDiagnostic,
-            "input_before_capture_release",
-            sourceWindow);
-        if (!TryReleaseSourcePointerCapture(sourceWindow, out error))
+        if (cancellationToken.IsCancellationRequested) return CancelledBeforeOle(reportDiagnostic);
+        ReportInputSnapshot(reportDiagnostic, "input_before_capture_release", sourceWindow);
+        if (!TryReleaseSourcePointerCapture(sourceWindow, out error, out code))
+            return Failure("capture_release_failed", error!, code);
+        ReportInputSnapshot(reportDiagnostic, "input_after_capture_release", sourceWindow);
+        return RunDragLoop(fullPaths, preferMove, sourceWindow, cancellationToken, reportDiagnostic);
+
+        WindowsCommandResult Failure(string reason, string error, int? nativeCode = null)
         {
-            ReportDiagnostic(
-                reportDiagnostic,
-                "capture_release_failed",
-                new Dictionary<string, object?> { ["error"] = error });
-            return false;
+            ReportDiagnostic(reportDiagnostic, reason, new Dictionary<string, object?> { ["native_error_code"] = nativeCode });
+            return DragResult("failed", 0, error, nativeCode);
         }
-        ReportInputSnapshot(
-            reportDiagnostic,
-            "input_after_capture_release",
-            sourceWindow);
-        var leftButtonState = GetAsyncKeyState(VirtualKeyLeftButton);
+    }
+
+    internal delegate int OleDragLoop(ComDataObject dataObject, IDropSource dropSource, int allowedEffects, out int effect);
+
+    internal static WindowsCommandResult RunDragLoop(
+        IReadOnlyList<string> paths, bool preferMove, IntPtr sourceWindow, CancellationToken cancellationToken,
+        NativeFileDragDiagnostic? reportDiagnostic = null, OleDragLoop? runLoop = null, Func<short>? readLeftButton = null)
+    {
+        readLeftButton ??= ReadLeftButton;
+        if (cancellationToken.IsCancellationRequested) return CancelledBeforeOle(reportDiagnostic);
+        var leftButtonState = readLeftButton();
         if ((leftButtonState & 0x8000) == 0)
         {
-            terminalStatus = "cancelled";
-            ReportDiagnostic(
-                reportDiagnostic,
-                "gesture_ended_before_ole",
-                PointerStateFields(leftButtonState));
-            return true;
+            ReportDiagnostic(reportDiagnostic, "gesture_ended_before_ole", PointerStateFields(leftButtonState));
+            return DragResult("cancelled", 0);
         }
 
-        var telemetry = new OleDragTelemetry(
-            GetCurrentThreadId(),
-            Environment.CurrentManagedThreadId);
-        var dataObject = new FileDropDataObject(
-            [Path.GetFullPath(path)],
-            telemetry,
-            reportDiagnostic);
-        var dropSource = new FileDropSource(telemetry, reportDiagnostic);
+        var telemetry = new OleDragTelemetry(GetCurrentThreadId(), Environment.CurrentManagedThreadId);
+        var dataObject = new FileDropDataObject(paths, telemetry, reportDiagnostic, preferMove ? DropEffectMove : DropEffectCopy);
+        var dropSource = new FileDropSource(telemetry, reportDiagnostic, readLeftButton, cancellationToken);
         var startedTimestamp = Stopwatch.GetTimestamp();
         using var watchdogCancellation = new CancellationTokenSource();
-        _ = ReportDragStillActiveAsync(
-            sourceWindow,
-            telemetry,
-            startedTimestamp,
-            reportDiagnostic,
-            watchdogCancellation.Token);
-        ReportInputSnapshot(
-            reportDiagnostic,
-            "ole_entered",
-            sourceWindow,
-            telemetry.Snapshot());
-        int result;
+        if (reportDiagnostic is not null)
+        {
+            _ = ReportDragStillActiveAsync(sourceWindow, telemetry, startedTimestamp, reportDiagnostic, watchdogCancellation.Token);
+            ReportInputSnapshot(reportDiagnostic, "ole_prepared", sourceWindow, telemetry.Snapshot());
+        }
+        int result, effect;
         try
         {
-            result = DoDragDrop(
-                dataObject,
-                dropSource,
-                DropEffectCopy,
-                out effect);
+            var allowed = preferMove ? DropEffectCopy | DropEffectMove : DropEffectCopy;
+            if (cancellationToken.IsCancellationRequested) return CancelledBeforeOle(reportDiagnostic);
+            leftButtonState = readLeftButton();
+            if ((leftButtonState & 0x8000) == 0)
+            {
+                ReportDiagnostic(reportDiagnostic, "gesture_ended_before_ole", PointerStateFields(leftButtonState));
+                return DragResult("cancelled", 0);
+            }
+            ReportDiagnostic(reportDiagnostic, "ole_entered");
+            result = (runLoop ?? DoDragDrop)(dataObject, dropSource, allowed, out effect);
         }
         finally
         {
             watchdogCancellation.Cancel();
         }
-        var exitFields = telemetry.Snapshot();
-        exitFields["result_hresult"] = FormatHResult(result);
-        exitFields["drop_effect"] = effect;
-        terminalStatus = result == DragDropCancel ? "cancelled" : result is Succeeded or DragDropDrop ? "dropped" : "failed";
-        exitFields["terminal_status"] = terminalStatus;
-        exitFields["elapsed_ms"] = Stopwatch
-            .GetElapsedTime(startedTimestamp)
-            .TotalMilliseconds;
-        ReportInputSnapshot(
-            reportDiagnostic,
-            "ole_exited",
-            sourceWindow,
-            exitFields);
-        var terminal = ResultForOleExit(result, effect);
-        error = terminal.Error;
-        return terminal.Success;
+        if (reportDiagnostic is not null)
+        {
+            var exitFields = telemetry.Snapshot();
+            exitFields["result_hresult"] = FormatHResult(result);
+            exitFields["drop_effect"] = effect;
+            exitFields["terminal_status"] = StatusForOleExit(result);
+            exitFields["elapsed_ms"] = Stopwatch.GetElapsedTime(startedTimestamp).TotalMilliseconds;
+            ReportInputSnapshot(reportDiagnostic, "ole_exited", sourceWindow, exitFields);
+        }
+        return ResultForOleExit(result, effect);
+    }
+
+    private static short ReadLeftButton() => GetAsyncKeyState(VirtualKeyLeftButton);
+
+    private static WindowsCommandResult CancelledBeforeOle(NativeFileDragDiagnostic? reportDiagnostic)
+    {
+        ReportDiagnostic(reportDiagnostic, "connection_cancelled_before_ole");
+        return DragResult("cancelled", 0);
     }
 
     // Real-file CF_HDROP plus Preferred DropEffect COPY for an owned path list. Diagnostics stay
@@ -178,15 +160,23 @@ internal static class NativeFileDragService
         new FileDropDataObject(paths.Select(Path.GetFullPath).ToArray(),
             new OleDragTelemetry(GetCurrentThreadId(), Environment.CurrentManagedThreadId), null);
 
-    internal static WindowsCommandResult ResultForOleExit(int result, int effect)
+    internal static WindowsCommandResult ResultForOleExit(int result, int effect) =>
+        DragResult(StatusForOleExit(result), effect,
+            StatusForOleExit(result) == "failed" ? "Windows DoDragDrop failed." : null,
+            StatusForOleExit(result) == "failed" ? result : null, result);
+
+    private static string StatusForOleExit(int result) => result switch
     {
-        var success = result is Succeeded or DragDropDrop or DragDropCancel;
-        var status = result == DragDropCancel ? "cancelled" : success ? "dropped" : "failed";
-        return new WindowsCommandResult(success,
-            success ? null : $"Windows DoDragDrop failed with HRESULT 0x{result:X8}.",
-            Data: System.Text.Json.JsonSerializer.Serialize(new { status, drop_effect = effect }),
-            NativeErrorCode: success ? null : result);
-    }
+        DragDropCancel => "cancelled",
+        Succeeded or DragDropDrop => "dropped",
+        _ => "failed",
+    };
+
+    internal static WindowsCommandResult DragResult(string status, int effect, string? error = null,
+        int? nativeErrorCode = null, int? hresult = null) =>
+        new(status != "failed", error,
+            Data: System.Text.Json.JsonSerializer.Serialize(new { status, drop_effect = effect, hresult }),
+            NativeErrorCode: nativeErrorCode);
 
 
     internal static bool TryAttachInputQueues(
@@ -214,38 +204,28 @@ internal static class NativeFileDragService
         return true;
     }
 
-    internal static bool TryAttachSourceInputQueue(
-        IntPtr sourceWindow,
-        NativeFileDragDiagnostic? reportDiagnostic,
-        out IDisposable? lease,
-        out string? error)
+    internal static bool TryAttachSourceInputQueue(IntPtr sourceWindow, NativeFileDragDiagnostic? reportDiagnostic,
+        out IDisposable? lease, out string? error) =>
+        TryAttachSourceInputQueue(sourceWindow, reportDiagnostic, out lease, out error, out _);
+
+    private static bool TryAttachSourceInputQueue(IntPtr sourceWindow, NativeFileDragDiagnostic? reportDiagnostic,
+        out IDisposable? lease, out string? error, out int? nativeErrorCode)
     {
         lease = null;
         error = null;
-        var sourceThreadId = GetWindowThreadProcessId(
-            sourceWindow,
-            out var sourceProcessId);
+        nativeErrorCode = null;
+        var sourceThreadId = GetWindowThreadProcessId(sourceWindow, out var sourceProcessId);
         if (sourceThreadId == 0)
         {
-            error = "Windows could not identify the completed download input thread.";
-            ReportDiagnostic(
-                reportDiagnostic,
-                "input_queue_attach_failed",
-                new Dictionary<string, object?>
-                {
-                    ["error"] = error,
-                    ["last_error"] = Marshal.GetLastWin32Error()
-                });
+            nativeErrorCode = LastNativeError();
+            error = "Windows could not identify the file-drag input thread.";
+            ReportDiagnostic(reportDiagnostic, "input_queue_attach_failed",
+                new Dictionary<string, object?> { ["native_error_code"] = nativeErrorCode });
             return false;
         }
 
         var currentThreadId = GetCurrentThreadId();
-        _ = PeekMessage(
-            out _,
-            IntPtr.Zero,
-            0,
-            0,
-            0);
+        _ = PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
         var attached = TryAttachInputQueues(
             currentThreadId,
             sourceThreadId,
@@ -257,27 +237,21 @@ internal static class NativeFileDragService
                 new Dictionary<string, object?>
                 {
                     ["success"] = detachSucceeded,
-                    ["last_error"] = detachSucceeded
-                        ? 0
-                        : Marshal.GetLastWin32Error(),
+                    ["native_error_code"] = detachSucceeded ? null : LastNativeError(),
                     ["ole_native_thread_id"] = currentThreadId,
                     ["source_thread_id"] = sourceThreadId
                 }));
         if (!attached)
         {
-            var lastError = Marshal.GetLastWin32Error();
-            error = $"Windows could not attach the drag input queue (error {lastError}).";
-            ReportDiagnostic(
-                reportDiagnostic,
-                "input_queue_attach_failed",
-                new Dictionary<string, object?>
-                {
-                    ["error"] = error,
-                    ["last_error"] = lastError,
-                    ["ole_native_thread_id"] = currentThreadId,
-                    ["source_thread_id"] = sourceThreadId,
-                    ["source_process_id"] = sourceProcessId
-                });
+            nativeErrorCode = LastNativeError();
+            error = "Windows could not attach the drag input queue.";
+            ReportDiagnostic(reportDiagnostic, "input_queue_attach_failed", new Dictionary<string, object?>
+            {
+                ["native_error_code"] = nativeErrorCode,
+                ["ole_native_thread_id"] = currentThreadId,
+                ["source_thread_id"] = sourceThreadId,
+                ["source_process_id"] = sourceProcessId
+            });
             return false;
         }
         ReportDiagnostic(
@@ -342,7 +316,7 @@ internal static class NativeFileDragService
                 new Dictionary<string, object?>
                 {
                     ["exception_type"] = error.GetType().FullName,
-                    ["exception_message"] = error.Message
+                    ["native_error_code"] = error.HResult
                 });
         }
     }
@@ -353,6 +327,7 @@ internal static class NativeFileDragService
         IntPtr sourceWindow,
         IReadOnlyDictionary<string, object?>? additionalFields = null)
     {
+        if (reportDiagnostic is null) return;
         var sourceThreadId = GetWindowThreadProcessId(
             sourceWindow,
             out var sourceProcessId);
@@ -498,60 +473,60 @@ internal static class NativeFileDragService
         _oleInitialized = false;
     }
 
-    internal static bool TryReleaseSourcePointerCapture(
-        IntPtr sourceWindow,
-        out string? error)
+    internal static bool TryReleaseSourcePointerCapture(IntPtr sourceWindow, out string? error) =>
+        TryReleaseSourcePointerCapture(sourceWindow, out error, out _);
+
+    private static bool TryReleaseSourcePointerCapture(IntPtr sourceWindow, out string? error, out int? nativeErrorCode)
     {
         error = null;
+        nativeErrorCode = null;
         var sourceThread = GetWindowThreadProcessId(sourceWindow, out var sourceProcess);
         if (sourceThread == 0 || sourceProcess == 0)
         {
-            error = "Windows could not identify the completed download window.";
+            nativeErrorCode = LastNativeError();
+            error = "Windows could not identify the file-drag source window.";
             return false;
         }
 
         if (!TryGetThreadCapture(sourceThread, out var captureWindow))
         {
-            error = "Windows could not inspect the completed download pointer state.";
+            nativeErrorCode = LastNativeError();
+            error = "Windows could not inspect the file-drag pointer state.";
             return false;
         }
-        if (captureWindow == IntPtr.Zero)
-        {
-            return true;
-        }
+        if (captureWindow == IntPtr.Zero) return true;
 
         _ = GetWindowThreadProcessId(captureWindow, out var captureProcess);
         if (captureProcess != sourceProcess)
         {
+            nativeErrorCode = captureProcess == 0 ? LastNativeError() : null;
             error = "Another application owns the active pointer capture.";
             return false;
         }
 
-        if (!SendMessageTimeout(
-                captureWindow,
-                WmCancelMode,
-                IntPtr.Zero,
-                IntPtr.Zero,
-                SendMessageAbortIfHung,
-                SourceCaptureReleaseTimeoutMilliseconds,
-                out _))
+        if (!SendMessageTimeout(captureWindow, WmCancelMode, IntPtr.Zero, IntPtr.Zero,
+                SendMessageAbortIfHung, SourceCaptureReleaseTimeoutMilliseconds, out _))
         {
-            error = "The completed download window did not release pointer capture.";
+            nativeErrorCode = LastNativeError();
+            error = "The file-drag source window did not release pointer capture.";
             return false;
         }
 
         if (!TryGetThreadCapture(sourceThread, out captureWindow))
         {
-            error = "Windows could not verify the completed download pointer state.";
+            nativeErrorCode = LastNativeError();
+            error = "Windows could not verify the file-drag pointer state.";
             return false;
         }
         if (captureWindow != IntPtr.Zero)
         {
-            error = "The completed download window retained pointer capture.";
+            error = "The file-drag source window retained pointer capture.";
             return false;
         }
         return true;
     }
+
+    private static int? LastNativeError() => Marshal.GetLastPInvokeError() is var code && code != 0 ? code : null;
 
     private static bool TryGetThreadCapture(uint threadId, out IntPtr captureWindow)
     {
@@ -575,28 +550,12 @@ internal static class NativeFileDragService
         return GetGUIThreadInfo(threadId, ref information);
     }
 
-    private static bool EnsureOleInitialized(out string? error)
+    private static int EnsureOleInitialized()
     {
-        error = null;
-        if (_oleInitialized)
-        {
-            return true;
-        }
-
+        if (_oleInitialized) return Succeeded;
         var result = OleInitialize(IntPtr.Zero);
-        if (result == RpcChangedMode)
-        {
-            error = "The Windows adapter thread does not support OLE file dragging.";
-            return false;
-        }
-        if (result < 0)
-        {
-            error = $"OleInitialize failed with HRESULT 0x{result:X8}.";
-            return false;
-        }
-
-        _oleInitialized = true;
-        return true;
+        if (result >= 0) _oleInitialized = true;
+        return result;
     }
 
     private static FORMATETC CreateDropFilesFormat() =>
@@ -681,7 +640,7 @@ internal static class NativeFileDragService
         }
     }
 
-    private static IntPtr CreateDropEffectHandle()
+    private static IntPtr CreateDropEffectHandle(int preferredEffect)
     {
         var handle = GlobalAlloc(
             GlobalMemoryMoveable | GlobalMemoryZeroInitialize,
@@ -701,7 +660,7 @@ internal static class NativeFileDragService
                 throw new InvalidOperationException(
                     "GlobalLock failed for Preferred DropEffect.");
             }
-            Marshal.WriteInt32(locked, DropEffectCopy);
+            Marshal.WriteInt32(locked, preferredEffect);
             return handle;
         }
         catch
@@ -721,7 +680,8 @@ internal static class NativeFileDragService
     private sealed class FileDropDataObject(
         IReadOnlyList<string> paths,
         OleDragTelemetry telemetry,
-        NativeFileDragDiagnostic? reportDiagnostic) : ComDataObject
+        NativeFileDragDiagnostic? reportDiagnostic,
+        int preferredEffect = DropEffectCopy) : ComDataObject
     {
         private readonly FORMATETC[] _formats =
         [
@@ -745,7 +705,7 @@ internal static class NativeFileDragService
             if (IsPreferredDropEffectFormat(format))
             {
                 medium.tymed = TYMED.TYMED_HGLOBAL;
-                medium.unionmember = CreateDropEffectHandle();
+                medium.unionmember = CreateDropEffectHandle(preferredEffect);
                 medium.pUnkForRelease = null;
                 return;
             }
@@ -898,7 +858,9 @@ internal static class NativeFileDragService
     [ClassInterface(ClassInterfaceType.None)]
     private sealed class FileDropSource(
         OleDragTelemetry telemetry,
-        NativeFileDragDiagnostic? reportDiagnostic) : IDropSource
+        NativeFileDragDiagnostic? reportDiagnostic,
+        Func<short> readLeftButton,
+        CancellationToken cancellationToken) : IDropSource
     {
         private readonly long _startedTimestamp = Stopwatch.GetTimestamp();
         private bool _hasQueryState;
@@ -909,20 +871,18 @@ internal static class NativeFileDragService
 
         public int QueryContinueDrag(bool escapePressed, int keyState)
         {
-            var callbackCount = Interlocked.Increment(
-                ref telemetry.QueryContinueCount);
-            var leftButtonState = GetAsyncKeyState(VirtualKeyLeftButton);
+            var callbackCount = Interlocked.Increment(ref telemetry.QueryContinueCount);
+            var leftButtonState = readLeftButton();
             var asyncLeftButtonDown = (leftButtonState & 0x8000) != 0;
-            var result = NativeFileDragService.QueryContinueDrag(
-                escapePressed,
-                keyState,
-                asyncLeftButtonDown);
+            var cancelled = cancellationToken.IsCancellationRequested;
+            var result = cancelled ? DragDropCancel : NativeFileDragService.QueryContinueDrag(
+                escapePressed, keyState, asyncLeftButtonDown);
             var stateChanged = !_hasQueryState ||
                                _previousEscapePressed != escapePressed ||
                                _previousKeyState != keyState ||
                                _previousAsyncLeftButtonDown != asyncLeftButtonDown;
             var terminal = result != Succeeded;
-            if (stateChanged || terminal)
+            if (reportDiagnostic is not null && (stateChanged || terminal))
             {
                 ReportDiagnostic(
                     reportDiagnostic,
@@ -1026,7 +986,7 @@ internal static class NativeFileDragService
     [ComImport]
     [Guid("00000121-0000-0000-C000-000000000046")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDropSource
+    internal interface IDropSource
     {
         [PreserveSig]
         int QueryContinueDrag(
@@ -1112,7 +1072,7 @@ internal static class NativeFileDragService
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsWindow(IntPtr window);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowThreadProcessId(
         IntPtr window,
         out uint processId);

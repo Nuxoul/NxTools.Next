@@ -95,6 +95,20 @@ impl NetworkSettingsView {
         info!(event = "global.blacklist.draft_completed", %correlation_id, rule_count = self.rules.len(), elapsed_ms = started_at.elapsed().as_millis(), "application rule draft updated");
         cx.notify();
     }
+
+    pub(super) fn cancel_edit_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.editing_rule.is_none() {
+            return;
+        }
+        self.observe_picker_page(0, cx);
+        self.editing_rule = None;
+        self.process_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.new_disable_clipboard = true;
+        self.new_disable_quick_launch = false;
+        self.error = None;
+        cx.notify();
+    }
     pub(super) fn render_blacklist_table(
         &self,
         window: &Window,
@@ -333,7 +347,24 @@ impl NetworkSettingsView {
                             .disabled(pending || self.process_window_pick.is_some())
                             .on_click(cx.listener(|this, _, window, cx| this.add_rule(window, cx))),
                     ),
-            );
+            )
+            .when(self.editing_rule.is_some(), |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "global-blacklist-cancel-edit-action".into())
+                        .flex_none()
+                        .child(
+                            Button::new("global-blacklist-cancel-edit")
+                                .small()
+                                .outline()
+                                .label("取消编辑")
+                                .disabled(pending)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_edit_rule(window, cx)
+                                })),
+                        ),
+                )
+            });
         Form::vertical()
             .small()
             .child(

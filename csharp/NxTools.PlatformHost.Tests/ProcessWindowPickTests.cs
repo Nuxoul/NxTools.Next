@@ -195,7 +195,8 @@ internal static class ProcessWindowPickTests
         foreach (var item in events) Check(source.Writer.TryWrite(item), "owned event queue");
         source.Writer.Complete();
         var forward = typeof(PlatformPipeClient).GetMethod("ForwardEventsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        await (Task)forward.Invoke(client, [outgoing.Writer, new ConcurrentDictionary<Guid, ClipboardCapturedEvent>(), false, null, deadline.Token])!;
+        await (Task)forward.Invoke(client, [outgoing.Writer, new ConcurrentDictionary<Guid, ClipboardCapturedEvent>(),
+            false, null, false, Guid.Empty, false, deadline.Token])!;
         var pipeName = "nxtools-window-pick-fixture-" + Guid.NewGuid().ToString("N");
         using var server = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
         using var readerPipe = new NamedPipeClientStream(".", pipeName, PipeDirection.In, PipeOptions.Asynchronous);

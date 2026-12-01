@@ -3,7 +3,19 @@ use std::borrow::Cow;
 use anyhow::Result;
 use gpui_kit::{AssetSource, SharedString};
 
-gpui_kit::assets::icon_assets!(DownloadIconAssets, [Link]);
+gpui_kit::assets::icon_assets!(
+    DownloadIconAssets,
+    [
+        Link,
+        Play,
+        Pause,
+        RefreshCw,
+        ArrowUp,
+        ArrowDown,
+        ArrowUpToLine,
+        ArrowDownToLine
+    ]
+);
 
 pub struct NxToolsAssets;
 
@@ -266,6 +278,26 @@ mod tests {
             .expect("load official file fallback")
             .expect("official file fallback is embedded");
         assert!(!bytes.is_empty());
+
+        for icon in [
+            gpui_kit::assets::IconName::Link,
+            gpui_kit::assets::IconName::Play,
+            gpui_kit::assets::IconName::Pause,
+            gpui_kit::assets::IconName::RefreshCw,
+            gpui_kit::assets::IconName::ArrowUp,
+            gpui_kit::assets::IconName::ArrowDown,
+            gpui_kit::assets::IconName::ArrowUpToLine,
+            gpui_kit::assets::IconName::ArrowDownToLine,
+        ] {
+            let path = icon.path();
+            assert!(
+                NxToolsAssets
+                    .load(path.as_ref())
+                    .expect("load download toolbar icon")
+                    .is_some(),
+                "missing embedded download toolbar icon: {path}"
+            );
+        }
     }
 
     #[test]

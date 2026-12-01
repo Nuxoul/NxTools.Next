@@ -113,3 +113,54 @@ association actions, observed .md/.markdown states and deferred notification/sou
 remain. Base control snapshots and actual group/field/action bounds are compiled fixture evidence;
 ordinary GPUI Group accessibility is not certified by Base test snapshots or a Windows reader.
 [Component and lifecycle contract](../../.trellis/tasks/11-20-settings-lifecycle-feedback/markdown-settings.md).
+
+## Document-link activation
+
+Winc `app/input/mouse/target.rs:485` permits ordinary link clicks in read-only preview;
+`app/input/mouse/click.rs:225` dispatches `open_markdown_link`, and
+`app/preview/markdown.rs:742,1439` separates heading anchors, local paths and external
+URLs. Local targets resolve relative or absolute paths and decode URL escapes before
+the original file-open owner. Editable-preview modifier rules do not apply to the
+NxTools read-only Preview/Split pane. Legacy NxTools has no standalone reader.
+
+Locked Base0.10.0 `text/inline.rs` delivers a non-selection mouse-up to
+`text/text_view.rs::handle_link_click` and the public `TextView::on_link_click`.
+Reader `mod.rs::render_document` captures the tab/document identity, defers beyond
+the TextView lease, then applies only to the same active tab. `document::link_path`
+recognizes explicit Windows drive-rooted paths (`D:/...` or `D:\...`), decodes them
+through the existing URL library and otherwise delegates to `relative_path`.
+The local document continues through `Reader::open_paths` for eligibility, canonical
+identity, deduplication, last-good/error and optional heading reveal. HTTP(S) and
+same-document anchors keep their existing handlers. Right click and text drag do not
+navigate. The image resolver continues to use `relative_path`; enabling explicit
+document clicks does not admit absolute images or automatic resource loading.
+
+`link_tests.rs` uses the production Reader/Root and actual rendered-link pointer
+events with synthetic files/TestPlatform URL observations. It covers Preview/Split,
+Chinese absolute targets, URL-encoded spaces, duplicate-tab reuse and unchanged source,
+as well as web click/right-click/selection. No user document or real browser is used.
+
+### Read-only linked source
+
+The user-approved source-link behavior keeps the original Reader/Folder TabBar and
+adds a read-only code presentation for non-Markdown local targets. The terminal
+positive `:line` is separated before path resolution, independently of the drive
+colon. `document::read_source` shares regular-file/UTF-8/4MiB reading without Markdown
+parsing, image resolution or history. `source_preview.rs` uses the original reader
+load slot and validates the originating tab before admitting a result. Canonical
+source identity reuses the same tab; an explicit new click refreshes its snapshot.
+
+Released Component0.10.0 `input/editor.rs::Editor::readonly(true)` keeps normal
+selection/copy, while rejecting user changes. Base `input/base/state.rs` exposes
+`EditorState::set_cursor_position`, `visible_row_range` and `range_to_bounds`;
+`set_cursor_position` routes through original movement/scroll-to after committed
+layout. Use the public editor, line numbers, theme mono font and registered language
+name, not custom drawn code rows. Layout observation defers the current-tab jump
+outside leases and clamps its one-based row to the current file. Markdown modes,
+Save, export, history and rendered-find do not target a source snapshot. No external
+editor, execution, native owner, file association or framework patch is introduced.
+
+Both Markdown and source load terminals resume `Reader::continue_pending_opens` on
+the original queue, including a retired source origin. `source_preview_tests.rs`
+checks actual target-row geometry, readonly input, original dirty Markdown/editor
+identity, repeated relative/absolute links, close, failure and queued-open continuation.

@@ -526,25 +526,27 @@ fn foundation_tool_entry_aligns_status_and_action_with_title_line(cx: &mut TestA
         let title = window
             .debug_bounds("tool-link-detector-title")
             .expect("title");
-        assert!(
-            window
-                .debug_bounds("tool-link-detector-description")
-                .is_none(),
-            "tool explanation is a Tooltip, not a second row"
-        );
+        let description = window
+            .debug_bounds("tool-link-detector-description")
+            .expect("inline tool description");
         let icon = window
             .debug_bounds("tool-link-detector-icon")
             .expect("tile icon");
+        let switch = window
+            .debug_bounds("tool-link-detector-switch")
+            .expect("explicit tile switch");
         let status = window
             .debug_bounds("tool-link-detector-status")
             .expect("tile status");
         let configure = window
             .debug_bounds("tool-link-detector-configure")
             .expect("tile action");
-        assert!(icon.bottom() <= title.top() && title.bottom() <= status.top());
-        assert!(status.bottom() <= configure.top());
-        assert!((icon.center().x - title.center().x).abs() <= px(1.0));
-        assert!((status.center().x - title.center().x).abs() <= px(1.0));
+        assert!(icon.right() <= title.left() && title.right() <= switch.left());
+        assert!(title.bottom() <= description.top());
+        assert!(description.bottom() <= status.top());
+        assert!(status.right() <= configure.left());
+        assert!((icon.center().y - switch.center().y).abs() <= px(4.0));
+        assert!((status.center().y - configure.center().y).abs() <= px(4.0));
     }
 }
 
@@ -864,9 +866,9 @@ fn installed_feedback_global_action_is_centered_inside_titlebar(cx: &mut TestApp
 fn installed_feedback_tool_and_notification_surfaces_have_distinct_roles() {
     let tools = include_str!("tools_page.rs");
     let tile = tools
-        .split("ListItem::new(\"tool-link-detector-item\")")
+        .split("fn render_tool_card(")
         .nth(1)
-        .expect("tool tile");
+        .expect("shared tool tile");
     assert!(
         tile.contains(".bg(theme.surface)"),
         "tile default must not use hover color"

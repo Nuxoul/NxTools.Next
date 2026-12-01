@@ -122,9 +122,20 @@ pub(super) fn observe(document: &Document, event: &'static str, correlation: Uui
     if cfg!(test) {
         return true;
     }
+    observe_bytes(&document.path, &document.original(), event, correlation)
+}
+
+pub(super) fn observe_bytes(
+    path: &Path,
+    bytes: &[u8],
+    event: &'static str,
+    correlation: Uuid,
+) -> bool {
+    if cfg!(test) {
+        return true;
+    }
     let started = Instant::now();
-    let result = Store::system()
-        .and_then(|mut store| store.record(&document.path, &document.original(), event));
+    let result = Store::system().and_then(|mut store| store.record(path, bytes, event));
     tracing::info!(event = "markdown.history.recorded", correlation_id = %correlation, reason = event, success = result.is_ok(), elapsed_ms = started.elapsed().as_millis());
     result.is_ok()
 }
@@ -135,6 +146,7 @@ pub(super) struct HistoryView {
     selected: Option<i64>,
     compare_to: Option<i64>,
     name: Entity<InputState>,
+    _name_subscription: Subscription,
     diff: Option<Entity<DiffState>>,
 }
 
@@ -160,6 +172,9 @@ impl Reader {
 
     fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else { return };
+        if tab.source_preview.is_some() {
+            return;
+        }
         let id = tab.id;
         let path = tab.document.path.clone();
         let worker = cx.background_spawn(async move { Store::system()?.list(&path) });
@@ -173,12 +188,22 @@ impl Reader {
                 match result {
                     Ok(versions) => {
                         let name = cx.new(|cx| InputState::new(window, cx).placeholder("版本名称"));
+                        let name_subscription = cx.subscribe_in(
+                            &name,
+                            window,
+                            |this, _, event: &InputEvent, window, cx| {
+                                if matches!(event, InputEvent::PressEnter { .. }) {
+                                    this.rename_version(window, cx);
+                                }
+                            },
+                        );
                         this.history = Some(HistoryView {
                             tab: id,
                             versions,
                             selected: None,
                             compare_to: None,
                             name,
+                            _name_subscription: name_subscription,
                             diff: None,
                         });
                         this.problem = None;
@@ -364,7 +389,14 @@ impl Reader {
                             tab.navigation.content_changed();
                         }
                         tab.draft.refresh_clean(&restored.text, window, cx);
-                        tab.view.update(cx, |view, cx| view.set_text(&restored.text, cx));
+                        tab.draft.clear_pending_preview();
+                        let font = this.font;
+                        tab.view.update(cx, |view, cx| {
+                            if restored.text.len() >= LARGE_DOCUMENT_BYTES {
+                                view.list_state().set_estimated_item_height(px(font * 2.5));
+                            }
+                            view.set_text(&restored.text, cx);
+                        });
                         tab.outline.update(cx, |tree, cx| tree.set_items(outline_items(&restored.headings), cx));
                         tab.watch_stamp = restored.stamp;
                         tab.document = restored;

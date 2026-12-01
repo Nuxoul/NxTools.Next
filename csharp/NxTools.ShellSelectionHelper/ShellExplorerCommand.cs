@@ -16,16 +16,9 @@ internal sealed partial class ArchiveSelectionCommand : IExplorerCommand
         string label;
         if (IsQuickCreate)
         {
-            var hr = selection!.GetItemAt(0, out var item);
-            if (hr < 0 || item is null) return hr < 0 ? hr : EFail;
-            uint attributes;
-            try { hr = item.GetAttributes(0x20000000, out attributes); }
-            finally { if (Marshal.IsComObject(item)) Marshal.ReleaseComObject(item); }
+            var name = QuickCreateBaseName(selection!, selected.Paths, out var hr);
             if (hr < 0) return hr;
-            var name = Path.GetFileName(selected.Paths[0].TrimEnd('\\', '/'));
-            var extension = name.LastIndexOf('.');
-            if ((attributes & 0x20000000) == 0 && extension > 0) name = name[..extension];
-            if (name.Length == 0) return EFail;
+            if (string.IsNullOrEmpty(name)) return EFail;
             label = $"压缩为“{name}.{(_verb == ShellVerb.CompressZip ? "zip" : "7z")}”";
         }
         else
@@ -54,9 +47,42 @@ internal sealed partial class ArchiveSelectionCommand : IExplorerCommand
         if (selection is null) return SOk;
         var hr = selection.GetCount(out var count);
         if (hr < 0) return hr;
-        if (count is > 0 and <= ShellSelectionReader.MaxPaths)
+        if (count is > 0 and <= ShellSelectionReader.MaxPaths && VerbAccepts(_verb, (int)count))
             state = Volatile.Read(ref _executed) == 0 ? 0u : 1u;
         return SOk;
+    }
+
+    private static string? QuickCreateBaseName(IShellItemArray selection, IReadOnlyList<string> paths, out int hr)
+    {
+        hr = SOk;
+        if (paths.Count > 1)
+        {
+            var parent = Path.GetDirectoryName(paths[0].TrimEnd('\\', '/'));
+            if (!string.IsNullOrEmpty(parent) &&
+                paths.Skip(1).All(path => string.Equals(
+                    Path.GetDirectoryName(path.TrimEnd('\\', '/')),
+                    parent,
+                    StringComparison.OrdinalIgnoreCase)))
+            {
+                var trimmedParent = parent.TrimEnd('\\', '/');
+                var root = Path.GetPathRoot(parent)?.TrimEnd('\\', '/');
+                if (!string.Equals(trimmedParent, root, StringComparison.OrdinalIgnoreCase))
+                {
+                    var folder = Path.GetFileName(trimmedParent);
+                    if (!string.IsNullOrEmpty(folder)) return folder;
+                }
+            }
+        }
+        hr = selection.GetItemAt(0, out var item);
+        if (hr < 0 || item is null) return null;
+        uint attributes;
+        try { hr = item.GetAttributes(0x20000000, out attributes); }
+        finally { if (Marshal.IsComObject(item)) Marshal.ReleaseComObject(item); }
+        if (hr < 0) return null;
+        var name = Path.GetFileName(paths[0].TrimEnd('\\', '/'));
+        var extension = name.LastIndexOf('.');
+        if ((attributes & 0x20000000) == 0 && extension > 0) name = name[..extension];
+        return name;
     }
     public int Invoke(IShellItemArray? selection, IntPtr bindContext)
     {

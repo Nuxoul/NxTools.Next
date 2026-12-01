@@ -3,9 +3,12 @@
 //! Windows 10 has no DWM corner rounding (attribute 33, build 22000), and its Accent3 blur
 //! trails window drags (1903 and later). Framed windows therefore get:
 //!
-//! - an 8 DIP rounded window region (`SetWindowRgn`), which also clips everything behind the
-//!   client, and a click-through layered shadow window owned by the body that draws the soft
-//!   shadow plus an antialiased rim over the region's staircase edge ([`shadow`]);
+//! - GPU-antialiased 8 DIP rounded clipping directly in DirectComposition (an
+//!   `IDCompositionRectangleClip` on GPUI's topmost visual plus a matching
+//!   `CompositionRoundedRectangleGeometry` clip on the bottom host-backdrop acrylic visual),
+//!   avoiding GDI's 1-bit `SetWindowRgn` staircase while keeping ClearType and a click-through
+//!   layered companion shadow window ([`shadow`]); non-DirectComposition fallback windows retain
+//!   the GDI `SetWindowRgn` + antialiased rim path;
 //! - for the frosted style, the host-backdrop acrylic visual ([`host`]) under GPUI's content, the
 //!   Windows Terminal path, which follows drags without lag.
 //!
@@ -33,6 +36,8 @@ const WM_NCDESTROY: u32 = 0x0082;
 const WM_TIMER: u32 = 0x0113;
 const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_NOREDIRECTIONBITMAP: usize = 0x0020_0000;
 const DWMWA_CLOAKED: u32 = 14;
 /// Longer than two 60 Hz frames between move steps: the window thread stalled.
 const SLOW_GAP_MS: f64 = 33.0;
@@ -52,11 +57,15 @@ pub(crate) struct Wanted {
 struct Shape {
     wanted: Wanted,
     applied: Option<Wanted>,
-    /// Size the current region was built for; `None` without a region.
+    /// True when this window uses GPU DirectComposition rounded clipping instead of SetWindowRgn.
+    gpu_clip: bool,
+    /// Last device-pixel corner radius written into `NxTools.DCompCornerRadiusPx`.
+    gpu_radius: u32,
+    /// Size the current GDI region fallback was built for; `None` without a region.
     region: Option<(i32, i32, i32)>,
     shadow: isize,
-    /// Size, palette and radius the shadow bitmap was rendered for.
-    shadow_rendered: Option<(i32, i32, bool, i32)>,
+    /// Size, palette, radius and rim flag the shadow bitmap was rendered for.
+    shadow_rendered: Option<(i32, i32, bool, i32, bool)>,
     /// Where the shadow was last placed; `None` while hidden.
     shadow_placed: Option<(i32, i32)>,
     drag: Option<Drag>,
@@ -96,6 +105,10 @@ unsafe extern "system" {
     fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+    fn SetPropW(hwnd: *mut c_void, name: *const u16, data: *mut c_void) -> i32;
+    fn RemovePropW(hwnd: *mut c_void, name: *const u16) -> *mut c_void;
+    fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
     fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
     fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
     fn IsZoomed(hwnd: *mut c_void) -> i32;
@@ -128,6 +141,73 @@ fn sync_message() -> u32 {
         // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
         unsafe { RegisterWindowMessageW(name.as_ptr()) }
     })
+}
+
+fn corner_radius_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| "NxTools.DCompCornerRadiusPx\0".encode_utf16().collect())
+        .as_ptr()
+}
+
+fn uses_gpu_clip(hwnd: *mut c_void) -> bool {
+    // SAFETY: `hwnd` is a live window of this thread.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as usize;
+    (ex_style & WS_EX_NOREDIRECTIONBITMAP) != 0 && host::supports_geometric_clip()
+}
+
+fn wanted_clip_rect(hwnd: *mut c_void, round: bool) -> Option<(i32, i32, i32)> {
+    // SAFETY: `hwnd` is a live window of this thread.
+    let maximized = unsafe { IsZoomed(hwnd) } != 0;
+    (round && !maximized).then(|| {
+        let rect = window_rect(hwnd);
+        (
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            radius_px(hwnd),
+        )
+    })
+}
+
+/// Updates the `NxTools.DCompCornerRadiusPx` property read by GPUI's DirectXRenderer so
+/// DirectComposition applies GPU-antialiased rounded clipping without a 1-bit GDI region.
+/// Returns `true` if the property changed.
+fn sync_gpu_corner_prop(hwnd: *mut c_void) -> bool {
+    let Some((round, prev_gpu_clip, prev_radius)) = with_shape(hwnd, |shape| {
+        (shape.wanted.round, shape.gpu_clip, shape.gpu_radius)
+    }) else {
+        return false;
+    };
+    if !uses_gpu_clip(hwnd) {
+        if prev_gpu_clip || prev_radius != 0 {
+            // SAFETY: removes our own HWND property on a live window of this thread.
+            unsafe { RemovePropW(hwnd, corner_radius_prop()) };
+            with_shape(hwnd, |shape| {
+                shape.gpu_clip = false;
+                shape.gpu_radius = 0;
+            });
+            return true;
+        }
+        return false;
+    }
+    // SAFETY: `hwnd` is a live window of this thread.
+    let maximized = unsafe { IsZoomed(hwnd) } != 0;
+    let radius = if round && !maximized {
+        radius_px(hwnd).max(0) as u32
+    } else {
+        0
+    };
+    if prev_gpu_clip && prev_radius == radius {
+        return false;
+    }
+    // SAFETY: stores an integer radius payload in an own-window property cleaned up on WM_NCDESTROY.
+    unsafe {
+        SetPropW(hwnd, corner_radius_prop(), radius as usize as *mut c_void);
+    }
+    with_shape(hwnd, |shape| {
+        shape.gpu_clip = true;
+        shape.gpu_radius = radius;
+    });
+    true
 }
 
 /// Records the wanted state for `hwnd` and schedules its native application when it changed.
@@ -180,24 +260,34 @@ fn with_shape<R>(hwnd: *mut c_void, update: impl FnOnce(&mut Shape) -> R) -> Opt
     SHAPES.with(|shapes| shapes.borrow_mut().get_mut(&(hwnd as isize)).map(update))
 }
 
-/// Rounds the whole window rectangle, or removes the region while maximized or unwanted.
-/// Returns false when a region call failed.
-fn sync_region(hwnd: *mut c_void) -> bool {
-    let Some((round, current)) = with_shape(hwnd, |shape| (shape.wanted.round, shape.region))
+/// Rounds the whole window rectangle through DirectComposition GPU clipping when available,
+/// falling back to a GDI region when DirectComposition is disabled or older than 1809.
+/// Returns false when a region/clip call failed.
+fn sync_region(hwnd: *mut c_void, invalidate_on_prop_change: bool) -> bool {
+    let Some((round, current_region)) =
+        with_shape(hwnd, |shape| (shape.wanted.round, shape.region))
     else {
         return true;
     };
-    // SAFETY: `hwnd` is a live window of this thread.
-    let maximized = unsafe { IsZoomed(hwnd) } != 0;
-    let wanted = (round && !maximized).then(|| {
-        let rect = window_rect(hwnd);
-        (
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            radius_px(hwnd),
-        )
-    });
-    if wanted == current {
+    let wanted = wanted_clip_rect(hwnd, round);
+    if uses_gpu_clip(hwnd) {
+        let prop_changed = sync_gpu_corner_prop(hwnd);
+        // Clear any prior GDI region so the GPU-antialiased DirectComposition clip owns the edge.
+        if current_region.is_some() {
+            // SAFETY: null removes any previously installed window region.
+            if unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) } != 0 {
+                with_shape(hwnd, |shape| shape.region = None);
+            }
+        }
+        let host_clip_ok = host::sync_clip(hwnd, wanted).is_ok();
+        if prop_changed && invalidate_on_prop_change {
+            // SAFETY: triggers one GPUI paint so DirectXRenderer commits the updated DComp clip.
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        }
+        return host_clip_ok;
+    }
+    let _ = sync_gpu_corner_prop(hwnd);
+    if wanted == current_region {
         return true;
     }
     // SAFETY: the system owns a region after a successful SetWindowRgn; a failed call leaves it
@@ -244,9 +334,10 @@ fn cloaked(hwnd: *mut c_void) -> bool {
 /// first frame. The cloak is a cross-process DWM query, so it is asked only before the shadow
 /// is first placed; a placed shadow follows moves with window-local calls only.
 fn sync_shadow(hwnd: *mut c_void) {
-    let Some((wanted, shadow, rendered, placed)) = with_shape(hwnd, |shape| {
+    let Some((wanted, gpu_clip, shadow, rendered, placed)) = with_shape(hwnd, |shape| {
         (
             shape.wanted,
+            shape.gpu_clip,
             shape.shadow,
             shape.shadow_rendered,
             shape.shadow_placed,
@@ -274,7 +365,8 @@ fn sync_shadow(hwnd: *mut c_void) {
     let radius = radius_px(hwnd);
     let rect = window_rect(hwnd);
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    let key = (width, height, wanted.dark, radius);
+    let draw_rim = !gpu_clip;
+    let key = (width, height, wanted.dark, radius, draw_rim);
     if rendered == Some(key) {
         if placed != Some((rect.left, rect.top)) {
             shadow::move_to(shadow, rect.left, rect.top, margin);
@@ -294,6 +386,7 @@ fn sync_shadow(hwnd: *mut c_void) {
         radius,
         factor,
         wanted.dark,
+        draw_rim,
     );
     with_shape(hwnd, |shape| {
         shape.shadow_rendered = ok.then_some(key);
@@ -320,8 +413,11 @@ fn apply(hwnd: *mut c_void) {
         return;
     }
     let started = std::time::Instant::now();
-    let region_ok = sync_region(hwnd);
-    let host = host::show(hwnd, wanted.acrylic);
+    let region_ok = sync_region(hwnd, true);
+    let host_clip = uses_gpu_clip(hwnd)
+        .then(|| wanted_clip_rect(hwnd, wanted.round))
+        .flatten();
+    let host = host::show(hwnd, wanted.acrylic, host_clip);
     if wanted.round && shadow == 0 {
         let created = shadow::create(hwnd);
         with_shape(hwnd, |shape| shape.shadow = created as isize);
@@ -358,6 +454,8 @@ fn apply(hwnd: *mut c_void) {
 
 fn release(hwnd: *mut c_void) {
     let shape = SHAPES.with(|shapes| shapes.borrow_mut().remove(&(hwnd as isize)));
+    // SAFETY: removes our own HWND property on the window being destroyed.
+    unsafe { RemovePropW(hwnd, corner_radius_prop()) };
     if let Some(shape) = shape
         && shape.shadow != 0
     {
@@ -449,11 +547,16 @@ unsafe extern "system" fn shape_proc(
     let dragging =
         msg == WM_TIMER && with_shape(hwnd, |shape| shape.drag.is_some()).unwrap_or(false);
     let started = dragging.then(std::time::Instant::now);
+    if msg == WM_SIZE {
+        // Refresh the DirectComposition corner radius property before GPUI's resize handler
+        // commits the new swapchain dimensions so maximize/restore transitions stay tear-free.
+        let _ = sync_gpu_corner_prop(hwnd);
+    }
     // SAFETY: forwards to the procedure below this subclass (GPUI's window procedure).
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     match msg {
         WM_SIZE => {
-            sync_region(hwnd);
+            sync_region(hwnd, false);
             sync_shadow(hwnd);
         }
         WM_WINDOWPOSCHANGED => {

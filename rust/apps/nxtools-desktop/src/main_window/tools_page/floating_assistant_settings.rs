@@ -1,16 +1,17 @@
 //! The floating assistant's Other Tools cell and compact, section-owned configuration.
 use super::*;
 use crate::tools::floating_assistant::{self, FloatingAssistantApplication};
-use gpui_kit::Focusable;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::{Focusable, Role};
 use nxtools_core::{ClickAction, FloatingAssistantSettings, ImageDropAction, TextDropAction};
 
 pub(super) const CARD: ToolCard = ToolCard {
     id: "tool-floating-assistant",
     title: "悬浮窗",
+    summary: "桌面可拖动悬浮球，支持快捷点击、拖入与鼠标穿透",
     description: "显示可拖动的悬浮球；可配置点击、拖入与鼠标穿透。",
-    icon: MaterialIcon::Language,
+    icon: MaterialIcon::OpenInNew,
 };
 
 fn owner(cx: &App) -> Option<Entity<FloatingAssistantApplication>> {
@@ -49,60 +50,31 @@ pub(super) fn render_card(
             }
         });
     });
-    focused_action(
-        CARD.id,
+    let switch_toggle = cx.listener(|_, requested: &bool, _, cx| {
+        let requested = *requested;
+        let current = owner(cx).map(|owner| owner.downgrade());
+        cx.defer(move |cx| {
+            if let Some(owner) = current.as_ref().and_then(|owner| owner.upgrade()) {
+                owner.update(cx, |owner, cx| {
+                    let mut settings = owner.settings().clone();
+                    settings.enabled = requested;
+                    owner.change_settings(settings, cx);
+                });
+            }
+        });
+    });
+    render_tool_card(
+        CARD,
+        "悬浮窗工具",
+        "配置…",
+        enabled,
         &this.floating_tool_focus,
         theme,
-        false,
         window,
         cx,
         toggle,
+        switch_toggle,
     )
-    .debug_selector(|| "tool-floating-assistant-card".into())
-    .tooltip(|window, cx| Tooltip::new(CARD.description).build(window, cx))
-    .w(px(180.0))
-    .h(px(160.0))
-    .flex_none()
-    .child(
-        ListItem::new("tool-floating-assistant-item")
-            .accessibility_label("悬浮窗工具")
-            .size_full()
-            .rounded_lg()
-            .bg(theme.surface)
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(CARD.icon)
-                            .size(px(32.0))
-                            .text_color(theme.text_secondary),
-                    )
-                    .child(Label::new(CARD.title))
-                    .child(tool_status(
-                        theme,
-                        enabled,
-                        "tool-floating-assistant-status-dot",
-                    ))
-                    .child(
-                        Button::new("tool-floating-assistant-configure")
-                            .debug_selector(|| "tool-floating-assistant-configure".into())
-                            .label("配置…")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                open_tool_settings_window(this, CARD, cx);
-                                cx.notify();
-                            })),
-                    ),
-            ),
-    )
-    .into_any_element()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -537,223 +509,269 @@ impl Render for FloatingAssistantSettingsBody {
         let picker = self.owner.clone();
         let reset = self.owner.clone();
         let retry = self.owner.clone();
-        let path = settings
+        let image_path = settings
             .image_path
             .clone()
             .unwrap_or_else(|| "默认悬浮球".into());
-        let image_controls = div()
+        let tooltip_path = image_path.clone();
+        let image_row = div()
+            .debug_selector(|| "floating-image-section".into())
             .w_full()
+            .min_w_0()
             .flex()
             .items_center()
-            .justify_end()
-            .gap_1()
+            .justify_between()
+            .gap_3()
             .child(
-                Button::new("floating-image-pick")
-                    .debug_selector(|| "floating-image-pick".into())
-                    .label(if busy {
-                        "选择中…"
-                    } else {
-                        "选择图片…"
-                    })
-                    .small()
-                    .outline()
-                    .disabled(busy)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let picker = picker.clone();
-                        cx.defer(move |cx| {
-                            if let Some(owner) = picker.upgrade() {
-                                owner.update(cx, |owner, cx| {
-                                    owner.pick_image_from(source_window_handle, cx);
-                                });
-                            }
-                        });
-                    })),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .debug_selector(|| "floating-image-label".into())
+                                    .child("悬浮球图片"),
+                            )
+                            .child(crate::ui::components::tooltip::description_help(
+                                "floating-image-help",
+                                "PNG、JPG、JPEG、BMP、WebP 或 GIF；恢复默认只清除图片。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("floating-image-path")
+                            .debug_selector(|| "floating-image-path".into())
+                            .min_w_0()
+                            .w_full()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_path.clone()).build(window, cx)
+                            })
+                            .child(
+                                Label::new(image_path)
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
             )
             .child(
-                Button::new("floating-image-reset")
-                    .debug_selector(|| "floating-image-reset".into())
-                    .label("恢复默认")
-                    .small()
-                    .outline()
-                    .disabled(busy || settings.image_path.is_none())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let reset = reset.clone();
-                        cx.defer(move |cx| {
-                            if let Some(owner) = reset.upgrade() {
-                                owner.update(cx, |owner, cx| owner.reset_image(cx));
-                            }
-                        });
-                    })),
+                div()
+                    .debug_selector(|| "floating-image-control".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("floating-image-pick")
+                            .debug_selector(|| "floating-image-pick".into())
+                            .label(if busy {
+                                "选择中…"
+                            } else {
+                                "选择图片…"
+                            })
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let picker = picker.clone();
+                                cx.defer(move |cx| {
+                                    if let Some(owner) = picker.upgrade() {
+                                        owner.update(cx, |owner, cx| {
+                                            owner.pick_image_from(source_window_handle, cx);
+                                        });
+                                    }
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("floating-image-reset")
+                            .debug_selector(|| "floating-image-reset".into())
+                            .label("恢复默认")
+                            .small()
+                            .outline()
+                            .disabled(busy || settings.image_path.is_none())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let reset = reset.clone();
+                                cx.defer(move |cx| {
+                                    if let Some(owner) = reset.upgrade() {
+                                        owner.update(cx, |owner, cx| owner.reset_image(cx));
+                                    }
+                                });
+                            })),
+                    ),
             );
-        let mut form = Form::horizontal()
+        let label_width = floating_group_label_width(window);
+        let appearance_form = Form::horizontal()
             .small()
-            .label_width(tool_settings_label_width(window));
-        form = form.child(compact_tool_field(
-            "floating-image-label",
-            "floating-image-help",
-            "floating-image-control",
-            "悬浮球图片",
-            "PNG、JPG、JPEG、BMP、WebP 或 GIF；恢复默认只清除图片。",
-            image_controls,
-        ));
-        form = form.child(compact_tool_field(
-            "floating-size-label",
-            "floating-size-help",
-            "floating-size-control",
-            "尺寸",
-            "20–300 逻辑像素。",
-            self.number(NumericField::Size, "floating-size", "px"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-fps-label",
-            "floating-fps-help",
-            "floating-fps-control",
-            "GIF 帧率上限",
-            "1–60 帧/秒；保留原 GIF 时间间隔。",
-            self.number(NumericField::Fps, "floating-fps", "FPS"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-sync-label",
-            "floating-sync-help",
-            "floating-sync-control",
-            "下载速度联动",
-            "仅调整 GIF 播放速度，不影响下载速度。",
-            self.switch(
-                "floating-sync",
-                settings.synchronize_download_speed,
-                SettingChange::SyncSpeed,
-                cx,
-            ),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-base-label",
-            "floating-base-help",
-            "floating-base-control",
-            "基础不透明度",
-            "10–100%；悬停不透明度不能低于基础值。",
-            self.number(NumericField::BaseOpacity, "floating-base", "%"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-hover-label",
-            "floating-hover-help",
-            "floating-hover-control",
-            "悬停不透明度",
-            "10–100%；不低于基础不透明度。",
-            self.number(NumericField::HoverOpacity, "floating-hover", "%"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-snap-label",
-            "floating-snap-help",
-            "floating-snap-control",
-            "贴边距离",
-            "4–120 逻辑像素。",
-            self.number(NumericField::SnapDistance, "floating-snap", "px"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-auto-hide-label",
-            "floating-auto-hide-help",
-            "floating-auto-hide-control",
-            "贴边自动隐藏",
-            "鼠标靠近边缘时可重新显示。",
-            self.switch(
-                "floating-auto-hide",
-                settings.auto_hide_at_edge,
-                SettingChange::AutoHide,
-                cx,
-            ),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-fullscreen-label",
-            "floating-fullscreen-help",
-            "floating-fullscreen-control",
-            "全屏时隐藏",
-            "离开全屏后恢复悬浮球。",
-            self.switch(
-                "floating-fullscreen",
-                settings.hide_in_fullscreen,
-                SettingChange::Fullscreen,
-                cx,
-            ),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-lock-label",
-            "floating-lock-help",
-            "floating-lock-control",
-            "锁定位置",
-            "阻止拖动，不影响左键或右键操作。",
-            self.switch(
-                "floating-lock",
-                settings.position_locked,
-                SettingChange::PositionLocked,
-                cx,
-            ),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-left-label",
-            "floating-left-help",
-            "floating-left-control",
-            "左键操作",
-            "一次点击只执行所选操作。",
-            self.select(0, "floating-left"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-right-label",
-            "floating-right-help",
-            "floating-right-control",
-            "右键操作",
-            "添加下载打开普通下载确认窗口。",
-            self.select(1, "floating-right"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-text-label",
-            "floating-text-help",
-            "floating-text-control",
-            "文本拖入",
-            "自动判断：下载链接进入添加下载，其余文本进入速启搜索。",
-            self.select(2, "floating-text"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-image-drop-label",
-            "floating-image-drop-help",
-            "floating-image-drop-control",
-            "图片拖入",
-            "自动判断：网络图片添加下载，本地图片写入剪切板。",
-            self.select(3, "floating-image-drop"),
-        ));
-        form = form.child(compact_tool_field(
-            "floating-click-through-label",
-            "floating-click-through-help",
-            "floating-click-through-control",
-            "鼠标穿透",
-            "启用后不能在悬浮球上点击或拖入；在其他工具中关闭。",
-            self.switch(
-                "floating-click-through",
-                settings.click_through,
-                SettingChange::ClickThrough,
-                cx,
-            ),
-        ));
-        let content = div()
-            .debug_selector(|| "floating-settings-form".into())
+            .label_width(label_width)
+            .child(compact_tool_field(
+                "floating-size-label",
+                "floating-size-help",
+                "floating-size-control",
+                "尺寸",
+                "20–300 逻辑像素。",
+                self.number(NumericField::Size, "floating-size", "px"),
+            ))
+            .child(compact_tool_field(
+                "floating-fps-label",
+                "floating-fps-help",
+                "floating-fps-control",
+                "GIF 帧率上限",
+                "1–60 帧/秒；保留原 GIF 时间间隔。",
+                self.number(NumericField::Fps, "floating-fps", "FPS"),
+            ))
+            .child(compact_tool_field(
+                "floating-sync-label",
+                "floating-sync-help",
+                "floating-sync-control",
+                "下载速度联动",
+                "仅调整 GIF 播放速度，不影响下载速度。",
+                self.switch(
+                    "floating-sync",
+                    settings.synchronize_download_speed,
+                    SettingChange::SyncSpeed,
+                    cx,
+                ),
+            ))
+            .child(compact_tool_field(
+                "floating-base-label",
+                "floating-base-help",
+                "floating-base-control",
+                "基础不透明度",
+                "10–100%；悬停不透明度不能低于基础值。",
+                self.number(NumericField::BaseOpacity, "floating-base", "%"),
+            ))
+            .child(compact_tool_field(
+                "floating-hover-label",
+                "floating-hover-help",
+                "floating-hover-control",
+                "悬停不透明度",
+                "10–100%；不低于基础不透明度。",
+                self.number(NumericField::HoverOpacity, "floating-hover", "%"),
+            ));
+        let docking_form = Form::horizontal()
+            .small()
+            .label_width(label_width)
+            .child(compact_tool_field(
+                "floating-snap-label",
+                "floating-snap-help",
+                "floating-snap-control",
+                "贴边距离",
+                "4–120 逻辑像素。",
+                self.number(NumericField::SnapDistance, "floating-snap", "px"),
+            ))
+            .child(compact_tool_field(
+                "floating-auto-hide-label",
+                "floating-auto-hide-help",
+                "floating-auto-hide-control",
+                "贴边自动隐藏",
+                "鼠标靠近边缘时可重新显示。",
+                self.switch(
+                    "floating-auto-hide",
+                    settings.auto_hide_at_edge,
+                    SettingChange::AutoHide,
+                    cx,
+                ),
+            ))
+            .child(compact_tool_field(
+                "floating-fullscreen-label",
+                "floating-fullscreen-help",
+                "floating-fullscreen-control",
+                "全屏时隐藏",
+                "离开全屏后恢复悬浮球。",
+                self.switch(
+                    "floating-fullscreen",
+                    settings.hide_in_fullscreen,
+                    SettingChange::Fullscreen,
+                    cx,
+                ),
+            ))
+            .child(compact_tool_field(
+                "floating-lock-label",
+                "floating-lock-help",
+                "floating-lock-control",
+                "锁定位置",
+                "阻止拖动，不影响左键或右键操作。",
+                self.switch(
+                    "floating-lock",
+                    settings.position_locked,
+                    SettingChange::PositionLocked,
+                    cx,
+                ),
+            ));
+        let interaction_form = Form::horizontal()
+            .small()
+            .label_width(label_width)
+            .child(compact_tool_field(
+                "floating-left-label",
+                "floating-left-help",
+                "floating-left-control",
+                "左键操作",
+                "一次点击只执行所选操作。",
+                self.select(0, "floating-left"),
+            ))
+            .child(compact_tool_field(
+                "floating-right-label",
+                "floating-right-help",
+                "floating-right-control",
+                "右键操作",
+                "添加下载打开普通下载确认窗口。",
+                self.select(1, "floating-right"),
+            ))
+            .child(compact_tool_field(
+                "floating-text-label",
+                "floating-text-help",
+                "floating-text-control",
+                "文本拖入",
+                "自动判断：下载链接进入添加下载，其余文本进入速启搜索。",
+                self.select(2, "floating-text"),
+            ))
+            .child(compact_tool_field(
+                "floating-image-drop-label",
+                "floating-image-drop-help",
+                "floating-image-drop-control",
+                "图片拖入",
+                "自动判断：网络图片添加下载，本地图片写入剪切板。",
+                self.select(3, "floating-image-drop"),
+            ))
+            .child(compact_tool_field(
+                "floating-click-through-label",
+                "floating-click-through-help",
+                "floating-click-through-control",
+                "鼠标穿透",
+                "启用后不能在悬浮球上点击或拖入；在其他工具中关闭。",
+                self.switch(
+                    "floating-click-through",
+                    settings.click_through,
+                    SettingChange::ClickThrough,
+                    cx,
+                ),
+            ));
+        let appearance_body = div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(Label::new(path).text_sm().text_color(theme.text_secondary)),
-            )
-            .child(form)
-            .when_some(self.validation, |content, field| {
-                let (min, max) = field.range();
-                content.child(Alert::warning(
-                    "floating-validation",
-                    format!("请输入 {min}–{max} 范围内的整数。"),
-                ))
-            })
+            .child(image_row)
+            .child(appearance_form)
+            .into_any_element();
+        let content = div()
+            .debug_selector(|| "floating-settings-form".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
             .when_some(error, |content, error| {
                 content.child(
                     div()
@@ -778,7 +796,29 @@ impl Render for FloatingAssistantSettingsBody {
                                 })),
                         ),
                 )
-            });
+            })
+            .when_some(self.validation, |content, field| {
+                let (min, max) = field.range();
+                content.child(Alert::warning(
+                    "floating-validation",
+                    format!("请输入 {min}–{max} 范围内的整数。"),
+                ))
+            })
+            .child(floating_settings_group(
+                "floating-settings-appearance",
+                "外观与动画",
+                appearance_body,
+            ))
+            .child(floating_settings_group(
+                "floating-settings-docking",
+                "停靠与显示",
+                docking_form.into_any_element(),
+            ))
+            .child(floating_settings_group(
+                "floating-settings-interactions",
+                "点击与拖入",
+                interaction_form.into_any_element(),
+            ));
         let enabled = settings.enabled;
         let body = cx.entity().downgrade();
         feature_settings_window(
@@ -811,4 +851,35 @@ impl Render for FloatingAssistantSettingsBody {
             content.into_any_element(),
         )
     }
+}
+
+fn floating_group_label_width(window: &Window) -> gpui_kit::Pixels {
+    let rem = window.rem_size();
+    let label = ordinary_rem(220.0).to_pixels(rem);
+    let controls = ordinary_rem(196.0).to_pixels(rem);
+    let insets = ordinary_rem(56.0).to_pixels(rem);
+    label.min((window.viewport_size().width - insets - px(4.0) - controls).max(px(120.0)))
+}
+
+fn floating_settings_group(
+    id: &'static str,
+    title: &'static str,
+    content: AnyElement,
+) -> impl IntoElement {
+    div()
+        .id(gpui_kit::SharedString::from(format!("{id}-semantic")))
+        .debug_selector(move || id.into())
+        .role(Role::Group)
+        .aria_label(title)
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .child(
+            GroupBox::new()
+                .id(id)
+                .normal()
+                .gap_2()
+                .title(title)
+                .child(content),
+        )
 }

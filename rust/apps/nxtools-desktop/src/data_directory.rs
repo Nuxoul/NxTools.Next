@@ -218,6 +218,68 @@ mod tests {
     }
 
     #[test]
+    fn desktop_management_external_content_survives_data_migration_and_failed_cleanup() {
+        let (root, source, target, install) = fixture();
+        let content = root.join("Documents/NxTools/Baskets/a1b2c3d4");
+        fs::create_dir_all(content.join("folder")).expect("external content directory");
+        fs::write(content.join("folder/keep.txt"), b"independent user content").expect("content");
+        let mut config = AppConfig::load_from(&source.config_file()).expect("source config");
+        config
+            .desktop_management
+            .baskets
+            .push(nxtools_core::DesktopBasket {
+                id: Uuid::new_v4(),
+                name: "工作".into(),
+                directory: content.clone(),
+                display_device_name: "DISPLAY-LEFT".into(),
+                edge: nxtools_core::DesktopEdge::Bottom,
+                anchor: 0.4,
+                panel_width: 360.0,
+                panel_height: 320.0,
+                order: vec!["folder".into()],
+                layout: Default::default(),
+                auto_collapse_on_outside_click: true,
+                auto_collapse_on_open: true,
+                panel_opacity: 94,
+                item_origins: Default::default(),
+            });
+        config
+            .save_to(&source.config_file())
+            .expect("basket metadata");
+        let migration = DataMigration::prepare(source.clone(), &target, &install, Uuid::new_v4())
+            .expect("prepare");
+        migration.execute().expect("actual temporary migration");
+        let destination = source.at_root(&migration.destination);
+        let moved = AppConfig::load_from(&destination.config_file()).expect("moved metadata");
+        assert_eq!(moved.desktop_management, config.desktop_management);
+        assert!(!destination.data_dir.join("NxTools").exists());
+        assert_eq!(
+            fs::read(content.join("folder/keep.txt")).expect("external content"),
+            b"independent user content"
+        );
+        drop(migration);
+        let target2 = root.join("failed-target");
+        fs::create_dir(&target2).expect("second target");
+        let failing =
+            DataMigration::prepare(destination.clone(), &target2, &install, Uuid::new_v4())
+                .expect("second prepare");
+        fs::remove_file(destination.config_file()).expect("inject missing source config");
+        assert!(failing.execute().is_err());
+        assert!(
+            fs::read_dir(&target2)
+                .expect("cleaned owned destination")
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            fs::read(content.join("folder/keep.txt")).expect("content after cleanup"),
+            b"independent user content"
+        );
+        drop(failing);
+        fs::remove_dir_all(root).expect("owned fixture cleanup");
+    }
+
+    #[test]
     fn data_migration_copies_config_databases_and_rebases_clipboard_assets() {
         let (root, source, target, install) = fixture();
         let assets = source.data_dir.join("clipboard-images");

@@ -7,6 +7,11 @@ internal static class PlatformEventEnvelopeFactory
     public static ProtocolEnvelope Create(WindowsPlatformEvent platformEvent) =>
         platformEvent switch
         {
+            DesktopEnvironmentChangedEvent environment => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "desktop_environment_changed",
+                Data = new { environment.CorrelationId }
+            }, environment.CorrelationId),
             ProcessWindowPickChangedEvent pick => ProtocolEnvelope.Create("platform_event", new
             {
                 Event = "process_window_pick_changed",

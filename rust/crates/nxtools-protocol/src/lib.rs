@@ -10,10 +10,12 @@ pub mod archive_shell_integration;
 pub mod archive_space;
 pub mod archive_virtual_drag;
 pub mod desktop_archive_intent;
+pub mod desktop_management;
 pub mod desktop_markdown_intent;
 pub mod floating_assistant;
 pub mod installed_applications;
 pub mod main_window;
+pub mod mouse_gestures;
 pub mod process_window_pick;
 pub mod raw_numbered_join;
 pub mod system_proxy;
@@ -134,6 +136,9 @@ pub enum PlatformEvent {
     ArchiveVirtualDragProgress(Box<archive_virtual_drag::ArchiveVirtualDragProgress>),
     ArchivePicker(archive_picker::ArchivePickerResult),
     FloatingAssistant(floating_assistant::FloatingAssistantEvent),
+    DesktopManagementProgress(desktop_management::DesktopMoveProgress),
+    DesktopEnvironmentChanged(desktop_management::DesktopEnvironmentChanged),
+    MouseGesture(mouse_gestures::MouseGestureEvent),
     ProcessWindowPickChanged(process_window_pick::ProcessWindowPickChanged),
     TrayActionRequested(TrayActionRequest),
     SystemMotionPreferenceChanged(SystemMotionPreferenceChanged),
@@ -498,6 +503,9 @@ pub struct IndexSearchItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", content = "data", rename_all = "snake_case")]
 pub enum PlatformCommand {
+    DesktopManagement(desktop_management::DesktopManagementCommand),
+    MoveDesktopTab(desktop_management::tab_move::DesktopTabMoveCommand),
+    MouseGestures(mouse_gestures::MouseGestureCommand),
     ArchiveRead(archive_read::ArchiveReadCommand),
     ArchiveEntry(archive_browser::ArchiveEntryCommand),
     ArchiveVirtualDrag(Box<archive_virtual_drag::ArchiveVirtualDragCommand>),
@@ -515,6 +523,11 @@ pub enum PlatformCommand {
     ApplyWindowMaterial(window_material::ApplyWindowMaterialCommand),
     ConfigureDesktopShell(ConfigureDesktopShellCommand),
     ReadClipboardText,
+    ReadSelectedText {
+        target_window: isize,
+        focus_window: isize,
+        target_process_id: u32,
+    },
     QueryCursorMonitor,
     QueryInstalledApplications,
     ProcessWindowPick(process_window_pick::ProcessWindowPickCommand),
@@ -1162,6 +1175,10 @@ pub struct BeginWindowMoveCommand {
 pub struct BeginFileDragCommand {
     pub path: String,
     pub source_window_handle: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_move: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1342,6 +1359,24 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<PlatformCommand>(value).expect("decode text read"),
             PlatformCommand::ReadClipboardText
+        );
+    }
+
+    #[test]
+    fn selected_text_read_round_trips_the_captured_target() {
+        let command = PlatformCommand::ReadSelectedText {
+            target_window: 42,
+            focus_window: 43,
+            target_process_id: u32::MAX,
+        };
+        let wire = serde_json::json!({
+            "command": "read_selected_text",
+            "data": { "target_window": 42, "focus_window": 43, "target_process_id": u32::MAX }
+        });
+        assert_eq!(serde_json::to_value(&command).expect("encode"), wire);
+        assert_eq!(
+            serde_json::from_value::<PlatformCommand>(wire).expect("decode"),
+            command
         );
     }
 
@@ -1764,6 +1799,8 @@ mod tests {
             PlatformCommand::BeginFileDrag(BeginFileDragCommand {
                 path: "C:/data/one.txt".into(),
                 source_window_handle: 781,
+                paths: Vec::new(),
+                prefer_move: false,
             }),
             PlatformCommand::OpenShellTarget(OpenShellTargetCommand {
                 target: "C:/data/one.txt".into(),

@@ -5,6 +5,21 @@ internal static class TestEffects
 {
     private static readonly HashSet<string> Fixtures = new(StringComparer.Ordinal)
     {
+        // Pure deterministic state machine, wire parsing and virtual-key mapping only; no hooks, input or live windows.
+        "MouseGestureTests.ShortRightClickPreservesMenuAndSmallJitterNeverTriggers",
+        "MouseGestureTests.MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling",
+        "MouseGestureTests.ExclusionsFullscreenAndRecordingPassThroughWithoutSwallowing",
+        "MouseGestureTests.EscapeAndLeftClickCancelSuppressTrailingRightUp",
+        "MouseGestureTests.StrictWireAndVirtualKeyMapping",
+        // Hidden self-owned HWNDs, owned pipe/reader and injected topology clock; no hooks/input/product startup.
+        "DesktopDrawerPrerequisiteTests.StrictClientWire",
+        "DesktopDrawerPrerequisiteTests.OwnedClientReadbackAndPeer",
+        "DesktopDrawerPrerequisiteTests.AppliesBottomDesktopZOrderWithoutTopmost",
+        "DesktopDrawerPrerequisiteTests.SerialReaderAndRetainedApply",
+        "DesktopDrawerPrerequisiteTests.TopologyNotificationRoute",
+        // Passive self-owned HWND show/hide and delayed owner messages only; no external windows or input.
+        "DesktopDrawerPrerequisiteTests.DisconnectHidesOnlyRegisteredDrawers",
+        "DesktopDrawerPrerequisiteTests.DisconnectDrainsApplyBeforeFinalHide",
         "MaterialPublicationTests.ActualPipeRouteUsesBoundOwner",
         // Material native writes target only hidden self-owned HWNDs; other cases use injected facts/APIs.
         "WindowMaterialTests.StrictWireAndReceipt",
@@ -132,6 +147,7 @@ internal static class TestEffects
         "ArchiveTypeIconTests.CompletedExecutableUsesOwnedCache",
         "ArchiveTypeIconTests.SmallArtworkOnJumboCanvasUsesExtraLarge",
         "ArchiveTypeIconTests.CacheHitRefreshesDiskRecency",
+        "ArchiveTypeIconTests.ConcurrentBurstQueuesWithoutStaUnavailable",
         "ArchiveAssociationSettingsTests.StrictWireRejectsInvalidConfiguration",
         "ArchiveAssociationSettingsTests.PlansConsumeActionsFilteringAndLayout",
         "ArchiveAssociationSettingsTests.GroupedServiceCompensationAndGate",
@@ -787,6 +803,45 @@ internal static class TestEffects
         }
         var (effect, scope) = symbol switch
         {
+            "DesktopManagementDragTests.OwnedComTargetRoutesBasketAndExternalDrops" =>
+                (TestEffect.Fixture, "Reviewed owned STA/COM vtable receiver, production drag data object and no-UI Shell moves or copies inside GUID-owned PI_SCRATCH_DIR; no HWND registration, generated input, cursor movement, external target, registry or service effects"),
+            "DesktopTabMoveTests.SerialReaderRemainsResponsiveAndDisconnectDrains" =>
+                (TestEffect.Fixture, "Reviewed real serial reader over GUID-owned pipe with injected retained STA operation; no native input, user window, filesystem, registry or service effects"),
+            "DesktopTabMoveTests.StrictWire" or
+            "DesktopTabMoveTests.RetainedSlotAndCancellation" =>
+                (TestEffect.Fixture, "Reviewed strict DTO and retained STA with injected operation/token; no native input, window writes, file access, registry or services"),
+            "DesktopTabMoveTests.NativeReceiverCompletionAndClientReadback" or
+            "DesktopTabMoveTests.ReleasedPointerNeverStartsNativeMove" or
+            "DesktopTabMoveTests.CaptureLossCancelsChangedGeometry" or
+            "DesktopTabMoveTests.NativeResizeTracksPointerClampsAndRestoresOnEscape" =>
+                (TestEffect.Fixture, "Reviewed self-owned hidden HWND and delayed system-command receiver with injected button samples; synchronous native completion and own client bounds only; no generated input, external window, registry or service effects"),
+            "DesktopManagementSessionTests.StrictWire" or
+            "DesktopManagementSessionTests.StopDrainsRealWorker" or
+            "DesktopManagementSessionTests.ProgressNegotiationAndCoalescing" =>
+                (TestEffect.Fixture, "Reviewed production wire/session/STA with injected operation, owned queue and synthetic facts; no file moves, Windows UI, registry writes or services"),
+            "DesktopManagementSessionTests.NativePeerAndResponsiveRoute" =>
+                (TestEffect.Fixture, "Reviewed production route/session and ownership check on a self-owned hidden HWND with injected move; no Shell, user-window writes or external effects"),
+            "DesktopManagementSessionTests.ReadOnlyEnvironmentQuery" =>
+                (TestEffect.Fixture, "Reviewed read-only native display/cursor/known-folder path observation and absent GUID scratch path check; no cursor/window change, user-file access, folder creation, registry writes or services"),
+            "DesktopManagementSessionTests.TerminalFrameBudget" =>
+                (TestEffect.Fixture, "Reviewed GUID-owned pipe, original frame writer to a null stream and injected native results; no filesystem probes, Shell operations, input, registry writes or services"),
+            "DesktopManagementDragTests.DragWireSeparatesBasketAndDownload" =>
+                (TestEffect.Fixture, "Reviewed original begin_file_drag envelope/parser with synthetic path strings; no filesystem, COM, UI or external effects"),
+            "DesktopManagementDragTests.OleOffersBasketVectorAndLegacyCopy" =>
+                (TestEffect.Fixture, "Reviewed production drag data object, owned HGLOBAL/STGMEDIUM and GUID scratch files with injected OLE exit/button state; no real gesture, clipboard data or external target"),
+            "DesktopManagementDragTests.ConnectionCancelRetainsStaUntilOleExit" =>
+                (TestEffect.Fixture, "Reviewed original drag coordinator STA and DropSource callbacks with injected OLE loop/button state; no real gesture, clipboard data, filesystem or target"),
+            "DesktopManagementDragTests.ReleasedGestureDoesNotEnterOle" =>
+                (TestEffect.Fixture, "Reviewed production OLE entry and terminal projection with injected button and loop results; no actual input, UI or external effects"),
+            "DesktopManagementMoveTests.RetainedStaSlotAndExactCancellation" =>
+                (TestEffect.Fixture, "Reviewed real move coordinator STA, injected operation, retained slot and cancellation; no filesystem, COM, UI, registry or service effects"),
+            "DesktopManagementMoveTests.ShellMovesFilesShortcutAndDirectory" or
+            "DesktopManagementMoveTests.ShellMovesVerbatimPrefixShortcutAndDirectory" or
+            "DesktopManagementMoveTests.ShellCollisionSkipsWithoutOverwriting" or
+            "DesktopManagementMoveTests.ShellHeldFileReportsActualPartial" or
+            "DesktopManagementMoveTests.ShellCancelsRemainingAfterCommit" or
+            "DesktopManagementMoveTests.ShellLateCollisionPreservesBothEntries" =>
+                (TestEffect.Fixture, "Reviewed IFileOperation no-UI/no-elevation/no-copy-hooks move of synthetic files in one GUID-owned PI_SCRATCH_DIR tree; no Explorer automation, user files, registry writes or services"),
             "ProcessWindowPickInputNativeTests.MarkedLeftSelectsWithoutDelivery" or
             "ProcessWindowPickInputNativeTests.MarkedEscapeCancelsWithoutDelivery" =>
                 (TestEffect.NativeAcceptance, "Real global WH_MOUSE_LL/WH_KEYBOARD_LL on original coordinator STA; GUID-marked cursor move and atomic left/Escape pair only to owned target, physical/nonmatching input passes unchanged; owned source-only enumeration/hide/restore, hidden overlay, target message counts, bounded thread/unhook cleanup and conditional cursor/foreground restore; no product/user-app input/Registry/service/settings"),

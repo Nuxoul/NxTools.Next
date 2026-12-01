@@ -59,3 +59,13 @@ The reader stages share one owner. Add a red-capable test at each production bou
 - Run project component and provenance gates relevant to the reader: `python tests/architecture/spec-contracts.py`, `python tests/architecture/gpui-component-catalog.py`, `python tests/architecture/gpui-release-contracts.py`, `python tests/architecture/markdown-editor-contracts.py`. These detect broken navigation, catalog/API drift and unauthorized framework/editor source changes, not native acceptance.
 - Set `$env:CARGO_BUILD_JOBS='1'`, `$env:CARGO_INCREMENTAL='0'`, `$env:RUSTFLAGS='-C codegen-units=256'` in each direct or background Rust invocation. Run scoped reader and protocol tests during each stage, then `cargo test -p nxtools-desktop -- --test-threads=1`, `cargo test -p nxtools-protocol`, `cargo clippy -p nxtools-desktop -p nxtools-protocol --tests --no-deps -- -D warnings`, `cargo check --workspace --tests` and `cargo fmt --all -- --check`. Scope any remediation to this slice; distinguish baseline dirty-tree failures.
 - Run affected PlatformHost build and reviewed picker/export fixtures. Validate physical input, IME, Light/Dark, minimum sizing, mixed DPI and owned picker/PDF runtime separately from automated tests. Native/live product launch and packaging require their own authorization; never infer them from source or synthetic GPUI results.
+
+## Linked source preview
+
+The explicit source-link amendment uses the existing reader's official tabs and
+readonly Editor. Verify real link pointer activation, committed target-row bounds,
+line-number parsing independently of drive syntax, retained dirty Markdown/undo,
+duplicate source identity, readonly memory/file bytes, close, read failures and
+retired origins. Both load types continue the original queued Markdown opens.
+Keep source snapshots outside Markdown watcher/save/history/export. Current results
+and remaining whole-workspace checks are in [verification](implementation-outcomes.md).

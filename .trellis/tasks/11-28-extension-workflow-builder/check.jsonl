@@ -1,0 +1,10 @@
+{"file":".trellis/tasks/11-28-extension-workflow-builder/prd.md","reason":"Requirement and acceptance mapping"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/interactions.md","reason":"Actual selection, menu, double-click, drag, shortcut and focus behavior"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/design.md","reason":"Saved/draft identity, bounded execution and effect completion"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/implement.md","reason":"Required red-capable seams and quality handoff"}
+{"file":".trellis/spec/shared/verification.md","reason":"Scoped/full checks and independent evidence classes"}
+{"file":".trellis/spec/shared/ui-component-selection.md","reason":"Released controls, parent adaptations and no screenshot-only acceptance"}
+{"file":".trellis/spec/nxtools-extensions/backend/quality-guidelines.md","reason":"Legacy compatibility and runtime lifecycle regression contracts"}
+{"file":".trellis/spec/nxtools-desktop/backend/logging-guidelines.md","reason":"Bounded correlation/terminal diagnostics without payload logging"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/completion.md","reason":"Approved true entry dispatch, compatibility, typed results and exact draft identity acceptance"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/context-authoring.md","reason":"No fabricated context fields, no typing-time click effects or implicit event enablement"}

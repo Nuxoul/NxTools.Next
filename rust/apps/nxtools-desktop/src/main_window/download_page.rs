@@ -5,6 +5,7 @@ use crate::ui::typography::{
     LINE_HEIGHT_WORKBENCH_BODY, LINE_HEIGHT_WORKBENCH_SUPPORT, TEXT_WORKBENCH_BODY,
     TEXT_WORKBENCH_SUPPORT,
 };
+use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::IconName;
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::input::{
@@ -12,8 +13,30 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::marker::{Marker, MarkerAlignment, MarkerContent, MarkerVariant};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::resizable::resize_handle;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
+use gpui_kit::{Axis, DragMoveEvent, MouseDownEvent, Pixels, Point};
+use std::cell::Cell;
+
+#[derive(Clone)]
+struct ResizeDownloadDetail {
+    start_y: Rc<Cell<Pixels>>,
+    start_height: f32,
+}
+
+impl Render for ResizeDownloadDetail {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn clamp_download_detail_height(height: f32, viewport_height: f32) -> f32 {
+    let max_height = (viewport_height * DOWNLOAD_DETAIL_MAX_RATIO)
+        .max(DOWNLOAD_DETAIL_HEIGHT)
+        .max(DOWNLOAD_DETAIL_MIN_HEIGHT);
+    height.round().clamp(DOWNLOAD_DETAIL_MIN_HEIGHT, max_height)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum DownloadTaskFilter {
@@ -188,6 +211,8 @@ pub(crate) struct DownloadDetailView<'a> {
     pub(crate) detail_error: Option<&'a str>,
     pub(crate) progress: Option<&'a DownloadProgress>,
     pub(crate) active_tab: DownloadDetailTab,
+    pub(crate) height: f32,
+    pub(crate) drag_start_y: Rc<Cell<Pixels>>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) main_window: Entity<MainWindow>,
 }
@@ -845,7 +870,23 @@ impl MainWindow {
         cx.notify();
     }
 
-    pub(crate) fn render_downloads(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn finish_download_detail_resize(&mut self) {
+        if let Some((correlation_id, started)) = self.download_detail_resize_gesture.take() {
+            info!(
+                event = "download.detail_resize.finished",
+                correlation_id = %correlation_id,
+                height = self.download_detail_height,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "download detail resize finished"
+            );
+        }
+    }
+
+    pub(crate) fn render_downloads(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let search_query = self
             .download_search_input
@@ -962,6 +1003,11 @@ impl MainWindow {
             self.retire_download_detail_scope(cx);
         }
         let detail_tab = self.download_detail_tab;
+        let detail_height = clamp_download_detail_height(
+            self.download_detail_height,
+            window.viewport_size().height.as_f32(),
+        );
+        let detail_drag_start_y = self.download_detail_drag_start_y.clone();
         let detail_scroll = self.download_detail_scroll.clone();
         let download_application = self.downloads.clone();
         let detail_main_window = main_window.clone();
@@ -974,6 +1020,8 @@ impl MainWindow {
                     detail_error: detail_error.as_deref(),
                     progress: selected_progress.as_ref(),
                     active_tab: detail_tab,
+                    height: detail_height,
+                    drag_start_y: detail_drag_start_y,
                     scroll: detail_scroll,
                     main_window: detail_main_window,
                 },
@@ -1277,10 +1325,33 @@ impl MainWindow {
             )
             .child(
                 div()
+                    .id("download-workspace-pane")
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<ResizeDownloadDetail>, window, cx| {
+                            let drag = event.drag(cx);
+                            let delta_y = (drag.start_y.get() - event.event.position.y).as_f32();
+                            let next = clamp_download_detail_height(
+                                drag.start_height + delta_y,
+                                window.viewport_size().height.as_f32(),
+                            );
+                            if (this.download_detail_height - next).abs() >= 1.0 {
+                                this.download_detail_height = next;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.finish_download_detail_resize()),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.finish_download_detail_resize()),
+                    )
                     .when_some(batch_toolbar, |workspace, toolbar| {
                         workspace.child(toolbar)
                     })
@@ -2310,14 +2381,19 @@ pub(crate) fn download_batch_toolbar(
         .read_with(cx, |application, _| application.task_removal_deletes_file())
         .unwrap_or(false);
     let batch_action = |id: &'static str,
-                        icon: MaterialIcon,
+                        icon: Icon,
                         tooltip: &'static str,
                         action: DownloadBatchAction,
                         targets: Vec<DownloadTaskId>,
                         danger: bool| {
         let application = application.clone();
-        let button = icon_action(id, icon, tooltip)
+        let button = Button::new(id)
             .ghost()
+            .debug_selector(move || id.to_string())
+            .accessibility_label(tooltip)
+            .tooltip(tooltip)
+            .icon(icon.small())
+            .small()
             .disabled(batch_busy)
             .loading(
                 application
@@ -2341,7 +2417,7 @@ pub(crate) fn download_batch_toolbar(
             .into_any_element()
     };
     let queue_action = |id: &'static str,
-                        icon: MaterialIcon,
+                        icon: gpui_kit::assets::IconName,
                         tooltip: &'static str,
                         placement: DownloadQueuePlacement| {
         let application = application.clone();
@@ -2388,7 +2464,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.resume, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-resume",
-                MaterialIcon::Download,
+                Icon::new(gpui_kit::assets::IconName::Play),
                 "开始 / 继续可运行任务",
                 DownloadBatchAction::Resume,
                 capabilities.resume_targets.clone(),
@@ -2398,7 +2474,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.retry, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-retry",
-                MaterialIcon::Download,
+                Icon::new(gpui_kit::assets::IconName::RefreshCw),
                 "重试失败任务",
                 DownloadBatchAction::Retry,
                 capabilities.retry_targets.clone(),
@@ -2408,7 +2484,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.redownload, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-redownload",
-                MaterialIcon::Download,
+                Icon::new(MaterialIcon::Download),
                 "重新下载终态任务",
                 DownloadBatchAction::Redownload,
                 capabilities.redownload_targets.clone(),
@@ -2418,7 +2494,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.pause, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-pause",
-                MaterialIcon::History,
+                Icon::new(gpui_kit::assets::IconName::Pause),
                 "暂停可暂停任务",
                 DownloadBatchAction::Pause,
                 capabilities.pause_targets.clone(),
@@ -2428,7 +2504,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.cancel, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-cancel",
-                MaterialIcon::Cancel,
+                Icon::new(MaterialIcon::Cancel),
                 "取消所选可取消任务",
                 DownloadBatchAction::Cancel,
                 capabilities.cancel_targets.clone(),
@@ -2447,7 +2523,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.queue_top, |toolbar| {
             toolbar.content(queue_action(
                 "download-batch-queue-top",
-                MaterialIcon::ArrowUpward,
+                gpui_kit::assets::IconName::ArrowUpToLine,
                 "移到队列顶部",
                 DownloadQueuePlacement::Top,
             ))
@@ -2455,7 +2531,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.queue_up, |toolbar| {
             toolbar.content(queue_action(
                 "download-batch-queue-up",
-                MaterialIcon::ArrowUpward,
+                gpui_kit::assets::IconName::ArrowUp,
                 "队列上移",
                 DownloadQueuePlacement::Up,
             ))
@@ -2463,7 +2539,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.queue_down, |toolbar| {
             toolbar.content(queue_action(
                 "download-batch-queue-down",
-                MaterialIcon::History,
+                gpui_kit::assets::IconName::ArrowDown,
                 "队列下移",
                 DownloadQueuePlacement::Down,
             ))
@@ -2471,7 +2547,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.queue_bottom, |toolbar| {
             toolbar.content(queue_action(
                 "download-batch-queue-bottom",
-                MaterialIcon::History,
+                gpui_kit::assets::IconName::ArrowDownToLine,
                 "移到队列底部",
                 DownloadQueuePlacement::Bottom,
             ))
@@ -2479,7 +2555,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.remove && deletes_files, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-remove-with-artifact",
-                MaterialIcon::Delete,
+                Icon::new(MaterialIcon::Delete),
                 "删除文件并移除",
                 DownloadBatchAction::RemoveWithArtifact,
                 task_ids.clone(),
@@ -2489,7 +2565,7 @@ pub(crate) fn download_batch_toolbar(
         .when(plan.remove, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-remove",
-                MaterialIcon::Close,
+                Icon::new(MaterialIcon::Close),
                 "从列表移除",
                 DownloadBatchAction::Remove,
                 task_ids.clone(),
@@ -2563,12 +2639,61 @@ pub(crate) fn download_task_detail(theme: Theme, view: DownloadDetailView<'_>) -
         detail_error,
         progress,
         active_tab,
+        height,
+        drag_start_y,
         scroll,
         main_window,
     } = view;
     let task_id = task.task.id();
     let tab_main_window = main_window.clone();
     let tab_scroll = scroll.clone();
+    let drag_owner = main_window.downgrade();
+    let reset_owner = main_window.downgrade();
+    let payload = ResizeDownloadDetail {
+        start_y: drag_start_y.clone(),
+        start_height: height,
+    };
+    let resize_divider = resize_handle("download-detail-resize-handle", Axis::Vertical)
+        .debug_selector(|| "download-detail-resize-handle".into())
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, _| {
+            drag_start_y.set(event.position.y);
+        })
+        .on_drag(payload, move |drag, _: &Point<Pixels>, window, cx| {
+            let drag = drag.clone();
+            let owner = drag_owner.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = owner.update(cx, |this, _| {
+                    this.finish_download_detail_resize();
+                    let correlation_id = uuid::Uuid::new_v4();
+                    this.download_detail_resize_gesture =
+                        Some((correlation_id, std::time::Instant::now()));
+                    info!(
+                        event = "download.detail_resize.started",
+                        correlation_id = %correlation_id,
+                        height = this.download_detail_height,
+                        "download detail resize started"
+                    );
+                });
+            });
+            cx.new(|_| drag)
+        })
+        .on_double_click(move |_, window, cx| {
+            let owner = reset_owner.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    this.finish_download_detail_resize();
+                    let correlation_id = uuid::Uuid::new_v4();
+                    this.download_detail_height = DOWNLOAD_DETAIL_HEIGHT;
+                    info!(
+                        event = "download.detail_resize.reset",
+                        correlation_id = %correlation_id,
+                        height = this.download_detail_height,
+                        "download detail height reset"
+                    );
+                    cx.notify();
+                });
+            });
+        });
     let tabs = div().debug_selector(|| "download-detail-tabs".into()).h(px(DOWNLOAD_DETAIL_TAB_HEIGHT)).flex_none()
         .child(TabBar::new("download-detail-tab-bar").underline().small()
             .selected_index(active_tab as usize)
@@ -2615,13 +2740,20 @@ pub(crate) fn download_task_detail(theme: Theme, view: DownloadDetailView<'_>) -
 
     div()
         .debug_selector(|| "download-task-detail".into())
-        .h(px(DOWNLOAD_DETAIL_HEIGHT))
+        .h(px(height))
         .flex_none()
-        .border_t_1()
-        .border_color(theme.border_subtle)
         .bg(theme.surface)
         .flex()
         .flex_col()
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .flex_none()
+                .relative()
+                .bg(theme.border_subtle)
+                .child(resize_divider),
+        )
         .child(tabs)
         .child(
             div()

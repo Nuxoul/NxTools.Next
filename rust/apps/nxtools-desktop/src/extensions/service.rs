@@ -9,7 +9,10 @@ use crate::{
     clipboard_worker::ClipboardCaptureWorkerHandle,
 };
 use nxtools_download::{DownloadEngine, NoopDownloadRequestResolver, WeakDownloadEngine};
-use nxtools_extensions::{ExtensionRuntime, InvokeRequest, PackageRegistry, RuntimeError};
+use nxtools_extensions::{
+    ExtensionRuntime, InvokeRequest, PackageRegistry, RuntimeError,
+    workflow::{WorkflowInput, WorkflowRole},
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -74,6 +77,7 @@ pub(crate) struct ExtensionService {
     storage: Option<Arc<DesktopStorage>>,
     pub(crate) events: super::committed_events::EventControl,
     pub(crate) manual_effects: super::manual_runs::ManualEffects,
+    pub(crate) workflow_access: super::feature_adapters::workflow_access::WorkflowAccess,
 }
 impl ExtensionService {
     pub(crate) fn shutdown_and_wait(&self) -> anyhow::Result<()> {
@@ -162,6 +166,8 @@ impl ExtensionService {
         let handle = executor.handle().clone();
         let (shutdown, stop) = tokio::sync::oneshot::channel();
         let manual_effects = adapter.manual_effects.clone();
+        let workflow_access = adapter.workflow_access.clone();
+        workflow_access.publish(registry.clone());
         let publication = Arc::new(Mutex::new(()));
         let storage = storage
             .map(|(path, root)| DesktopStorage::new(path, root, publication.clone()).map(Arc::new))
@@ -203,6 +209,7 @@ impl ExtensionService {
             storage,
             events: Default::default(),
             manual_effects,
+            workflow_access,
         };
         service.install_resolver(registry)?;
         if let Some(storage) = service.storage.clone() {
@@ -269,6 +276,7 @@ impl ExtensionService {
         engine.set_request_resolver(Arc::new(PublishingResolver))?;
         after_install();
         self.runtime.publish_registry(registry.clone())?;
+        self.workflow_access.publish(registry.clone());
         self.install_resolver(registry)?;
         Ok(())
     }
@@ -279,12 +287,13 @@ impl ExtensionService {
             .ok_or_else(|| anyhow::anyhow!("download owner unavailable"))?;
         if registry.packages.iter().any(|package| {
             package.enabled
-                && package.trust.is_some()
-                && package
-                    .manifest
-                    .handlers
-                    .iter()
-                    .any(|handler| handler.feature == "downloads" && handler.entry == "resolve")
+                && package.manifest.handlers.iter().any(|handler| {
+                    handler.feature == "downloads"
+                        && handler.entry == "resolve"
+                        && (package.trust.is_some()
+                            || builtin_workflow_role(package, handler)
+                                == Some(WorkflowRole::DownloadResolve))
+                })
         }) {
             engine.set_request_resolver(Arc::new(ExtensionDownloadResolver::new(
                 registry,
@@ -358,9 +367,39 @@ impl ExtensionService {
         self.executor
             .spawn(async move { runtime.invoke(request).await })
     }
+    /// Typed saved invocation for a reviewed built-in Workflow; the Handler stays authoritative.
+    pub(crate) fn invoke_current_workflow_with_context(
+        &self,
+        request: InvokeRequest,
+        content_hash: String,
+        input: WorkflowInput,
+    ) -> tokio::task::JoinHandle<Result<nxtools_extensions::InvokeOutcome, RuntimeError>> {
+        let runtime = self.runtime.clone();
+        self.executor.spawn(async move {
+            runtime
+                .invoke_current_workflow_with_context(request, &content_hash, input)
+                .await
+        })
+    }
     pub(crate) fn executor(&self) -> tokio::runtime::Handle {
         self.executor.clone()
     }
+}
+/// Saved built-in Workflow registration: no Script runtime and a supported Handler role.
+/// This admits the exact Handler without implying Script trust for the package.
+pub(crate) fn builtin_workflow_role(
+    package: &nxtools_extensions::InstalledPackage,
+    handler: &nxtools_extensions::Handler,
+) -> Option<WorkflowRole> {
+    if package.manifest.runtime.is_some()
+        || !matches!(
+            handler.action,
+            nxtools_extensions::DeclarativeAction::Workflow { .. }
+        )
+    {
+        return None;
+    }
+    WorkflowRole::from_entry(&handler.feature, &handler.entry)
 }
 impl ResolverInvoker for ExtensionService {
     fn invoke<'a>(&'a self, request: InvokeRequest) -> HandlerFuture<'a> {

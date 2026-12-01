@@ -71,6 +71,7 @@ struct StateInner {
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
+    default_size_hint: Option<Pixels>,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
 }
@@ -323,6 +324,7 @@ impl ListState {
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
+            default_size_hint: None,
             item_measurement_ready: None,
             follow_state: FollowState::default(),
         })));
@@ -347,6 +349,37 @@ impl ListState {
     pub fn with_uniform_item_height(self, height: Pixels) -> Self {
         self.apply_uniform_item_height(height);
         self
+    }
+
+    /// Switch to visible-only lazy measurement with a persistent estimated height hint for
+    /// unmeasured items, surviving subsequent resets, splices, and width changes.
+    pub fn set_estimated_item_height(&self, height: Pixels) {
+        let size_hint = Size {
+            width: px(0.),
+            height,
+        };
+        let mut state = self.0.borrow_mut();
+        state.measuring_behavior = ListMeasuringBehavior::Visible;
+        state.default_size_hint = Some(height);
+        if state.items.summary().has_unknown_height {
+            let new_items = state
+                .items
+                .iter()
+                .map(|item| match item {
+                    ListItem::Unmeasured {
+                        size_hint: None,
+                        focus_handle,
+                    } => ListItem::Unmeasured {
+                        size_hint: Some(size_hint),
+                        focus_handle: focus_handle.clone(),
+                    },
+                    other => other.clone(),
+                })
+                .collect::<Vec<_>>();
+            let mut tree = SumTree::default();
+            tree.extend(new_items, ());
+            state.items = tree;
+        }
     }
 
     /// Reset this instantiation of the list state.
@@ -506,12 +539,16 @@ impl ListState {
         let mut new_items = old_items.slice(&Count(old_range.start), Bias::Right);
         old_items.seek_forward(&Count(old_range.end), Bias::Right);
 
+        let default_size_hint = state.default_size_hint.map(|height| Size {
+            width: px(0.),
+            height,
+        });
         let mut spliced_count = 0;
         new_items.extend(
             focus_handles.into_iter().map(|focus_handle| {
                 spliced_count += 1;
                 ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: default_size_hint,
                     focus_handle,
                 }
             }),
@@ -1573,7 +1610,12 @@ impl Element for List {
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: state.default_size_hint.map(|height| {
+                        item.size_hint().unwrap_or(Size {
+                            width: px(0.),
+                            height,
+                        })
+                    }),
                     focus_handle: item.focus_handle(),
                 }),
                 (),

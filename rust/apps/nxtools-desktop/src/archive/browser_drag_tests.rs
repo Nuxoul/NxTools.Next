@@ -427,9 +427,10 @@ fn production_row_drag_tree_freezes_explicit_implicit_empty_and_unknown_from_sna
     movement(&mut surface, 3, 12., true);
     let (_, command) = take_drag(&endpoint);
     assert_eq!(command.action, "locate");
-    let items = command.items.expect("receiver folder");
+    let items = command.items.expect("direct marker");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "source");
+    assert_eq!(items[0].name, "selected-files");
+    assert!(!items[0].directory && items[0].entry.ordinal == Some(0));
     view.read_with(&surface, |view, _| {
         let selection = view
             .frozen_drop_for_test()
@@ -479,9 +480,10 @@ fn production_row_drag_tree_directory_pointer_freezes_or_rejects_hidden_member_w
         let (_, command) = take_drag(&endpoint);
         assert_eq!(command.action, "locate");
         assert!(command.authorization_id.is_none());
-        let items = command.items.expect("receiver folder");
+        let items = command.items.expect("direct marker");
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, "tree");
+        assert_eq!(items[0].name, "selected-files");
+        assert!(!items[0].directory && items[0].entry.ordinal == Some(7));
         view.read_with(&surface, |view, _| {
             let selection = view
                 .frozen_drop_for_test()
@@ -489,7 +491,7 @@ fn production_row_drag_tree_directory_pointer_freezes_or_rejects_hidden_member_w
                 .as_ref()
                 .expect("selection");
             assert_eq!(selection.ordinals, vec![7], "encrypted={encrypted}");
-            assert_eq!(selection.strip_prefix.as_deref(), Some("tree/"));
+            assert!(selection.strip_prefix.is_none());
         });
     }
 }
@@ -1175,17 +1177,17 @@ fn ordinary_directory_drag_held_row_enqueues_all_256_files_before_release(cx: &m
         .expect("complete ordinary directory command");
     assert_eq!(command.source_window_handle, 917);
     assert_eq!(command.action, "locate");
-    let items = command.items.expect("receiver folder");
+    let items = command.items.expect("direct marker");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "ordinary");
-    assert!(items[0].directory);
+    assert_eq!(items[0].name, "selected-files");
+    assert!(!items[0].directory && items[0].entry.ordinal == Some(0));
     view.read_with(&surface, |view, _| {
         let drop = view.frozen_drop_for_test();
         assert_eq!(drop.codepage, 936);
         assert_eq!(drop.source, PathBuf::from(r"C:\owned\source.zip"));
         let selection = drop.selection.as_ref().expect("whole subtree");
         assert_eq!(selection.ordinals, (0..256).collect::<Vec<_>>());
-        assert_eq!(selection.strip_prefix.as_deref(), Some("ordinary/"));
+        assert!(selection.strip_prefix.is_none());
         assert_eq!(selection.browser.source.native, "v1:owned");
     });
     assert!(
@@ -1428,4 +1430,71 @@ fn production_selected_drop_reconnected_receipt_cannot_start_extraction(cx: &mut
         replacement.try_recv().is_err(),
         "old location cannot enqueue work on replacement pipe"
     );
+}
+
+#[gpui_kit::test]
+fn right_panel_select_all_extracts_directly_while_left_tree_drags_keep_wrapper_folder(
+    cx: &mut TestAppContext,
+) {
+    // 1. Left tree root wraps whole archive in <archive_stem>.
+    let (view, mut surface, endpoint) = mount(cx);
+    install_tree(&view, &mut surface);
+    let origin = tree_down(&mut surface, "archive-tree-label-");
+    tree_move(&mut surface, origin, 12., true);
+    let (_, command) = take_drag(&endpoint);
+    assert_eq!(command.action, "locate");
+    let items = command.items.expect("root wrapper folder");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "source");
+    assert!(items[0].directory);
+    view.read_with(&surface, |view, _| {
+        assert!(view.frozen_drop_for_test().selection.is_none());
+    });
+
+    // 2. Left tree subfolder wraps subtree in the folder's own name.
+    let (view, mut surface, endpoint) = mount(cx);
+    install_tree(&view, &mut surface);
+    let origin = tree_down(&mut surface, "archive-tree-label-tree");
+    tree_move(&mut surface, origin, 12., true);
+    let (_, command) = take_drag(&endpoint);
+    assert_eq!(command.action, "locate");
+    let items = command.items.expect("subfolder wrapper");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "tree");
+    assert!(items[0].directory);
+    view.read_with(&surface, |view, _| {
+        let selection = view
+            .frozen_drop_for_test()
+            .selection
+            .as_ref()
+            .expect("subtree selection");
+        assert_eq!(selection.strip_prefix.as_deref(), Some("tree/"));
+    });
+
+    // 3. Right panel Select All (files + subfolders inside a nested directory) extracts directly.
+    let (view, mut surface, endpoint) = mount(cx);
+    install_tree(&view, &mut surface);
+    surface.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.navigate("tree".into(), window, cx);
+            view.model.as_mut().expect("model").select_all();
+        })
+    });
+    draw(&mut surface);
+    let origin = tree_down(&mut surface, "archive-folder-tree/sub");
+    tree_move(&mut surface, origin, 12., true);
+    let (_, command) = take_drag(&endpoint);
+    assert_eq!(command.action, "locate");
+    let items = command.items.expect("direct marker");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "selected-files");
+    assert!(!items[0].directory && items[0].entry.ordinal.is_some());
+    view.read_with(&surface, |view, _| {
+        let selection = view
+            .frozen_drop_for_test()
+            .selection
+            .as_ref()
+            .expect("nested direct selection");
+        assert_eq!(selection.strip_prefix.as_deref(), Some("tree/"));
+    });
 }

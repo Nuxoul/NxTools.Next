@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Text;
 
 namespace NxTools.PlatformHost.Windows;
 
@@ -13,9 +14,12 @@ internal static class NativeUiaCom
     internal const int WrongThread = unchecked((int)0x8001010E);
     internal const int Failure = unchecked((int)0x80004005);
     internal const int NoInterface = unchecked((int)0x80004002);
+    internal const int NotImplemented = unchecked((int)0x80004001);
+    internal const int TimedOut = unchecked((int)0x80131505); // UIA_E_TIMEOUT
     internal static readonly Guid AutomationId = new("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee");
     internal static readonly Guid Automation2Id = new("34723aff-0c9d-49d0-9896-7ab52df8cd8a");
     internal static readonly Guid ValuePatternId = new("a94cd8b1-0844-4cd6-9d2d-640537ab39e9");
+    internal static readonly Guid TextPatternId = new("32eba289-3583-42c9-9c59-3b6d9a1e9b6a");
 
     internal static T Method<T>(nint pointer, int slot) where T : Delegate =>
         Marshal.GetDelegateForFunctionPointer<T>(
@@ -62,6 +66,8 @@ internal static class NativeUiaCom
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int IntOut(nint self, out int result);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    internal delegate int IntInPtrOut(nint self, int value, out nint result);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int HandleOut(nint self, out nint result);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int IntIn(nint self, int value);
@@ -86,6 +92,8 @@ internal static class NativeUiaCom
     internal static extern int VariantClear(ref NativeUiaVariant variant);
     [DllImport("oleaut32.dll", ExactSpelling = true)]
     internal static extern void SysFreeString(nint value);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern uint SysStringLen(nint value);
 }
 
 // 24-byte x64 VARIANT: vt at offset 0; the BSTR union arm at offset 8.
@@ -125,7 +133,7 @@ internal sealed class NativeUiAutomation : IDisposable
 
     private nint Client => _client != 0 ? _client : throw new ObjectDisposedException(nameof(NativeUiAutomation));
 
-    internal void SetTimeouts(int milliseconds)
+    internal void SetTimeouts(int milliseconds, bool disableAutoSetFocus = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(milliseconds);
         var iid = NativeUiaCom.Automation2Id;
@@ -134,6 +142,8 @@ internal sealed class NativeUiAutomation : IDisposable
         {
             // IUIAutomation has 58 slots (0..57); IUIAutomation2 appends AutoSetFocus
             // get/put, ConnectionTimeout get/put, TransactionTimeout get/put.
+            if (disableAutoSetFocus)
+                NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntIn>(automation2, 59)(automation2, 0));
             NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntIn>(automation2, 61)(automation2, milliseconds));
             NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntIn>(automation2, 63)(automation2, milliseconds));
         }
@@ -335,6 +345,25 @@ internal sealed class NativeUiaElement(nint ownedPointer) : NativeUiaReference(o
         return owned is nint element ? new NativeUiaElement(element) : null;
     }
 
+    internal bool IsPassword
+    {
+        get
+        {
+            var pointer = Handle;
+            NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(pointer, 35)(pointer, out var isPassword));
+            return isPassword != 0; // get_CurrentIsPassword returns Win32 BOOL.
+        }
+    }
+
+    internal NativeUiaTextPattern? TextPattern()
+    {
+        var pointer = Handle;
+        var iid = NativeUiaCom.TextPatternId;
+        var hr = NativeUiaCom.Method<NativeUiaCom.PatternAs>(pointer, 14)(
+            pointer, 10014, ref iid, out var pattern); // UIA_TextPatternId
+        return hr >= 0 && pattern == 0 ? null : new NativeUiaTextPattern(NativeUiaCom.Required(hr, pattern));
+    }
+
     internal NativeUiaValuePattern? ValuePattern()
     {
         var pointer = Handle;
@@ -399,6 +428,53 @@ internal sealed class NativeUiaValuePattern(nint ownedPointer) : NativeUiaRefere
         {
             NativeUiaCom.SysFreeString(bstr);
         }
+    }
+}
+
+internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReference(ownedPointer)
+{
+    private const int MaximumRanges = 64;
+
+    internal string? ReadSelection(int maximumLength, Action checkpoint)
+    {
+        var pointer = Handle;
+        NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(pointer, 8)(pointer, out var supported));
+        if (supported == 0) return null; // SupportedTextSelection_None
+        checkpoint();
+        var hr = NativeUiaCom.Method<NativeUiaCom.NoArgOut>(pointer, 5)(pointer, out var array); // GetSelection
+        if (hr >= 0 && array == 0) return string.Empty; // No selection or caret.
+        array = NativeUiaCom.Required(hr, array);
+        try
+        {
+            checkpoint();
+            NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(array, 3)(array, out var count)); // get_Length
+            if (count is < 0 or > MaximumRanges) throw new InvalidDataException();
+            var text = new StringBuilder();
+            for (var index = 0; index < count; index++)
+            {
+                checkpoint();
+                hr = NativeUiaCom.Method<NativeUiaCom.IntInPtrOut>(array, 4)(array, index, out var range); // GetElement
+                range = NativeUiaCom.Required(hr, range);
+                try
+                {
+                    checkpoint();
+                    var remaining = maximumLength - text.Length;
+                    // Request one code unit beyond the budget to detect a provider-truncated result.
+                    hr = NativeUiaCom.Method<NativeUiaCom.IntInPtrOut>(range, 12)(range, remaining + 1, out var bstr); // GetText
+                    try
+                    {
+                        NativeUiaCom.Check(hr);
+                        if (bstr == 0) continue;
+                        if (NativeUiaCom.SysStringLen(bstr) > (uint)remaining) throw new InvalidDataException();
+                        text.Append(Marshal.PtrToStringBSTR(bstr));
+                    }
+                    finally { if (bstr != 0) NativeUiaCom.SysFreeString(bstr); }
+                }
+                finally { Marshal.Release(range); }
+            }
+            return text.ToString();
+        }
+        finally { Marshal.Release(array); }
     }
 }
 

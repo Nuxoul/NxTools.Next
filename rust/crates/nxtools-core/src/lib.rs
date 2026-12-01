@@ -9,6 +9,20 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 pub mod archive;
+pub mod desktop_management;
+pub use desktop_management::{
+    DesktopBasket, DesktopBasketLayout, DesktopEdge, DesktopManagementSettings, DesktopTileSize,
+};
+pub mod mouse_gestures;
+pub use mouse_gestures::{
+    AppGestureProfile, FREEFORM_PRESET_TEMPLATES, FreeformPresetTemplate, GestureAction,
+    GestureBuiltinAction, GestureTriggerButton, GestureWindowOperation, MouseGestureBinding,
+    MouseGesturesSettings, PRESET_GESTURE_TEMPLATES, PresetGestureTemplate,
+    custom_gesture_pattern_key, custom_stroke_similarity, default_mouse_gesture_bindings,
+    format_gesture_pattern_arrows, freeform_preset_points, is_custom_gesture_pattern,
+    normalize_excluded_process, normalize_gesture_pattern, normalize_hex_color,
+    normalize_shortcut_key, resample_normalize_stroke, validate_gesture_pattern,
+};
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
@@ -206,7 +220,7 @@ impl ProcessBlacklistSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub theme: ThemePreference,
     pub platform_pipe_name: String,
@@ -222,6 +236,10 @@ pub struct AppConfig {
     pub quick_launch: QuickLaunchSettings,
     #[serde(default)]
     pub floating_assistant: FloatingAssistantSettings,
+    #[serde(default)]
+    pub desktop_management: DesktopManagementSettings,
+    #[serde(default)]
+    pub mouse_gestures: MouseGesturesSettings,
     #[serde(default = "legacy_process_blacklist")]
     pub process_blacklist: ProcessBlacklistSettings,
     #[serde(default)]
@@ -247,6 +265,8 @@ impl Default for AppConfig {
             clipboard: ClipboardSettings::default(),
             quick_launch: QuickLaunchSettings::default(),
             floating_assistant: FloatingAssistantSettings::default(),
+            desktop_management: DesktopManagementSettings::default(),
+            mouse_gestures: MouseGesturesSettings::default(),
             process_blacklist: ProcessBlacklistSettings::default(),
             download: DownloadSettings::default(),
             archive: ArchiveSettings::default(),
@@ -1642,6 +1662,14 @@ impl AppConfig {
         config.normalize();
         config.extensions.validate().map_err(anyhow::Error::new)?;
         config.archive.validate().map_err(anyhow::Error::msg)?;
+        config
+            .desktop_management
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+        config
+            .mouse_gestures
+            .validate()
+            .map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 
@@ -1670,6 +1698,8 @@ impl AppConfig {
         self.clipboard.excluded_processes = self.process_blacklist.clipboard_processes();
         self.quick_launch.normalize();
         self.floating_assistant.normalize();
+        self.desktop_management.normalize();
+        self.mouse_gestures.normalize();
         self.markdown_reader.font_size = self.markdown_reader.font_size.clamp(
             MarkdownReaderSettings::MIN_FONT_SIZE,
             MarkdownReaderSettings::MAX_FONT_SIZE,
@@ -1718,6 +1748,10 @@ impl AppConfig {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         self.extensions.validate().map_err(anyhow::Error::new)?;
         self.archive.validate().map_err(anyhow::Error::msg)?;
+        self.desktop_management
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+        self.mouse_gestures.validate().map_err(anyhow::Error::msg)?;
         let json = serde_json::to_string_pretty(self)?;
         let file_name = path
             .file_name()
@@ -1798,6 +1832,37 @@ impl AppConfig {
     pub fn update_archive_settings(path: &Path, settings: ArchiveSettings) -> Result<Self> {
         settings.validate().map_err(anyhow::Error::msg)?;
         Self::update_section(path, |config| config.archive = settings)
+    }
+
+    /// Merges only edited basket leaves under the original locked reread/atomic write.
+    /// Removed IDs are not resurrected; unregistering metadata never touches content.
+    pub fn merge_desktop_management_settings(
+        path: &Path,
+        baseline: &DesktopManagementSettings,
+        desired: &DesktopManagementSettings,
+    ) -> Result<Self> {
+        let mut baseline = baseline.clone();
+        let mut desired = desired.clone();
+        baseline.normalize();
+        desired.normalize();
+        baseline.validate().map_err(anyhow::Error::msg)?;
+        desired.validate().map_err(anyhow::Error::msg)?;
+        Self::try_update_section(path, |config| {
+            config
+                .desktop_management
+                .merge_changes(&baseline, &desired)
+                .map_err(anyhow::Error::msg)
+        })
+    }
+
+    /// Validates and commits only the mouse gestures section under the original config lock.
+    pub fn update_mouse_gestures_settings(
+        path: &Path,
+        mut settings: MouseGesturesSettings,
+    ) -> Result<Self> {
+        settings.normalize();
+        settings.validate().map_err(anyhow::Error::msg)?;
+        Self::update_section(path, |config| config.mouse_gestures = settings)
     }
 
     /// Commits only the floating assistant section against the latest on-disk config.

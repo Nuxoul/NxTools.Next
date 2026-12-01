@@ -73,9 +73,11 @@ internal static class ArchiveSelectionHandlerPlan
         var root = parent + @"\shell\" + GroupedCascadeId;
         if (layout == "cascade")
         {
+            var rootMultiSelect = commands.Any(command => MultiSelectModel(command.Command) == "Player") ? "Player" : "Single";
             Add(changes, root, "MUIVerb", "NxTools", root);
             Add(changes, root, "SubCommands", "", root);
             Add(changes, root, "Icon", icon, root);
+            Add(changes, root, "MultiSelectModel", rootMultiSelect, root);
         }
         foreach (var command in commands)
         {
@@ -83,11 +85,15 @@ internal static class ArchiveSelectionHandlerPlan
             var owned = layout == "cascade" ? root : key;
             Add(changes, key, "MUIVerb", command.Label, owned);
             if (layout == "flat") Add(changes, key, "Icon", icon, owned);
+            Add(changes, key, "MultiSelectModel", MultiSelectModel(command.Command), owned);
             Add(changes, key + @"\command", "DelegateExecute", command.Clsid.ToString("B").ToUpperInvariant(), owned);
         }
     }
 
     internal static bool IsCreation(string command) => command is "create" or "create_zip" or "create_7z";
+
+    /// <summary>Player passes the full multi-selection in one invocation (and avoids the 15-item Document limit).</summary>
+    internal static string MultiSelectModel(string command) => command is "open" or "test" ? "Single" : "Player";
 
     private static void Add(List<ArchiveRegistryValueChange> changes, string key, string name, string value, string root) =>
         changes.Add(new(new(key, name, root), ArchiveRegistryValue.String(value)));

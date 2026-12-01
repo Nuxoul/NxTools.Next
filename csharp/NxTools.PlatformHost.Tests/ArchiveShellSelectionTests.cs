@@ -26,16 +26,23 @@ internal static class ArchiveShellSelectionTests
             try
             {
                 Check(CallExplorerTitle(pointer, selection, out var title) == 0, "selection title succeeds");
-                try { Check(Marshal.PtrToStringUni(title) == $"压缩为“报告.{extension}”", "actual selection filename and fixed format"); }
+                try { Check(Marshal.PtrToStringUni(title) == $"压缩为“selected.{extension}”", "multi-select uses common parent folder name (Bandizip alignment)"); }
                 finally { Marshal.FreeCoTaskMem(title); }
-                foreach (var (filename, attributes) in new[] { ("folder.with.dot", 0x20000000u), (".gitignore", 0u) })
+                foreach (var (casePaths, attributes, expectedBase) in new (string[], uint, string)[]
                 {
-                    var query = new FakeArray([new FakeItem(@"C:\selected\" + filename) { Attributes = attributes }]);
+                    ([@"C:\selected\报告.txt"], 0u, "报告"),
+                    ([@"C:\selected\folder.with.dot"], 0x20000000u, "folder.with.dot"),
+                    ([@"C:\selected\.gitignore"], 0u, ".gitignore"),
+                    ([@"C:\a.txt", @"C:\b.bin"], 0u, "a"),
+                    ([@"C:\left\first.txt", @"C:\right\second.bin"], 0u, "first"),
+                })
+                {
+                    var query = new FakeArray(casePaths.Select(p => new FakeItem(p) { Attributes = attributes }).ToArray());
                     var queryPointer = Marshal.GetComInterfaceForObject(query, typeof(IShellItemArray));
                     try
                     {
                         Check(CallExplorerTitle(pointer, queryPointer, out var queryTitle) == 0, "current query selection title");
-                        try { Check(Marshal.PtrToStringUni(queryTitle) == $"压缩为“{filename}.{extension}”", "folder and dotfile names match original Rust draft"); }
+                        try { Check(Marshal.PtrToStringUni(queryTitle) == $"压缩为“{expectedBase}.{extension}”", "single/root/mixed selection title matches Rust draft: " + expectedBase); }
                         finally { Marshal.FreeCoTaskMem(queryTitle); }
                     }
                     finally { Marshal.Release(queryPointer); }
@@ -88,6 +95,9 @@ internal static class ArchiveShellSelectionTests
                 Check(plan.Changes.Count(change => change.Target.ValueName == "MUIVerb" && Equals(change.Value.Data, expected)) == 2, "same label on file and folder menus");
             }
             Check(plan.Changes.All(change => change.Value.Data is not string value || !value.Contains("%1")), "no per-item invocation");
+            var expectedPlayerCount = layout == "cascade" ? 8 : 6;
+            Check(plan.Changes.Count(change => change.Target.ValueName == "MultiSelectModel" && Equals(change.Value.Data, "Player")) == expectedPlayerCount,
+                "creation cascade roots and verbs declare MultiSelectModel=Player so Explorer passes all selected items once");
             var icon = "\"C:\\Program Files\\NxTools\\NxTools.exe\",-2";
             var withIcons = ArchiveSelectionHandlerPlan.Create(@"C:\Program Files\NxTools\NxTools.ShellSelectionHelper.exe", 2,
                 new ArchiveIntegrationIntent(true, false, [".zip"]) { MenuLayout = layout });

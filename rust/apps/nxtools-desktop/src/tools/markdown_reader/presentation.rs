@@ -62,7 +62,7 @@ pub(super) struct Paper {
     pub(super) background: gpui_kit::Hsla,
     pub(super) ink: gpui_kit::Hsla,
     pub(super) muted: gpui_kit::Hsla,
-    border: gpui_kit::Hsla,
+    pub(super) border: gpui_kit::Hsla,
     code: gpui_kit::Hsla,
     table_head: gpui_kit::Hsla,
 }

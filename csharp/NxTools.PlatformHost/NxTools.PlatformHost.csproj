@@ -11,6 +11,8 @@
     <!-- The RID-selected x64 loader is a NuGet runtime asset; avoid the SDK's additional loose copies. -->
     <WebView2NeverCopyLoaderDllToOutputDirectory>true</WebView2NeverCopyLoaderDllToOutputDirectory>
     <SelfContained>false</SelfContained>
+    <!-- Limited to ClipboardNativeBuffers: clipboard payload spans over owned native memory. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />

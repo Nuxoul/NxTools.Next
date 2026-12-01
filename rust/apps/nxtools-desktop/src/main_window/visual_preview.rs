@@ -4,12 +4,20 @@ use crate::notifications::NotificationAction;
 use gpui_kit::{Bounds, WindowBounds, WindowDecorations, WindowOptions, size};
 
 mod archive;
+mod consent_focus;
 mod extensions;
 pub(crate) mod final_gallery;
 mod notification_positions;
 mod quick_settings;
 
 pub(crate) fn requested(arguments: &[String]) -> anyhow::Result<bool> {
+    if std::env::var_os("NXTOOLS_PREVIEW_CONSENT_FOCUS").is_some()
+        || arguments
+            .first()
+            .is_some_and(|image| diagnostic_image(image))
+    {
+        return Ok(true);
+    }
     let Some(index) = arguments.iter().position(|value| value == "--ui-preview") else {
         return Ok(false);
     };
@@ -20,8 +28,23 @@ pub(crate) fn requested(arguments: &[String]) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+fn diagnostic_image(image: &str) -> bool {
+    std::path::Path::new(image)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("NxTools.ConsentDiagnostic.exe"))
+}
+
+fn consent_diagnostic_requested() -> bool {
+    std::env::var_os("NXTOOLS_PREVIEW_CONSENT_FOCUS").is_some()
+        || std::env::args_os()
+            .next()
+            .is_some_and(|image| diagnostic_image(&image.to_string_lossy()))
+}
+
 pub(crate) fn run() {
     if std::env::var_os("NXTOOLS_PREVIEW_FINAL_GALLERY").is_some()
+        || consent_diagnostic_requested()
         || std::env::var_os("NXTOOLS_PREVIEW_EXTENSIONS").is_some()
         || std::env::var_os("NXTOOLS_PREVIEW_COMPLETION_CENTER").is_some()
     {
@@ -60,6 +83,13 @@ fn run_isolated() {
                     return;
                 }
                 Err(_) => {}
+            }
+            if consent_diagnostic_requested() {
+                if consent_focus::open(cx).is_err() {
+                    eprintln!("ui.preview.failed stage=consent_focus");
+                    cx.quit();
+                }
+                return;
             }
             if let Some(path) = std::env::var_os("NXTOOLS_PREVIEW_MARKDOWN") {
                 let split =
@@ -259,5 +289,20 @@ mod tests {
                 "invalid preview must not fall through to runtime"
             );
         }
+    }
+
+    #[test]
+    fn diagnostic_image_never_falls_through_to_product_startup() {
+        for arguments in [
+            vec!["NxTools.ConsentDiagnostic.exe".to_owned()],
+            vec![
+                "NXTOOLS.CONSENTDIAGNOSTIC.EXE".to_owned(),
+                "--background".to_owned(),
+            ],
+        ] {
+            assert!(requested(&arguments).expect("diagnostic-only startup"));
+        }
+        assert!(!diagnostic_image("NxTools.exe"));
+        assert!(!diagnostic_image("nxtools-desktop.exe"));
     }
 }

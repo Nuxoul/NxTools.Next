@@ -158,17 +158,19 @@ fn markdown_settings_compact_horizontal_light_dark_bounds_and_scroll(cx: &mut Te
             );
             assert!((label.center().y - control.center().y).abs() <= px(1.));
             assert_eq!(control.size.height, px(32.));
-            assert_eq!(control.size.width, px(168.));
+            assert!(
+                control.size.width >= px(160.),
+                "control lane width: {selector}"
+            );
             assert!(control.right() <= viewport.right());
             if let Some(right) = right {
                 assert_eq!(control.right(), right, "shared control edge");
             }
             right = Some(control.right());
         }
-        for label in ["宽版正文", "宽窗默认固定大纲"] {
-            let switch = semantic_control(surface, label, Role::Switch, false);
-            assert_eq!(switch.size, size(px(36.), px(20.)));
-            assert_eq!(Some(switch.right()), right);
+        for label in ["标准", "宽版", "默认收起", "宽窗固定"] {
+            let toggle = semantic_control(surface, label, Role::Button, false);
+            assert_eq!(toggle.size.height, px(24.));
         }
         for selector in [
             "markdown-font-default-smaller",
@@ -253,8 +255,8 @@ fn markdown_settings_association_availability_and_busy_states(cx: &mut TestAppCo
                     surface.run_until_parked();
                 }
             }
-            for label in ["宽版正文", "宽窗默认固定大纲"] {
-                let target = semantic_control(surface, label, Role::Switch, busy);
+            for label in ["标准", "宽版", "默认收起", "宽窗固定"] {
+                let target = semantic_control(surface, label, Role::Button, busy);
                 if busy {
                     surface.simulate_click(target.center(), Modifiers::default());
                     surface.run_until_parked();

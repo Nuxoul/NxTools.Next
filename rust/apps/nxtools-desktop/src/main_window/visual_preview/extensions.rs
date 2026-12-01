@@ -7,6 +7,9 @@ pub(super) fn open(cx: &mut App) -> anyhow::Result<()> {
     let root = PathBuf::from(std::env::var("PI_SCRATCH_DIR")?)
         .join(format!("extensions-ui-preview-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root)?;
+    let scene = std::env::var("NXTOOLS_PREVIEW_EXTENSIONS")
+        .ok()
+        .filter(|value| value != "1");
     // Synthetic presentation fixture only; no native preference reader is connected.
     cx.set_global(crate::ui::motion::UiMotionPreference::Known {
         reduced_motion: false,
@@ -14,10 +17,57 @@ pub(super) fn open(cx: &mut App) -> anyhow::Result<()> {
     cx.set_reduce_motion(false);
     for (mode, width, height, populated) in [
         ("extensions-empty", 1060.0, 650.0, false),
+        ("extensions-workflow", 1060.0, 650.0, false),
+        ("extensions-workflow-minimum", 920.0, 480.0, false),
+        ("extensions-workflow-empty", 1060.0, 650.0, false),
+        ("extensions-workflow-parameter", 1060.0, 650.0, false),
+        ("extensions-workflow-parameter-minimum", 920.0, 480.0, false),
+        ("extensions-workflow-parameter-replace", 920.0, 480.0, false),
+        ("extensions-workflow-parameter-notify", 920.0, 480.0, false),
+        ("extensions-workflow-parameter-delay", 920.0, 480.0, false),
+        ("extensions-workflow-trial", 1060.0, 650.0, false),
+        ("extensions-workflow-trial-minimum", 920.0, 480.0, false),
+        ("extensions-workflow-multi", 1060.0, 650.0, false),
+        ("extensions-workflow-menu", 1060.0, 650.0, false),
+        ("extensions-workflow-disabled", 920.0, 480.0, false),
+        ("extensions-workflow-error", 920.0, 480.0, false),
+        ("extensions-workflow-expanded", 1060.0, 650.0, false),
+        ("extensions-workflow-expanded-minimum", 920.0, 480.0, false),
+        (
+            "extensions-workflow-expanded-variables",
+            1060.0,
+            650.0,
+            false,
+        ),
+        (
+            "extensions-workflow-expanded-variables-minimum",
+            920.0,
+            480.0,
+            false,
+        ),
+        ("extensions-workflow-expanded-outputs", 1060.0, 650.0, false),
+        (
+            "extensions-workflow-expanded-outputs-minimum",
+            920.0,
+            480.0,
+            false,
+        ),
+        (
+            "extensions-workflow-expanded-variable-dialog",
+            920.0,
+            480.0,
+            false,
+        ),
+        ("extensions-chain", 1060.0, 650.0, true),
+        ("extensions-chain-minimum", 920.0, 480.0, true),
         ("extensions-list", 1060.0, 650.0, true),
         ("extensions-list-minimum", 920.0, 480.0, true),
         ("extensions-import-minimum", 920.0, 480.0, false),
         ("extensions-detail-minimum", 920.0, 480.0, true),
+        ("extensions-proxy", 1060.0, 650.0, true),
+        ("extensions-proxy-minimum", 920.0, 480.0, true),
+        ("extensions-proxy-settings", 1060.0, 650.0, true),
+        ("extensions-proxy-settings-minimum", 920.0, 480.0, true),
         ("extensions-environment", 1060.0, 650.0, false),
         ("extensions-environment-minimum", 920.0, 480.0, false),
         ("extensions-confirm", 1060.0, 650.0, false),
@@ -28,6 +78,9 @@ pub(super) fn open(cx: &mut App) -> anyhow::Result<()> {
         ("extensions-trust-minimum", 920.0, 480.0, false),
         ("extensions-trust-missing", 920.0, 480.0, false),
     ] {
+        if scene.as_deref().is_some_and(|selected| selected != mode) {
+            continue;
+        }
         let mut config = AppConfig::default();
         if populated {
             for (id, name, keyword, url) in [
@@ -88,6 +141,25 @@ pub(super) fn open(cx: &mut App) -> anyhow::Result<()> {
                 .extensions
                 .packages
                 .sort_by_key(|package| package.manifest.id != "synthetic.cleaner");
+            if mode.contains("proxy") || mode.contains("list") || mode.contains("chain") {
+                let bundle = root.join(format!("{mode}-proxy"));
+                std::fs::create_dir_all(&bundle)?;
+                std::fs::write(bundle.join("main.py"), "# synthetic UI only; never run\n")?;
+                let mut manifest: serde_json::Value = serde_json::from_slice(include_bytes!(
+                    "../../../../../../docs/extensions/examples/github-public-proxy/extension.json"
+                ))?;
+                manifest["files"] = serde_json::json!(["main.py"]);
+                std::fs::write(
+                    bundle.join("extension.json"),
+                    serde_json::to_vec(&manifest)?,
+                )?;
+                config.extensions.install(
+                    nxtools_extensions::ImportPreview::from_directory(&bundle)?
+                        .stage_into(&root.join("proxy-managed"))?,
+                    "合成代理预览包".into(),
+                    false,
+                )?;
+            }
         }
         let confirmation = if mode.contains("confirm") || mode.contains("trust") {
             let bundle = root.join(format!("{mode}-bundle"));
@@ -129,6 +201,27 @@ pub(super) fn open(cx: &mut App) -> anyhow::Result<()> {
         } else {
             None
         };
+        if mode.contains("workflow") && !mode.contains("empty") {
+            let trim = uuid::Uuid::new_v4();
+            let unique = uuid::Uuid::new_v4();
+            let manifest = serde_json::json!({
+                "schema_version":1,"id":"synthetic.workflow","name":"整理文本并保留原文","version":"1.0.0",
+                "description":"清理首尾空白、移除重复行，生成历史结果并提示完成。",
+                "handlers":[{"id":"run","title":"整理文本并保留原文","feature":"clipboard","entry":"action",
+                    "accepts":{"kinds":["text"],"min_items":1,"max_items":1,"max_bytes":131072},
+                    "action":{"type":"workflow","definition":{"version":1,"steps":[
+                        {"id":trim,"name":"清理首尾空白","comment":"保留文本正文","action":{"kind":"trim","text":{"source":"input"}}},
+                        {"id":unique,"name":"移除重复行","comment":"保留首次出现的行","action":{"kind":"unique_lines","text":{"source":"step","step_id":trim}}},
+                        {"id":uuid::Uuid::new_v4(),"name":"保留处理结果","comment":"原文不变","action":{"kind":"derived_history","text":{"source":"step","step_id":unique}}},
+                        {"id":uuid::Uuid::new_v4(),"name":"完成提示","comment":"统一通知","action":{"kind":"notify","level":"success","title":"文本已整理","message":{"source":"literal","value":"已保留原文和处理结果。"}}}
+                    ]}}}]
+            });
+            config.extensions.install(
+                nxtools_extensions::ImportPreview::from_json(&serde_json::to_vec(&manifest)?)?,
+                "合成流程预览".into(),
+                false,
+            )?;
+        }
         let path = root.join(format!("{mode}.json"));
         config.save_to(&path)?;
         let notifications = cx.new(|_| NotificationCenter::default());
@@ -142,54 +235,131 @@ pub(super) fn open(cx: &mut App) -> anyhow::Result<()> {
             app.preview = confirmation;
             app
         });
-        cx.open_window(final_gallery::options(width, height), move |window, cx| {
-            let main = cx.new(|cx| {
-                let mut main = MainWindow::new(
-                    gpui_kit::WeakEntity::new_invalid(),
-                    gpui_kit::WeakEntity::new_invalid(),
-                    gpui_kit::WeakEntity::new_invalid(),
-                    MainWindowShellContext {
-                        settings: None,
-                        platform: None,
-                        system_settings: Rc::new(RefCell::new(SystemSettings::default())),
-                    },
-                    notifications,
-                    window,
-                    cx,
-                );
-                main.extension_application = Some(application);
-                main.shell.activate(MainModule::Extensions);
-                if mode.contains("import")
-                    || mode.contains("detail")
-                    || mode.contains("environment")
-                    || mode.contains("confirm")
-                    || mode.contains("trust")
+        let handle: gpui_kit::AnyWindowHandle = if mode.contains("workflow") {
+            let package = application
+                .read(cx)
+                .packages
+                .packages
+                .iter()
+                .find(|package| package.manifest.id == "synthetic.workflow")
+                .cloned();
+            let handle =
+                super::super::extensions_page::workflow_window::open(application, package, cx)?;
+            let editor = super::super::extensions_page::workflow_window::editor(handle, cx)?;
+            let (width, height) = if mode.contains("minimum") || mode.contains("variable-dialog") {
+                (1040., 640.)
+            } else {
+                (1280., 800.)
+            };
+            handle.update(cx, |_, window, cx| {
+                window.resize(gpui_kit::size(px(width), px(height)));
+                editor.update(cx, |editor, cx| {
+                    editor.initialize_visual_scene(mode, window, cx)
+                });
+                final_gallery::ready(mode, width, height, window);
+            })?;
+            handle
+        } else {
+            cx.open_window(final_gallery::options(width, height), move |window, cx| {
+                let main = cx.new(|cx| {
+                    let mut main = MainWindow::new(
+                        gpui_kit::WeakEntity::new_invalid(),
+                        gpui_kit::WeakEntity::new_invalid(),
+                        gpui_kit::WeakEntity::new_invalid(),
+                        MainWindowShellContext {
+                            settings: None,
+                            platform: None,
+                            system_settings: Rc::new(RefCell::new(SystemSettings::default())),
+                        },
+                        notifications,
+                        window,
+                        cx,
+                    );
+                    main.extension_application = Some(application);
+                    main.shell.activate(MainModule::Extensions);
+                    if mode.contains("import")
+                        || mode.contains("detail")
+                        || mode.contains("proxy")
+                        || mode.contains("environment")
+                        || mode.contains("confirm")
+                        || mode.contains("trust")
+                        || mode.contains("workflow")
+                        || mode.contains("chain")
+                    {
+                        let application =
+                            main.extension_application.clone().expect("synthetic owner");
+                        main.extension_manager = Some(cx.new(|cx| {
+                            let mut view = super::super::extensions_page::ExtensionManagerView::new(
+                                application,
+                                window,
+                                cx,
+                            );
+                            view.initialize_preview(
+                                mode.contains("import"),
+                                mode.contains("detail").then(|| "synthetic.docs".to_owned()),
+                            );
+                            if mode.contains("proxy") {
+                                view.initialize_preview(
+                                    false,
+                                    Some("example.github-public-proxy".into()),
+                                );
+                                if mode.contains("settings") {
+                                    view.open_report_settings(
+                                        "example.github-public-proxy".into(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            if mode.contains("environment") {
+                                view.open_environment(None, window, cx);
+                            }
+                            if mode.contains("trust") {
+                                view.initialize_trust_preview(mode.contains("missing"), window, cx);
+                            }
+                            if mode.contains("workflow") || mode.contains("chain") {
+                                view.initialize_builder_preview(mode, window, cx);
+                            }
+                            view
+                        }));
+                    }
+                    main
+                });
+                final_gallery::ready(mode, width, height, window);
+                cx.new(|cx| gpui_kit::base::Root::new(main, window, cx))
+            })?
+            .into()
+        };
+        cx.spawn(async move |cx| {
+            // Occluded preview windows still need actual draws to finish their entrance.
+            for _ in 0..3 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                if cx
+                    .update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                        })
+                    })
+                    .is_err()
                 {
-                    let application = main.extension_application.clone().expect("synthetic owner");
-                    main.extension_manager = Some(cx.new(|cx| {
-                        let mut view = super::super::extensions_page::ExtensionManagerView::new(
-                            application,
-                            window,
-                            cx,
-                        );
-                        view.initialize_preview(
-                            mode.contains("import"),
-                            mode.contains("detail").then(|| "synthetic.docs".to_owned()),
-                        );
-                        if mode.contains("environment") {
-                            view.open_environment(None, window, cx);
-                        }
-                        if mode.contains("trust") {
-                            view.initialize_trust_preview(mode.contains("missing"), window, cx);
-                        }
-                        view
-                    }));
+                    return;
                 }
-                main
-            });
-            final_gallery::ready(mode, width, height, window);
-            cx.new(|cx| gpui_kit::base::Root::new(main, window, cx))
-        })?;
+            }
+            println!("ui.extensions.capture.ready mode={mode}");
+        })
+        .detach();
+    }
+    if scene.is_some() {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        return Ok(());
     }
     for (mode, running) in [
         ("extensions-feedback-running", true),

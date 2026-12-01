@@ -93,7 +93,7 @@ mod integration_setup;
 mod notifications;
 mod quick_launch_page;
 mod shell;
-mod tools_page;
+pub(crate) mod tools_page;
 #[cfg(debug_assertions)]
 pub(crate) mod visual_preview;
 
@@ -115,6 +115,8 @@ const DOWNLOAD_TABLE_HEADER_HEIGHT: f32 = 28.0;
 const DOWNLOAD_TASK_ROW_HEIGHT: f32 = 48.0;
 const DOWNLOAD_BATCH_TOOLBAR_HEIGHT: f32 = 36.0;
 const DOWNLOAD_DETAIL_HEIGHT: f32 = 176.0;
+const DOWNLOAD_DETAIL_MIN_HEIGHT: f32 = 120.0;
+const DOWNLOAD_DETAIL_MAX_RATIO: f32 = 0.6;
 const DOWNLOAD_DETAIL_TAB_HEIGHT: f32 = 30.0;
 const DOWNLOAD_DETAIL_LABEL_WIDTH: f32 = 52.0;
 const DOWNLOAD_SEARCH_DIAGNOSTIC_DELAY: Duration = Duration::from_millis(250);
@@ -168,6 +170,9 @@ pub(crate) struct MainWindow {
     download_search_log_generation: u64,
     download_detail_tab: DownloadDetailTab,
     download_detail_scroll: ScrollHandle,
+    download_detail_height: f32,
+    download_detail_drag_start_y: Rc<std::cell::Cell<gpui_kit::Pixels>>,
+    download_detail_resize_gesture: Option<(uuid::Uuid, std::time::Instant)>,
     requested_download_detail: Option<DownloadTaskId>,
     download_detail_scope: Option<crate::downloads::DownloadDetailScope>,
     custom_command_run_as_admin: bool,
@@ -177,6 +182,9 @@ pub(crate) struct MainWindow {
     tool_focus: FocusHandle,
     currency_tool_focus: FocusHandle,
     floating_tool_focus: FocusHandle,
+    desktop_tool_focus: FocusHandle,
+    mouse_gestures_tool_focus: FocusHandle,
+    markdown_reader_tool_focus: FocusHandle,
     recording_hotkey: Option<HotkeyRecordingTarget>,
     clipboard_overview: ClipboardOverview,
     clipboard_overview_generation: u64,
@@ -520,6 +528,9 @@ impl MainWindow {
             download_search_log_generation: 0,
             download_detail_tab: DownloadDetailTab::default(),
             download_detail_scroll: ScrollHandle::new(),
+            download_detail_height: DOWNLOAD_DETAIL_HEIGHT,
+            download_detail_drag_start_y: Rc::new(std::cell::Cell::new(px(0.0))),
+            download_detail_resize_gesture: None,
             requested_download_detail: None,
             download_detail_scope: None,
             clipboard_overview: ClipboardOverview::default(),
@@ -537,6 +548,9 @@ impl MainWindow {
             tool_focus: cx.focus_handle().tab_stop(true),
             currency_tool_focus: cx.focus_handle().tab_stop(true),
             floating_tool_focus: cx.focus_handle().tab_stop(true),
+            desktop_tool_focus: cx.focus_handle().tab_stop(true),
+            mouse_gestures_tool_focus: cx.focus_handle().tab_stop(true),
+            markdown_reader_tool_focus: cx.focus_handle().tab_stop(true),
             recording_hotkey: None,
             _subscriptions: subscriptions,
         };
@@ -554,7 +568,7 @@ impl Render for MainWindow {
         }
         let module = self.shell.active_module();
         let content = match module {
-            MainModule::Downloads => self.render_downloads(cx),
+            MainModule::Downloads => self.render_downloads(window, cx),
             MainModule::QuickFind => self.render_quick_find(cx),
             MainModule::Clipboard => self.render_clipboard(cx),
             MainModule::Tools => self.render_tools(window, cx),

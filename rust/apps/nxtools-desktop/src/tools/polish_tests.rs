@@ -194,8 +194,8 @@ fn clipboard_and_tools_workbench_groups_stay_readable_at_minimum_width(cx: &mut 
     assert!(
         window
             .debug_bounds("tool-link-detector-description")
-            .is_none(),
-        "tool description is Tooltip-only"
+            .is_some(),
+        "horizontal tool card exposes inline summary"
     );
 }
 

@@ -1083,6 +1083,16 @@ impl DownloadSettingsView {
                 return;
             }
         };
+        let dirty_queues: Vec<(
+            String,
+            nxtools_download::DownloadCompletionIntention,
+            nxtools_download::DownloadCompletionIntention,
+        )> = self
+            .completion_queues
+            .iter()
+            .filter(|(queue, draft)| *draft != queue.completion_intention)
+            .map(|(queue, draft)| (queue.id.clone(), queue.completion_intention, *draft))
+            .collect();
         self.saving = true;
         self.error = None;
         let application = self.application.clone();
@@ -1090,15 +1100,52 @@ impl DownloadSettingsView {
         let view = cx.entity().downgrade();
         cx.defer(move |cx| {
             let result = application.update(cx, |application, cx| {
-                application.apply_settings(draft, correlation_id, cx)
+                application
+                    .apply_settings(draft, correlation_id, cx)
+                    .map_err(|error| (error, Vec::new()))?;
+                let mut saved_queues = Vec::new();
+                for (queue_id, baseline, queue_draft) in dirty_queues {
+                    match application.save_queue_completion_draft(
+                        &queue_id,
+                        baseline,
+                        queue_draft,
+                        cx,
+                    ) {
+                        Ok(intention) => saved_queues.push((queue_id, intention)),
+                        Err(error) => return Err((error, saved_queues)),
+                    }
+                }
+                Ok(saved_queues)
             });
             match result {
-                Ok(()) => {
+                Ok(saved_queues) => {
+                    let _ = view.update(cx, |view, _| {
+                        for (queue_id, intention) in saved_queues {
+                            if let Some((queue, current)) = view
+                                .completion_queues
+                                .iter_mut()
+                                .find(|(queue, _)| queue.id == queue_id)
+                            {
+                                queue.completion_intention = intention;
+                                *current = intention;
+                            }
+                        }
+                    });
                     let _ = source_window.update(cx, |_, window, _| window.remove_window());
                 }
-                Err(error) => {
+                Err((error, saved_queues)) => {
                     let _ = view.update(cx, |view, cx| {
                         view.saving = false;
+                        for (queue_id, intention) in saved_queues {
+                            if let Some((queue, current)) = view
+                                .completion_queues
+                                .iter_mut()
+                                .find(|(queue, _)| queue.id == queue_id)
+                            {
+                                queue.completion_intention = intention;
+                                *current = intention;
+                            }
+                        }
                         view.notify_operation(
                             format!("download-settings-saved-{correlation_id}"),
                             crate::notifications::NotificationLevel::Error,

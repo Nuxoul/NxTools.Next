@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use gpui_kit::base::Root;
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::input::{Input, InputState, NumberInput, NumberInputEvent, StepAction};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction,
+};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Disableable, Sizable};
@@ -54,7 +56,7 @@ mod theme_chooser;
 #[cfg(debug_assertions)]
 pub(crate) mod visual_preview;
 mod window_picker;
-mod window_picker_overlay;
+pub(crate) mod window_picker_overlay;
 #[cfg(test)]
 mod window_picker_tests;
 
@@ -882,6 +884,7 @@ struct NetworkSettingsView {
     rules: Vec<ProcessBlacklistRule>,
     suppress_in_fullscreen: bool,
     process_input: Entity<InputState>,
+    _process_enter: gpui_kit::Subscription,
     editing_rule: Option<usize>,
     process_window_pick: Option<uuid::Uuid>,
     new_disable_clipboard: bool,
@@ -917,6 +920,18 @@ impl NetworkSettingsView {
         });
         let process_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("应用进程名，例如 notepad.exe"));
+        let process_enter = cx.subscribe_in(
+            &process_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && !this.saving
+                    && this.process_window_pick.is_none()
+                {
+                    this.add_rule(window, cx);
+                }
+            },
+        );
         let notification_duration = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
                 .default_value(system.notification_duration_seconds.to_string());
@@ -986,6 +1001,7 @@ impl NetworkSettingsView {
             rules: blacklist.entries(),
             suppress_in_fullscreen: blacklist.suppress_in_fullscreen.unwrap_or(true),
             process_input,
+            _process_enter: process_enter,
             editing_rule: None,
             process_window_pick: None,
             new_disable_clipboard: true,

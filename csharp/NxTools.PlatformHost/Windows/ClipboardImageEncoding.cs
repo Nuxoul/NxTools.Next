@@ -22,7 +22,9 @@ internal static class ClipboardImageEncoding
         return size;
     }
 
-    internal static byte[]? TryGetNativePng(
+    private static ReadOnlySpan<byte> PngSignature => [137, 80, 78, 71, 13, 10, 26, 10];
+
+    internal static ReadOnlyMemory<byte>? TryGetNativePng(
         IReadOnlyList<CapturedClipboardNativeFormat> formats, ClipboardCaptureLimits limits, out Size size)
     {
         size = default;
@@ -31,14 +33,14 @@ internal static class ClipboardImageEncoding
             if (!format.FormatName.Equals("PNG", StringComparison.OrdinalIgnoreCase) &&
                 !format.FormatName.Equals("image/png", StringComparison.OrdinalIgnoreCase)) continue;
             var bytes = format.Data;
-            if (bytes.Length < 8 || !bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) continue;
+            if (bytes.Length < 8 || !bytes.Span[..8].SequenceEqual(PngSignature)) continue;
             try
             {
-                using var input = new MemoryStream(bytes, writable: false);
+                using var input = ClipboardNativeBuffers.OpenRead(bytes);
                 var dimensions = ReadDimensions(input);
                 CheckPixels(dimensions.Width, dimensions.Height, limits.MaxImagePixels);
-                if ((ulong)bytes.LongLength > limits.MaxImageBytes)
-                    throw new ClipboardImageBudgetExceededException("max_image_bytes", (ulong)bytes.LongLength, limits.MaxImageBytes);
+                if ((ulong)bytes.Length > limits.MaxImageBytes)
+                    throw new ClipboardImageBudgetExceededException("max_image_bytes", (ulong)bytes.Length, limits.MaxImageBytes);
                 using var validated = Image.FromStream(input, useEmbeddedColorManagement: false, validateImageData: true);
                 size = dimensions;
                 return bytes;

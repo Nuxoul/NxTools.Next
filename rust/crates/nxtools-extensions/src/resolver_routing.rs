@@ -60,17 +60,14 @@ impl PackageRegistry {
             return Ok(route);
         }
         let mut candidates = Vec::new();
-        for package in self
-            .packages
-            .iter()
-            .filter(|package| package.enabled && package.trust.is_some())
-        {
-            for handler in package
-                .manifest
-                .handlers
-                .iter()
-                .filter(|handler| handler.feature == "downloads" && handler.entry == "resolve")
-            {
+        for package in self.packages.iter().filter(|package| package.enabled) {
+            for handler in package.manifest.handlers.iter().filter(|handler| {
+                handler.feature == "downloads"
+                    && handler.entry == "resolve"
+                    && (package.trust.is_some()
+                        || (package.manifest.runtime.is_none()
+                            && matches!(handler.action, crate::DeclarativeAction::Workflow { .. })))
+            }) {
                 let best = handler
                     .url_matches
                     .iter()
@@ -113,7 +110,15 @@ impl PackageRegistry {
             && self.packages.iter().any(|package| {
                 package.manifest.id == reference.package_id
                     && package.enabled
-                    && package.trust.is_some()
+                    && package.manifest.handlers.iter().any(|handler| {
+                        handler.id == reference.handler_id
+                            && (package.trust.is_some()
+                                || (package.manifest.runtime.is_none()
+                                    && matches!(
+                                        handler.action,
+                                        crate::DeclarativeAction::Workflow { .. }
+                                    )))
+                    })
             })
     }
     pub fn set_resolver_chain(

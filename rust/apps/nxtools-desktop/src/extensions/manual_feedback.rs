@@ -194,6 +194,9 @@ impl Render for ManualFeedback {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("{} · {}", run.package_name, run.state.label())),
                 );
+            if let Some(step) = self.owner.read(cx).workflow_step_label(self.id) {
+                body = body.child(div().flex_shrink_0().child(step));
+            }
             if let Some(progress) = &run.progress {
                 body = body.child(
                     div()

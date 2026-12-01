@@ -462,6 +462,8 @@ impl DownloadApplication {
             .send_command(PlatformCommand::BeginFileDrag(BeginFileDragCommand {
                 path,
                 source_window_handle,
+                paths: Vec::new(),
+                prefer_move: false,
             })) {
             Ok(correlation_id) => {
                 info!(

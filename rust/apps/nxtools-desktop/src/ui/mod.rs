@@ -688,6 +688,16 @@ impl ClipboardPanel {
                 .with_image_policy(markdown_editor::ImagePolicy::Placeholder)
         });
         let category_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("分类名称"));
+        let category_name_subscription = cx.subscribe_in(
+            &category_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.category_editor.is_some()
+                {
+                    this.save_category_editor(window, cx);
+                }
+            },
+        );
 
         let search_subscription = cx.subscribe_in(
             &search_input,
@@ -968,6 +978,7 @@ impl ClipboardPanel {
             extension_feedback: HashMap::new(),
             _subscriptions: vec![
                 search_subscription,
+                category_name_subscription,
                 keystroke_subscription,
                 navigation_subscription,
                 bounds_subscription,
@@ -3255,7 +3266,12 @@ impl Render for ClipboardPanel {
                                 cx.stop_propagation();
                             }),
                     )
-                    .child(
+                    .child({
+                        let viewport_height = f32::from(window.viewport_size().height);
+                        let editor_height =
+                            CATEGORY_EDITOR_HEIGHT.min((viewport_height - 44.0).max(160.0));
+                        let editor_top = CATEGORY_EDITOR_TOP
+                            .min((viewport_height - editor_height - 8.0).max(36.0));
                         div()
                             .id("clipboard-category-editor")
                             .debug_selector(|| "clipboard-category-editor".into())
@@ -3266,10 +3282,10 @@ impl Render for ClipboardPanel {
                                 cx.stop_propagation();
                             })
                             .absolute()
-                            .top(px(CATEGORY_EDITOR_TOP))
+                            .top(px(editor_top))
                             .left_3()
                             .right_3()
-                            .h(px(CATEGORY_EDITOR_HEIGHT))
+                            .h(px(editor_height))
                             .occlude()
                             .p_2()
                             .rounded(px(RADIUS_CONTROL))
@@ -3425,8 +3441,8 @@ impl Render for ClipboardPanel {
                                             });
                                         },
                                     )),
-                            ),
-                    )
+                            )
+                    })
             })
             .child(panel_resize_hitbox(
                 div()

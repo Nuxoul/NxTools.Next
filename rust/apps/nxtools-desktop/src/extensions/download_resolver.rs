@@ -433,6 +433,128 @@ mod tests {
         assert!(inputs[1]["request"]["cookie"].is_null());
     }
     #[test]
+    fn bundled_proxy_rewrites_manual_download_through_real_engine_with_default_headers() {
+        struct SampleInvoker {
+            registry: PackageRegistry,
+        }
+        impl ResolverInvoker for SampleInvoker {
+            fn invoke<'a>(&'a self, request: InvokeRequest) -> HandlerFuture<'a> {
+                Box::pin(async move {
+                    let package = &self.registry.packages[0];
+                    assert_eq!(
+                        request.context["request"]["headers"],
+                        serde_json::json!([{
+                            "name": "User-Agent",
+                            "value": nxtools_core::DEFAULT_DOWNLOAD_USER_AGENT
+                        }])
+                    );
+                    let identity = InvocationIdentity {
+                        run_id: Uuid::new_v4(),
+                        correlation_id: request.correlation_id,
+                        generation: request.generation,
+                        package_id: request.package_id,
+                        handler_id: request.handler_id,
+                        content_hash: package.content_hash.clone(),
+                    };
+                    let frame = serde_json::json!({
+                        "protocol_version": 1, "op": "invoke", "run_id": identity.run_id,
+                        "package_id": identity.package_id, "handler_id": identity.handler_id,
+                        "feature": "downloads", "context": request.context,
+                        "settings": package.settings
+                    });
+                    // Owned staged sample only; Python bounds the child at five seconds.
+                    // No native broker, installed package or network is involved.
+                    let output = std::process::Command::new("python")
+                        .args(["-B", "-c", "import subprocess,sys; p=subprocess.run([sys.executable,'-B',sys.argv[1]],input=(sys.argv[2]+'\\n').encode(),capture_output=True,timeout=5); sys.stdout.buffer.write(p.stdout); sys.stderr.buffer.write(p.stderr); sys.exit(p.returncode)"])
+                        .arg(package.code_directory.as_ref().expect("staged sample").join("main.py"))
+                        .arg(serde_json::to_string(&frame).expect("fixture frame"))
+                        .output()
+                        .expect("owned Python sample process");
+                    assert!(output.status.success(), "sample exits successfully");
+                    assert!(output.stderr.is_empty(), "no payload diagnostics");
+                    let complete: serde_json::Value =
+                        serde_json::from_slice(&output.stdout).expect("one JSONL completion");
+                    assert_eq!(complete["run_id"], identity.run_id.to_string());
+                    assert_eq!(complete["op"], "complete");
+                    Ok(InvokeOutcome {
+                        identity,
+                        status: complete["status"].as_str().expect("status").into(),
+                        value: complete["value"].clone(),
+                    })
+                })
+            }
+        }
+        let root = tempfile::tempdir().expect("owned sample queue");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/extensions/examples/github-public-proxy");
+        let preview = ImportPreview::from_directory(&source)
+            .expect("real sample")
+            .stage_into(&root.path().join("packages"))
+            .expect("immutable fixture stage");
+        let hash = preview.content_hash.clone();
+        let mut registry = PackageRegistry::default();
+        registry
+            .install(preview, "owned sample".into(), false)
+            .expect("install");
+        let runtime_file = root.path().join("runtime.exe");
+        std::fs::write(&runtime_file, b"fixture identity; never executed")
+            .expect("runtime fixture");
+        registry
+            .approve(
+                "example.github-public-proxy",
+                &hash,
+                RuntimeIdentity::inspect(&runtime_file).expect("identity"),
+            )
+            .expect("approve");
+        // Isolated invoker fixture, not a native runtime/trust acceptance test.
+        registry.packages[0].enabled = true;
+        registry.packages[0]
+            .settings
+            .insert("third_party_opt_in".into(), serde_json::json!(true));
+        let invoker = Arc::new(SampleInvoker {
+            registry: registry.clone(),
+        });
+        let engine = DownloadEngine::open(root.path().join("downloads.db")).expect("engine");
+        engine
+            .set_request_resolver(Arc::new(ExtensionDownloadResolver::new(registry, invoker)))
+            .expect("sample resolver");
+        let mut input = request(root.path());
+        input.source_url = "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.43/SarasaUiSC-TTF-1.0.43.7z".into();
+        input.headers.clear();
+        input.cookie = None;
+        input.referrer = None;
+        let (id, _) = engine
+            .submit_with_resolution(
+                input.clone(),
+                RequestOrigin::Ui,
+                DownloadSubmitMode::QueueOnly,
+                None,
+                DownloadResolutionOptions::default(),
+                DownloadResolutionControl::default(),
+            )
+            .expect("manual queue acceptance");
+        let tasks = engine.tasks().expect("read queue");
+        let task = &tasks
+            .iter()
+            .find(|task| task.task.id() == id)
+            .expect("accepted task")
+            .task;
+        assert_eq!(
+            task.request().source_url,
+            format!("https://ghproxy.net/{}", input.source_url)
+        );
+        assert!(task.request().headers.is_empty());
+        assert!(task.request().cookie.is_none());
+        assert!(task.request().referrer.is_none());
+        let provenance = task.resolution().expect("durable resolution");
+        assert_eq!(provenance.original_request, input);
+        assert_eq!(provenance.stages.len(), 1);
+        assert_eq!(
+            provenance.stages[0].package_id,
+            "example.github-public-proxy"
+        );
+    }
+    #[test]
     fn real_engine_chain_stops_on_error_or_cycle_without_creating_task() {
         for fail in [true, false] {
             let root = tempfile::tempdir().expect("fixture");
@@ -478,5 +600,55 @@ mod tests {
                 if fail { 1 } else { 2 }
             );
         }
+    }
+    #[test]
+    fn explicit_resolution_only_runs_ordered_handlers_without_creating_a_task() {
+        let root = tempfile::tempdir().expect("owned resolve-only fixture");
+        let mut registry = registry(root.path());
+        registry
+            .set_resolver_chain("original.test".into(), route())
+            .expect("draft route");
+        let invoker = Arc::new(Invoker {
+            registry: registry.clone(),
+            outputs: Mutex::new(
+                vec![
+                    Ok(serde_json::json!({"url":"https://next.test/middle"})),
+                    Ok(serde_json::json!({"url":"https://final.test/file"})),
+                ]
+                .into(),
+            ),
+            inputs: Mutex::new(Vec::new()),
+        });
+        let resolver = ExtensionDownloadResolver::new(registry, invoker.clone());
+        let engine =
+            DownloadEngine::open(root.path().join("downloads.db")).expect("empty task store");
+        let control = DownloadResolutionControl::default();
+        let id = Uuid::new_v4();
+        let operation = DownloadResolutionOperation {
+            operation_id: id,
+            correlation_id: id,
+            session_generation: 0,
+            deadline: std::time::Instant::now() + control.timeout(),
+            control,
+        };
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("owned executor");
+        let result = executor
+            .block_on(resolver.resolve(&request(root.path()), &operation))
+            .expect("real chain");
+        let DownloadResolutionResult::Resolved(result) = result else {
+            panic!("two-stage rewrite expected");
+        };
+        assert_eq!(result.source_url, "https://final.test/file");
+        assert_eq!(result.provenance.len(), 2);
+        let inputs = invoker.inputs.lock().expect("actual invocations");
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(
+            inputs[1]["request"]["source_url"],
+            "https://next.test/middle"
+        );
+        assert!(engine.tasks().expect("resolve-only task store").is_empty());
     }
 }

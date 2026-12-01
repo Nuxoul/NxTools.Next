@@ -50,8 +50,8 @@ impl BrowserModel {
         if ids.is_empty() && directories.is_empty() {
             return Err("请选择要拖出的项目；未拖出任何项目。".into());
         }
-        let directory = (ids.is_empty() && directories.len() == 1).then(|| directories[0]);
-        let direct = tree_path.is_none() && directories.is_empty() && !ids.is_empty();
+        let direct = tree_path.is_none();
+        let directory = tree_path.filter(|path| !path.is_empty());
         let wrapper = if let Some(path) = directory {
             let name = path.rsplit('/').next().unwrap_or("");
             if !valid_drag_name_component(name) {
@@ -851,11 +851,12 @@ mod drop_tests {
         }).collect())
     }
     #[test]
-    fn ordinary_drop_subtree_and_list_directory_share_original_members_and_prefix() {
+    fn ordinary_drop_subtree_wraps_while_right_list_directory_extracts_directly() {
         let mut model = model();
         let tree = model
             .freeze_drop(Some("top/sub"), "bundle.zip")
             .expect("subtree");
+        assert!(!tree.direct);
         assert_eq!(tree.wrapper, "sub");
         assert_eq!(tree.ordinals.as_deref(), Some(&[7, 9, 13][..]));
         assert_eq!(tree.strip_prefix.as_deref(), Some("top/sub/"));
@@ -866,25 +867,25 @@ mod drop_tests {
         let list = model
             .freeze_drop(None, "bundle.zip")
             .expect("selected directory");
-        assert_eq!(
-            (list.wrapper, list.ordinals, list.strip_prefix),
-            (tree.wrapper, tree.ordinals, tree.strip_prefix)
-        );
+        assert!(list.direct);
+        assert_eq!(list.ordinals, tree.ordinals);
+        assert_eq!(list.strip_prefix.as_deref(), Some("top/"));
     }
     #[test]
-    fn ordinary_drop_multiple_selection_strips_only_parent_and_root_is_whole_archive() {
+    fn ordinary_drop_right_list_select_all_extracts_directly_while_tree_root_wraps_archive() {
         let mut model = model();
         model.enter("top");
         model.select_all();
         let selected = model
             .freeze_drop(None, "bundle.tar.gz")
             .expect("complete mixed selection");
-        assert_eq!(selected.wrapper, "bundle");
+        assert!(selected.direct);
         assert_eq!(selected.ordinals.as_deref(), Some(&[7, 9, 13, 17][..]));
         assert_eq!(selected.strip_prefix.as_deref(), Some("top/"));
         let root = model
             .freeze_drop(Some(""), "bundle.tar.gz")
             .expect("whole root");
+        assert!(!root.direct);
         assert_eq!(root.wrapper, "bundle");
         assert!(root.ordinals.is_none() && root.strip_prefix.is_none());
     }
@@ -894,15 +895,27 @@ mod drop_tests {
         let empty = model
             .freeze_drop(Some("top/sub/empty"), "bundle.zip")
             .expect("empty directory");
+        assert!(!empty.direct);
         assert_eq!(empty.wrapper, "empty");
         assert_eq!(empty.ordinals, Some(vec![9]));
         assert_eq!(empty.strip_prefix.as_deref(), Some("top/sub/empty/"));
         model.enter("top/sub");
         model.selected.insert(RowId::Entry(model.snapshot, 13));
         let single = model.freeze_drop(None, "bundle.zip").expect("single file");
+        assert!(single.direct);
         assert_eq!(single.wrapper, "bundle");
         assert_eq!(single.ordinals, Some(vec![13]));
         assert_eq!(single.strip_prefix.as_deref(), Some("top/sub/"));
+        model.selected.clear();
+        model
+            .selected
+            .insert(RowId::Folder(model.snapshot, "top/sub/empty".into()));
+        let right_empty = model
+            .freeze_drop(None, "bundle.zip")
+            .expect("right-panel empty directory");
+        assert!(right_empty.direct);
+        assert_eq!(right_empty.ordinals, Some(vec![9]));
+        assert_eq!(right_empty.strip_prefix.as_deref(), Some("top/sub/"));
     }
     #[test]
     fn ordinary_drop_large_directory_does_not_build_or_limit_virtual_descriptors() {

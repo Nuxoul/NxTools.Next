@@ -20,6 +20,10 @@ internal static class ShellIconExtractor
     private const string FolderTypeTarget = "nxtools-folder-type:directory";
     private const string FileTypePrefix = "nxtools-file-type:.";
     private static readonly Guid ImageListInterfaceId = new("46EB5926-582E-4017-9FDF-E8998DAA0950");
+    private const int MaxConcurrentStaExtractions = 8;
+    private static readonly SemaphoreSlim StaSlotSemaphore = new(
+        MaxConcurrentStaExtractions,
+        MaxConcurrentStaExtractions);
     private static readonly Lazy<bool> ShellImageListWarmup = new(InitializeShellImageList,
         LazyThreadSafetyMode.ExecutionAndPublication);
 
@@ -41,44 +45,83 @@ internal static class ShellIconExtractor
         Func<ExtractShellIconCommand, WindowsCommandResult>? extractor,
         CancellationToken cancellationToken)
     {
-        var operation = extractor ?? (value => Extract(value, cancellationToken));
-        if (!BoundedStaOperationRunner.TryRun(
-                "NxTools.ShellIconExtraction",
-                TimeSpan.FromSeconds(5),
-                maxConcurrency: 8,
-                operationCancellation =>
-                {
-                    operationCancellation.ThrowIfCancellationRequested();
-                    WindowsCommandResult result;
-                    try
-                    {
-                        result = operation(command);
-                    }
-                    catch (OperationCanceledException) when (operationCancellation.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception exception)
-                    {
-                        result = new WindowsCommandResult(false, "shell_icon_extract_failed", Fatal: true,
-                            NativeErrorCode: exception is System.ComponentModel.Win32Exception native
-                                ? native.NativeErrorCode : exception.HResult);
-                    }
-                    operationCancellation.ThrowIfCancellationRequested();
-                    return result;
-                },
-                out WindowsCommandResult? result,
-                out var error,
-                cancellationToken))
+        var timeout = TimeSpan.FromSeconds(5);
+        var deadline = DateTime.UtcNow + timeout;
+        bool acquired;
+        try
+        {
+            acquired = StaSlotSemaphore.Wait(timeout, cancellationToken);
+        }
+        catch (OperationCanceledException)
         {
             return new WindowsCommandResult(
                 false,
-                cancellationToken.IsCancellationRequested ? "shell_icon_cancelled" : "shell_icon_sta_unavailable",
+                "shell_icon_cancelled",
                 Fatal: true,
-                NativeErrorCode: cancellationToken.IsCancellationRequested ? 995 :
-                    error?.Contains("timed out", StringComparison.OrdinalIgnoreCase) == true ? 1460 : null);
+                NativeErrorCode: 995);
         }
-        return result ?? new WindowsCommandResult(false, "shell_icon_no_result");
+        if (!acquired)
+        {
+            return new WindowsCommandResult(
+                false,
+                "shell_icon_sta_unavailable",
+                Fatal: true,
+                NativeErrorCode: 1460);
+        }
+        try
+        {
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return new WindowsCommandResult(
+                    false,
+                    "shell_icon_sta_unavailable",
+                    Fatal: true,
+                    NativeErrorCode: 1460);
+            }
+            var operation = extractor ?? (value => Extract(value, cancellationToken));
+            if (!BoundedStaOperationRunner.TryRun(
+                    "NxTools.ShellIconExtraction",
+                    remaining,
+                    maxConcurrency: MaxConcurrentStaExtractions,
+                    operationCancellation =>
+                    {
+                        operationCancellation.ThrowIfCancellationRequested();
+                        WindowsCommandResult result;
+                        try
+                        {
+                            result = operation(command);
+                        }
+                        catch (OperationCanceledException) when (operationCancellation.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception exception)
+                        {
+                            result = new WindowsCommandResult(false, "shell_icon_extract_failed", Fatal: true,
+                                NativeErrorCode: exception is System.ComponentModel.Win32Exception native
+                                    ? native.NativeErrorCode : exception.HResult);
+                        }
+                        operationCancellation.ThrowIfCancellationRequested();
+                        return result;
+                    },
+                    out WindowsCommandResult? result,
+                    out var error,
+                    cancellationToken))
+            {
+                return new WindowsCommandResult(
+                    false,
+                    cancellationToken.IsCancellationRequested ? "shell_icon_cancelled" : "shell_icon_sta_unavailable",
+                    Fatal: true,
+                    NativeErrorCode: cancellationToken.IsCancellationRequested ? 995 :
+                        error?.Contains("timed out", StringComparison.OrdinalIgnoreCase) == true ? 1460 : null);
+            }
+            return result ?? new WindowsCommandResult(false, "shell_icon_no_result");
+        }
+        finally
+        {
+            StaSlotSemaphore.Release();
+        }
     }
 
     public static WindowsCommandResult Extract(ExtractShellIconCommand command) =>

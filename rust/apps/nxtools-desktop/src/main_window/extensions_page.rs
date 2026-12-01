@@ -14,6 +14,9 @@ use extensions_settings::{ChainDraft, PackageSettingsDraft};
 mod activity;
 #[path = "extensions_page/catalog.rs"]
 mod catalog;
+#[cfg(test)]
+#[path = "extensions_page/consent_native_tests.rs"]
+mod consent_native_tests;
 #[path = "extensions_page/environment.rs"]
 mod environment;
 #[path = "extensions_page/import_confirmation.rs"]
@@ -26,6 +29,15 @@ mod storage;
 mod trust_confirmation;
 #[path = "extensions_page/usage.rs"]
 mod usage;
+#[path = "extensions_page/workflow_editor.rs"]
+mod workflow_editor;
+#[path = "extensions_page/workflow_host.rs"]
+mod workflow_host;
+#[path = "extensions_page/workflow_window.rs"]
+pub(super) mod workflow_window;
+#[cfg(test)]
+#[path = "extensions_page/workflow_window_tests.rs"]
+mod workflow_window_tests;
 #[path = "extensions_page/workspace.rs"]
 mod workspace;
 
@@ -39,6 +51,7 @@ pub(crate) struct ExtensionManagerView {
     import_open: bool,
     import_dialog: Option<crate::extensions::ImportCandidateIdentity>,
     workspace_scroll: gpui_kit::ScrollHandle,
+    catalog_columns: u16,
     _search_subscription: Subscription,
     workspace_tab: workspace::WorkspaceTab,
     location: Entity<SelectState<Vec<String>>>,
@@ -60,8 +73,10 @@ pub(crate) struct ExtensionManagerView {
     trust_dialog: Option<Rc<RefCell<trust_confirmation::TrustDraft>>>,
     chain_host: Entity<InputState>,
     chain_draft: Option<ChainDraft>,
+    parked_chain_draft: Option<ChainDraft>,
     draft_error: Option<String>,
     control_scopes: Rc<RefCell<std::collections::HashMap<String, FocusHandle>>>,
+    _input_subscriptions: Vec<Subscription>,
     _subscription: Subscription,
 }
 
@@ -93,14 +108,58 @@ impl ExtensionManagerView {
         let aliases = cx.new(|cx| InputState::new(window, cx).placeholder("关键词，以空格分隔"));
         let runtime_path = cx
             .new(|cx| InputState::new(window, cx).placeholder("已安装解释器或包内 EXE 的完整路径"));
-        let subscription = cx.observe(&application, |view, _, cx| {
-            view.reconcile_settings(cx);
+        let subscription = cx.observe_in(&application, window, |view, _, window, cx| {
+            view.reconcile_settings(window, cx);
             view.reconcile_environment(cx);
             cx.notify();
         });
         let chain_host = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如 example.com（仅域名，不含 URL 或路径）")
+            InputState::new(window, cx).placeholder("例如 example.com 或 https://example.com/file")
         });
+        let path_enter =
+            cx.subscribe_in(&path, window, |view, state, event: &InputEvent, _, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) || view.application.read(cx).busy
+                {
+                    return;
+                }
+                let path = PathBuf::from(state.read(cx).value().as_ref());
+                let owner = view.application.downgrade();
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |app, cx| app.preview_path(path, cx));
+                });
+            });
+        let aliases_enter = cx.subscribe_in(
+            &aliases,
+            window,
+            |view, state, event: &InputEvent, _, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) || view.application.read(cx).busy
+                {
+                    return;
+                }
+                let Some((package_id, handler_id)) = view.alias_target.clone() else {
+                    return;
+                };
+                let aliases = state
+                    .read(cx)
+                    .value()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                let owner = view.application.downgrade();
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |app, cx| {
+                        app.set_aliases(package_id, handler_id, aliases, cx)
+                    });
+                });
+            },
+        );
+        let chain_host_enter =
+            cx.subscribe_in(&chain_host, window, |view, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && !view.application.read(cx).busy
+                {
+                    view.load_chain_site(cx);
+                }
+            });
         let seen_commit_revision = application.read(cx).commit_revision;
         Self {
             application,
@@ -109,6 +168,7 @@ impl ExtensionManagerView {
             import_open: false,
             import_dialog: None,
             workspace_scroll: Default::default(),
+            catalog_columns: 2,
             _search_subscription: search_subscription,
             workspace_tab: workspace::WorkspaceTab::Installed,
             location,
@@ -130,8 +190,10 @@ impl ExtensionManagerView {
             trust_dialog: None,
             chain_host,
             chain_draft: None,
+            parked_chain_draft: None,
             draft_error: None,
             control_scopes: Default::default(),
+            _input_subscriptions: vec![path_enter, aliases_enter, chain_host_enter],
             _subscription: subscription,
         }
     }
@@ -140,6 +202,18 @@ impl ExtensionManagerView {
         self.import_open = import;
         if let Some(package) = package {
             self.open_package(package);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn initialize_builder_preview(
+        &mut self,
+        mode: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mode.contains("chain") {
+            self.initialize_chain_preview(window, cx);
         }
     }
 
@@ -249,12 +323,13 @@ impl ExtensionManagerView {
                     .title(div().min_w_0().line_clamp(1).child(title))
                     .child(content)
                     .footer(footer)
-                    .on_close(move |_, _, cx| {
+                    .on_close(move |_, window, cx| {
                         let on_close = on_close.clone();
-                        cx.defer(move |cx| {
+                        window.defer(cx, move |window, cx| {
                             let _ = on_close.update(cx, |view, cx| {
                                 view.detail_sheet_open = false;
                                 view.selected_package = None;
+                                view.resume_chain_after_settings(window, cx);
                                 cx.notify();
                             });
                         });
@@ -306,6 +381,9 @@ fn action_description(action: &nxtools_extensions::DeclarativeAction) -> String 
         } => format!("运行 {executable}；参数 {argument_template}；工作目录 {working_directory}"),
         DeclarativeAction::Script { entry_file } => {
             format!("脚本入口 {entry_file}（当前用户权限）")
+        }
+        DeclarativeAction::Workflow { definition } => {
+            format!("内置文本流程 · {} 个步骤", definition.steps.len())
         }
         DeclarativeAction::Items { items } => items
             .iter()
@@ -483,8 +561,8 @@ mod tests {
         assert!(
             window
                 .debug_bounds("extension-permission-warning")
-                .is_some(),
-            "full authority disclosure is visible"
+                .is_none(),
+            "risk disclosure belongs to import confirmation, not the path-entry workspace"
         );
     }
 
@@ -736,12 +814,7 @@ mod tests {
             ["lookup"]
         );
         extensions_settings::tests::select_page(window, "来源");
-        window.refresh().expect("remove row");
-        let remove = window
-            .debug_bounds("extension-remove-example.web")
-            .expect("remove");
-        window.simulate_click(remove.center(), gpui_kit::Modifiers::default());
-        window.run_until_parked();
+        extensions_settings::tests::click_more(window, "移除扩展");
         window.refresh().expect("review removal");
         let confirm = window
             .debug_bounds("extension-remove-confirm")

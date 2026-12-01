@@ -132,3 +132,36 @@ foreach ($required in @('PI_SCRATCH_DIR','final-gallery-','scratch.join("clipboa
 }
 if (-not $clipboardGallery.Contains('ClipboardPanel::new') -or -not $fixture.Contains('DownloadEngine::open_in_memory()')) { throw 'Final gallery must reuse isolated production view/models.' }
 Write-Host 'Final gallery Debug/scratch/disconnected production-render isolation passed (source only).'
+
+$consentPreview = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\main_window\visual_preview\consent_focus.rs')
+if (-not $preview.Contains('NXTOOLS_PREVIEW_CONSENT_FOCUS')) { throw 'Consent settings preview must remain inside explicit Debug preview startup.' }
+if (-not $preview.Contains('NxTools.ConsentDiagnostic.exe')) { throw 'Named consent preview must intercept product startup.' }
+foreach ($forbidden in @('AppPaths::discover', 'default_locations(', 'load_from(', 'load_or_create(', 'connect_local_',
+    'start_platform_server', 'DesktopRuntime::', 'PlatformHostSupervisor', 'IndexerSupervisor', 'test_support',
+    'DEBUG-20261127-CONSENT', 'intercept_keystrokes', 'observe_keystrokes', 'Root::register_plugin',
+    'dispatch_action(', 'dispatch_event(', 'stop_propagation(', 'prevent_default(', 'window.focus(', 'window.refresh(', 'window.draw(')) {
+    if ($consentPreview.Contains($forbidden)) { throw "Consent settings preview isolation violation: $forbidden" }
+}
+foreach ($required in @('PI_SCRATCH_DIR', 'consent-focus-', 'root.join("config.json")', 'config.save_to(&config_path)',
+    'MainWindow::new', 'Root::new', 'None,', 'WeakEntity::new_invalid()')) {
+    if (-not $consentPreview.Contains($required)) { throw "Consent settings preview boundary missing: $required" }
+}
+Write-Host 'Consent settings preview Debug/scratch/disconnected production-render isolation passed (source only).'
+
+$extensionsPreview = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\main_window\visual_preview\extensions.rs')
+$extensionsPreview = ($extensionsPreview -split '#\[cfg\(test\)\]', 2)[0]
+if (-not $preview.Contains('NXTOOLS_PREVIEW_EXTENSIONS')) { throw 'Extensions preview must remain inside explicit Debug startup interception.' }
+foreach ($forbidden in @('AppPaths::discover', 'load_from(', 'load_or_create(', 'connect_local_',
+    'start_platform_server', 'DesktopRuntime::', 'PlatformHostSupervisor', 'IndexerSupervisor',
+    'ExtensionService::new', 'attach_runtime(')) {
+    if ($extensionsPreview.Contains($forbidden)) { throw "Extensions preview isolation violation: $forbidden" }
+}
+foreach ($required in @('PI_SCRATCH_DIR', 'extensions-ui-preview-', 'config.save_to(&path)',
+    'ExtensionApplication::new', 'workflow_window::open', 'WeakEntity::new_invalid()',
+    'let history_path = root.join', 'root.join(format!("{mode}-assets"))')) {
+    if (-not $extensionsPreview.Contains($required)) { throw "Extensions preview owned-state boundary missing: $required" }
+}
+if ($extensionsPreview -notmatch '(?s)ExtensionApplication::new\(\s*config,\s*path,\s*None,') {
+    throw 'Extensions preview must not connect a native platform channel.'
+}
+Write-Host 'Extensions editor Debug/scratch/disconnected production-render isolation passed (source only).'

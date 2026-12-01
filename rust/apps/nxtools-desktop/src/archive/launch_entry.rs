@@ -409,9 +409,9 @@ mod polish_tests {
     fn archive_polish_quick_launch_submits_original_job_without_form(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        for (action, format, name) in [
-            ("compress_zip", ArchiveJobFormat::Zip, "report.zip"),
-            ("compress_7z", ArchiveJobFormat::SevenZ, "report.7z"),
+        for (action, format, ext) in [
+            ("compress_zip", ArchiveJobFormat::Zip, "zip"),
+            ("compress_7z", ArchiveJobFormat::SevenZ, "7z"),
         ] {
             let (owner, _endpoint) = super::super::tests::setup(cx);
             owner.update(cx, |app, _| {
@@ -422,6 +422,12 @@ mod polish_tests {
                 });
             });
             let directory = tempfile::tempdir().expect("owned sources");
+            let folder = directory
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("parent folder name");
+            let name = format!("{folder}.{ext}");
             let paths = [
                 directory.path().join("report.txt"),
                 directory.path().join("other.bin"),

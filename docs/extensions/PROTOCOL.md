@@ -23,6 +23,19 @@ Automatic handler failures three times within one minute pause that handler. The
 
 Resolver matching: exact host or explicitly included subdomains, bounded path `*`/`?`, declared priority then specificity. Default chooses one handler. A top tie is an explicit conflict, not arbitrary choice. User ordered chains have at most8 distinct stages; previous validated result feeds the next, failure stops, unchanged/not_handled passes through. Repeated changed URL is a cycle. No rediscovery or broadcast after rewrite. No-match behaves as original download path.
 
+### Built-in workflows
+
+`{"type":"workflow","definition":{"version":1,"steps":[...]}}` uses the same ten Handler registrations without a Script runtime or synthetic trust. Registration remains on Handler; definitions contain only bounded steps, typed variables and explicit results. Script approval is unchanged. Package enablement, ordinary-provider participation and per-event subscription remain separate explicit choices.
+
+Text bindings are `input`, `literal {value}`, legacy `step {step_id}`, `variable {variable_id}`, `context {field}` and `step_output {step_id,output}`. Non-text `ValueBinding` supports typed literal, context, step output and variable. Fields are a finite role-specific enum, not arbitrary JSON paths. Absent optional context/output is a real missing-value error, not an empty-string substitute. Context snapshots preserve their invocation read time; `read_clipboard` and `read_download` explicitly query current supported information.
+
+Definition `result` is `action`, `not_handled`, `resolve {url,handled?,file_name?,context?,valid_for_ms?}`, or `candidates {items}`. Resolver `handled` is an optional Boolean binding; absent means handled. Candidate items have stable id, bound title/subtitle, optional Boolean `when`, and declared open/copy/program/query actions. Calculation emits original ProviderItem batches and never executes those actions. Resolver output enters the original validated resolver chain without probe/submit/enqueue. Effect operations are rejected in calculation roles.
+
+Step `failure_policy` defaults to `stop`; explicit `continue` records Failed and actual error/receipt while allowing later decisions, ending completed-with-failures if any step failed. Cancellation remains terminal. Variables and outputs reset for every invocation, skipped producers and repeated-loop generations cannot expose stale output. Host writes retain actual native/engine receipts after acceptance, including already-applied writes when Stop arrives; reads do not publish after cancellation.
+
+Default `result:action` and `failure_policy:stop` serialize away, as do empty variables/output maps, preserving supported old clipboard definitions and manifest identity. Built-in saved/draft execution retains global4/per-package1/pending32 admission, exact current identity, causality, cancellation and cleanup owners. Private workflow host helpers are not additional public script APIs. [Authoring](AUTHORING.md) and [editable examples](examples/workflow-starters/README.md).
+
+
 ## Transport
 
 One UTF-8 JSON object per LF-delimited stdin/stdout line. stdout is protocol only. stderr is bounded but never copied into production logs. Max frame256KiB/input1MiB/stdout4MiB/stderr64KiB. Exit before valid completion fails. Host calls8active/64total; search items keyword200, ordinary3/provider12total. Per-plugin1/global4; queue32, finite native process trees. Deadlines include queue/identity/start/output/effects; timeout cancels owned ordinary process trees.
@@ -61,7 +74,7 @@ Resolver invoke context: `{original_url,request,stage}`. `request` is the valida
 {"protocol_version":1,"op":"complete","run_id":"UUID","status":"handled","value":{"url":"https://download.example/file","file_name":"suggestion.bin","valid_for_ms":60000}}
 ```
 
-Optional explicit context: `{headers:[{name,value}],cookie:null,referrer:null}` replaces rather than merges. Any origin change drops automatically inherited ALL headers/Cookie/Referrer and old media; transformed resource clears old expected length/media. Existing proxy/TLS/rate/category/schedule/filename/resume validation remains host-owned. Plugin-owned HTTP is not automatically forced through product proxy.
+Optional explicit `value.context`: `{"headers":[{"name":"User-Agent","value":"example"}],"cookie":null,"referrer":null}` replaces rather than merges. These fields belong inside `context`, not directly in `value`. For example, `"value":{"url":"https://download.example/file","context":{"headers":[],"cookie":null,"referrer":null},"valid_for_ms":60000}` explicitly clears credentials. Any origin change drops automatically inherited ALL headers/Cookie/Referrer and old media; transformed resource clears old expected length/media. Existing proxy/TLS/rate/category/schedule/filename/resume validation remains host-owned. Plugin-owned HTTP is not automatically forced through product proxy.
 
 Probe issues a host-owned opaque receipt bounded256/10minutes max, clamped by shorter plugin validity. Submit reuses original resource identity+operation ID, host-stored effective context/content/settings/session approval. Save filename/directory/category/schedule/rate/media choice may be confirmed without rerunning parser; URL/credentials/TLS changes require explicit retry. Forged/expired/evicted/revoked receipt fails resolution-required, not silent rerun. Durable accepted idempotent replay occurs before resolution. Old task resume uses persisted effective request and original validators without requiring a plugin.
 

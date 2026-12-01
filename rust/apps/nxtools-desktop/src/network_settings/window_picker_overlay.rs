@@ -1,21 +1,21 @@
 use super::*;
 use gpui_kit::component::label::Label;
-use gpui_kit::{Bounds, Pixels, Point, transparent_black};
+use gpui_kit::{App, Bounds, Pixels, Point, transparent_black};
 use nxtools_protocol::process_window_pick::{WindowPickCandidate, WindowPickRect};
 
-pub(super) struct WindowPickerOverlay {
+pub(crate) struct WindowPickerOverlay {
     pub window: AnyWindowHandle,
     pub view: Entity<WindowPickerOverlayView>,
     pub native_window_handle: i64,
 }
 
-pub(super) struct WindowPickerOverlayView {
+pub(crate) struct WindowPickerOverlayView {
     pub viewport: Option<WindowPickRect>,
     pub candidate: Option<WindowPickCandidate>,
 }
 
 impl WindowPickerOverlay {
-    pub fn open(cx: &mut Context<NetworkSettingsApplication>) -> anyhow::Result<Self> {
+    pub(crate) fn open(cx: &mut App) -> anyhow::Result<Self> {
         let retained = Rc::new(RefCell::new(None));
         let slot = retained.clone();
         let handle = cx.open_window(

@@ -1,0 +1,15 @@
+{"file":".trellis/tasks/11-28-extension-workflow-builder/prd.md","reason":"Accepted first scenario, editor requirements and observable acceptance"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/design.md","reason":"Typed runner, no-runtime admission, effect truth and checked save design"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/interactions.md","reason":"Context menu, parameter draft, drag, clipboard identity and scoped shortcuts"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/research.md","reason":"Verified source interfaces and unpublished capability constraints"}
+{"file":".trellis/spec/shared/architecture.md","reason":"Rust state, GPUI rendering, C# native ownership and entity leases"}
+{"file":".trellis/spec/shared/engineering.md","reason":"Core transactions, correlated operations and payload-safe diagnostics"}
+{"file":".trellis/spec/shared/ui-component-selection.md","reason":"Official compounds, released component slots and visible variants"}
+{"file":".trellis/spec/nxtools-extensions/backend/quality-guidelines.md","reason":"Compatibility, invocation/current identity and cleanup contracts"}
+{"file":".trellis/spec/nxtools-desktop/backend/index.md","reason":"Desktop owner pre-development and quality routing"}
+{"file":".trellis/spec/nxtools-core/backend/index.md","reason":"Checked section-owned persistence and package identity owner"}
+{"file":".trellis/spec/nxtools-clipboard/backend/index.md","reason":"Single history worker and Clipboard native completion owners"}
+{"file":"docs/reference-code/gpui-kit-0100.md","reason":"Locked framework and approved source/API amendments"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/completion.md","reason":"Approved all-role context/result/adapter/editor/trial completion contract"}
+{"file":".trellis/tasks/11-28-extension-workflow-builder/context-authoring.md","reason":"Source-backed per-entry supplied fields, snapshots/queries and selected-result boundary"}
+{"file":"docs/reference-code/quicker.md","reason":"Reference editor/forms/output/return/lifecycle evidence before interaction changes"}

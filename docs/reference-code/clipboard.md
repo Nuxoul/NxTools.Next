@@ -56,6 +56,45 @@ panel action
   -> `ClipboardNativeFormatService` + target activation/input
 
 ```
+
+## Workflow text sources: foreground selection
+
+- Legacy `D:\Code\NxTools\ViewModels\MainWindowFloatingAssistantViewModel.cs:341-362,397-406`
+  dispatches a drop to `Views\MainWindow.axaml.cs:419-421,2409-2453,2523-2589`; template copy and
+  custom commands expand `{$Selected$}` through `Services\FloatingPlaceholderEngine.cs:174-187,241-250`.
+  The engine reads prior Unicode clipboard text, clears the clipboard, injects Ctrl+C, waits 120 ms,
+  reads again and restores only nonempty prior text. It has no captured HWND, native completion check
+  or cancellation, and leaves nontext formats unrestored.
+- The old floating ball is passive (`Views\FloatingAssistantWindow.axaml:14` and `.axaml.cs:55-57,108-110,1188-1196`),
+  but its action picker is an independent Window. `Views\MainWindow.axaml.cs:2475-2485,2844-2879`
+  shows and activates the picker via `Services\WindowActivationService.cs:25-44,61-77`
+  (`ShowWindow`/`SetForegroundWindow`). `Views\FloatingAssistantActionWindow.cs:78-82` signals the
+  selection before closing; there is no restoration of the original foreground. Do not migrate the
+  clipboard mutation or target the currently active window from the workflow editor.
+- Next `Windows/ForegroundContextProvider.cs:56-100` captures HWND, `GetGUIThreadInfo` focus HWND
+  (root fallback) and PID. `Windows/WindowsPlatformAdapter.EventWindow.cs::PublishPanelRequestCore`
+  captures before Clipboard presentation. Desktop retains that context during hidden creation
+  (`clipboard.rs::open_panel`), passive reveal (`clipboard/popup_material.rs`) and separate
+  activation (`clipboard/popup_activation.rs`). Foreground Selection uses that invocation identity,
+  not an after-presentation foreground lookup. Its read does not show, move or activate a window.
+- Current Clipboard remains `ReadClipboardText` → original detached pipe dispatcher → bounded
+  STA `Windows/ClipboardTextReader.cs`. Input History remains the immutable selected-item snapshot,
+  not the current OS clipboard or latest history item. Neither is a fallback for Foreground Selection.
+- `Windows/NativeUiAutomation.cs` already owns MTA COM and handle-based lookup; its existing
+  `ValuePattern` is a whole control value, not selection. The approved workflow read uses only UIA
+  TextPattern selection from the captured, still process-owned external focus HWND, with no arbitrary
+  tree search, input injection, hook, focus change, or clipboard access. Password and unsupported
+  providers are never asked for selection text. Bound provider output without truncation and keep
+  empty, unavailable, unsupported, busy, timeout and failure distinct. Pipe cancellation retires the
+  reply; workflow Stop retires run ownership, and the native slot remains held until actual return.
+  Return no inferred source URL and keep text and native exception messages out of diagnostics.
+- The `read_selected_text` request follows `Protocol/PlatformPipeClient.cs` → original detached
+  `PlatformCommandSequenceDispatcher` → `Windows/SelectedTextReader.cs` → `NativeUiAutomation.cs`.
+  The read requires a distinct focus child of the captured root; there is no root-only fallback.
+  One MTA slot outlives the two-second logical deadline when COM is still running. The complete
+  result accepts at most 64 selected ranges and 65,536 UTF-16 code units, concatenated in provider
+  order without inserting delimiters. A stale HWND or excess output never publishes partial text.
+
 ## Verified popup and hotkey lifecycle
 
 Reconciled against the actual old NxTools sources:

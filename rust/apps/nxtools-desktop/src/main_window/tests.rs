@@ -506,12 +506,12 @@ fn foundation_tools_workspace_keeps_continuous_bounds_at_minimum_size(cx: &mut T
         let entry = window
             .debug_bounds("tool-link-detector-card")
             .expect("continuous tool entry");
-        assert!(
-            window
-                .debug_bounds("tool-link-detector-description")
-                .is_none(),
-            "tool purpose is Tooltip-only"
-        );
+        let description = window
+            .debug_bounds("tool-link-detector-description")
+            .expect("visible tool summary");
+        let switch = window
+            .debug_bounds("tool-link-detector-switch")
+            .expect("explicit tool switch");
         let status = window
             .debug_bounds("tool-link-detector-status")
             .expect("tool state");
@@ -524,11 +524,14 @@ fn foundation_tools_workspace_keeps_continuous_bounds_at_minimum_size(cx: &mut T
             root.top() + px(crate::ui::metrics::TITLEBAR_HEIGHT)
         );
         assert_eq!(header.size.height, px(48.0));
-        assert_eq!(entry.left(), rail.right() + px(16.0));
+        assert!(entry.left() >= rail.right() + px(16.0));
         assert_eq!(
             entry.size,
-            size(px(180.0), px(160.0)),
-            "fixed tool tile, not a full-width centered row"
+            size(
+                px(super::tools_page::TOOL_CARD_WIDTH),
+                px(super::tools_page::TOOL_CARD_HEIGHT),
+            ),
+            "horizontal tool card footprint"
         );
         assert!(entry.top() >= header.bottom() + px(16.0));
         assert!(entry.bottom() <= content.bottom());
@@ -538,9 +541,10 @@ fn foundation_tools_workspace_keeps_continuous_bounds_at_minimum_size(cx: &mut T
         let icon = window
             .debug_bounds("tool-link-detector-icon")
             .expect("tool icon");
-        assert!(icon.bottom() <= title.top() && title.bottom() <= status.top());
-        assert!(status.bottom() <= configure.top());
-        assert!((title.center().x - entry.center().x).abs() <= px(1.0));
+        assert!(icon.right() <= title.left() && title.right() <= switch.left());
+        assert!(title.bottom() <= description.top());
+        assert!(description.bottom() <= status.top());
+        assert!(status.right() <= configure.left());
         let before = entry;
         window.update(|window, cx| {
             let focus = main.read(cx).tool_focus.clone();

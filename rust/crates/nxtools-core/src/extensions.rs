@@ -1,3 +1,6 @@
+#[path = "extensions/workflow.rs"]
+mod workflow;
+
 use crate::AppConfig;
 use anyhow::Result;
 use std::{

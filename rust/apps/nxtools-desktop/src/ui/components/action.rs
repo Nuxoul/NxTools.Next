@@ -220,7 +220,7 @@ pub(crate) fn labelled_icon_action(
 
 pub(crate) fn icon_action(
     id: &'static str,
-    icon: MaterialIcon,
+    icon: impl gpui_kit::component::IconNamed,
     tooltip_label: &'static str,
 ) -> Button {
     icon_action_button(id, icon, tooltip_label).tooltip(tooltip_label)
@@ -229,7 +229,7 @@ pub(crate) fn icon_action(
 /// Low-level icon Button: the semantic name is required even when an outer Tooltip owns hover.
 pub(crate) fn icon_action_button(
     id: &'static str,
-    icon: MaterialIcon,
+    icon: impl gpui_kit::component::IconNamed,
     accessible_name: impl Into<SharedString>,
 ) -> Button {
     Button::new(id)

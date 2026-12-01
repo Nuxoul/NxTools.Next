@@ -13,8 +13,6 @@ pub(super) enum AttentionReason {
 }
 
 impl AttentionReason {
-    pub(super) const ALL: [Self; 3] = [Self::Settings, Self::Trust, Self::Paused];
-
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Settings => "待完成设置",
@@ -56,13 +54,20 @@ impl ExtensionManagerView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = package.manifest.id.clone();
+        let configure = !package.manifest.settings.is_empty()
+            && package
+                .manifest
+                .handlers
+                .iter()
+                .all(|handler| handler.feature == "downloads" && handler.entry == "resolve");
+        let action = if configure { "设置" } else { "查看使用" };
         let reason = self.attention_reason(package, cx);
         let status = reason
             .map(AttentionReason::label)
             .unwrap_or(if package.enabled {
-                "可用"
+                "已启用"
             } else {
-                "未启用"
+                "已停用"
             });
         let tag = if reason == Some(AttentionReason::Paused) {
             Tag::danger()
@@ -73,29 +78,22 @@ impl ExtensionManagerView {
         } else {
             Tag::secondary()
         };
-        let first = package.manifest.handlers.first();
-        let icon = match first.map(|handler| handler.feature.as_str()) {
-            Some("clipboard") => MaterialIcon::ContentPaste,
-            Some("downloads") => MaterialIcon::Download,
-            Some("quick_launch") => MaterialIcon::Search,
+        let locations = usage::locations(package);
+        let icon = match locations.as_slice() {
+            ["剪贴板"] => MaterialIcon::ContentPaste,
+            ["下载"] => MaterialIcon::Download,
+            ["速启"] => MaterialIcon::Search,
             _ => MaterialIcon::DataObject,
         };
-        let location = first.map_or_else(
-            || "扩展详情".to_owned(),
-            |handler| match (handler.feature.as_str(), handler.entry.as_str()) {
-                ("clipboard", "action") => "剪贴板 · 条目菜单".into(),
-                ("downloads", "action") => "下载 · 任务菜单".into(),
-                ("quick_launch", _) if let Some(keyword) = package.keywords(handler).first() => {
-                    format!("速启 · {keyword}")
-                }
-                ("tools", "action") => "其他工具 · 扩展详情".into(),
-                (feature, _) => format!(
-                    "{} · {}",
-                    workspace::feature_label(feature),
-                    usage::entry_label(handler)
-                ),
-            },
-        );
+        let location = if locations.len() > 2 {
+            format!(
+                "{}，另 {} 处",
+                locations[..2].join("、"),
+                locations.len() - 2
+            )
+        } else {
+            locations.join("、")
+        };
         let content = ListItem::new(format!("extension-package-{id}"))
             .w_full()
             .min_w_0()
@@ -120,11 +118,13 @@ impl ExtensionManagerView {
                             )
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .line_clamp(1)
                                     .font_semibold()
                                     .child(Label::new(package.manifest.name.clone())),
-                            ),
+                            )
+                            .child(tag.small().child(status)),
                     )
                     .child(
                         div()
@@ -135,6 +135,7 @@ impl ExtensionManagerView {
                                 )
                             })
                             .text_sm()
+                            .whitespace_normal()
                             .line_clamp(2)
                             .text_color(cx.theme().muted_foreground)
                             .child(usage::purpose(package).to_owned()),
@@ -150,13 +151,25 @@ impl ExtensionManagerView {
                             .border_color(cx.theme().border)
                             .child(
                                 div()
+                                    .debug_selector(|| {
+                                        format!("extension-locations-{id}:{location}")
+                                    })
                                     .min_w_0()
                                     .text_xs()
                                     .line_clamp(1)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(location),
                             )
-                            .child(tag.small().child(status)),
+                            .child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("extension-catalog-action:{action}")
+                                    })
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .text_color(cx.theme().primary)
+                                    .child(Label::new(format!("{action} →"))),
+                            ),
                     ),
             );
         let selector = format!("extension-manage-{id}");
@@ -164,21 +177,26 @@ impl ExtensionManagerView {
         Button::new(selector.clone())
             .debug_selector(move || selector.clone())
             .outline()
+            .disabled(self.application.read(cx).busy)
             .w_full()
             .min_w_0()
             .h_auto()
             .min_h(px(if compact { 100.0 } else { 114.0 }))
             .px_3()
             .py_2()
-            .accessibility_label(format!("{}，{}，打开详情", package.manifest.name, status))
+            .accessibility_label(format!("{}，{}，{}", package.manifest.name, status, action))
             .child(content)
             .on_click(move |_, window, cx| {
                 let view = view.clone();
                 let id = id.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = view.update(cx, |view, cx| {
-                        view.open_package(id);
-                        view.reconcile_detail_sheet(window, cx);
+                        if configure {
+                            view.open_settings(id, window, cx);
+                        } else {
+                            view.open_package(id);
+                            view.reconcile_detail_sheet(window, cx);
+                        }
                         cx.notify();
                     });
                 });

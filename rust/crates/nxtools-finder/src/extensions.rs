@@ -100,6 +100,9 @@ pub fn prepare_package_action(
         DeclarativeAction::Script { .. } => {
             anyhow::bail!("script actions require the trusted extension runtime")
         }
+        DeclarativeAction::Workflow { .. } => {
+            anyhow::bail!("workflow actions require a selected Clipboard text item")
+        }
         DeclarativeAction::Items { .. } => {
             anyhow::bail!("select an extension list item before execution")
         }

@@ -612,6 +612,22 @@
           "type": "object",
           "properties": {
             "type": {
+              "const": "workflow"
+            },
+            "definition": {
+              "$ref": "#/$defs/workflow"
+            }
+          },
+          "required": [
+            "type",
+            "definition"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
               "const": "items"
             },
             "items": {
@@ -650,6 +666,874 @@
           "additionalProperties": false
         }
       ]
+    },
+    "workflow": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/workflowStep"
+          },
+          "maxItems": 64
+        },
+        "variables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/workflowVariable"
+          },
+          "maxItems": 64,
+          "default": []
+        },
+        "result": {
+          "$ref": "#/$defs/workflowResult"
+        }
+      },
+      "required": [
+        "version",
+        "steps"
+      ],
+      "additionalProperties": false
+    },
+    "workflowStep": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "type": "string"
+        },
+        "comment": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "post_delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "default": 0
+        },
+        "action": {
+          "$ref": "#/$defs/workflowAction"
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/workflowOutput"
+          },
+          "maxItems": 18,
+          "default": []
+        },
+        "failure_policy": {
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "comment",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "workflowText": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "input"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "source",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "step"
+            },
+            "step_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "source",
+            "step_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "variable"
+            },
+            "variable_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "source",
+            "variable_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "context"
+            },
+            "field": {
+              "$ref": "#/$defs/workflowContextField"
+            }
+          },
+          "required": [
+            "source",
+            "field"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "step_output"
+            },
+            "step_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "output": {
+              "enum": [
+                "success",
+                "content",
+                "url_encoded_content",
+                "source_url",
+                "error_message",
+                "items",
+                "count",
+                "found",
+                "index",
+                "item_id",
+                "kind",
+                "paths",
+                "width",
+                "height",
+                "task_id",
+                "status",
+                "file_name",
+                "save_directory"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "step_id",
+            "output"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflowAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "trim",
+                "unique_lines",
+                "uppercase",
+                "lowercase",
+                "copy",
+                "derived_history"
+              ]
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "replace"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "find": {
+              "type": "string",
+              "maxLength": 131072,
+              "minLength": 1
+            },
+            "replace": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "find",
+            "replace"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "notify"
+            },
+            "level": {
+              "enum": [
+                "info",
+                "success",
+                "error"
+              ]
+            },
+            "title": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "message": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "kind",
+            "level",
+            "title",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "delay"
+            },
+            "milliseconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "required": [
+            "kind",
+            "milliseconds"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "concat"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "other": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "separator": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "other",
+            "separator"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "split"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "separator": {
+              "type": "string",
+              "maxLength": 131072,
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "separator"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "join"
+            },
+            "variable_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "separator": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "kind",
+            "variable_id",
+            "separator"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "find"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "find": {
+              "type": "string",
+              "maxLength": 131072,
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "find"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "extract"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "start": {
+              "type": "string",
+              "maxLength": 131072,
+              "minLength": 1
+            },
+            "end": {
+              "type": "string",
+              "maxLength": 131072,
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "url_encode",
+                "url_decode"
+              ]
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "get_text"
+            },
+            "source": {
+              "enum": [
+                "input_history",
+                "current_clipboard",
+                "foreground_selection"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "set_variable"
+            },
+            "variable_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "value": {
+              "$ref": "#/$defs/workflowValue"
+            }
+          },
+          "required": [
+            "kind",
+            "variable_id",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "if"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "comparison": {
+              "enum": [
+                "equals",
+                "not_equals",
+                "contains",
+                "is_empty"
+              ]
+            },
+            "value": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "comparison",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "if_variable"
+            },
+            "variable_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "equals": {
+              "$ref": "#/$defs/workflowValue"
+            }
+          },
+          "required": [
+            "kind",
+            "variable_id",
+            "equals"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "else",
+                "end_if",
+                "end_repeat"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "repeat"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          "required": [
+            "kind",
+            "count"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "read_clipboard"
+            },
+            "item_id": {
+              "$ref": "#/$defs/workflowValueBinding"
+            }
+          },
+          "required": [
+            "kind",
+            "item_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "read_download"
+            },
+            "task_id": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "kind",
+            "task_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "download_operation"
+            },
+            "task_id": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "operation": {
+              "enum": [
+                "pause",
+                "resume",
+                "cancel"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "task_id",
+            "operation"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "open"
+            },
+            "target": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "kind",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "program"
+            },
+            "executable": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "arguments": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 32768
+              },
+              "maxItems": 128
+            },
+            "working_directory": {
+              "type": "string",
+              "maxLength": 32768
+            }
+          },
+          "required": [
+            "kind",
+            "executable",
+            "arguments",
+            "working_directory"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "bind_variable"
+            },
+            "variable_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "binding": {
+              "$ref": "#/$defs/workflowValueBinding"
+            }
+          },
+          "required": [
+            "kind",
+            "variable_id",
+            "binding"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "if_value"
+            },
+            "binding": {
+              "$ref": "#/$defs/workflowValueBinding"
+            },
+            "equals": {
+              "$ref": "#/$defs/workflowValue"
+            }
+          },
+          "required": [
+            "kind",
+            "binding",
+            "equals"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "join_values"
+            },
+            "items": {
+              "$ref": "#/$defs/workflowValueBinding"
+            },
+            "separator": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "kind",
+            "items",
+            "separator"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflowValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "value": {
+              "type": "string",
+              "maxLength": 131072
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "boolean"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "number"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": -9223372036854775808,
+              "maximum": 9223372036854775807
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "text_list"
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 131072
+              },
+              "maxItems": 1024
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflowVariable": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "default": {
+          "$ref": "#/$defs/workflowValue"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "default"
+      ],
+      "additionalProperties": false
+    },
+    "workflowOutput": {
+      "type": "object",
+      "properties": {
+        "output": {
+          "enum": [
+            "success",
+            "content",
+            "url_encoded_content",
+            "source_url",
+            "error_message",
+            "items",
+            "count",
+            "found",
+            "index",
+            "item_id",
+            "kind",
+            "paths",
+            "width",
+            "height",
+            "task_id",
+            "status",
+            "file_name",
+            "save_directory"
+          ]
+        },
+        "variable_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "output",
+        "variable_id"
+      ],
+      "additionalProperties": false
     },
     "handler": {
       "type": "object",
@@ -858,6 +1742,400 @@
             }
           ]
         }
+      ]
+    },
+    "workflowResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "action"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "not_handled"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "resolve"
+            },
+            "url": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "handled": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/workflowValueBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "file_name": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/workflowText"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "context": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "headers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "maxLength": 32768
+                          },
+                          "value": {
+                            "type": "string",
+                            "maxLength": 32768
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "value"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "maxItems": 128
+                    },
+                    "cookie": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 32768
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "referrer": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 32768
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "headers",
+                    "cookie",
+                    "referrer"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "valid_for_ms": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "candidates"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9._-]+$",
+                    "maxLength": 64,
+                    "minLength": 1
+                  },
+                  "title": {
+                    "$ref": "#/$defs/workflowText"
+                  },
+                  "subtitle": {
+                    "$ref": "#/$defs/workflowText"
+                  },
+                  "action": {
+                    "$ref": "#/$defs/workflowCandidateAction"
+                  },
+                  "when": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/workflowValueBinding"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "title",
+                  "subtitle",
+                  "action"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 200
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflowCandidateAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "open"
+            },
+            "target": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "type",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "copy"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "program"
+            },
+            "executable": {
+              "$ref": "#/$defs/workflowText"
+            },
+            "arguments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/workflowText"
+              },
+              "maxItems": 128
+            },
+            "working_directory": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "type",
+            "executable",
+            "arguments",
+            "working_directory"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "query"
+            },
+            "text": {
+              "$ref": "#/$defs/workflowText"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflowValueBinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "literal"
+            },
+            "value": {
+              "$ref": "#/$defs/workflowValue"
+            }
+          },
+          "required": [
+            "source",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "context"
+            },
+            "field": {
+              "$ref": "#/$defs/workflowContextField"
+            }
+          },
+          "required": [
+            "source",
+            "field"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "step_output"
+            },
+            "step_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "output": {
+              "enum": [
+                "success",
+                "content",
+                "url_encoded_content",
+                "source_url",
+                "error_message",
+                "items",
+                "count",
+                "found",
+                "index",
+                "item_id",
+                "kind",
+                "paths",
+                "width",
+                "height",
+                "task_id",
+                "status",
+                "file_name",
+                "save_directory"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "step_id",
+            "output"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "variable"
+            },
+            "variable_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "source",
+            "variable_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflowContextField": {
+      "enum": [
+        "clipboard_item_id",
+        "clipboard_kind",
+        "clipboard_text",
+        "clipboard_paths",
+        "clipboard_width",
+        "clipboard_height",
+        "download_task_ids",
+        "download_task_id",
+        "download_status",
+        "event_generation",
+        "event_sequence",
+        "download_original_url",
+        "download_current_url",
+        "download_stage",
+        "download_file_name",
+        "download_save_directory",
+        "download_header_names",
+        "download_header_values",
+        "download_cookie",
+        "download_referrer",
+        "download_source_page_url",
+        "download_source_page_title",
+        "query",
+        "keyword_mode",
+        "manual_text"
       ]
     }
   },

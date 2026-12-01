@@ -353,17 +353,8 @@ mod tests {
             .matches(&transparent)
         );
         for surface in [MaterialSurface::Backdrop, MaterialSurface::Transient] {
-            let frosted = ApplyWindowMaterialCommand {
-                surface,
-                ..command
-            };
-            assert!(
-                AppliedWindowMaterial {
-                    surface,
-                    ..applied
-                }
-                .matches(&frosted)
-            );
+            let frosted = ApplyWindowMaterialCommand { surface, ..command };
+            assert!(AppliedWindowMaterial { surface, ..applied }.matches(&frosted));
             assert!(
                 !AppliedWindowMaterial {
                     surface,

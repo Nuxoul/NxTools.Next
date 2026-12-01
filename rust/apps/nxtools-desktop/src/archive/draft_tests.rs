@@ -7,6 +7,56 @@ fn file(path: &str) -> DraftSource {
         bytes: Some(3),
     }
 }
+fn dir(path: &str) -> DraftSource {
+    DraftSource {
+        path: path.into(),
+        directory: true,
+        bytes: None,
+    }
+}
+#[test]
+fn create_draft_default_name_aligns_with_bandizip_for_single_and_multi_select() {
+    let settings = ArchiveSettings::default();
+    assert_eq!(
+        CreateDraft::new(&settings, vec![file(r"C:\MyProject\report.txt")]).name,
+        "report.zip"
+    );
+    assert_eq!(
+        CreateDraft::new(&settings, vec![dir(r"C:\MyProject\docs.v2")]).name,
+        "docs.v2.zip"
+    );
+    assert_eq!(
+        CreateDraft::new(
+            &settings,
+            vec![
+                file(r"C:\MyProject\file1.txt"),
+                file(r"C:\MyProject\file2.txt"),
+            ]
+        )
+        .name,
+        "MyProject.zip"
+    );
+    assert_eq!(
+        CreateDraft::new(
+            &settings,
+            vec![file(r"C:\MyProject\file1.txt"), dir(r"C:\MyProject\subDir"),]
+        )
+        .name,
+        "MyProject.zip"
+    );
+    assert_eq!(
+        CreateDraft::new(&settings, vec![file(r"C:\a.txt"), file(r"C:\b.txt")]).name,
+        "a.zip"
+    );
+    assert_eq!(
+        CreateDraft::new(
+            &settings,
+            vec![file(r"C:\left\first.txt"), file(r"C:\right\second.txt")]
+        )
+        .name,
+        "first.zip"
+    );
+}
 #[test]
 fn saved_defaults_seed_real_draft_and_cancel_has_no_configuration_write() {
     let settings = ArchiveSettings {

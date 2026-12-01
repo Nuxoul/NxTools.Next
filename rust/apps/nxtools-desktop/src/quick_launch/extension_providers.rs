@@ -44,15 +44,14 @@ impl QuickLaunchApplication {
             .extensions
             .packages
             .iter()
-            .filter(|package| package.enabled && package.trust.is_some())
+            .filter(|package| package.enabled)
         {
-            for handler in package.manifest.handlers.iter().filter(|handler| {
-                handler.feature == "quick_launch"
-                    && matches!(
-                        handler.action,
-                        nxtools_extensions::DeclarativeAction::Script { .. }
-                    )
-            }) {
+            for handler in package
+                .manifest
+                .handlers
+                .iter()
+                .filter(|handler| provider_eligible(package, handler))
+            {
                 let keyword = package.keywords(handler).iter().find(|keyword| {
                     query.eq_ignore_ascii_case(keyword)
                         || query
@@ -160,10 +159,7 @@ impl QuickLaunchApplication {
             return;
         }
         let Some(package) = self.config.extensions.packages.iter().find(|package| {
-            package.enabled
-                && package.trust.is_some()
-                && package.manifest.id == identity.package_id
-                && package.content_hash == identity.content_hash
+            provider_current(package, &identity, query, self.extension_providers.keyword)
         }) else {
             return;
         };
@@ -312,10 +308,12 @@ impl QuickLaunchApplication {
                     row == result
                         && identity.generation == self.extension_providers.generation
                         && self.config.extensions.packages.iter().any(|package| {
-                            package.enabled
-                                && package.trust.is_some()
-                                && package.manifest.id == identity.package_id
-                                && package.content_hash == identity.content_hash
+                            provider_current(
+                                package,
+                                identity,
+                                query,
+                                self.extension_providers.keyword,
+                            )
                         })
                 })
     }
@@ -344,10 +342,18 @@ impl QuickLaunchApplication {
         };
         let generation = self.extension_providers.generation;
         let background = cx.background_executor().clone();
-        cx.spawn(async move|this,cx|{let verified=background.spawn(async move{package.verify_approval().is_ok()}).await;let _=this.update(cx,|app,cx|{
+        let builtin = package
+            .manifest
+            .handlers
+            .iter()
+            .find(|handler| handler.id == identity.handler_id)
+            .is_some_and(|handler| {
+                crate::extensions::service::builtin_workflow_role(&package, handler).is_some()
+            });
+        cx.spawn(async move|this,cx|{let verified=background.spawn(async move{builtin || package.verify_approval().is_ok()}).await;let _=this.update(cx,|app,cx|{
             if !verified||app.extension_providers.generation!=generation||!app.extension_result_current(&result,&query){return;}
             let selected=app.popup.as_ref().is_some_and(|popup|popup.panel.upgrade().is_some_and(|panel|{let panel=panel.read(cx);panel.is_open&&!panel.search_pending&&panel.search_input.read(cx).value().as_ref()==query&&panel.results.get(panel.selected).is_some_and(|selected|selected==&result)}));if !selected{return;}
-            if action==QuickLaunchAction::Open{match item.action{
+            if activates_declared_action(&action, trigger){match item.action{
                 ExtensionEffect::Query{text}=>{let(_cancel,cancellation)=tokio::sync::watch::channel(false);let(reply,_)=async_channel::bounded(1);app.extension_set_query(text,cancellation,reply,cx);return;}
                 ExtensionEffect::Invoke{action_id}=>{
                     let Some(service)=cx.try_global::<crate::extensions::ui_host::ExtensionServiceGlobal>().map(|global|global.0.clone())else{return;};
@@ -360,6 +366,58 @@ impl QuickLaunchApplication {
         });}).detach();
     }
 }
+fn provider_eligible(
+    package: &nxtools_extensions::InstalledPackage,
+    handler: &nxtools_extensions::Handler,
+) -> bool {
+    handler.feature == "quick_launch"
+        && matches!(handler.entry.as_str(), "command" | "provider")
+        && ((package.trust.is_some()
+            && matches!(
+                handler.action,
+                nxtools_extensions::DeclarativeAction::Script { .. }
+            ))
+            || crate::extensions::service::builtin_workflow_role(package, handler).is_some())
+}
+
+fn provider_current(
+    package: &nxtools_extensions::InstalledPackage,
+    identity: &InvocationIdentity,
+    query: &str,
+    keyword: bool,
+) -> bool {
+    package.enabled
+        && package.manifest.id == identity.package_id
+        && package.content_hash == identity.content_hash
+        && package.manifest.handlers.iter().any(|handler| {
+            handler.id == identity.handler_id
+                && provider_eligible(package, handler)
+                && if keyword {
+                    package.keywords(handler).iter().any(|key| {
+                        query.eq_ignore_ascii_case(key)
+                            || query
+                                .get(..key.len())
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(key))
+                                && query.as_bytes().get(key.len()) == Some(&b' ')
+                    })
+                } else {
+                    handler.entry == "provider" && package.enabled_providers.contains(&handler.id)
+                }
+        })
+}
+
+fn activates_declared_action(
+    action: &QuickLaunchAction,
+    trigger: QuickLaunchActionTrigger,
+) -> bool {
+    *action == QuickLaunchAction::Open
+        || (*action == QuickLaunchAction::CopyResult
+            && matches!(
+                trigger,
+                QuickLaunchActionTrigger::Enter | QuickLaunchActionTrigger::Pointer
+            ))
+}
+
 fn prepare_item(item: &ProviderItem, id: &str, source: &str) -> SearchResult {
     let id = id.replace("extension:", "extension-script:");
     let (target, action) = match &item.action {
@@ -496,7 +554,10 @@ mod tests {
                 .update(cx, |input, cx| input.set_value("query", window, cx));
         });
         window.run_until_parked();
-        let manifest=br#"{"schema_version":1,"id":"fixture.provider","name":"Provider","version":"1","handlers":[{"id":"provider","title":"Provider","feature":"quick_launch","entry":"command","keywords":["query"],"action":{"type":"folder","path":"C:\\fixture"}}]}"#;
+        let manifest = br#"{"schema_version":1,"id":"fixture.provider","name":"Provider","version":"1","handlers":[
+            {"id":"provider","title":"Provider","feature":"quick_launch","entry":"provider","action":{"type":"workflow","definition":{"version":1,"steps":[],"result":{"kind":"candidates","items":[]}}}},
+            {"id":"catalog","title":"Query fixture folder","feature":"quick_launch","entry":"command","keywords":["query"],"action":{"type":"folder","path":"C:\\fixture"}}
+        ]}"#;
         let identity = window.update(|window, cx| {
             application.update(cx, |app, _| {
                 app.config
@@ -510,13 +571,7 @@ mod tests {
                 let package = &mut app.config.extensions.packages[0];
                 package.enabled = true;
                 let hash = package.content_hash.clone();
-                package.trust = Some(nxtools_extensions::TrustApproval {
-                    content_hash: hash.clone(),
-                    runtime: nxtools_extensions::RuntimeIdentity {
-                        executable: PathBuf::from("C:\\fixture.exe"),
-                        sha256: "a".repeat(64),
-                    },
-                });
+                package.enabled_providers.insert("provider".into());
                 app.extension_providers.generation = 17;
                 app.extension_providers.query = "query".into();
                 app.extension_providers.running = 1;
@@ -682,3 +737,279 @@ mod height_settling_tests {
 #[cfg(test)]
 #[path = "provider_completion_tests.rs"]
 mod provider_completion_tests;
+
+#[cfg(test)]
+mod workflow_provider_tests {
+    use super::*;
+    #[test]
+    fn workflow_provider_admission_keeps_script_trust_and_ordinary_optin_separate() {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"id":"fixture.workflow-provider","name":"Fixture","version":"1",
+            "handlers":[{"id":"search","title":"Search","feature":"quick_launch","entry":"provider","keywords":["wf"],
+                "action":{"type":"workflow","definition":{"version":1,"steps":[],"result":{"kind":"candidates","items":[]}}}}]
+        })).expect("manifest");
+        let mut registry = nxtools_extensions::PackageRegistry::default();
+        registry
+            .install(
+                nxtools_extensions::ImportPreview::from_json(&bytes).expect("workflow provider"),
+                "owned".into(),
+                false,
+            )
+            .expect("install");
+        let package = &mut registry.packages[0];
+        package.enabled = true;
+        assert!(provider_eligible(package, &package.manifest.handlers[0]));
+        let identity = InvocationIdentity {
+            run_id: uuid::Uuid::new_v4(),
+            correlation_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            package_id: package.manifest.id.clone(),
+            handler_id: "search".into(),
+            content_hash: package.content_hash.clone(),
+        };
+        assert!(!provider_current(package, &identity, "ordinary", false));
+        assert!(provider_current(package, &identity, "wf query", true));
+        package.enabled_providers.insert("search".into());
+        assert!(provider_current(package, &identity, "ordinary", false));
+        package.enabled = false;
+        assert!(!provider_current(package, &identity, "wf query", true));
+    }
+    #[test]
+    fn query_candidate_primary_activation_is_semantic_and_explicit_copy_stays_copy() {
+        let item = ProviderItem {
+            id: "query".into(),
+            title: "Refine".into(),
+            subtitle: String::new(),
+            action: ExtensionEffect::Query {
+                text: "next".into(),
+            },
+        };
+        let row = prepare_item(&item, "extension:fixture/search/query", "Fixture");
+        let primary = quick_launch_primary_action(&row, false, false);
+        assert!(activates_declared_action(
+            &primary,
+            QuickLaunchActionTrigger::Enter
+        ));
+        assert!(activates_declared_action(
+            &primary,
+            QuickLaunchActionTrigger::Pointer
+        ));
+        assert!(!activates_declared_action(
+            &QuickLaunchAction::CopyResult,
+            QuickLaunchActionTrigger::Shortcut
+        ));
+        assert!(!activates_declared_action(
+            &QuickLaunchAction::CopyResult,
+            QuickLaunchActionTrigger::ActionMode
+        ));
+    }
+}
+
+#[cfg(test)]
+mod workflow_production_tests {
+    use super::*;
+    use gpui_kit::{AppContext, TestAppContext};
+    use nxtools_extensions::workflow::{
+        ContextField, TextBinding, WorkflowCandidate, WorkflowCandidateAction, WorkflowDefinition,
+        WorkflowResultBinding,
+    };
+
+    #[gpui_kit::test]
+    fn builtin_keyword_and_provider_publish_real_batches_and_primary_query_activation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        for entry in ["command", "provider"] {
+            let (root, app, endpoint) = super::super::tests::quick_launch_application_fixture(cx);
+            let definition = WorkflowDefinition {
+                result: WorkflowResultBinding::Candidates {
+                    items: vec![WorkflowCandidate {
+                        id: "refine".into(),
+                        title: TextBinding::Context {
+                            field: ContextField::Query,
+                        },
+                        subtitle: TextBinding::Literal {
+                            value: "Fixture".into(),
+                        },
+                        action: WorkflowCandidateAction::Query {
+                            text: TextBinding::Literal {
+                                value: "next query".into(),
+                            },
+                        },
+                        when: None,
+                    }],
+                },
+                ..WorkflowDefinition::default()
+            };
+            let manifest = serde_json::to_vec(&serde_json::json!({"schema_version":1,"id":"fixture.workflow-search","name":"Search","version":"1",
+                "handlers":[{"id":"search","title":"Search","feature":"quick_launch","entry":entry,"keywords":["wf"],"action":{"type":"workflow","definition":definition}}]})).expect("manifest");
+            let mut registry = nxtools_extensions::PackageRegistry::default();
+            registry
+                .install(
+                    nxtools_extensions::ImportPreview::from_json(&manifest)
+                        .expect("workflow registration"),
+                    "owned".into(),
+                    false,
+                )
+                .expect("install");
+            registry
+                .set_enabled("fixture.workflow-search", true, &[])
+                .expect("enable builtin");
+            if entry == "provider" {
+                registry.packages[0]
+                    .enabled_providers
+                    .insert("search".into());
+            }
+            let engine =
+                nxtools_download::DownloadEngine::open(root.path().join("workflow-downloads.db"))
+                    .expect("engine");
+            let (service, _) = crate::extensions::service::ExtensionService::new(
+                &engine,
+                registry.clone(),
+                None,
+                false,
+            )
+            .expect("real service");
+            cx.update(|cx| {
+                cx.set_global(crate::extensions::ui_host::ExtensionServiceGlobal(
+                    service.clone(),
+                ))
+            });
+            app.update(cx, |app, _| app.config.extensions = registry);
+            let retained = Rc::new(RefCell::new(None));
+            let slot = retained.clone();
+            let owner = app.downgrade();
+            let (_, window) = cx.add_window_view(move |window, cx| {
+                let panel = cx.new(|cx| {
+                    QuickLaunchPanel::new(
+                        Vec::new(),
+                        nxtools_protocol::ForegroundContext {
+                            window_handle: 1,
+                            focus_window_handle: 1,
+                            process_id: 1,
+                            process_name: "fixture".into(),
+                            window_title: String::new(),
+                        },
+                        None,
+                        Vec::new(),
+                        owner,
+                        window,
+                        cx,
+                    )
+                });
+                *slot.borrow_mut() = Some(panel.clone());
+                Root::new(panel, window, cx)
+            });
+            let panel = retained.borrow().clone().expect("panel");
+            let query = if entry == "command" {
+                "wf initial"
+            } else {
+                "ordinary"
+            };
+            panel.update_in(window, |panel, window, cx| {
+                panel.is_open = true;
+                panel
+                    .search_input
+                    .update(cx, |input, cx| input.set_value(query, window, cx));
+                panel.search_pending = false;
+            });
+            window.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.popup = Some(QuickLaunchWindow {
+                        window: window.window_handle(),
+                        panel: panel.downgrade(),
+                        native_window_handle: 1,
+                    });
+                    app.index_search.begin(query, INDEX_CANDIDATE_LIMIT);
+                    app.index_search.complete = true;
+                    app.begin_extension_providers(query, cx);
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                window.run_until_parked();
+                if app.read_with(window, |app, _| {
+                    !app.extension_providers.rows.is_empty() && app.extension_providers.running == 0
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "real workflow batch must reach original provider owner"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let result = app.read_with(window, |app, _| {
+                app.extension_providers
+                    .rows
+                    .values()
+                    .next()
+                    .expect("row")
+                    .2
+                    .clone()
+            });
+            assert_eq!(
+                result.entry.name,
+                if entry == "command" {
+                    "initial"
+                } else {
+                    "ordinary"
+                }
+            );
+            while let Ok(command) = endpoint.try_receive_command_for_contract_test() {
+                assert!(
+                    !matches!(
+                        command.message,
+                        nxtools_protocol::Message::PlatformCommand(
+                            nxtools_protocol::PlatformCommand::PasteText(_)
+                                | nxtools_protocol::PlatformCommand::OpenShellTarget(_)
+                                | nxtools_protocol::PlatformCommand::LaunchProcess(_)
+                        )
+                    ),
+                    "typing cannot execute a candidate effect"
+                );
+            }
+            panel.update_in(window, |panel, _, _| {
+                panel.results = vec![result.clone()].into();
+                panel.selected = 0;
+                panel.search_pending = false;
+            });
+            app.update(window, |app, cx| {
+                app.execute(
+                    result.clone(),
+                    quick_launch_primary_action(&result, false, false),
+                    query.into(),
+                    QuickLaunchActionTrigger::Enter,
+                    cx,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                window.run_until_parked();
+                if panel.read_with(window, |panel, cx| {
+                    panel.search_input.read(cx).value().as_ref() == "next query"
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "normal activation must refine the original query"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            while let Ok(command) = endpoint.try_receive_command_for_contract_test() {
+                assert!(
+                    !matches!(
+                        command.message,
+                        nxtools_protocol::Message::PlatformCommand(
+                            nxtools_protocol::PlatformCommand::PasteText(_)
+                        )
+                    ),
+                    "Query must not copy its placeholder"
+                );
+            }
+            service.shutdown_and_wait().expect("cleanup");
+        }
+    }
+}

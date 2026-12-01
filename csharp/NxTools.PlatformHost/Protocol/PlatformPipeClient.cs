@@ -10,6 +10,8 @@ using System.Threading.Channels;
 using System.Windows.Forms;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Windows;
+using NxTools.PlatformHost.Windows.DesktopManagement;
+using NxTools.PlatformHost.Windows.MouseGestures;
 
 namespace NxTools.PlatformHost.Protocol;
 
@@ -25,14 +27,19 @@ internal sealed class PlatformPipeClient(
     private static readonly TimeSpan ReconnectLogInterval = TimeSpan.FromSeconds(30);
     private long consecutiveDisconnects;
     private DateTimeOffset lastDisconnectLogAt = DateTimeOffset.MinValue;
+    // RunSessionAsync scopes this binding and never overlaps two readers.
+    private DesktopManagementSession? desktopManagementSession;
+    private DesktopTabMoveCoordinator? desktopTabMoves;
+    private MouseGestureSession? mouseGestureSession;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
+        await using var desktopMoves = new DesktopMoveCoordinator(log: log);
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                await RunSessionAsync(cancellationToken);
+                await RunSessionAsync(cancellationToken, desktopMoves);
                 Interlocked.Exchange(ref consecutiveDisconnects, 0);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -97,7 +104,7 @@ internal sealed class PlatformPipeClient(
         PlatformEventEnvelopeFactory.Create(new SystemThemePreferenceChangedEvent(
             correlationId, snapshot.Dark, snapshot.NativeErrorCode));
 
-    private async Task RunSessionAsync(CancellationToken cancellationToken)
+    private async Task RunSessionAsync(CancellationToken cancellationToken, DesktopMoveCoordinator desktopMoves)
     {
         await using var pipe = new NamedPipeClientStream(
             ".",
@@ -223,6 +230,15 @@ internal sealed class PlatformPipeClient(
             envelope => outgoing.Writer.TryWrite(envelope), log);
         await using var archiveEntry = new ArchiveEntrySession(log);
         await using var rawJoin = new RawNumberedJoinSession(log);
+        await using var desktopManagement = new DesktopManagementSession(desktopProcessId, desktopMoves, log,
+            AcceptsDesktopManagement(acknowledgement)
+                ? envelope => !session.IsCancellationRequested && outgoing.Writer.TryWrite(envelope)
+                : null);
+        await using var tabMoves = new DesktopTabMoveCoordinator(log);
+        await using var mouseGestures = new MouseGestureSession(
+            desktopProcessId,
+            envelope => !session.IsCancellationRequested && outgoing.Writer.TryWrite(envelope),
+            log);
         await using var archiveVirtualDrag = new NxTools.PlatformHost.Windows.Archive.ArchiveVirtualDragSession(archiveEntry,log);
         // One original drag session callback, no queue/extractor manager. Running snapshots are
         // expendable; terminal delivery uses a bounded forwarder, never blocks the OLE apartment.
@@ -265,7 +281,11 @@ internal sealed class PlatformPipeClient(
             keyboardHealthSnapshot,
             materialAccepted,
             materialSession,
+            AcceptsDesktopEnvironment(acknowledgement),
             session.Token);
+        desktopManagementSession = desktopManagement;
+        desktopTabMoves = tabMoves;
+        mouseGestureSession = mouseGestures;
         var readTask = ReadLoopAsync(
             reader,
             outgoing.Writer,
@@ -276,6 +296,9 @@ internal sealed class PlatformPipeClient(
         var tasks = new[] { writeTask, eventTask, readTask, archiveEvents, archiveJobEvents, archiveJobProgress, archiveDragEvents };
 
         var completed = await Task.WhenAny(tasks);
+        desktopManagement.Stop();
+        tabMoves.Stop();
+        mouseGestures.Stop();
         await session.CancelAsync();
         platformAdapter.BindDesktopInputPeer(0);
         archiveRead.Stop();
@@ -303,7 +326,13 @@ internal sealed class PlatformPipeClient(
             }
         }
         }
-        finally { platformAdapter.BindMaterialPeer(0); }
+        finally
+        {
+            desktopManagementSession = null;
+            desktopTabMoves = null;
+            mouseGestureSession = null;
+            platformAdapter.BindMaterialPeer(0);
+        }
     }
 
     private async Task ReadLoopAsync(
@@ -344,6 +373,38 @@ internal sealed class PlatformPipeClient(
                         outgoing,
                         cancellationToken,
                         error);
+                    continue;
+                }
+
+                if (commandName == DesktopTabMoveContract.Command && desktopTabMoves is { } tabs)
+                {
+                    var parsed = DesktopTabMoveContract.Parse(envelope);
+                    var result = parsed is null
+                        ? Task.FromResult(new WindowsCommandResult(false, "desktop_tab_move_invalid_request"))
+                        : tabs.BeginAsync(parsed, desktopProcessId, cancellationToken);
+                    await commandDispatcher.DispatchAsync(DesktopTabMoveContract.Command, async token =>
+                    {
+                        var terminal = await result;
+                        if (!token.IsCancellationRequested)
+                            await outgoing.WriteAsync(CreateCommandResultEnvelope(envelope, terminal), token);
+                    }, cancellationToken);
+                    continue;
+                }
+
+                if (commandName == DesktopManagementContract.Command && desktopManagementSession is { } desktopManagement)
+                {
+                    await DispatchDesktopManagementAsync(envelope, desktopManagement, commandDispatcher, outgoing, cancellationToken);
+                    continue;
+                }
+
+                if (commandName == MouseGestureContract.Command && mouseGestureSession is { } mouseGestures)
+                {
+                    await commandDispatcher.DispatchAsync(MouseGestureContract.Command, async token =>
+                    {
+                        var response = await mouseGestures.DispatchAsync(envelope, token);
+                        if (!token.IsCancellationRequested)
+                            await outgoing.WriteAsync(CreateCommandResultEnvelope(envelope, response), token);
+                    }, cancellationToken);
                     continue;
                 }
 
@@ -532,6 +593,20 @@ internal sealed class PlatformPipeClient(
         }
     }
 
+    internal static Task DispatchDesktopManagementAsync(ProtocolEnvelope request, DesktopManagementSession desktopManagement,
+        PlatformCommandSequenceDispatcher dispatcher, ChannelWriter<ProtocolEnvelope> outgoing, CancellationToken cancellationToken)
+    {
+        // Admit on the serial reader before a following cancel can overtake the move. Only the
+        // wait for the actual terminal (and reliable result delivery) is detached.
+        var result = desktopManagement.Dispatch(request);
+        return dispatcher.DispatchAsync(DesktopManagementContract.Command, async token =>
+        {
+            var response = await result;
+            if (!token.IsCancellationRequested)
+                await outgoing.WriteAsync(CreateCommandResultEnvelope(request, response), token);
+        }, cancellationToken);
+    }
+
     internal static void ValidatePickerPeer(ProtocolEnvelope envelope, uint desktopProcessId)
     {
         var name = PlatformCommandParser.GetCommandName(envelope);
@@ -567,6 +642,21 @@ internal sealed class PlatformPipeClient(
             throw new InvalidDataException("Invalid notification source identity.");
     }
 
+    internal static bool TryParseSelectedTextTarget(ProtocolEnvelope envelope, out SelectedTextTarget target)
+    {
+        target = default;
+        if (envelope.Payload.ValueKind != JsonValueKind.Object ||
+            !envelope.Payload.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+            !data.TryGetProperty("target_window", out var window) || window.ValueKind != JsonValueKind.Number ||
+            !window.TryGetInt64(out var targetWindow) ||
+            !data.TryGetProperty("focus_window", out var focus) || focus.ValueKind != JsonValueKind.Number ||
+            !focus.TryGetInt64(out var focusWindow) ||
+            !data.TryGetProperty("target_process_id", out var process) || process.ValueKind != JsonValueKind.Number ||
+            !process.TryGetUInt32(out var targetProcessId)) return false;
+        target = new(targetWindow, focusWindow, targetProcessId);
+        return true;
+    }
+
     private async Task ExecuteCommandAsync(
         ProtocolEnvelope envelope,
         string commandName,
@@ -582,7 +672,7 @@ internal sealed class PlatformPipeClient(
                 commandName,
                 diagnosticCorrelationId,
                 "session_cancelled",
-                null);
+                null, started);
             return;
         }
         if (logCommandLifecycle)
@@ -622,7 +712,7 @@ internal sealed class PlatformPipeClient(
                 commandName,
                 diagnosticCorrelationId,
                 "operation_cancelled",
-                error);
+                error, started);
             return;
         }
         catch (Exception error) when (commandName == "print_markdown_pdf" &&
@@ -635,8 +725,8 @@ internal sealed class PlatformPipeClient(
         catch (Exception error)
         {
             var safeNativeCommand = IsPickerCommand(commandName) || commandName is "show_context_menu" or "cancel_context_menu" or
-                "process_window_pick" or "prepare_notification_window" or "print_markdown_pdf" or "apply_window_material";
-            result = safeNativeCommand
+                "process_window_pick" or "prepare_notification_window" or "print_markdown_pdf" or "apply_window_material" or "read_selected_text";
+            result = commandName == "read_selected_text" ? SelectedTextReader.Failure(error) : safeNativeCommand
                 ? new WindowsCommandResult(false, IsPickerCommand(commandName) ? "picker_failed" :
                     commandName == "apply_window_material" ? "window_material_failed" : commandName == "process_window_pick" ? "window_pick_failed" : commandName == "print_markdown_pdf" ? "render_failed" :
                     commandName == "prepare_notification_window" ? "Notification native command failed." : "Native context menu command failed.", NativeErrorCode:
@@ -658,7 +748,7 @@ internal sealed class PlatformPipeClient(
                 diagnosticCorrelationId,
                 outgoing,
                 result,
-                cancellationToken))
+                cancellationToken, started))
         {
             return;
         }
@@ -673,6 +763,7 @@ internal sealed class PlatformPipeClient(
                 ["has_data"] = !string.IsNullOrEmpty(result.Data),
                 ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
             };
+            if (commandName == "read_selected_text") completedFields["error_code"] = result.Error;
             AddCommandTargetDiagnosticFields(
                 envelope,
                 commandName,
@@ -714,7 +805,7 @@ internal sealed class PlatformPipeClient(
                 commandName,
                 diagnosticCorrelationId,
                 "session_cancelled",
-                error);
+                error, started);
             return;
         }
         if (logCommandLifecycle)
@@ -725,8 +816,8 @@ internal sealed class PlatformPipeClient(
                     ["command"] = commandName
                 });
         }
-        var safeNativeCommand = IsPickerCommand(commandName) || commandName is "process_window_pick" or "show_context_menu" or "cancel_context_menu" or "prepare_notification_window" or "apply_window_material";
-        var result = safeNativeCommand
+        var safeNativeCommand = IsPickerCommand(commandName) || commandName is "process_window_pick" or "show_context_menu" or "cancel_context_menu" or "prepare_notification_window" or "apply_window_material" or "read_selected_text";
+        var result = commandName == "read_selected_text" ? SelectedTextReader.Failure(error) : safeNativeCommand
             ? new WindowsCommandResult(false, IsPickerCommand(commandName) ? "picker_failed" :
                 commandName == "apply_window_material" ? "window_material_failed" : commandName == "process_window_pick" ? "window_pick_failed" : commandName == "prepare_notification_window" ? "Notification native command failed." : "Native context menu command failed.", NativeErrorCode:
                 error is Win32Exception nativeError ? nativeError.NativeErrorCode : error.HResult)
@@ -745,7 +836,7 @@ internal sealed class PlatformPipeClient(
                 diagnosticCorrelationId,
                 outgoing,
                 result,
-                cancellationToken))
+                cancellationToken, started))
         {
             return;
         }
@@ -771,7 +862,7 @@ internal sealed class PlatformPipeClient(
         Guid diagnosticCorrelationId,
         ChannelWriter<ProtocolEnvelope> outgoing,
         WindowsCommandResult result,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, long started)
     {
         if (cancellationToken.IsCancellationRequested)
         {
@@ -779,7 +870,7 @@ internal sealed class PlatformPipeClient(
                 commandName,
                 diagnosticCorrelationId,
                 "session_cancelled",
-                null);
+                null, started, result.NativeErrorCode);
             return false;
         }
 
@@ -798,7 +889,7 @@ internal sealed class PlatformPipeClient(
                 cancellationToken.IsCancellationRequested
                     ? "session_cancelled"
                     : "old_pipe_write_failed",
-                error);
+                error, started, result.NativeErrorCode);
             return false;
         }
     }
@@ -817,15 +908,20 @@ internal sealed class PlatformPipeClient(
         string commandName,
         Guid diagnosticCorrelationId,
         string reason,
-        Exception? error)
+        Exception? error, long started, int? nativeErrorCode = null)
     {
-        WriteCommandDiagnostic("info", "command.result_discarded", diagnosticCorrelationId,
-            new Dictionary<string, object?>
-            {
-                ["command"] = commandName,
-                ["reason"] = reason,
-                ["exception_type"] = error?.GetType().FullName
-            });
+        var fields = new Dictionary<string, object?>
+        {
+            ["command"] = commandName,
+            ["reason"] = reason,
+            ["exception_type"] = error?.GetType().FullName
+        };
+        if (commandName == "read_selected_text")
+        {
+            fields["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            fields["native_error_code"] = nativeErrorCode;
+        }
+        WriteCommandDiagnostic("info", "command.result_discarded", diagnosticCorrelationId, fields);
     }
 
     private static void AddCommandTargetDiagnosticFields(
@@ -960,6 +1056,11 @@ internal sealed class PlatformPipeClient(
             "cancel_context_menu" => platformAdapter.CancelContextMenu(
                 PlatformCommandParser.ParseCancelContextMenu(envelope)),
             "read_clipboard_text" => await platformAdapter.ReadClipboardTextAsync(cancellationToken),
+            "read_selected_text" => TryParseSelectedTextTarget(envelope, out var target)
+                ? await platformAdapter.ReadSelectedTextAsync(target, desktopProcessId, cancellationToken,
+                    () => WriteCommandDiagnostic("info", "command.started", diagnosticCorrelationId,
+                        new Dictionary<string, object?> { ["command"] = commandName }))
+                : new WindowsCommandResult(false, "target_unavailable"),
             "paste_text" => await platformAdapter.PasteTextAsync(
                 PlatformCommandParser.ParsePasteText(envelope),
                 diagnosticCorrelationId,
@@ -1220,6 +1321,19 @@ internal sealed class PlatformPipeClient(
             capability.ValueKind == JsonValueKind.String &&
             capability.GetString() == PlatformCapabilities.QuickLaunchKeyboardHealth);
 
+    internal static bool AcceptsDesktopEnvironment(ProtocolEnvelope acknowledgement) =>
+        acknowledgement.Payload.ValueKind == JsonValueKind.Object &&
+        acknowledgement.Payload.TryGetProperty("accepted_capabilities", out var capabilities) &&
+        capabilities.ValueKind == JsonValueKind.Array && capabilities.EnumerateArray().Any(capability =>
+            capability.ValueKind == JsonValueKind.String && capability.ValueEquals(PlatformCapabilities.DesktopEnvironment));
+
+    internal static bool AcceptsDesktopManagement(ProtocolEnvelope acknowledgement) =>
+        acknowledgement.Payload.ValueKind == JsonValueKind.Object &&
+        acknowledgement.Payload.TryGetProperty("accepted_capabilities", out var capabilities) &&
+        capabilities.ValueKind == JsonValueKind.Array &&
+        capabilities.EnumerateArray().Any(capability =>
+            capability.ValueKind == JsonValueKind.String && capability.ValueEquals(PlatformCapabilities.DesktopManagement));
+
     internal static bool AcceptsWindowMaterial(ProtocolEnvelope acknowledgement) =>
         acknowledgement.Payload.TryGetProperty("accepted_capabilities", out var capabilities) &&
         capabilities.ValueKind == JsonValueKind.Array &&
@@ -1268,6 +1382,7 @@ internal sealed class PlatformPipeClient(
         QuickLaunchKeyboardHealthChangedEvent? keyboardHealthSnapshot,
         bool materialAccepted,
         Guid materialSession,
+        bool desktopEnvironmentAccepted,
         CancellationToken cancellationToken)
     {
         await foreach (var platformEvent in ReadEventsWithKeyboardHealthSnapshots(
@@ -1275,6 +1390,7 @@ internal sealed class PlatformPipeClient(
             keyboardHealthAccepted, keyboardHealthSnapshot, cancellationToken))
         {
             if (!CanForwardMaterialEvent(platformEvent, materialAccepted, materialSession)) continue;
+            if (platformEvent is DesktopEnvironmentChangedEvent && !desktopEnvironmentAccepted) continue;
             ProtocolEnvelope envelope;
             int frameBytes;
             try

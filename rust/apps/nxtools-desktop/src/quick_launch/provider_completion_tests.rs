@@ -27,7 +27,10 @@ fn normal_search_waits_for_every_current_provider_in_either_completion_order(
             });
             let (index_generation, identity) = window.update(|window, cx| {
                 application.update(cx, |app, _| {
-                    let manifest = br#"{"schema_version":1,"id":"fixture.join","name":"Join","version":"1","handlers":[{"id":"provider","title":"Provider","feature":"quick_launch","entry":"command","keywords":["join-fixture"],"action":{"type":"folder","path":"C:\\fixture"}}]}"#;
+                    let manifest = br#"{"schema_version":1,"id":"fixture.join","name":"Join","version":"1","handlers":[
+                        {"id":"provider","title":"Provider","feature":"quick_launch","entry":"provider","action":{"type":"workflow","definition":{"version":1,"steps":[],"result":{"kind":"candidates","items":[]}}}},
+                        {"id":"catalog","title":"Join fixture folder","feature":"quick_launch","entry":"command","keywords":["join-fixture"],"action":{"type":"folder","path":"C:\\fixture"}}
+                    ]}"#;
                     app.config.extensions.install(
                         nxtools_extensions::ImportPreview::from_json(manifest).expect("provider manifest"),
                         "fixture".into(), false,
@@ -35,13 +38,7 @@ fn normal_search_waits_for_every_current_provider_in_either_completion_order(
                     let package = &mut app.config.extensions.packages[0];
                     package.enabled = true;
                     let hash = package.content_hash.clone();
-                    package.trust = Some(nxtools_extensions::TrustApproval {
-                        content_hash: hash.clone(),
-                        runtime: nxtools_extensions::RuntimeIdentity {
-                            executable: PathBuf::from(r"C:\fixture.exe"),
-                            sha256: "a".repeat(64),
-                        },
-                    });
+                    package.enabled_providers.insert("provider".into());
                     app.extension_providers.generation = 21;
                     app.extension_providers.query = "join-fixture".into();
                     app.extension_providers.running = 2;
@@ -152,5 +149,66 @@ fn normal_search_waits_for_every_current_provider_in_either_completion_order(
             });
             window.run_until_parked();
         }
+    }
+}
+
+#[gpui_kit::test]
+fn workflow_trial_query_uses_original_popup_and_truthful_ui_ack(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (has_popup, cancelled) in [(true, false), (false, false), (true, true)] {
+        let (_temporary, quick, _platform) =
+            super::super::tests::quick_launch_application_fixture(cx);
+        let extensions = cx.new(|_| {
+            crate::extensions::ExtensionApplication::new(
+                nxtools_core::AppConfig::default(),
+                Default::default(),
+                None,
+                quick.downgrade(),
+            )
+        });
+        let (panel, window) = super::super::tests::quick_launch_panel_fixture(cx, Vec::new());
+        panel.update_in(window, |panel, window, cx| {
+            panel.is_open = true;
+            panel
+                .search_input
+                .update(cx, |input, cx| input.set_value("before", window, cx));
+        });
+        window.update(|window, cx| {
+            quick.update(cx, |quick, _| {
+                quick.popup = has_popup.then(|| QuickLaunchWindow {
+                    window: window.window_handle(),
+                    panel: panel.downgrade(),
+                    native_window_handle: 1,
+                });
+            })
+        });
+        let (_cancel, cancellation) = tokio::sync::watch::channel(cancelled);
+        let (reply, response) = async_channel::bounded(1);
+        extensions.update(window, |app, cx| {
+            app.set_workflow_trial_query("after".into(), cancellation, reply, cx)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let result = loop {
+            window.run_until_parked();
+            if let Ok(result) = response.try_recv() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original query owner must acknowledge"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(result.success, has_popup && !cancelled);
+        panel.read_with(window, |panel, cx| {
+            assert_eq!(
+                panel.search_input.read(cx).value().as_ref(),
+                if has_popup && !cancelled {
+                    "after"
+                } else {
+                    "before"
+                }
+            )
+        });
     }
 }

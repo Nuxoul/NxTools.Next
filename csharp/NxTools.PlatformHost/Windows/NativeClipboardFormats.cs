@@ -8,8 +8,12 @@ namespace NxTools.PlatformHost.Windows;
 internal sealed record CapturedClipboardNativeFormat(
     uint FormatId,
     string FormatName,
-    byte[] Data,
-    uint SortOrder);
+    ReadOnlyMemory<byte> Data,
+    uint SortOrder)
+{
+    internal CapturedClipboardNativeFormat(uint formatId, string formatName, byte[] data, uint sortOrder)
+        : this(formatId, formatName, (ReadOnlyMemory<byte>)data, sortOrder) { }
+}
 
 internal static class NativeClipboardFormats
 {
@@ -18,7 +22,7 @@ internal static class NativeClipboardFormats
     private const int MaxFormatCount = 64;
     private const uint GmemMoveable = 0x0002;
 
-    public static IReadOnlyList<CapturedClipboardNativeFormat> Capture(IntPtr owner)
+    public static IReadOnlyList<CapturedClipboardNativeFormat> Capture(IntPtr owner, ClipboardNativeBuffers buffers)
     {
         if (!OpenClipboard(owner))
         {
@@ -56,8 +60,7 @@ internal static class NativeClipboardFormats
                 }
                 try
                 {
-                    var data = new byte[checked((int)size)];
-                    Marshal.Copy(pointer, data, 0, data.Length);
+                    var data = buffers.Copy(pointer, checked((int)size));
                     captured.Add(new CapturedClipboardNativeFormat(
                         format,
                         GetFormatName(format),
@@ -89,7 +92,8 @@ internal static class NativeClipboardFormats
         hresult = 0;
         try
         {
-            var payloads = LoadPayloads(formats);
+            using var buffers = new ClipboardNativeBuffers();
+            var payloads = LoadPayloads(formats, buffers);
             if (!string.IsNullOrWhiteSpace(imagePathFallback))
             {
                 if (!File.Exists(imagePathFallback))
@@ -163,29 +167,10 @@ internal static class NativeClipboardFormats
     public static bool TryRewriteWithImageFallbacks(
         IntPtr owner,
         IReadOnlyList<CapturedClipboardNativeFormat> formats,
-        byte[] pngData,
-        string imagePathFallback,
-        out IReadOnlyList<CapturedClipboardNativeFormat> rewrittenFormats,
-        out string? error,
-        out int hresult)
-    {
-        var expectedSequence = GetClipboardSequenceNumber();
-        return TryRewriteWithImageFallbacks(
-            owner,
-            formats,
-            pngData,
-            imagePathFallback,
-            expectedSequence,
-            out rewrittenFormats,
-            out error,
-            out hresult);
-    }
-    public static bool TryRewriteWithImageFallbacks(
-        IntPtr owner,
-        IReadOnlyList<CapturedClipboardNativeFormat> formats,
-        byte[] pngData,
+        ReadOnlyMemory<byte> pngData,
         string imagePathFallback,
         uint expectedSequence,
+        ClipboardNativeBuffers buffers,
         out IReadOnlyList<CapturedClipboardNativeFormat> rewrittenFormats,
         out string? error,
         out int hresult)
@@ -200,7 +185,7 @@ internal static class NativeClipboardFormats
                     format.FormatName, "PNG", StringComparison.OrdinalIgnoreCase))?.FormatId ?? 0;
             if (pngFormat == 0)
             {
-                if (pngData.Length == 0)
+                if (pngData.IsEmpty)
                 {
                     error = "The PNG compatibility payload was empty.";
                     return false;
@@ -217,6 +202,7 @@ internal static class NativeClipboardFormats
             var rewritten = formats.ToList();
             ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(
                 pngData,
+                buffers,
                 out var canonicalDibV5Data,
                 out var canonicalDibData);
             ClipboardImageCompatibility.ReplaceWithCanonicalImageFormats(
@@ -224,8 +210,12 @@ internal static class NativeClipboardFormats
                 pngFormat,
                 pngData,
                 Path.GetFullPath(imagePathFallback),
-                canonicalDibV5Data ?? formats.FirstOrDefault(static format => format.FormatId == 17)?.Data,
-                canonicalDibData ?? formats.FirstOrDefault(static format => format.FormatId == 8)?.Data);
+                canonicalDibV5Data.IsEmpty
+                    ? formats.FirstOrDefault(static format => format.FormatId == 17)?.Data ?? default
+                    : canonicalDibV5Data,
+                canonicalDibData.IsEmpty
+                    ? formats.FirstOrDefault(static format => format.FormatId == 8)?.Data ?? default
+                    : canonicalDibData);
             var payloads = rewritten
                 .Where(static format => format.Data.Length > 0)
                 .Select(static format => new NativePayload(
@@ -315,7 +305,7 @@ internal static class NativeClipboardFormats
                     error = "Could not lock native clipboard memory.";
                     return false;
                 }
-                Marshal.Copy(payload.Data, 0, pointer, payload.Data.Length);
+                ClipboardNativeBuffers.CopyTo(payload.Data.Span, pointer);
                 _ = GlobalUnlock(memory);
                 if (SetClipboardData(payload.FormatId, memory) == IntPtr.Zero)
                 {
@@ -403,7 +393,8 @@ internal static class NativeClipboardFormats
             new Win32Exception(nativeError).Message);
     }
 
-    private static List<NativePayload> LoadPayloads(IReadOnlyList<ClipboardNativeFormatData> formats)
+    private static List<NativePayload> LoadPayloads(
+        IReadOnlyList<ClipboardNativeFormatData> formats, ClipboardNativeBuffers buffers)
     {
         var payloads = new List<NativePayload>();
         ulong totalBytes = 0;
@@ -428,7 +419,7 @@ internal static class NativeClipboardFormats
             }
             payloads.Add(new NativePayload(
                 formatId,
-                File.ReadAllBytes(format.DataPath),
+                buffers.ReadFile(format.DataPath),
                 format.SortOrder));
             totalBytes += size;
         }
@@ -453,7 +444,7 @@ internal static class NativeClipboardFormats
             : string.Empty;
     }
 
-    private sealed record NativePayload(uint FormatId, byte[] Data, uint SortOrder);
+    private sealed record NativePayload(uint FormatId, ReadOnlyMemory<byte> Data, uint SortOrder);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

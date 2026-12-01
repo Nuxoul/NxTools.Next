@@ -3,6 +3,7 @@ namespace NxTools.PlatformHost.Windows;
 using NxTools.PlatformHost.Protocol;
 
 internal abstract record WindowsPlatformEvent;
+internal sealed record DesktopEnvironmentChangedEvent(Guid CorrelationId) : WindowsPlatformEvent;
 internal sealed record SystemMotionPreferenceChangedEvent(
     Guid CorrelationId, bool ReducedMotion, int NativeErrorCode) : WindowsPlatformEvent;
 internal sealed record SystemThemePreferenceChangedEvent(

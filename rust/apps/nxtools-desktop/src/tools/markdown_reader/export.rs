@@ -275,6 +275,9 @@ impl Reader {
         let Some(tab) = self.active_tab() else {
             return;
         };
+        if tab.source_preview.is_some() {
+            return;
+        }
         let id = Uuid::new_v4();
         let selection = ExportSelection {
             id,

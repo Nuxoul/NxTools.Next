@@ -107,7 +107,10 @@ fn audit06_shared_actual_main_headers_and_tools_keep_minimum_and_fixed_tile(
             .expect("approved tile");
         assert_eq!(
             tile.size,
-            size(px(180.0), px(160.0)),
+            size(
+                px(tools_page::TOOL_CARD_WIDTH),
+                px(tools_page::TOOL_CARD_HEIGHT),
+            ),
             "shared rem must not scale Tools tile"
         );
         click(&mut surface, "tool-link-detector-configure");

@@ -1,0 +1,8 @@
+{"file":".trellis/tasks/11-20-gpui-kit-0100/prd.md","reason":"Approved scope and acceptance criteria"}
+{"file":".trellis/tasks/11-20-gpui-kit-0100/design.md","reason":"Coherent release, source boundaries, preserved lifecycle and rollback"}
+{"file":".trellis/tasks/11-20-gpui-kit-0100/implement.md","reason":"Ordered migration and concrete failure-sensitive verification"}
+{"file":".trellis/spec/shared/architecture.md","reason":"Rust/GPUI/C# ownership, deferred leases and narrow vendor exceptions"}
+{"file":".trellis/spec/shared/ui-component-selection.md","reason":"Official components, variants and current versus historical authority"}
+{"file":"docs/reference-code/gpui-kit-080.md","reason":"Current source baseline and carried notification/native policy"}
+{"file":"docs/reference-code/markdown-editor.md","reason":"Pinned editor provenance, passive input/focus and exact allowed patches"}
+{"file":".trellis/tasks/11-20-gpui-kit-0100/research/compatibility.md","reason":"Verified scroll constructors, editor pins/modifiers and focused regression seams"}

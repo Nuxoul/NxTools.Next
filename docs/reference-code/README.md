@@ -32,6 +32,7 @@ Current framework lookup follows [GPUI Kit0.10.0/defaultpre0.3.12](gpui-kit-0100
 | Quick Launch / Finder | [quick-launch-research.md](quick-launch-research.md) | Investigation in progress |
 | Product shell, startup and notification area | [system-shell.md](system-shell.md) | Indexed |
 | Floating assistant | [assistant.md](assistant.md) | Legacy constructors/show/close/native styles, image/GIF, pointer/drop/edge/download source inspected; new slice planning, no runtime acceptance |
+| Desktop management edge baskets | [desktop-management.md](desktop-management.md) | Approved real file/folder collection and movable four-edge tabs; legacy/native source indexed, implementation and multi-display acceptance tracked by the owning task |
 | GPUI/Zed rendering patterns | [gpui.md](gpui.md) | Indexed for P0 visual components |
 | Unified Markdown display/edit | [markdown-editor.md](markdown-editor.md) | Fixed Apache0.1.0 editor, passive/interactive four-surface integration; original payload/native ownership retained |
 | Markdown reader, editing, export and versions | [markdown-reader.md](markdown-reader.md) | mdview Pro 2.0.21 resources/official behavior, locked Kit example and APIs; native reader behavior not yet verified |

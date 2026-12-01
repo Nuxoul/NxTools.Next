@@ -72,16 +72,18 @@ impl ExtensionManagerView {
         let manage_view = view.clone();
         let manage = Button::new("extension-management")
             .debug_selector(|| "extension-management".into())
-            .label("管理")
+            .label("更多")
             .outline()
             .with_size(Size::Medium)
             .disabled(busy || preview)
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
-                for (index, label) in ["运行环境", "下载解析链", "打开插件目录", "保留的扩展数据"]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (index, label) in [
+                    (0, "运行环境"),
+                    (1, "下载链接处理顺序"),
+                    (2, "打开扩展目录"),
+                    (3, "扩展数据管理"),
+                ] {
                     let manager = manage_view.clone();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         let manager = manager.clone();
@@ -116,27 +118,38 @@ impl ExtensionManagerView {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .child(div().text_xl().font_semibold().child("扩展"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("管理剪贴板、下载和速启里的附加功能。"),
-                    ),
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_xl().font_semibold().child("扩展")),
             )
             .content(
-                div().flex().items_center().gap_2().child(manage).child(
-                    extensions_settings::view_button(
-                        "extension-import-open",
-                        "导入扩展",
-                        busy || preview,
-                        view.clone(),
-                        |view, window, cx| view.start_workspace_import(window, cx),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        extensions_settings::view_button(
+                            "extension-create-workflow",
+                            "新建功能",
+                            busy || preview,
+                            view.clone(),
+                            |view, window, cx| view.open_workflow(None, window, cx),
+                        )
+                        .primary()
+                        .with_size(Size::Medium),
                     )
-                    .primary()
-                    .with_size(Size::Medium),
-                ),
+                    .child(manage)
+                    .child(
+                        extensions_settings::view_button(
+                            "extension-import-open",
+                            "导入扩展",
+                            busy || preview,
+                            view.clone(),
+                            |view, window, cx| view.start_workspace_import(window, cx),
+                        )
+                        .outline()
+                        .with_size(Size::Medium),
+                    ),
             );
         let workspace = div()
             .size_full()
@@ -159,41 +172,6 @@ impl ExtensionManagerView {
             .flex_col()
             .gap_3();
         let has_preview = preview;
-        if self.workspace_tab == WorkspaceTab::Installed && !pending.is_empty() {
-            let reasons = catalog::AttentionReason::ALL
-                .into_iter()
-                .filter_map(|reason| {
-                    let count = pending.iter().filter(|value| **value == reason).count();
-                    (count > 0).then(|| format!("{count} 项{}", reason.label()))
-                })
-                .collect::<Vec<_>>()
-                .join("，");
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            Alert::new("extension-attention", reasons)
-                                .title(format!("{} 项需要处理", pending.len()))
-                                .small(),
-                        ),
-                    )
-                    .child(extensions_settings::view_button(
-                        "extension-attention-open",
-                        "查看待处理",
-                        false,
-                        view.clone(),
-                        |view, window, cx| {
-                            view.clear_catalog_filters(window, cx);
-                            view.select_workspace_tab(WorkspaceTab::Attention, cx);
-                        },
-                    )),
-            );
-        }
         if self.import_open && !preview {
             let path = self.path.clone();
             let preview_path = path.clone();
@@ -221,15 +199,6 @@ impl ExtensionManagerView {
                             )),
                     )
                     .gap_3()
-                    .child(
-                        div()
-                            .debug_selector(|| "extension-permission-warning".into())
-                            .child(
-                                Alert::warning("extension-trust-warning", TRUST_WARNING)
-                                    .title("导入前检查来源")
-                                    .small(),
-                            ),
-                    )
                     .child(
                         Form::new().child(
                             Field::new().label("ZIP 扩展包").child(
@@ -322,16 +291,22 @@ impl ExtensionManagerView {
         let count = filtered.len();
         body = body.child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2()
                 .flex_shrink_0()
                 .child(
-                    div().flex_1().min_w_0().max_w(px(365.0)).child(
-                        Input::new(&self.search)
-                            .aria_label("搜索扩展")
-                            .prefix(gpui_kit::component::IconName::Search),
-                    ),
+                    div()
+                        .debug_selector(|| "extension-catalog-search".into())
+                        .w(px(365.0))
+                        .min_w_0()
+                        .child(
+                            Input::new(&self.search)
+                                .aria_label("搜索扩展")
+                                .prefix(gpui_kit::component::IconName::Search),
+                        ),
                 )
                 .child(div().flex_1())
                 .child(
@@ -347,7 +322,7 @@ impl ExtensionManagerView {
                 ),
         );
         if count > 0 {
-            let width = window.viewport_size().width;
+            let catalog_view = cx.entity().downgrade();
             let compact = window.viewport_size().height <= px(510.0);
             body = body.child(
                 div()
@@ -357,13 +332,36 @@ impl ExtensionManagerView {
                     .min_w_0()
                     .flex_shrink_0()
                     .grid()
-                    .grid_cols(if width >= px(980.0) {
-                        3
-                    } else if width >= px(600.0) {
-                        2
-                    } else {
-                        1
-                    })
+                    .relative()
+                    .grid_cols(self.catalog_columns)
+                    .child(
+                        gpui_kit::canvas(
+                            move |bounds, _, cx| {
+                                let columns = if bounds.size.width >= px(780.0) {
+                                    3
+                                } else if bounds.size.width >= px(520.0) {
+                                    2
+                                } else {
+                                    1
+                                };
+                                if catalog_view
+                                    .upgrade()
+                                    .is_some_and(|view| view.read(cx).catalog_columns != columns)
+                                {
+                                    let view = catalog_view.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.catalog_columns = columns;
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .gap_2()
                     .children(
                         filtered
@@ -387,11 +385,11 @@ impl ExtensionManagerView {
                                 "目前没有待处理事项"
                             }))
                             .description(EmptyDescription::new().child(if empty {
-                                "从本地导入命令包或插件。导入后可检查功能，再独立信任和启用。"
+                                "导入本地 ZIP 扩展包。"
                             } else if clear {
-                                "试试名称、用途、入口或关键词，或清除筛选。"
+                                "换个关键词，或清除筛选。"
                             } else {
-                                "缺设置、信任或恢复操作的扩展会出现在这里。"
+                                "所有扩展均无需处理。"
                             })),
                     )
                     .child(extensions_settings::view_button(
@@ -457,125 +455,171 @@ impl ExtensionManagerView {
         let owner = self.application.downgrade();
         let aliases = self.aliases.clone();
         let target = self.alias_target.clone();
-        SettingGroup::new().title("命令与工具").item(
-            SettingItem::render(move |_, _, _| {
-                let mut content = div().w_full().min_w_0().flex().flex_col().gap_3();
-                for handler in &package.manifest.handlers {
-                    let mut row = div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(usage::handler_heading(handler))
-                        .child(usage::copy(
-                            format!("extension-command-trigger-{}", handler.id),
-                            usage::trigger(&package, handler),
-                        ));
-                    if handler.feature == "quick_launch" {
-                        let package_id = package.manifest.id.clone();
-                        let handler_id = handler.id.clone();
-                        let keywords = package.keywords(handler).join(" ");
-                        row = row.child(format!("关键词：{keywords}"));
-                        if target.as_ref() == Some(&(package_id.clone(), handler_id.clone())) {
-                            let input = aliases.clone();
-                            row = row.child(
-                                Form::new()
-                                    .child(
-                                        Field::new().label("新关键词").child(
-                                            Input::new(&aliases)
-                                                .aria_label("扩展命令关键词")
-                                                .disabled(busy),
-                                        ),
-                                    )
-                                    .footer(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .child(extensions_settings::view_button(
-                                                "extension-save-aliases",
-                                                "保存关键词",
-                                                busy,
-                                                view.clone(),
-                                                move |view, _, cx| {
-                                                    let aliases = input
-                                                        .read(cx)
-                                                        .value()
-                                                        .split_whitespace()
-                                                        .map(str::to_owned)
-                                                        .collect();
-                                                    let owner = view.application.downgrade();
-                                                    let id = package_id.clone();
-                                                    let handler = handler_id.clone();
-                                                    cx.defer(move |cx| {
-                                                        let _ = owner.update(cx, |app, cx| {
-                                                            app.set_aliases(
-                                                                id, handler, aliases, cx,
-                                                            )
-                                                        });
-                                                    });
-                                                },
-                                            ))
-                                            .child(extensions_settings::view_button(
-                                                "extension-cancel-aliases",
-                                                "取消编辑",
-                                                busy,
-                                                view.clone(),
-                                                |view, _, _| view.alias_target = None,
-                                            )),
-                                    ),
-                            );
-                        } else {
-                            row = row.child(extensions_settings::view_button(
-                                format!("extension-edit-{}-{}", package_id, handler_id),
-                                "修改关键词",
-                                busy,
-                                view.clone(),
-                                move |view, window, cx| {
-                                    view.alias_target =
-                                        Some((package_id.clone(), handler_id.clone()));
-                                    view.aliases.update(cx, |input, cx| {
-                                        input.set_value(keywords.clone(), window, cx);
-                                        input.focus(window, cx);
-                                    });
-                                },
+        SettingGroup::new()
+            .variant(gpui_kit::component::group_box::GroupBoxVariant::Normal)
+            .item(
+                SettingItem::render(move |_, _, _| {
+                    let mut content = div().w_full().min_w_0().flex().flex_col().gap_3();
+                    for handler in package.manifest.handlers.iter().filter(|handler| {
+                        matches!(handler.feature.as_str(), "quick_launch" | "tools")
+                    }) {
+                        let mut row = div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when(handler.feature != "tools", |row| {
+                                row.child(usage::handler_heading(handler))
+                            })
+                            .child(usage::copy(
+                                format!("extension-detail-trigger-{}", handler.id),
+                                usage::trigger(&package, handler),
                             ));
-                        }
-                    }
-                    if handler.feature == "tools" {
-                        let choices = match &handler.action {
-                            nxtools_extensions::DeclarativeAction::Items { items } => items
-                                .iter()
-                                .map(|item| (Some(item.id.clone()), item.title.clone()))
-                                .collect::<Vec<_>>(),
-                            _ => vec![(None, handler.title.clone())],
-                        };
-                        for (item, title) in choices {
-                            let id = package.manifest.id.clone();
+                        if handler.feature == "quick_launch" {
+                            let package_id = package.manifest.id.clone();
                             let handler_id = handler.id.clone();
-                            row = row.child(extensions_settings::app_button(
-                                format!(
-                                    "extension-run-{}-{}-{}",
-                                    id,
-                                    handler_id,
-                                    item.as_deref().unwrap_or("action")
-                                ),
-                                title,
-                                busy || !package.enabled,
-                                owner.clone(),
-                                move |app, cx| {
-                                    app.execute_tool_action(&id, &handler_id, item.as_deref(), cx)
-                                },
-                            ));
+                            let keywords = package.keywords(handler).join(" ");
+                            row = row.when(!keywords.is_empty(), |row| {
+                                row.child(format!("关键词：{keywords}"))
+                            });
+                            if target.as_ref() == Some(&(package_id.clone(), handler_id.clone())) {
+                                let input = aliases.clone();
+                                row = row.child(
+                                    Form::new()
+                                        .child(
+                                            Field::new().label("新关键词").child(
+                                                Input::new(&aliases)
+                                                    .aria_label("扩展命令关键词")
+                                                    .disabled(busy),
+                                            ),
+                                        )
+                                        .footer(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(extensions_settings::view_button(
+                                                    "extension-save-aliases",
+                                                    "保存关键词",
+                                                    busy,
+                                                    view.clone(),
+                                                    move |view, _, cx| {
+                                                        let aliases = input
+                                                            .read(cx)
+                                                            .value()
+                                                            .split_whitespace()
+                                                            .map(str::to_owned)
+                                                            .collect();
+                                                        let owner = view.application.downgrade();
+                                                        let id = package_id.clone();
+                                                        let handler = handler_id.clone();
+                                                        cx.defer(move |cx| {
+                                                            let _ = owner.update(cx, |app, cx| {
+                                                                app.set_aliases(
+                                                                    id, handler, aliases, cx,
+                                                                )
+                                                            });
+                                                        });
+                                                    },
+                                                ))
+                                                .child(extensions_settings::view_button(
+                                                    "extension-cancel-aliases",
+                                                    "取消编辑",
+                                                    busy,
+                                                    view.clone(),
+                                                    |view, _, _| view.alias_target = None,
+                                                )),
+                                        ),
+                                );
+                            } else {
+                                row = row.child(extensions_settings::view_button(
+                                    format!("extension-edit-{}-{}", package_id, handler_id),
+                                    "修改关键词",
+                                    busy,
+                                    view.clone(),
+                                    move |view, window, cx| {
+                                        view.alias_target =
+                                            Some((package_id.clone(), handler_id.clone()));
+                                        view.aliases.update(cx, |input, cx| {
+                                            input.set_value(keywords.clone(), window, cx);
+                                            input.focus(window, cx);
+                                        });
+                                    },
+                                ));
+                            }
+                            if handler.entry == "provider" {
+                                row = row.child(extensions_settings::view_button(
+                                    format!("extension-provider-trigger-{}", handler.id),
+                                    "设置触发方式",
+                                    busy,
+                                    view.clone(),
+                                    |view, _, _| view.detail_initial_page = 3,
+                                ));
+                            }
                         }
+                        if handler.feature == "tools" {
+                            let choices = match &handler.action {
+                                nxtools_extensions::DeclarativeAction::Items { items } => items
+                                    .iter()
+                                    .map(|item| (Some(item.id.clone()), item.title.clone()))
+                                    .collect::<Vec<_>>(),
+                                _ => vec![(None, handler.title.clone())],
+                            };
+                            for (item, title) in choices {
+                                let id = package.manifest.id.clone();
+                                let handler_id = handler.id.clone();
+                                if matches!(
+                                    handler.action,
+                                    nxtools_extensions::DeclarativeAction::Workflow { .. }
+                                ) {
+                                    let application = owner.clone();
+                                    row = row.child(extensions_settings::view_button(
+                                        format!("extension-run-{}-{}-action", id, handler_id),
+                                        title,
+                                        busy || !package.enabled,
+                                        view.clone(),
+                                        move |_, window, cx| {
+                                            if let Some(application) = application.upgrade() {
+                                                workflow_manual_input(
+                                                    application,
+                                                    id.clone(),
+                                                    handler_id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ));
+                                    continue;
+                                }
+                                row = row.child(extensions_settings::app_button(
+                                    format!(
+                                        "extension-run-{}-{}-{}",
+                                        id,
+                                        handler_id,
+                                        item.as_deref().unwrap_or("action")
+                                    ),
+                                    title,
+                                    busy || !package.enabled,
+                                    owner.clone(),
+                                    move |app, cx| {
+                                        app.execute_tool_action(
+                                            &id,
+                                            &handler_id,
+                                            item.as_deref(),
+                                            cx,
+                                        )
+                                    },
+                                ));
+                            }
+                        }
+                        content = content.child(row);
                     }
-                    content = content.child(row);
-                }
-                content
-            })
-            .keywords(["命令", "工具", "关键词"]),
-        )
+                    content
+                })
+                .keywords(["命令", "工具", "关键词"]),
+            )
     }
 }
 
@@ -607,4 +651,118 @@ fn package_matches(package: &nxtools_extensions::InstalledPackage, query: &str) 
                     .iter()
                     .any(|keyword| keyword.to_lowercase().contains(query))
         })
+}
+
+fn workflow_manual_input(
+    application: Entity<ExtensionApplication>,
+    package_id: String,
+    handler_id: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::{
+        Sizable as _,
+        button::{Button, ButtonVariants as _},
+        dialog::{DialogAction, DialogClose, DialogFooter},
+        input::{Textarea, TextareaState},
+    };
+    let text = cx.new(|cx| TextareaState::new(window, cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let submitted = text.clone();
+        let application = application.clone();
+        let package_id = package_id.clone();
+        let handler_id = handler_id.clone();
+        dialog
+            .title("运行手动功能")
+            .child(
+                Form::new().child(
+                    Field::new().label("本次输入").child(
+                        div()
+                            .debug_selector(|| "workflow-manual-input".into())
+                            .child(Textarea::new(&text).h(px(120.))),
+                    ),
+                ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button| {
+                        button
+                            .label("取消")
+                            .outline()
+                            .debug_selector(|| "workflow-manual-cancel".into())
+                    }))
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("workflow-manual-run")
+                                .label("运行")
+                                .primary()
+                                .with_size(Size::Medium)
+                                .debug_selector(|| "workflow-manual-run".into()),
+                        ),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                let input = submitted.read(cx).value().to_string();
+                let application = application.clone();
+                let package_id = package_id.clone();
+                let handler_id = handler_id.clone();
+                window.defer(cx, move |_, cx| {
+                    application.update(cx, |app, cx| {
+                        app.invoke_manual(
+                            package_id,
+                            handler_id,
+                            "tools",
+                            serde_json::json!({"input": input}),
+                            cx,
+                        )
+                    });
+                });
+                true
+            })
+    });
+}
+
+#[cfg(test)]
+mod workflow_manual_tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, WeakEntity};
+
+    #[gpui_kit::test]
+    fn workflow_manual_dialog_cancel_does_not_dispatch(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let application = cx.new(|_| {
+            ExtensionApplication::new(
+                nxtools_core::AppConfig::default(),
+                Default::default(),
+                None,
+                WeakEntity::new_invalid(),
+            )
+        });
+        let owner = application.clone();
+        let (_, window) = cx.add_window_view(move |window, cx| {
+            let manager = cx.new(|cx| ExtensionManagerView::new(owner, window, cx));
+            gpui_kit::base::Root::new(manager, window, cx)
+        });
+        window.update(|window, cx| {
+            workflow_manual_input(
+                application.clone(),
+                "fixture.manual".into(),
+                "run".into(),
+                window,
+                cx,
+            )
+        });
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(window.debug_bounds("workflow-manual-input").is_some());
+        assert!(!window.read(|cx| application.read(cx).has_pending_manual()));
+        let cancel = window
+            .debug_bounds("workflow-manual-cancel")
+            .expect("official cancel");
+        window.simulate_click(cancel.center(), gpui_kit::Modifiers::default());
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(window.debug_bounds("workflow-manual-input").is_none());
+        assert!(!window.read(|cx| application.read(cx).has_pending_manual()));
+    }
 }

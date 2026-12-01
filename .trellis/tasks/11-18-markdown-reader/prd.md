@@ -35,3 +35,16 @@ Add a standalone Markdown tool to NxTools Other Tools. Make local documents easy
 Windows desktop only; association registration is user-initiated and limited to Markdown. Do not silently take over the Windows default or change existing archive associations. No new cloud/library service, external-editor integration, attachment pasting, publication templates, Mermaid/KaTeX/mind-map parity, or licensing/paid-feature replication. No changes to Clipboard, Quick Launch or Archive Markdown previews. Package, installation and machine-wide association changes are outside this scope.
 
 Reference evidence and user-requested differences: [Markdown reader reference](../../../docs/reference-code/markdown-reader.md). Technical design and delivery checks: [design](design.md), [implementation plan](implement.md).
+
+## Linked source preview amendment
+
+Clicking a local source-file link such as `D:/Design/BattleUnit.cs:2427` opens a
+read-only source tab inside the reader and reveals that one-based line. Ordinary
+relative source links use the Markdown document's directory. Keep official code
+selection/copy, line numbers, available syntax highlighting and existing file tabs.
+Reopening the same source reuses its tab; closing it returns to the retained Markdown
+document without losing drafts, undo or reading position. Code snapshots cannot be
+edited, saved, restored or exported through Markdown actions. Missing, over4MiB,
+unsupported-encoding and retired-origin results preserve existing tabs and provide
+the existing read error presentation where applicable. No external editor, source
+execution, file association, automatic source watching or source-history persistence.

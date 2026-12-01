@@ -1,23 +1,13 @@
-//! Read-only purpose/trigger projection. Saved intent is not live runtime verification.
-//! No IO, capability inference, invocation, input state or native lifecycle owner.
+//! Read-only usage projections; actions retain their original application owners.
 use super::*;
-use nxtools_extensions::{DeclarativeAction, Handler, InstalledPackage};
-
-pub(super) const ENABLEMENT_NOTE: &str =
-    "启用不等于自动订阅；自动事件与普通查询参与需在「自动化」中单独开启。";
+use nxtools_extensions::{Handler, InstalledPackage};
 
 pub(super) fn purpose(package: &InstalledPackage) -> &str {
-    let description = package.manifest.description.trim();
-    if description.is_empty() {
-        "作者未提供用途说明；请根据下方入口和来源判断是否使用。"
-    } else {
-        description
-    }
+    package.manifest.description.trim()
 }
 
 pub(super) fn has_unfilled_settings(package: &InstalledPackage) -> bool {
     use nxtools_extensions::SettingType;
-    // Registry load already validates stored values, allowing an empty required field for setup.
     package.manifest.runtime.is_some()
         && package.manifest.settings.iter().any(|setting| {
             if !setting
@@ -44,23 +34,30 @@ pub(super) fn has_unfilled_settings(package: &InstalledPackage) -> bool {
 }
 
 pub(super) fn readiness(package: &InstalledPackage) -> &'static str {
-    if package.enabled
-        && has_unfilled_settings(package)
-        && extensions_settings::current_trust(package)
-    {
-        return "已启用 · 待完成必填设置，脚本暂不可运行";
+    if package.manifest.runtime.is_some() && !extensions_settings::current_trust(package) {
+        "使用前需要确认信任"
+    } else if package.enabled && has_unfilled_settings(package) {
+        "请完成必填设置"
+    } else if package.enabled {
+        "已启用"
+    } else {
+        "已停用"
     }
-    match (
-        package.manifest.runtime.is_some(),
-        extensions_settings::current_trust(package),
-        package.enabled,
-    ) {
-        (false, _, true) => "已启用 · 声明式动作，不启动插件脚本",
-        (false, _, false) => "已停用 · 检查动作后可启用",
-        (true, false, _) => "需确认信任 · 请在「用途与启用」检查来源和运行环境",
-        (true, true, false) => "已停用 · 信任记录匹配当前内容，启用时仍需验证",
-        (true, true, true) => "已启用 · 信任记录匹配当前内容，调用前仍需验证运行环境",
-    }
+}
+
+pub(super) fn locations(package: &InstalledPackage) -> Vec<&'static str> {
+    workspace::LOCATIONS
+        .iter()
+        .skip(1)
+        .filter_map(|(label, feature)| {
+            package
+                .manifest
+                .handlers
+                .iter()
+                .any(|handler| handler.feature == *feature)
+                .then_some(*label)
+        })
+        .collect()
 }
 
 pub(super) fn is_event(handler: &Handler) -> bool {
@@ -73,134 +70,90 @@ pub(super) fn is_event(handler: &Handler) -> bool {
 pub(super) fn entry_label(handler: &Handler) -> &'static str {
     match (handler.feature.as_str(), handler.entry.as_str()) {
         ("quick_launch", "command") => "关键词命令",
-        ("quick_launch", "provider") => "查询提供者",
+        ("quick_launch", "provider") => "搜索结果",
         ("clipboard", "action") | ("downloads", "action") => "手动动作",
-        ("clipboard", "committed") => "记录写入后",
+        ("clipboard", "committed") => "新增记录后运行",
         ("downloads", "resolve") => "链接解析",
-        ("downloads", "created") => "任务创建后",
-        ("downloads", "completed") => "任务完成后",
-        ("downloads", "failed") => "任务失败后",
-        ("tools", "action") => "命名工具动作",
+        ("downloads", "created") => "下载创建后运行",
+        ("downloads", "completed") => "下载完成后运行",
+        ("downloads", "failed") => "下载失败后运行",
+        ("tools", "action") => "工具动作",
         _ => "扩展入口",
     }
 }
 
 pub(super) fn handler_heading(handler: &Handler) -> String {
-    format!(
-        "{} · {} · {}",
-        handler.title,
-        workspace::feature_label(&handler.feature),
-        entry_label(handler)
-    )
+    handler.title.clone()
 }
 
-/// Describe only the actual entry boundary. The manifest does not declare input/output types.
 pub(super) fn trigger(package: &InstalledPackage, handler: &Handler) -> String {
     match (handler.feature.as_str(), handler.entry.as_str()) {
-        ("clipboard", "action") => format!("剪贴板历史 → 条目菜单 → 扩展处理 → {}", handler.title),
-        ("downloads", "action") => format!("下载 → 任务菜单 → 扩展动作 → {}", handler.title),
-        ("quick_launch", "command") => format!(
-            "快速启动 → 输入关键词（可在空格后附查询）：{}",
-            keywords(package, handler)
-        ),
-        ("quick_launch", "provider") => {
+        ("clipboard", "action") => "在剪贴板历史中选中条目，右键选择「扩展处理」。".into(),
+        ("downloads", "action") => "选中下载任务，右键选择「扩展动作」。".into(),
+        ("quick_launch", "command") => {
             let keywords = package.keywords(handler);
             if keywords.is_empty() {
-                "快速启动 → 普通查询；需先在「自动化」开启此提供者。".into()
+                "设置关键词后，在速启中输入关键词使用。".into()
             } else {
-                format!(
-                    "快速启动 → 关键词：{}；普通查询另需在「自动化」开启。",
-                    keywords.join("、")
-                )
+                format!("在速启中输入 {}，可在空格后附查询。", keywords.join("、"))
             }
         }
-        ("downloads", "resolve") => {
-            if handler.url_matches.is_empty() {
-                "下载 → 链接解析；未声明自动匹配规则，需在「下载解析链」指定此入口。".into()
-            } else {
-                let rules = handler
-                    .url_matches
-                    .iter()
-                    .map(|rule| {
-                        format!(
-                            "主机 {}{}，路径 {}",
-                            rule.host,
-                            if rule.include_subdomains {
-                                "（含子域名）"
-                            } else {
-                                ""
-                            },
-                            rule.path
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("；");
-                format!("下载 → HTTP(S) 链接解析；声明匹配：{rules}。也可由「下载解析链」指定。")
-            }
+        ("quick_launch", "provider") => {
+            "在速启中搜索时提供结果，可在「触发方式」中选择参与。".into()
         }
-        ("tools", "action") => {
-            let titles = match &handler.action {
-                DeclarativeAction::Items { items } => items
-                    .iter()
-                    .map(|item| item.title.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、"),
-                _ => handler.title.clone(),
-            };
-            format!("此扩展 → 命令与工具 → 选择命名动作：{titles}")
+        ("downloads", "resolve") if handler.url_matches.is_empty() => {
+            "在「下载链接处理顺序」中指定后，添加下载链接时使用。".into()
         }
-        ("downloads", "created") => "自动触发：下载任务创建后；在「自动化」独立订阅。".into(),
-        ("downloads", "completed") => "自动触发：下载任务完成后；在「自动化」独立订阅。".into(),
-        ("downloads", "failed") => "自动触发：下载任务失败后；在「自动化」独立订阅。".into(),
-        ("clipboard", "committed") => "自动触发：剪贴板记录写入后；在「自动化」独立订阅。".into(),
-        _ => "作者声明的扩展入口；请检查「来源与能力」。".into(),
+        ("downloads", "resolve") => "添加匹配的下载链接时自动处理。".into(),
+        ("tools", "action") => "选择下方动作运行。".into(),
+        ("downloads", "created") => "下载任务创建后运行。".into(),
+        ("downloads", "completed") => "下载完成后运行。".into(),
+        ("downloads", "failed") => "下载失败后运行。".into(),
+        ("clipboard", "committed") => "剪贴板新增记录后运行。".into(),
+        _ => "在「来源」查看此入口。".into(),
     }
 }
 
-fn keywords(package: &InstalledPackage, handler: &Handler) -> String {
-    let keywords = package.keywords(handler);
-    if keywords.is_empty() {
-        "未配置关键词（在「命令与工具」修改）".into()
+fn input_summary(handler: &Handler) -> Option<String> {
+    use nxtools_extensions::InputKind;
+    let accepts = handler.accepts.as_ref()?;
+    let kinds = accepts
+        .kinds
+        .iter()
+        .map(|kind| match kind {
+            InputKind::Text => "文本",
+            InputKind::Files => "文件",
+            InputKind::Image => "图片",
+            InputKind::Download => "下载任务",
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    let kinds = if kinds.is_empty() {
+        "条目"
     } else {
-        keywords.join("、")
-    }
-}
-
-pub(super) fn handler_state(package: &InstalledPackage, handler: &Handler, paused: bool) -> String {
-    let gate = if package.manifest.runtime.is_some() && !extensions_settings::current_trust(package)
-    {
-        "需确认信任"
-    } else if !package.enabled {
-        "扩展已停用"
-    } else if package.manifest.runtime.is_some() {
-        "扩展已启用，调用前验证运行环境"
-    } else {
-        "扩展已启用"
+        kinds.as_str()
     };
-    if is_event(handler) {
-        let intent = if paused {
-            "自动事件已暂停；在「自动化」重试"
-        } else if package.enabled_events.contains(&handler.id) {
-            "已订阅自动事件"
-        } else {
-            "未订阅自动事件"
-        };
-        format!("{intent} · {gate}")
-    } else if handler.feature == "quick_launch" && handler.entry == "provider" {
-        let intent = if package.enabled_providers.contains(&handler.id) {
-            "已加入普通查询"
-        } else {
-            "未加入普通查询"
-        };
-        format!("{intent} · {gate}")
+    let mut summary = if accepts.min_items == 1 && accepts.max_items == 1 {
+        format!("支持单条{kinds}")
+    } else if accepts.min_items == accepts.max_items {
+        format!("支持{kinds}，每次 {} 项", accepts.max_items)
     } else {
-        gate.into()
+        format!(
+            "支持{kinds}，每次 {}～{} 项",
+            accepts.min_items, accepts.max_items
+        )
+    };
+    if let Some(bytes) = accepts.max_bytes {
+        if bytes.is_multiple_of(1024) {
+            summary.push_str(&format!("，最大 {} KiB", bytes / 1024));
+        } else {
+            summary.push_str(&format!("，最大 {bytes} 字节"));
+        }
     }
+    Some(summary)
 }
 
-/// The selector contains the actual displayed copy, not a parallel test-only label.
-/// This lets production-render regressions reject a purpose/usage omission or wrong entry text.
-pub(super) fn copy(selector: impl Into<String>, text: impl Into<String>) -> gpui_kit::AnyElement {
+pub(super) fn copy(selector: impl Into<String>, text: impl Into<String>) -> AnyElement {
     let text = text.into();
     div()
         .debug_selector(|| format!("{}:{text}", selector.into()))
@@ -219,56 +172,122 @@ impl ExtensionManagerView {
         package: &InstalledPackage,
         cx: &Context<Self>,
     ) -> SettingGroup {
-        let snapshot = package.clone();
-        let mut items = vec![
-            SettingItem::render(move |_, _, _| {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(copy("extension-detail-purpose", purpose(&snapshot)))
-                    .child(copy("extension-detail-readiness", readiness(&snapshot)))
-            })
-            .keywords([
-                "用途".into(),
-                "说明".into(),
-                package.manifest.description.clone(),
-            ]),
-        ];
-        for handler in &package.manifest.handlers {
-            let heading = handler_heading(handler);
-            let trigger = trigger(package, handler);
-            let state = handler_state(
-                package,
-                handler,
-                self.application
-                    .read(cx)
-                    .event_paused(&package.manifest.id, &handler.id),
-            );
-            let selector = format!("extension-detail-trigger-{}", handler.id);
-            let search = vec![heading.clone(), trigger.clone(), state.clone()];
+        let mut items = Vec::new();
+        let description = purpose(package).to_owned();
+        if !description.is_empty() {
+            let view = cx.entity().downgrade();
             items.push(
                 SettingItem::render(move |_, _, _| {
+                    let long = description.chars().count() > 40 || description.lines().count() > 1;
                     div()
                         .w_full()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(heading.clone())
-                        .child(copy(selector.clone(), trigger.clone()))
-                        .child(copy(format!("{selector}-state"), state.clone()))
+                        .gap_2()
+                        .child(
+                            div()
+                                .debug_selector(|| {
+                                    format!("extension-detail-purpose:{description}")
+                                })
+                                .text_sm()
+                                .line_clamp(3)
+                                .child(description.clone()),
+                        )
+                        .when(long, |content| {
+                            content.child(
+                                extensions_settings::view_button(
+                                    "extension-description-open",
+                                    "查看完整说明",
+                                    false,
+                                    view.clone(),
+                                    |view, _, _| view.detail_initial_page = 4,
+                                )
+                                .small()
+                                .ghost(),
+                            )
+                        })
                 })
-                .keywords(search),
+                .keywords([package.manifest.description.clone()]),
             );
         }
-        items.push(
-            SettingItem::render(|_, _, _| copy("extension-enablement-note", ENABLEMENT_NOTE))
-                .keywords(["启用", "自动化", "订阅", "普通查询"]),
-        );
-        SettingGroup::new().title("用途与使用方式").items(items)
+        let mut groups: Vec<Vec<Handler>> = Vec::new();
+        for handler in package
+            .manifest
+            .handlers
+            .iter()
+            .filter(|handler| !matches!(handler.feature.as_str(), "quick_launch" | "tools"))
+        {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                let first = &group[0];
+                first.feature == handler.feature
+                    && first.entry == handler.entry
+                    && (handler.feature != "downloads"
+                        || handler.entry != "resolve"
+                        || first.url_matches.is_empty() == handler.url_matches.is_empty())
+            }) {
+                group.push(handler.clone());
+            } else {
+                groups.push(vec![handler.clone()]);
+            }
+        }
+        for handlers in groups {
+            let first = &handlers[0];
+            let instruction = trigger(package, first);
+            let selector = format!("extension-detail-trigger-{}", first.id);
+            let event = is_event(first);
+            let resolver = first.feature == "downloads" && first.entry == "resolve";
+            let chain = resolver && first.url_matches.is_empty();
+            let shared_input = handlers
+                .iter()
+                .all(|handler| handler.accepts == first.accepts);
+            let constraint = shared_input.then(|| input_summary(first)).flatten();
+            let view = cx.entity().downgrade();
+            let busy = self.application.read(cx).busy;
+            items.push(SettingItem::render(move |_, _, _| {
+                let mut content = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(copy(selector.clone(), instruction.clone()));
+                if !resolver || handlers.len() > 1 {
+                    for handler in &handlers {
+                        content = content.child(div().text_sm().child(handler.title.clone()));
+                        if !shared_input && let Some(summary) = input_summary(handler) {
+                            content = content
+                                .child(copy(format!("extension-input-{}", handler.id), summary));
+                        }
+                    }
+                }
+                if let Some(summary) = &constraint {
+                    content = content.child(copy("extension-shared-input", summary.clone()));
+                }
+                if event {
+                    content = content.child(extensions_settings::view_button(
+                        "extension-triggers-open",
+                        "设置触发方式",
+                        busy,
+                        view.clone(),
+                        |view, _, _| view.detail_initial_page = 3,
+                    ));
+                }
+                if chain {
+                    content = content.child(extensions_settings::view_button(
+                        "extension-resolver-chain-open",
+                        "设置下载链接处理顺序",
+                        busy,
+                        view.clone(),
+                        |view, window, cx| view.open_chain(window, cx),
+                    ));
+                }
+                content
+            }));
+        }
+        SettingGroup::new()
+            .variant(gpui_kit::component::group_box::GroupBoxVariant::Normal)
+            .items(items)
     }
 }
 
@@ -278,74 +297,57 @@ mod tests {
 
     fn package() -> InstalledPackage {
         serde_json::from_value(serde_json::json!({
-            "manifest":{"schema_version":1,"id":"usage.fixture","name":"Demo only","version":"1",
+            "manifest":{"schema_version":1,"id":"usage.fixture","name":"Demo","version":"1",
                 "handlers":[{"id":"action","title":"整理文本","feature":"clipboard","entry":"action",
                     "action":{"type":"script","entry_file":"fixture.py"}}]},
-            "content_hash":"fixture","source":"demo fixture"
-        })).expect("read-only fixture; never admitted for execution")
+            "content_hash":"fixture","source":"owned fixture"
+        })).expect("read-only fixture")
     }
 
     #[test]
     fn extension_usage_copy_uses_actual_entries_and_independent_intents() {
         let mut package = package();
-        assert!(purpose(&package).contains("作者未提供用途说明"));
+        assert!(purpose(&package).is_empty());
         let mut handler = package.manifest.handlers[0].clone();
         assert_eq!(
             trigger(&package, &handler),
-            "剪贴板历史 → 条目菜单 → 扩展处理 → 整理文本"
+            "在剪贴板历史中选中条目，右键选择「扩展处理」。"
         );
+        assert!(input_summary(&handler).is_none());
         handler.feature = "downloads".into();
         handler.entry = "completed".into();
-        package.enabled = true;
-        assert!(handler_state(&package, &handler, false).contains("未订阅自动事件"));
-        package.enabled_events.insert(handler.id.clone());
-        assert!(handler_state(&package, &handler, false).contains("已订阅自动事件"));
-        assert!(handler_state(&package, &handler, true).contains("已暂停"));
-        assert!(trigger(&package, &handler).contains("下载任务完成后"));
+        assert!(is_event(&handler));
+        assert_eq!(trigger(&package, &handler), "下载完成后运行。");
         handler.feature = "quick_launch".into();
-        handler.entry = "provider".into();
-        assert!(handler_state(&package, &handler, false).contains("未加入普通查询"));
-        package.enabled_providers.insert(handler.id.clone());
-        assert!(handler_state(&package, &handler, false).contains("已加入普通查询"));
         handler.entry = "command".into();
         package
             .aliases
             .insert(handler.id.clone(), vec!["clean".into()]);
         assert!(trigger(&package, &handler).contains("clean"));
-        handler.feature = "tools".into();
-        handler.entry = "action".into();
-        handler.action = DeclarativeAction::Items {
-            items: vec![nxtools_extensions::FixedItem {
-                id: "named".into(),
-                title: "查看说明".into(),
-                action: Box::new(DeclarativeAction::Folder {
-                    path: "C:\\Synthetic".into(),
-                }),
-            }],
-        };
-        assert!(trigger(&package, &handler).contains("命令与工具 → 选择命名动作：查看说明"));
+        assert!(!is_event(&handler));
         package.manifest.runtime = Some(nxtools_extensions::ScriptRuntime::once(
             nxtools_extensions::ScriptProgram::Python,
         ));
-        assert!(readiness(&package).contains("需确认信任"));
-        assert!(!readiness(&package).contains("已验证"));
+        assert_eq!(readiness(&package), "使用前需要确认信任");
     }
 
     #[test]
-    fn extension_usage_resolver_describes_public_host_path_not_invented_output() {
+    fn extension_usage_resolver_keeps_matching_rules_out_of_instructions() {
         let package = package();
         let mut handler = package.manifest.handlers[0].clone();
         handler.feature = "downloads".into();
         handler.entry = "resolve".into();
-        assert!(trigger(&package, &handler).contains("未声明自动匹配规则"));
+        assert!(trigger(&package, &handler).contains("下载链接处理顺序"));
         handler.url_matches = vec![nxtools_extensions::UrlMatch {
             host: "example.test".into(),
             include_subdomains: true,
             path: "/watch/*".into(),
             priority: 0,
         }];
-        let text = trigger(&package, &handler);
-        assert!(text.contains("主机 example.test（含子域名），路径 /watch/*"));
-        assert!(!text.contains("视频") && !text.contains("输出"));
+        assert_eq!(
+            trigger(&package, &handler),
+            "添加匹配的下载链接时自动处理。"
+        );
+        assert!(!trigger(&package, &handler).contains("example.test"));
     }
 }

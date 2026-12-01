@@ -1,0 +1,32 @@
+{
+  "id": "desktop-management",
+  "name": "desktop-management",
+  "title": "Desktop management edge baskets",
+  "description": "Real file and folder collection with named draggable four-edge multi-display desktop baskets under Other Tools",
+  "status": "in_progress",
+  "dev_type": "fullstack",
+  "scope": "desktop-management",
+  "package": "nxtools-desktop",
+  "priority": "P2",
+  "creator": "XFiend",
+  "assignee": "XFiend",
+  "createdAt": "2026-11-29",
+  "completedAt": null,
+  "branch": "main",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    ".trellis/tasks/11-29-desktop-management/prd.md",
+    ".trellis/tasks/11-29-desktop-management/design.md",
+    ".trellis/tasks/11-29-desktop-management/implement.md",
+    ".trellis/tasks/11-29-desktop-management/research/reference-and-boundaries.md",
+    ".trellis/tasks/11-29-desktop-management/verification.md"
+  ],
+  "notes": "Release 130 builds on Release 129 with short unique 8-hex GUID basket folder names decoupled from display names, ShellOpenAction::Open directory opening (fixing Directory Opus E_NOINTERFACE failures), a redesigned 560x460 resizable Desktop Management window with PopupMenu overflow, removal of edge-tab hover tooltips, in-panel width/height steppers inside each drawer's Settings view, centered tile grids and labels in both drawers and Other Tools, and per-item original-folder multi-batch restore with Desktop fallback on basket removal. Verified with Core 14/14, Desktop desktop_management 82/82, Desktop rem_tests 84/84, strict Clippy (0 warnings), and all source contracts. Signed Release 130 (268f1014-427d-481b-adeb-fd0c679009b8) packaged and independently verified (109 manifest members, RSA3072-PSS/SHA256); local installation and interactive user acceptance remain open (workstation remains on installed Release 129).",
+  "meta": {}
+}

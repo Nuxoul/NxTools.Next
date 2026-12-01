@@ -74,12 +74,18 @@ internal static class ArchiveAssociationSettingsTests
         var empty = new ArchiveIntegrationIntent(true, false, []) { MenuCommands = [] };
         Check(ArchiveIntegrationPlan.Create(Executable, 1, empty).Changes.Count == 0 &&
             ArchiveSelectionHandlerPlan.Create(Helper, 1, empty).Changes.Count == 0, "empty commands means no empty menu/CLSID writes");
-        Check(ArchiveIntegrationPlan.Create(Executable, 1, empty with { MenuCommands = ["create"] }, Helper).Changes.Count == 12, "create-only includes both menu icons and needs no archive extension");
+        Check(ArchiveIntegrationPlan.Create(Executable, 1, empty with { MenuCommands = ["create"] }, Helper).Changes.Count == 16, "create-only includes both menu icons, MultiSelectModel=Player and needs no archive extension");
         var seven = new ArchiveIntegrationIntent(true, false, [".zip"]) { MenuCommands = ArchiveSelectionHandlerPlan.Commands.Select(command => command.Command).ToArray() };
         var allPlan = ArchiveSelectionHandlerPlan.Create(Helper, 1, seven);
         Check(allPlan.Changes.Count(change => change.Target.ValueName == "DelegateExecute") == 12 &&
             allPlan.Changes.Count(change => change.Target.KeyPath.EndsWith(@"\LocalServer32")) == 9 &&
             allPlan.Changes.All(change => change.Target.ValueName != "ExplorerCommandHandler"), "nine finite local-server identities / six archive and three source commands");
+        Check(allPlan.Changes.Count(change => change.Target.ValueName == "MultiSelectModel" && Equals(change.Value.Data, "Player")) == 13 &&
+            allPlan.Changes.Count(change => change.Target.ValueName == "MultiSelectModel" && Equals(change.Value.Data, "Single")) == 2,
+            "multi-item verbs and cascade roots use MultiSelectModel=Player while open/test use Single");
+        var singleOnlyPlan = ArchiveSelectionHandlerPlan.Create(Helper, 1, new ArchiveIntegrationIntent(true, false, [".zip"]) { MenuCommands = ["open", "test"] });
+        Check(singleOnlyPlan.Changes.Where(change => change.Target.ValueName == "MultiSelectModel").All(change => Equals(change.Value.Data, "Single")),
+            "cascade with only single-item verbs declares MultiSelectModel=Single on root and children");
         foreach (var command in ArchiveSelectionHandlerPlan.Commands)
         {
             var verb = command.Command switch

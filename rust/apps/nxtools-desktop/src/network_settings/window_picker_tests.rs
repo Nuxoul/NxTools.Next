@@ -661,3 +661,44 @@ fn window_feedback_blacklist_update_preserves_live_row_scope_changes(cx: &mut Te
     application.update(&mut surface, |app, cx| app.close_window(cx));
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
+
+#[gpui_kit::test]
+fn blacklist_cancel_edit_unblocks_apply_and_enter_adds_rule(cx: &mut TestAppContext) {
+    let (application, view, mut surface, directory, _) = fixture(cx);
+    surface.simulate_resize(size(px(720.), px(680.)));
+    surface.refresh().expect("initial blacklist frame");
+    let edit = kit_migration_tests::control_bounds(&mut surface, "global-blacklist-edit-0");
+    surface.simulate_click(edit.center(), Default::default());
+    surface.run_until_parked();
+    surface.refresh().expect("edit mode frame");
+    assert!(view.read_with(&surface, |view, _| view.editing_rule.is_some()));
+
+    let cancel = kit_migration_tests::control_bounds(&mut surface, "global-blacklist-cancel-edit");
+    surface.simulate_click(cancel.center(), Default::default());
+    surface.run_until_parked();
+    surface.refresh().expect("cancelled edit mode frame");
+    view.read_with(&surface, |view, cx| {
+        assert_eq!(view.editing_rule, None);
+        assert!(view.process_input.read(cx).value().is_empty());
+        assert!(view.error.is_none());
+    });
+
+    view.update_in(&mut surface, |view, window, cx| {
+        view.process_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("calc.exe", window, cx);
+        });
+    });
+    surface.refresh().expect("focused process input");
+    surface.simulate_keystrokes("enter");
+    surface.run_until_parked();
+    view.read_with(&surface, |view, cx| {
+        assert!(
+            view.rules.iter().any(|rule| rule.process == "calc"),
+            "PressEnter inside process input must add blacklist rule"
+        );
+        assert!(view.process_input.read(cx).value().is_empty());
+    });
+    application.update(&mut surface, |app, cx| app.close_window(cx));
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}

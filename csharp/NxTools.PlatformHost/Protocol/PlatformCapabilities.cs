@@ -25,6 +25,8 @@ internal static class PlatformCapabilities
     public const string TaskbarProgress = "taskbar_progress";
     public const string TaskbarProgressOverlay = "taskbar_progress_overlay";
     public const string NativeFileDrag = "native_file_drag";
+    public const string DesktopManagement = "desktop_management_v1";
+    public const string DesktopEnvironment = "desktop_environment_v1";
     public const string WindowVisibility = "window_visibility";
     public const string WindowMinimized = "window_minimized";
     public const string WindowPosition = "window_position";
@@ -77,6 +79,8 @@ internal static class PlatformCapabilities
             TaskbarProgress,
             TaskbarProgressOverlay,
             NativeFileDrag,
+            DesktopManagement,
+            DesktopEnvironment,
             WindowVisibility,
             WindowMinimized,
             WindowPosition,

@@ -193,8 +193,8 @@ internal static class ClipboardPublicationBudgetTests
                 SourceIcon = (uint _, out string? error) => { error = null; return mode == "icon_copy" ? borrowed : null; },
                 WriteFormat = (path, bytes) =>
                 {
-                    if (mode == "partial_write") { File.WriteAllBytes(path, bytes[..16]); throw new IOException("fixture partial write"); }
-                    File.WriteAllBytes(path, bytes);
+                    if (mode == "partial_write") { File.WriteAllBytes(path, bytes[..16].ToArray()); throw new IOException("fixture partial write"); }
+                    File.WriteAllBytes(path, bytes.ToArray());
                 }
             }, publicationByteLimit: Budget);
             borrowed = Path.Combine(fixture.Root, "borrowed.png");

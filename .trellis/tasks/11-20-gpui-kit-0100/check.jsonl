@@ -1,0 +1,6 @@
+{"file":".trellis/tasks/11-20-gpui-kit-0100/prd.md","reason":"Review against actual user outcome and explicit scope"}
+{"file":".trellis/tasks/11-20-gpui-kit-0100/design.md","reason":"Check released source boundaries and preserved native/editor behavior"}
+{"file":".trellis/tasks/11-20-gpui-kit-0100/implement.md","reason":"Review exact verification and reporting limits"}
+{"file":".trellis/spec/shared/verification.md","reason":"Memory policy, real regressions, bounded review and evidence levels"}
+{"file":".trellis/tasks/11-20-gpui-kit-0100/research/compatibility.md","reason":"Concrete required API sites, active gates and production regression filters"}
+{"file":"docs/reference-code/markdown-editor.md","reason":"Exact source reversal rather than widened vendor allowlist"}

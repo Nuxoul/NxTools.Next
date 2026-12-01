@@ -254,6 +254,17 @@ fn run(
     let network_policy = runtime.network_policy.clone();
     let app_config = runtime.config.clone();
     let config_path = runtime.config_path.clone();
+    let desktop_paths = AppPaths::discover()?;
+    let mut desktop_excluded = vec![
+        desktop_paths.software_root().to_path_buf(),
+        desktop_paths.config_dir.clone(),
+        desktop_paths.data_dir.clone(),
+        desktop_paths.cache_dir.clone(),
+        desktop_paths.log_dir.clone(),
+    ];
+    if let Some(directory) = std::env::current_exe()?.parent() {
+        desktop_excluded.push(directory.to_path_buf());
+    }
     let archive_ui_state_path = nxtools_core::AppPaths::discover()?
         .data_dir
         .join("archive-ui-state.json");
@@ -307,6 +318,16 @@ fn run(
                 });
             }
             let platform_bridge = Rc::new(platform_bridge);
+            let desktop_management = cx.new(|_| {
+                crate::tools::desktop_management::DesktopManagementApplication::new(
+                    Rc::clone(&platform_bridge),
+                    app_config.clone(),
+                    config_path.clone(),
+                    desktop_excluded,
+                )
+            });
+            crate::tools::desktop_management::register(desktop_management.clone(), cx);
+            cx.defer(move |cx| desktop_management.update(cx, |owner, cx| owner.start(cx)));
             notifications.update(cx, |center, _| {
                 center.bind_copy_platform(Rc::clone(&platform_bridge))
             });
@@ -389,6 +410,17 @@ fn run(
                 owner.bind_clipboard(clipboard.downgrade());
                 owner.bind_quick_launch(quick_launch.downgrade());
             });
+            let mouse_gestures = cx.new(|_| {
+                crate::tools::mouse_gestures::MouseGesturesApplication::new(
+                    Rc::clone(&platform_bridge),
+                    app_config.clone(),
+                    config_path.clone(),
+                    clipboard.downgrade(),
+                    quick_launch.downgrade(),
+                )
+            });
+            crate::tools::mouse_gestures::register(mouse_gestures.clone(), cx);
+            cx.defer(move |cx| mouse_gestures.update(cx, |owner, cx| owner.start(cx)));
             let downloads = cx.new(|cx| {
                 DownloadApplication::new(
                     download_engine,

@@ -21,9 +21,16 @@ pub(super) struct Draft {
     modified: Option<String>,
     source: Option<Entity<EditorState>>,
     source_changes: Option<Subscription>,
+    preview_stale: bool,
+    preview_sync: Option<Task<()>>,
 }
 
 impl Draft {
+    pub fn clear_pending_preview(&mut self) {
+        self.preview_stale = false;
+        self.preview_sync = None;
+    }
+
     pub fn dirty(&self) -> bool {
         self.modified.is_some()
     }
@@ -92,11 +99,26 @@ pub(super) fn top_line(state: &EditorState) -> Option<usize> {
     let row = ((-state.scroll_offset().y / height) + 0.001).max(0.) as usize;
     Some(state.display_map().display_row_to_buffer_line(row))
 }
+
+fn sync_preview_for_tab(tab: &mut TabDocument, font: f32, cx: &mut Context<Reader>) {
+    tab.draft.clear_pending_preview();
+    let text = tab.draft.text(&tab.document.text).to_owned();
+    tab.navigation.content_changed();
+    tab.view.update(cx, |state, cx| {
+        if text.len() >= LARGE_DOCUMENT_BYTES {
+            state.list_state().set_estimated_item_height(px(font * 2.5));
+        }
+        state.set_text(&text, cx);
+    });
+}
 impl Reader {
     pub(super) fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if tab.source_preview.is_some() {
+            return;
+        }
         if tab.draft.mode == mode && self.history.is_none() {
             return;
         }
@@ -121,16 +143,21 @@ impl Reader {
             tab.enter_preview_at(source_position);
         }
         tab.draft.mode = mode;
+        if mode != Mode::Code && tab.draft.preview_stale {
+            sync_preview_for_tab(tab, self.font, cx);
+        }
         if mode == Mode::Preview {
             self.focus.focus(window, cx);
         } else {
             if tab.draft.source.is_none() {
                 let text = tab.draft.text(&tab.document.text);
+                let large = text.len() >= LARGE_DOCUMENT_BYTES;
                 let id = tab.id;
                 let source = cx.new(|cx| {
                     EditorState::new(window, cx)
                         .language(gpui_kit::component::highlighter::Language::Markdown)
                         .line_number(true)
+                        .soft_wrap(!large)
                         .default_value(text)
                 });
                 tab.draft.source_changes = Some(cx.subscribe(
@@ -161,6 +188,16 @@ impl Reader {
         cx.notify();
     }
 
+    pub(super) fn sync_preview_draft(&mut self, id: usize, cx: &mut Context<Self>) {
+        let font = self.font;
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.draft.preview_stale {
+            sync_preview_for_tab(tab, font, cx);
+        }
+    }
+
     fn draft_changed(
         &mut self,
         id: usize,
@@ -168,6 +205,7 @@ impl Reader {
         text: String,
         cx: &mut Context<Self>,
     ) {
+        let font = self.font;
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
@@ -182,9 +220,25 @@ impl Reader {
         if text == tab.draft.text(&tab.document.text) {
             return;
         }
-        tab.navigation.content_changed();
-        tab.view.update(cx, |state, cx| state.set_text(&text, cx));
+        let large = text.len() >= LARGE_DOCUMENT_BYTES;
         tab.draft.modified = (text != tab.document.text).then_some(text);
+        tab.draft.preview_stale = true;
+        tab.draft.preview_sync = None;
+        if tab.draft.mode == Mode::Code {
+            tab.navigation.content_changed();
+        } else if large {
+            tab.navigation.content_changed();
+            let background = cx.background_executor().clone();
+            tab.draft.preview_sync = Some(cx.spawn(async move |owner, cx| {
+                background.timer(Duration::from_millis(180)).await;
+                let _ = owner.update(cx, |this, cx| {
+                    this.sync_preview_draft(id, cx);
+                    cx.notify();
+                });
+            }));
+        } else {
+            sync_preview_for_tab(tab, font, cx);
+        }
         cx.notify();
     }
 
@@ -192,6 +246,9 @@ impl Reader {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if tab.source_preview.is_some() {
+            return;
+        }
         if self.saving.is_some() || !tab.draft.dirty() {
             return;
         }
@@ -304,8 +361,14 @@ impl Reader {
         });
     }
 
-    pub(super) fn mode_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn mode_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.active_tab();
+        if tab.is_some_and(|tab| tab.source_preview.is_some()) {
+            return div()
+                .flex_none()
+                .child(gpui_kit::component::label::Label::new("源码 · 只读"))
+                .into_any_element();
+        }
         let active = tab.map_or(Mode::Preview, |tab| tab.draft.mode);
         let disabled = tab.is_none() || self.saving.is_some();
         let modes = [
@@ -356,6 +419,7 @@ impl Reader {
                     .disabled(!tab.is_some_and(|tab| tab.draft.dirty()) || self.saving.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             )
+            .into_any_element()
     }
 
     pub(super) fn render_mode(
@@ -364,6 +428,9 @@ impl Reader {
         viewport: gpui_kit::Size<gpui_kit::Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(source) = &tab.source_preview {
+            return source.render(tab.id, self.font, cx);
+        }
         match tab.draft.mode {
             Mode::Preview => self.render_document(tab, viewport, cx).into_any_element(),
             Mode::Code | Mode::Split => {

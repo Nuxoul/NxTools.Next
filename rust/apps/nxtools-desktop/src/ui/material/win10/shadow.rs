@@ -226,6 +226,9 @@ fn blurred(distance: f32, sigma: f32) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 /// Renders and shows the shadow for a body of `width` x `height` device pixels at (`x`, `y`).
+/// When `draw_rim` is true (GDI `SetWindowRgn` fallback), paints an antialiased rim over the
+/// 1-bit region staircase; when DirectComposition GPU rounded clipping is active, GPUI paints
+/// its own antialiased contour directly and `draw_rim` is false.
 pub(super) fn render(
     shadow: *mut c_void,
     x: i32,
@@ -236,6 +239,7 @@ pub(super) fn render(
     radius: i32,
     scale: f32,
     dark: bool,
+    draw_rim: bool,
 ) -> bool {
     let (total_w, total_h) = (width + 2 * margin, height + 2 * margin);
     if total_w <= 0 || total_h <= 0 {
@@ -249,8 +253,14 @@ pub(super) fn render(
     let key_offset = 6.0 * scale;
     let key_sigma = 9.0 * scale;
     let ambient_sigma = 1.5 * scale;
-    // The rim covers the region's 1-bit staircase with an antialiased contour.
-    let (rim_rgb, rim_alpha) = if dark { (255.0, 0.14) } else { (0.0, 0.16) };
+    // The rim covers a GDI region's 1-bit staircase when DirectComposition clipping is unavailable.
+    let (rim_rgb, rim_alpha) = if !draw_rim {
+        (0.0, 0.0)
+    } else if dark {
+        (255.0, 0.14)
+    } else {
+        (0.0, 0.16)
+    };
     let mut pixels = vec![0u32; (total_w * total_h) as usize];
     for row in 0..total_h {
         let py = row as f32 + 0.5;

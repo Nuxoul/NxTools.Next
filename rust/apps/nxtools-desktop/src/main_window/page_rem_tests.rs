@@ -97,8 +97,23 @@ fn audit06_pages_shell_ordinary_type_and_tools_insets_keep_fixed_contracts(
             let tile = surface
                 .debug_bounds("tool-link-detector-card")
                 .expect("original approved tile");
-            assert_eq!(tile.size, size(px(180.0), px(160.0)));
-            assert!((tile.left() - content.left() - px(16.0 * value / 16.0)).abs() <= px(0.5));
+            let grid = surface
+                .debug_bounds("tools-grid")
+                .expect("centered tools grid");
+            assert_eq!(
+                tile.size,
+                size(
+                    px(tools_page::TOOL_CARD_WIDTH),
+                    px(tools_page::TOOL_CARD_HEIGHT),
+                )
+            );
+            let left_margin = grid.left() - content.left();
+            let right_margin = content.right() - grid.right();
+            assert!(
+                (left_margin - right_margin).abs() <= px(1.0),
+                "tools grid must be horizontally centered inside tools-content: left={left_margin:?}, right={right_margin:?}"
+            );
+            assert!((tile.left() - grid.left()).abs() <= px(0.5));
             assert!((tile.top() - content.top() - px(16.0 * value / 16.0)).abs() <= px(0.5));
         }
     }

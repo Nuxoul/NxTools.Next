@@ -3445,6 +3445,8 @@ impl ClipboardApplication {
             | PlatformEvent::ArchiveVirtualDragProgress(_)
             | PlatformEvent::ArchivePicker(_)
             | PlatformEvent::FloatingAssistant(_)
+            | PlatformEvent::DesktopManagementProgress(_)
+            | PlatformEvent::DesktopEnvironmentChanged(_)
             | PlatformEvent::ProcessWindowPickChanged(_)
             | PlatformEvent::TrayActionRequested(_)
             | PlatformEvent::SystemMotionPreferenceChanged(_)
@@ -3456,7 +3458,8 @@ impl ClipboardApplication {
             | PlatformEvent::QuickLaunchAutoSwitchRequested(_)
             | PlatformEvent::QuickLaunchFileDialogSearchHostChanged(_)
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
-            | PlatformEvent::ElevatedDirectoryHelperRequested(_) => {}
+            | PlatformEvent::ElevatedDirectoryHelperRequested(_)
+            | PlatformEvent::MouseGesture(_) => {}
         }
     }
 

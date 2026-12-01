@@ -101,7 +101,13 @@ fn floating_assistant_tile_configure_persistence_and_last_control_scroll(cx: &mu
     let card = window
         .debug_bounds("tool-floating-assistant-card")
         .expect("tile");
-    assert_eq!(card.size, size(px(180.0), px(160.0)));
+    assert_eq!(
+        card.size,
+        size(
+            px(tools_page::TOOL_CARD_WIDTH),
+            px(tools_page::TOOL_CARD_HEIGHT),
+        )
+    );
     assert!(
         window
             .debug_bounds("tool-floating-assistant-status-dot")

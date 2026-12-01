@@ -41,7 +41,7 @@ pub(crate) fn available_for(
         .packages
         .packages
         .iter()
-        .filter(|package| package.enabled && package.trust.is_some())
+        .filter(|package| package.enabled)
         .flat_map(|package| {
             package
                 .manifest
@@ -50,6 +50,8 @@ pub(crate) fn available_for(
                 .filter(move |handler| {
                     handler.feature == feature
                         && handler.entry == "action"
+                        && (package.trust.is_some()
+                            || super::service::builtin_workflow_role(package, handler).is_some())
                         && selection.is_none_or(|selection| {
                             handler
                                 .accepts

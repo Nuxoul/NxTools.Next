@@ -21,6 +21,8 @@ use uuid::Uuid;
 #[path = "runtime_storage.rs"]
 mod storage_binding;
 use storage_binding::RunPackage;
+#[path = "runtime_workflow.rs"]
+mod workflow_execution;
 
 pub type HostFuture<'a> = Pin<Box<dyn Future<Output = HostReply> + Send + 'a>>;
 /// Existing feature owners implement this boundary; runtime never owns their DB/window state.
@@ -118,6 +120,7 @@ struct Inner {
     active: Mutex<HashMap<Uuid, ActiveRun>>,
     blobs: crate::blobs::BlobStore,
     progress: crate::progress::ProgressHub,
+    workflow_progress: workflow_execution::WorkflowProgressHub,
     storage: Option<Arc<dyn crate::storage::StorageHost>>,
     storage_binding_slots: Arc<Semaphore>,
 }
@@ -153,6 +156,7 @@ impl ExtensionRuntime {
             active: Mutex::new(HashMap::new()),
             blobs: Default::default(),
             progress: Default::default(),
+            workflow_progress: Default::default(),
             storage,
             storage_binding_slots: Arc::new(Semaphore::new(4)),
         }))
@@ -232,6 +236,13 @@ impl ExtensionRuntime {
                 .packages
                 .iter()
                 .find(|package| package.manifest.id == run.package);
+            if old != new {
+                let _ = run.cancel.send(true);
+                continue;
+            }
+            if old.is_none_or(|package| package.manifest.runtime.is_none()) {
+                continue;
+            }
             let old_runtime = current.runtime_executable(&run.package);
             let new_runtime = registry.runtime_executable(&run.package);
             let selection_changed = match (&old_runtime, &new_runtime) {
@@ -240,7 +251,7 @@ impl ExtensionRuntime {
                 }
                 _ => old_runtime != new_runtime,
             };
-            if old != new || selection_changed {
+            if selection_changed {
                 let _ = run.cancel.send(true);
             }
         }
@@ -325,21 +336,48 @@ impl ExtensionRuntime {
             .find(|package| {
                 package.manifest.id == request.package_id
                     && package.enabled
-                    && package.trust.is_some()
+                    && (package.trust.is_some()
+                        || package.manifest.handlers.iter().any(|handler| {
+                            handler.id == request.handler_id
+                                && workflow_execution::is_builtin_workflow(package, handler)
+                        }))
             })
             .ok_or(RuntimeError::Untrusted)
     }
     fn registered_current(&self, package: &InstalledPackage) -> Result<(), RuntimeError> {
-        let snapshot = self.snapshot()?;
-        if snapshot
+        let registry = self
+            .0
+            .registry
+            .read()
+            .map_err(|_| RuntimeError::NativeUnavailable)?;
+        Self::check_registered_package(&registry, package)
+    }
+    fn check_registered_package(
+        registry: &PackageRegistry,
+        package: &InstalledPackage,
+    ) -> Result<(), RuntimeError> {
+        if !package.enabled {
+            return Err(RuntimeError::Stale);
+        }
+        Self::check_package_snapshot(registry, package)
+    }
+    fn check_package_snapshot(
+        registry: &PackageRegistry,
+        package: &InstalledPackage,
+    ) -> Result<(), RuntimeError> {
+        if registry
             .packages
             .iter()
             .find(|current| current.manifest.id == package.manifest.id)
             != Some(package)
-            || !package.enabled
         {
             return Err(RuntimeError::Stale);
         }
+        Ok(())
+    }
+    fn registered_admission(&self, package: &InstalledPackage) -> Result<(), RuntimeError> {
+        let snapshot = self.snapshot()?;
+        Self::check_registered_package(&snapshot, package)?;
         let selected = snapshot
             .runtime_executable(&package.manifest.id)
             .map_err(|_| RuntimeError::Untrusted)?;
@@ -359,6 +397,36 @@ impl ExtensionRuntime {
     async fn still_current(&self, package: &InstalledPackage) -> Result<(), RuntimeError> {
         self.still_run(&RunPackage::new(package.clone())).await
     }
+    fn package_slots(&self, package_id: &str) -> Result<Arc<Semaphore>, RuntimeError> {
+        let mut plugins = self
+            .0
+            .plugins
+            .lock()
+            .map_err(|_| RuntimeError::NativeUnavailable)?;
+        if !plugins.contains_key(package_id) && plugins.len() >= 256 {
+            return Err(RuntimeError::QueueFull);
+        }
+        Ok(plugins
+            .entry(package_id.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone())
+    }
+
+    fn invocation_identity(
+        request: &InvokeRequest,
+        package: &InstalledPackage,
+        handler: &crate::Handler,
+    ) -> InvocationIdentity {
+        InvocationIdentity {
+            run_id: Uuid::new_v4(),
+            correlation_id: request.correlation_id,
+            generation: request.generation,
+            package_id: package.manifest.id.clone(),
+            handler_id: handler.id.clone(),
+            content_hash: package.content_hash.clone(),
+        }
+    }
+
     async fn execution_slots(
         &self,
         plugin: Arc<Semaphore>,
@@ -440,6 +508,29 @@ impl ExtensionRuntime {
         }
         value
     }
+    fn check_required_methods(
+        &self,
+        package: &InstalledPackage,
+        context: &HostContext,
+    ) -> Result<(), RuntimeError> {
+        if !package.manifest.requires.is_empty() {
+            let description = self.describe_for(context);
+            let methods = description
+                .get("methods")
+                .and_then(Value::as_array)
+                .ok_or(RuntimeError::HandlerUnavailable)?;
+            if package.manifest.requires.iter().any(|required| {
+                !methods.iter().any(|method| {
+                    method["method"] == required.method
+                        && method["version"] == required.version
+                        && method["available"] == true
+                })
+            }) {
+                return Err(RuntimeError::HandlerUnavailable);
+            }
+        }
+        Ok(())
+    }
     async fn dispatch_host(
         &self,
         run: &RunPackage,
@@ -508,6 +599,8 @@ impl ExtensionRuntime {
             )
         {
             HostReply::error("resolver_reentry")
+        } else if method == "workflow.notify" {
+            HostReply::error("unsupported")
         } else {
             self.0.adapter.call(context, method, params).await
         };
@@ -516,10 +609,31 @@ impl ExtensionRuntime {
         Ok(reply.into())
     }
 
-    pub async fn invoke(&self, mut request: InvokeRequest) -> Result<InvokeOutcome, RuntimeError> {
+    pub async fn invoke(&self, request: InvokeRequest) -> Result<InvokeOutcome, RuntimeError> {
+        self.invoke_inner(request, None).await
+    }
+
+    /// Invoke the specific saved definition reviewed by the feature owner.
+    pub async fn invoke_current_workflow(
+        &self,
+        request: InvokeRequest,
+        expected_content_hash: &str,
+    ) -> Result<InvokeOutcome, RuntimeError> {
+        self.invoke_inner(request, Some(expected_content_hash))
+            .await
+    }
+
+    async fn invoke_inner(
+        &self,
+        mut request: InvokeRequest,
+        expected_workflow_hash: Option<&str>,
+    ) -> Result<InvokeOutcome, RuntimeError> {
         let accepted = Instant::now();
         let package = self.package(&request)?;
-        self.registered_current(&package)?;
+        self.registered_admission(&package)?;
+        if expected_workflow_hash.is_some_and(|expected| expected != package.content_hash) {
+            return Err(RuntimeError::Stale);
+        }
         let handler = package
             .manifest
             .handlers
@@ -532,6 +646,20 @@ impl ExtensionRuntime {
             .as_ref()
             .is_some_and(|accepts| !accepts.accepts_context(&handler.feature, &request.context))
         {
+            return Err(RuntimeError::HandlerUnavailable);
+        }
+        if let DeclarativeAction::Workflow { definition } = &handler.action {
+            let plan = definition
+                .compile_for(
+                    crate::workflow::WorkflowRole::from_entry(&handler.feature, &handler.entry)
+                        .ok_or(RuntimeError::HandlerUnavailable)?,
+                )
+                .map_err(|_| RuntimeError::HandlerUnavailable)?;
+            return self
+                .invoke_workflow(request, package, handler, plan, accepted)
+                .await;
+        }
+        if expected_workflow_hash.is_some() {
             return Err(RuntimeError::HandlerUnavailable);
         }
         let DeclarativeAction::Script { entry_file } = &handler.action else {
@@ -549,15 +677,8 @@ impl ExtensionRuntime {
             runtime.effective_timeout_ms(&handler.feature, &handler.entry),
         ));
         let deadline = tokio::time::Instant::now() + timeout;
-        let run_id = Uuid::new_v4();
-        let identity = InvocationIdentity {
-            run_id,
-            correlation_id: request.correlation_id,
-            generation: request.generation,
-            package_id: package.manifest.id.clone(),
-            handler_id: handler.id.clone(),
-            content_hash: package.content_hash.clone(),
-        };
+        let identity = Self::invocation_identity(&request, &package, &handler);
+        let run_id = identity.run_id;
         let run_package = RunPackage::new(package.clone());
         let (cancel, mut local_cancel) = watch::channel(false);
         self.register_run(run_id, run_package.clone(), cancel)?;
@@ -565,20 +686,7 @@ impl ExtensionRuntime {
             runtime: self.clone(),
             run_id,
         };
-        let semaphore = {
-            let mut plugins = self
-                .0
-                .plugins
-                .lock()
-                .map_err(|_| RuntimeError::NativeUnavailable)?;
-            if !plugins.contains_key(&package.manifest.id) && plugins.len() >= 256 {
-                return Err(RuntimeError::QueueFull);
-            }
-            plugins
-                .entry(package.manifest.id.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(1)))
-                .clone()
-        };
+        let semaphore = self.package_slots(&package.manifest.id)?;
         tracing::info!(event="extension.run.queued", correlation_id=%identity.correlation_id, run_id=%run_id, generation=identity.generation, "extension invocation queued");
         let execution_cancel = local_cancel.clone();
         let caller_cancel = request.cancellation.clone();
@@ -611,22 +719,7 @@ impl ExtensionRuntime {
                 cancellation: execution_cancel.clone(),
                 blobs: blobs.clone(),
             };
-            if !package.manifest.requires.is_empty() {
-                let description = self.describe_for(&context);
-                let methods = description
-                    .get("methods")
-                    .and_then(Value::as_array)
-                    .ok_or(RuntimeError::HandlerUnavailable)?;
-                if package.manifest.requires.iter().any(|required| {
-                    !methods.iter().any(|method| {
-                        method["method"] == required.method
-                            && method["version"] == required.version
-                            && method["available"] == true
-                    })
-                }) {
-                    return Err(RuntimeError::HandlerUnavailable);
-                }
-            }
+            self.check_required_methods(&package, &context)?;
             let settings =
                 serde_json::to_value(package.manifest.effective_settings(&package.settings))
                     .map_err(|_| RuntimeError::Protocol)?;
@@ -896,6 +989,7 @@ struct ActiveGuard {
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.runtime.0.progress.retire(self.run_id);
+        self.runtime.0.workflow_progress.retire(self.run_id);
         if let Ok(mut active) = self.runtime.0.active.lock()
             && let Some(run) = active.remove(&self.run_id)
         {

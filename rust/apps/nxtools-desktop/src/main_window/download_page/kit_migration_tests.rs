@@ -834,6 +834,8 @@ impl Render for FollowupTimelineFixture {
                     detail_error: None,
                     progress: None,
                     active_tab: DownloadDetailTab::Timeline,
+                    height: DOWNLOAD_DETAIL_HEIGHT,
+                    drag_start_y: Rc::new(std::cell::Cell::new(px(0.0))),
                     scroll: self.scroll.clone(),
                     main_window: self.owner.clone(),
                 },
@@ -1684,7 +1686,67 @@ fn ux_repair_download_single_click_selects_and_menu_explicitly_opens_details(
     surface.simulate_click(action.center(), Modifiers::default());
     surface.run_until_parked();
     surface.refresh().expect("explicit inspector");
-    assert!(surface.debug_bounds("download-task-detail").is_some());
+    let initial_detail = surface
+        .debug_bounds("download-task-detail")
+        .expect("explicit inspector");
+    assert_eq!(initial_detail.size.height, px(DOWNLOAD_DETAIL_HEIGHT));
+    let handle = surface
+        .debug_bounds("download-detail-resize-handle")
+        .expect("official vertical resize handle");
+    let drag_start = handle.center();
+    surface.simulate_mouse_down(
+        drag_start,
+        gpui_kit::MouseButton::Left,
+        Modifiers::default(),
+    );
+    surface.update(|window, cx| window.draw(cx).clear(cx));
+    surface.simulate_mouse_move(
+        drag_start + point(px(0.0), px(-8.0)),
+        gpui_kit::MouseButton::Left,
+        Modifiers::default(),
+    );
+    surface.simulate_mouse_move(
+        drag_start + point(px(0.0), px(-72.0)),
+        gpui_kit::MouseButton::Left,
+        Modifiers::default(),
+    );
+    surface.simulate_mouse_up(
+        drag_start + point(px(0.0), px(-72.0)),
+        gpui_kit::MouseButton::Left,
+        Modifiers::default(),
+    );
+    surface.run_until_parked();
+    surface.refresh().expect("resized inspector");
+    let resized_detail = surface
+        .debug_bounds("download-task-detail")
+        .expect("resized inspector bounds");
+    assert!(
+        resized_detail.size.height >= px(DOWNLOAD_DETAIL_HEIGHT + 56.0),
+        "dragging resize handle up must expand detail panel: {resized_detail:?}"
+    );
+    let handle_after = surface
+        .debug_bounds("download-detail-resize-handle")
+        .expect("handle after resize");
+    let reset_at = handle_after.center();
+    surface.simulate_event(gpui_kit::MouseDownEvent {
+        position: reset_at,
+        modifiers: Modifiers::default(),
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    surface.simulate_event(gpui_kit::MouseUpEvent {
+        position: reset_at,
+        modifiers: Modifiers::default(),
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("reset inspector");
+    let reset_detail = surface
+        .debug_bounds("download-task-detail")
+        .expect("reset inspector bounds");
+    assert_eq!(reset_detail.size.height, px(DOWNLOAD_DETAIL_HEIGHT));
     assert_eq!(
         main.read_with(&surface, |main, _| main
             .download_detail_scope

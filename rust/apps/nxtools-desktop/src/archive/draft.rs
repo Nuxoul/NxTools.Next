@@ -39,6 +39,25 @@ pub(super) struct CreateOptions {
     pub method: Option<&'static str>,
     pub volume_bytes: Option<u64>,
 }
+fn common_parent_folder(sources: &[DraftSource]) -> Option<String> {
+    if sources.len() <= 1 {
+        return None;
+    }
+    let parent = sources[0].path.parent()?;
+    let parent_text = parent.to_string_lossy();
+    let same_parent = sources[1..].iter().all(|source| {
+        source
+            .path
+            .parent()
+            .is_some_and(|other| other.to_string_lossy().eq_ignore_ascii_case(&parent_text))
+    });
+    if !same_parent {
+        return None;
+    }
+    let folder = parent.file_name()?.to_string_lossy().into_owned();
+    (!folder.is_empty() && valid_job_name(&format!("{folder}.zip"))).then_some(folder)
+}
+
 impl CreateDraft {
     pub fn new(settings: &ArchiveSettings, sources: Vec<DraftSource>) -> Self {
         let first = sources.first().map(|s| s.path.as_path());
@@ -46,17 +65,20 @@ impl CreateDraft {
             .and_then(std::path::Path::parent)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let stem = sources
-            .first()
-            .and_then(|source| {
-                if source.directory {
-                    source.path.file_name()
-                } else {
-                    source.path.file_stem()
-                }
-            })
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "新建压缩包".into());
+        let stem = common_parent_folder(&sources).unwrap_or_else(|| {
+            sources
+                .first()
+                .and_then(|source| {
+                    if source.directory {
+                        source.path.file_name()
+                    } else {
+                        source.path.file_stem()
+                    }
+                })
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "新建压缩包".into())
+        });
         Self {
             sources,
             destination,

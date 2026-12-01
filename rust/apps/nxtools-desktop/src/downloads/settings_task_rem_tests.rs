@@ -5257,3 +5257,31 @@ fn user_feedback_default_solid_settings_navigation_preserves_visible_regions(
         saved
     );
 }
+
+#[gpui_kit::test]
+fn download_settings_apply_commits_dirty_queue_completion_draft(cx: &mut TestAppContext) {
+    let f = fixture_with_persistence(cx, true);
+    let (view, mut surface) = settings(&f, cx);
+    select_page(&mut surface, DownloadSettingsPage::Window);
+    b5_menu_choose(
+        &mut surface,
+        "download-queue-completion-action",
+        "睡眠",
+        "mouse",
+    );
+    view.update_in(&mut surface, |view, window, cx| {
+        view.save(window, cx);
+    });
+    surface.run_until_parked();
+    assert_eq!(
+        f.application.read_with(cx, |app, _| app
+            .engine
+            .completion_snapshot()
+            .expect("snapshot")
+            .queues[0]
+            .completion_intention
+            .action),
+        Some(nxtools_download::DownloadCompletionAction::Sleep),
+        "clicking Apply must persist dirty queue completion edits instead of silently discarding them"
+    );
+}

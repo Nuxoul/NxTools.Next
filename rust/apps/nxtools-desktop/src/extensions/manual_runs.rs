@@ -275,6 +275,16 @@ impl ExtensionApplication {
             generation: self.generation,
         });
     }
+
+    pub(super) fn saved_workflow_source_is_current(&self, identity: &InvocationIdentity) -> bool {
+        self.manual_runs
+            .iter()
+            .any(|run| run.id == identity.correlation_id && run.generation == identity.generation)
+            && self
+                .service
+                .as_ref()
+                .is_some_and(|service| service.manual_effects.accepts_progress(identity))
+    }
     pub(super) fn finish_manual_run(
         &mut self,
         id: Uuid,
@@ -284,6 +294,7 @@ impl ExtensionApplication {
         if self.pending_manual.remove(&id).is_none() {
             return;
         }
+        self.workflow_sources.retire_target(id);
         let items = self
             .service
             .as_ref()
@@ -298,12 +309,14 @@ impl ExtensionApplication {
                 let state = match outcome.status.as_str() {
                     "success" | "handled" => ManualState::Succeeded,
                     "not_handled" => ManualState::NotHandled,
+                    "cancelled" => ManualState::Cancelled,
                     _ => ManualState::Failed(RuntimeError::HandlerFailed),
                 };
                 // Explicitly requested UI content, never diagnostics. No control sequences/markup.
                 let message = outcome
                     .value
                     .get("text")
+                    .or_else(|| outcome.value.get("message"))
                     .and_then(serde_json::Value::as_str)
                     .filter(|text| {
                         text.len() <= 4096

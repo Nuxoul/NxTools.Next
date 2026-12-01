@@ -85,14 +85,22 @@ def execute(frame, _session):
     prefix = proxy_prefix(options.get("proxy_prefix", DEFAULT_PREFIX))
     request = frame["context"].get("request")
     require(isinstance(request, dict))
-    # Presence of even empty cookie/referrer is rejected, never forwarded.
-    if request.get("headers", []) != [] or request.get("cookie") is not None or request.get("referrer") is not None:
-        return "not_handled", {"text": "仅支持无请求头、Cookie、来源信息的公开链接；未转发凭据。"}
+    # User-Agent is added by the host before resolution; accept but discard it.
+    # Every other header and even empty cookie/referrer remain rejected.
+    headers = request.get("headers", [])
+    agent_only = isinstance(headers, list) and all(
+        isinstance(header, dict)
+        and isinstance(header.get("name"), str)
+        and header["name"].lower() == "user-agent"
+        and isinstance(header.get("value"), str)
+        for header in headers)
+    if not agent_only or request.get("cookie") is not None or request.get("referrer") is not None:
+        return "not_handled", {"text": "仅支持不带 Cookie、来源信息或 User-Agent 以外请求头的公开链接；未转发凭据。"}
     source = request.get("source_url")  # Current effective chain input, not original_url.
     if not public_source(source):
         return "not_handled", {"text": "不是支持的无凭据公开 GitHub 下载路径；未转换。"}
     rewritten = text_size(prefix + source)
-    return "handled", {"url": rewritten, "headers": [], "cookie": None, "referrer": None, "valid_for_ms": 60000}
+    return "handled", {"url": rewritten, "context": {"headers": [], "cookie": None, "referrer": None}, "valid_for_ms": 60000}
 
 
 if __name__ == "__main__":

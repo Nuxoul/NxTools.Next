@@ -100,10 +100,24 @@ fn markdown_reader_three_modes_preserve_the_source_editor_and_draft(cx: &mut Tes
     let header = surface
         .debug_bounds("markdown-preview-title")
         .expect("preview title bar");
+    let drag = surface
+        .debug_bounds("caption-drag-region")
+        .expect("titlebar drag region");
+    let toolbar = surface
+        .debug_bounds("markdown-reader-toolbar")
+        .expect("dedicated document toolbar");
     let modes = surface
         .debug_bounds("markdown-mode-selector")
-        .expect("three-way mode selector in the actual header");
-    assert!(modes.left() >= header.left() && modes.right() <= header.right());
+        .expect("three-way mode selector in document toolbar");
+    assert!(
+        drag.size.width >= px(48.),
+        "minimum width must keep a generous draggable titlebar region: {drag:?}"
+    );
+    assert!(
+        toolbar.top() >= header.bottom(),
+        "document toolbar must sit below the file-tab titlebar: header={header:?} toolbar={toolbar:?}"
+    );
+    assert!(modes.left() >= toolbar.left() && modes.right() <= toolbar.right());
     assert!(surface.debug_bounds("markdown-edit-in-place").is_none());
     let prose = surface
         .debug_bounds("markdown-prose-viewport")
@@ -646,4 +660,132 @@ fn finish_outline_reveal(surface: &mut VisualTestContext) {
         .debug_bounds("markdown-outline-panel")
         .expect("expanded outline");
     assert_eq!(surface.debug_bounds("markdown-outline-reveal"), Some(card));
+}
+
+#[gpui_kit::test]
+fn markdown_reader_large_document_avoids_eager_full_layout_and_resize_stalls(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().expect("create large markdown fixture directory");
+    let path = directory.path().join("large-spec.md");
+    let mut content = String::with_capacity(512 * 1024);
+    for section in 0..200 {
+        content.push_str(&format!(
+            "## Section {section}\n\nParagraph {section} with **bold**, `inline_code`, and enough Chinese and English prose to exercise realistic wrapping across multiple visual lines in the Markdown reader.\n\n| Key | Value | Notes |\n| --- | --- | --- |\n| item-{section}-a | 1024 | alpha row |\n| item-{section}-b | 2048 | beta row |\n\n```rust\nfn section_{section}(input: usize) -> usize {{\n    let value = input.wrapping_mul(31).wrapping_add({section});\n    value ^ (value >> 7)\n}}\n```\n\n"
+        ));
+    }
+    std::fs::write(&path, &content).expect("write large markdown fixture");
+    let (reader, surface) = open_fixture(cx);
+    surface.simulate_resize(size(px(1100.), px(720.)));
+
+    let t_open = Instant::now();
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            reader.open_paths(vec![path.clone()], None, Uuid::new_v4(), window, cx);
+        });
+    });
+    surface.run_until_parked();
+    let open_ms = t_open.elapsed().as_millis();
+
+    let t_draw = Instant::now();
+    surface.refresh().expect("initial draw of large document");
+    surface.run_until_parked();
+    surface.refresh().expect("settled draw of large document");
+    let draw_ms = t_draw.elapsed().as_millis();
+
+    let (block_count, bottom_measured_at_top, max_scroll_y) = surface.read(|cx| {
+        let tab = reader.read(cx).active_tab().expect("active large tab");
+        let list = tab.view.read(cx).list_state();
+        let count = list.item_count();
+        (
+            count,
+            count > 0 && list.bounds_for_item(count - 1).is_some(),
+            list.max_offset_for_scrollbar().y,
+        )
+    });
+
+    let t_resize = Instant::now();
+    surface.simulate_resize(size(px(860.), px(720.)));
+    surface.refresh().expect("redraw after resize");
+    let resize_ms = t_resize.elapsed().as_millis();
+
+    // Jumping to a distant heading in a lazy-measured large document scrolls near the bottom.
+    surface.update(|_, cx| {
+        reader.update(cx, |reader, cx| reader.reveal_heading("section-199", cx));
+    });
+    surface.refresh().expect("render jumped bottom section");
+    let jumped_top = surface.read(|cx| {
+        reader
+            .read(cx)
+            .active_tab()
+            .expect("active large tab")
+            .view
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+            .item_ix
+    });
+
+    let t_code = Instant::now();
+    choose_mode(surface, 0);
+    let code_ms = t_code.elapsed().as_millis();
+
+    let t_edit = Instant::now();
+    surface.simulate_keystrokes("ctrl-end");
+    surface.simulate_input("Tail edit");
+    surface.run_until_parked();
+    let edit_ms = t_edit.elapsed().as_millis();
+
+    eprintln!(
+        "[LARGE_MD_BENCH] bytes={} blocks={} open_ms={} draw_ms={} resize_ms={} code_ms={} edit_ms={} bottom_measured_at_top={} jumped_top={} max_scroll_y={:?}",
+        content.len(),
+        block_count,
+        open_ms,
+        draw_ms,
+        resize_ms,
+        code_ms,
+        edit_ms,
+        bottom_measured_at_top,
+        jumped_top,
+        max_scroll_y
+    );
+
+    assert!(block_count >= 600, "fixture has many blocks: {block_count}");
+    assert!(
+        max_scroll_y > px(5000.),
+        "scrollbar total height must reflect off-screen blocks: {max_scroll_y:?}"
+    );
+    assert!(
+        !bottom_measured_at_top,
+        "large markdown open must not eagerly measure far off-screen blocks on UI thread"
+    );
+    assert!(
+        jumped_top > 500,
+        "jumping to a distant heading in a lazy-measured large document must scroll near the bottom: {jumped_top}"
+    );
+
+    // Code-mode edits keep draft dirty without eagerly re-rendering hidden preview;
+    // switching back to Preview flushes the edited text.
+    assert!(surface.read(|cx| {
+        let tab = reader.read(cx).active_tab().expect("active large tab");
+        tab.draft.dirty()
+            && !tab
+                .view
+                .read(cx)
+                .rendered_text()
+                .as_str()
+                .contains("Tail edit")
+    }));
+    choose_mode(surface, 2);
+    assert!(surface.read(|cx| {
+        reader
+            .read(cx)
+            .active_tab()
+            .expect("active large tab")
+            .view
+            .read(cx)
+            .rendered_text()
+            .as_str()
+            .contains("Tail edit")
+    }));
 }

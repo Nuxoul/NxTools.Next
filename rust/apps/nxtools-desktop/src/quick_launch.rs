@@ -1802,6 +1802,8 @@ impl QuickLaunchApplication {
             | PlatformEvent::ArchiveVirtualDragProgress(_)
             | PlatformEvent::ArchivePicker(_)
             | PlatformEvent::FloatingAssistant(_)
+            | PlatformEvent::DesktopManagementProgress(_)
+            | PlatformEvent::DesktopEnvironmentChanged(_)
             | PlatformEvent::ProcessWindowPickChanged(_)
             | PlatformEvent::TrayActionRequested(_)
             | PlatformEvent::SystemMotionPreferenceChanged(_)
@@ -1809,7 +1811,8 @@ impl QuickLaunchApplication {
             | PlatformEvent::SystemMaterialCapabilitiesChanged(_)
             | PlatformEvent::ClipboardCaptured(_)
             | PlatformEvent::ClipboardPanelRequested(_)
-            | PlatformEvent::TaskbarOverlayEditGestureFinished(_) => {}
+            | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
+            | PlatformEvent::MouseGesture(_) => {}
         }
     }
 

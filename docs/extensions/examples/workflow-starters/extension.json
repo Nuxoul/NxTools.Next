@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "id": "example.workflow-starters",
+  "name": "动作入门示例",
+  "version": "1.0.0",
+  "description": "六类创作场景，十种现有入口。导入后逐项编辑、测试，再显式启用。",
+  "files": [],
+  "handlers": [
+    {
+      "id": "clipboard-clean", "title": "清理所选文本并派生", "feature": "clipboard", "entry": "action",
+      "accepts": {"kinds": ["text"], "min_items": 1, "max_items": 1, "max_bytes": 131072},
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000001001", "name": "清理首尾空白", "comment": "所选历史快照，不读取当前系统剪贴板。", "action": {"kind": "trim", "text": {"source": "context", "field": "clipboard_text"}}},
+        {"id": "00000000-0000-4000-8000-000000001002", "name": "按行去重", "comment": "直接连接步骤正文输出。", "action": {"kind": "unique_lines", "text": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000001001", "output": "content"}}},
+        {"id": "00000000-0000-4000-8000-000000001003", "name": "保存派生记录", "comment": "写入历史，不修改系统剪贴板。可改为复制操作。", "action": {"kind": "derived_history", "text": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000001002", "output": "content"}}}
+      ]}}
+    },
+    {
+      "id": "resolve-link", "title": "清理解析链接", "feature": "downloads", "entry": "resolve",
+      "url_matches": [{"host": "example.invalid", "path": "/*"}],
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000002001", "name": "清理当前链接", "comment": "解析只返回请求，不创建或探测任务。", "action": {"kind": "trim", "text": {"source": "context", "field": "download_current_url"}}}
+      ], "result": {"kind": "resolve", "url": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000002001", "output": "content"}}}}
+    },
+    {
+      "id": "pause-task", "title": "查询并暂停所选任务", "feature": "downloads", "entry": "action",
+      "accepts": {"kinds": ["download"], "min_items": 1, "max_items": 1},
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000003001", "name": "取得单选任务身份", "comment": "注册限制单选，因此列表恰好一个 ID。", "action": {"kind": "join_values", "items": {"source": "context", "field": "download_task_ids"}, "separator": ""}},
+        {"id": "00000000-0000-4000-8000-000000003002", "name": "查询当前任务", "comment": "主动查询，不把触发快照当作当前状态。", "action": {"kind": "read_download", "task_id": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000003001", "output": "content"}}},
+        {"id": "00000000-0000-4000-8000-000000003003", "name": "提交暂停命令", "comment": "展示引擎实际回执；已受理不等于状态已变为暂停。", "action": {"kind": "download_operation", "task_id": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000003002", "output": "task_id"}, "operation": "pause"}}
+      ]}}
+    },
+    {
+      "id": "keyword-copy", "title": "清理文本候选", "feature": "quick_launch", "entry": "command", "keywords": ["clean"],
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000004001", "name": "清理查询", "comment": "计算候选时不复制。", "action": {"kind": "trim", "text": {"source": "context", "field": "query"}}}
+      ], "result": {"kind": "candidates", "items": [
+        {"id": "copy", "title": {"source": "literal", "value": "复制清理后的文本"}, "subtitle": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000004001", "output": "content"}, "action": {"type": "copy", "text": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000004001", "output": "content"}}}
+      ]}}}
+    },
+    {
+      "id": "search-refine", "title": "普通搜索改写候选", "feature": "quick_launch", "entry": "provider",
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000004101", "name": "大写查询", "comment": "普通搜索参与需单独启用。", "action": {"kind": "uppercase", "text": {"source": "context", "field": "query"}}}
+      ], "result": {"kind": "candidates", "items": [
+        {"id": "refine", "title": {"source": "literal", "value": "使用大写文本继续搜索"}, "subtitle": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000004101", "output": "content"}, "action": {"type": "query", "text": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000004101", "output": "content"}}}
+      ]}}}
+    },
+    {
+      "id": "clipboard-committed", "title": "新剪贴板记录通知", "feature": "clipboard", "entry": "committed",
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000005001", "name": "读取提交记录", "comment": "事件只有精确记录身份；内容通过已有宿主查询取得。", "action": {"kind": "read_clipboard", "item_id": {"source": "context", "field": "clipboard_item_id"}}},
+        {"id": "00000000-0000-4000-8000-000000005002", "name": "通知实际内容类型", "comment": "事件开关默认关闭。", "action": {"kind": "notify", "level": "info", "title": "新剪贴板记录", "message": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000005001", "output": "kind"}}}
+      ]}}
+    },
+    {
+      "id": "download-created", "title": "任务创建通知", "feature": "downloads", "entry": "created",
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000005101", "name": "查询事件任务", "comment": "按事件任务 ID 查询当前信息。", "action": {"kind": "read_download", "task_id": {"source": "context", "field": "download_task_id"}}},
+        {"id": "00000000-0000-4000-8000-000000005102", "name": "通知触发时状态", "comment": "显示触发快照，与查询状态明确区分。", "action": {"kind": "notify", "level": "info", "title": "任务创建事件", "message": {"source": "context", "field": "download_status"}}}
+      ]}}
+    },
+    {
+      "id": "download-completed", "title": "任务完成通知", "feature": "downloads", "entry": "completed",
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000005201", "name": "查询事件任务", "comment": "不虚构最终文件路径。", "action": {"kind": "read_download", "task_id": {"source": "context", "field": "download_task_id"}}},
+        {"id": "00000000-0000-4000-8000-000000005202", "name": "通知任务身份", "comment": "自动事件默认关闭。", "action": {"kind": "notify", "level": "success", "title": "任务完成事件", "message": {"source": "context", "field": "download_task_id"}}}
+      ]}}
+    },
+    {
+      "id": "download-failed", "title": "任务失败通知", "feature": "downloads", "entry": "failed",
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000005301", "name": "查询事件任务", "comment": "查询接口未提供失败原因，不以空字符串假造。", "action": {"kind": "read_download", "task_id": {"source": "context", "field": "download_task_id"}}},
+        {"id": "00000000-0000-4000-8000-000000005302", "name": "通知任务身份", "comment": "自动事件默认关闭。", "action": {"kind": "notify", "level": "error", "title": "任务失败事件", "message": {"source": "context", "field": "download_task_id"}}}
+      ]}}
+    },
+    {
+      "id": "manual-text", "title": "手动文本通知", "feature": "tools", "entry": "action",
+      "action": {"type": "workflow", "definition": {"version": 1, "steps": [
+        {"id": "00000000-0000-4000-8000-000000006001", "name": "清理显式输入", "comment": "输入由手动入口或明确测试样本提供。", "action": {"kind": "trim", "text": {"source": "context", "field": "manual_text"}}},
+        {"id": "00000000-0000-4000-8000-000000006002", "name": "通知结果", "comment": "仅显式运行后执行。", "action": {"kind": "notify", "level": "info", "title": "手动文本处理", "message": {"source": "step_output", "step_id": "00000000-0000-4000-8000-000000006001", "output": "content"}}}
+      ]}}
+    }
+  ]
+}

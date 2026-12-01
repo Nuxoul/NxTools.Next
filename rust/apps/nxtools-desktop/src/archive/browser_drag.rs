@@ -35,6 +35,7 @@ struct Pending {
     generation: u64,
     connection: u64,
     epoch: u64,
+    direct: bool,
     cancelled: bool,
     started: Instant,
     drop: LocatedDrop,
@@ -240,12 +241,18 @@ impl ArchiveBrowser {
             Ok((command, drop)) => {
                 let request = Uuid::new_v4();
                 let operation = command.operation_id;
+                let direct = command
+                    .items
+                    .as_ref()
+                    .and_then(|items| items.first())
+                    .is_some_and(|item| !item.directory);
                 self.drag.pending = Some(Pending {
                     operation,
                     request,
                     generation: self.generation,
                     connection: self.drag.connection,
                     epoch: self.projection_epoch,
+                    direct,
                     cancelled: false,
                     started: Instant::now(),
                     drop,
@@ -508,7 +515,12 @@ impl ArchiveBrowser {
                 != Some(pending.connection)
         {
             if located.is_some() {
-                self.notify_drag("拖出已取消；目标处新建的文件夹未解压任何内容。", true, cx);
+                let message = if pending.direct {
+                    "拖出已取消；未解压任何内容。"
+                } else {
+                    "拖出已取消；目标处新建的文件夹未解压任何内容。"
+                };
+                self.notify_drag(message, true, cx);
             }
             return None;
         }

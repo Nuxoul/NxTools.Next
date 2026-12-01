@@ -18,7 +18,7 @@ VENDORS = {
         "src/text/editor_host.rs", "src/text/editor_seam.rs",
         "src/text/format/markdown.rs", "src/text/node.rs", "src/text/state.rs",
     ]),
-    "gpui-pre": ("vendor/gpui-pre-0312", "0.3.12", ["src/scene.rs", "src/style.rs"]),
+    "gpui-pre": ("vendor/gpui-pre-0312", "0.3.12", ["src/elements/list.rs", "src/scene.rs", "src/style.rs"]),
     "gpui-pre-windows": ("vendor/gpui-pre-windows-0312", "0.3.12", [
         "src/directx_renderer.rs", "src/events.rs", "src/shaders.hlsl", "src/window.rs",
     ]),
@@ -86,6 +86,7 @@ def main():
     for token in ["WM_MOUSEACTIVATE => {", "GetWindowLongPtrW(handle, GWL_EXSTYLE)", "WS_EX_NOACTIVATE.0", "if no_activate { MA_NOACTIVATE } else { MA_ACTIVATE }"]:
         require(re.sub(r"\s+", "", token) in compact_backend, f"passive policy lost: {token}")
     core = ROOT / VENDORS["gpui-pre"][0] / "src"
+    require("pub fn set_estimated_item_height(" in (core / "elements/list.rs").read_text("utf-8"), "lazy list height hint API missing")
     require("UnderBorder = 2" in (core / "scene.rs").read_text("utf-8"), "UnderBorder scene marker missing")
     style = (core / "style.rs").read_text("utf-8")
     require("BorderStyle::UnderBorder" in style and "let compensate_border" in style, "UnderBorder style path missing")
@@ -102,7 +103,7 @@ def main():
     original_state = json.loads((base / "NXTOOLS-UPSTREAM.json").read_text("utf-8"))["files"]["src/text/state.rs"]
     require(hashlib.sha256(state.replace(ordinary_import, b"")).hexdigest() == original_state, "TextView state delta exceeds one default initialization")
     require(re.search(r"preserve_editor_whitespace\s*:\s*true", editor_host), "editor-only whitespace opt-in lost")
-    print("PASS GPUI release: coherent Kit0.10.0/pre0.3.12; approved Component/Base/core/Windows vendor deltas (1/5/2/4 files)")
+    print("PASS GPUI release: coherent Kit0.10.0/pre0.3.12; approved Component/Base/core/Windows vendor deltas (1/5/3/4 files)")
     print("Scope: source/lock/provenance only; compiled/native/physical/visual acceptance is separate.")
 
 
