@@ -31,6 +31,7 @@ const RADIUS_DIP: f32 = crate::theme::material::WINDOW_RADIUS;
 const SUBCLASS_ID: usize = 0x4E58_5753;
 
 const WM_SIZE: u32 = 0x0005;
+const WM_SHOWWINDOW: u32 = 0x0018;
 const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_TIMER: u32 = 0x0113;
@@ -354,7 +355,7 @@ fn sync_shadow(hwnd: *mut c_void) {
         unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 }
             && (placed.is_some() || !cloaked(hwnd));
     if !wanted.round || !presented {
-        if placed.is_some() {
+        if placed.is_some() || shadow::is_visible(shadow) {
             shadow::hide(shadow);
             with_shape(hwnd, |shape| shape.shadow_placed = None);
         }
@@ -368,8 +369,9 @@ fn sync_shadow(hwnd: *mut c_void) {
     let draw_rim = !gpu_clip;
     let key = (width, height, wanted.dark, radius, draw_rim);
     if rendered == Some(key) {
-        if placed != Some((rect.left, rect.top)) {
-            shadow::move_to(shadow, rect.left, rect.top, margin);
+        let moved = placed != Some((rect.left, rect.top));
+        if moved || !shadow::z_order_aligned(shadow, hwnd) {
+            shadow::sync_placement(shadow, hwnd, rect.left, rect.top, margin, moved);
             with_shape(hwnd, |shape| {
                 shape.shadow_placed = Some((rect.left, rect.top))
             });
@@ -378,6 +380,7 @@ fn sync_shadow(hwnd: *mut c_void) {
     }
     let ok = shadow::render(
         shadow,
+        hwnd,
         rect.left,
         rect.top,
         width,
@@ -390,7 +393,7 @@ fn sync_shadow(hwnd: *mut c_void) {
     );
     with_shape(hwnd, |shape| {
         shape.shadow_rendered = ok.then_some(key);
-        shape.shadow_placed = Some((rect.left, rect.top));
+        shape.shadow_placed = ok.then_some((rect.left, rect.top));
     });
     if !ok {
         tracing::warn!(
@@ -419,7 +422,7 @@ fn apply(hwnd: *mut c_void) {
         .flatten();
     let host = host::show(hwnd, wanted.acrylic, host_clip);
     if wanted.round && shadow == 0 {
-        let created = shadow::create(hwnd);
+        let created = shadow::create();
         with_shape(hwnd, |shape| shape.shadow = created as isize);
     }
     if previous.is_some_and(|previous| previous.dark != wanted.dark) {
@@ -449,6 +452,19 @@ fn apply(hwnd: *mut c_void) {
             native_error_code = host_error,
             elapsed_ms = started.elapsed().as_millis() as u64
         );
+    }
+}
+
+fn on_shadow_pos_changed(shadow: *mut c_void) {
+    let target = shadow as isize;
+    let body = SHAPES.with(|shapes| {
+        shapes
+            .borrow()
+            .iter()
+            .find_map(|(&body, shape)| (shape.shadow == target).then_some(body as *mut c_void))
+    });
+    if let Some(body) = body {
+        sync_shadow(body);
     }
 }
 
@@ -559,6 +575,9 @@ unsafe extern "system" fn shape_proc(
             sync_region(hwnd, false);
             sync_shadow(hwnd);
         }
+        WM_SHOWWINDOW => {
+            sync_shadow(hwnd);
+        }
         WM_WINDOWPOSCHANGED => {
             drag_moved(hwnd);
             sync_shadow(hwnd);
@@ -580,3 +599,6 @@ unsafe extern "system" fn shape_proc(
     }
     result
 }
+
+#[cfg(test)]
+mod tests;

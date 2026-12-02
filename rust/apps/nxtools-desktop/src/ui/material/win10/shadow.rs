@@ -1,21 +1,54 @@
 //! Click-through layered window that draws a soft shadow and an antialiased rim around a
-//! region-clipped body. Owned by the body window, so it follows its z-order; the body area of
-//! the bitmap is transparent, so the shadow only shows outside the rounded shape.
+//! shaped body. Kept unowned so Win32 never splits `WS_EX_TOPMOST` between an owned popup and
+//! an inactive owner on `SetWindowPos(body, HWND_TOPMOST, ..., SWP_NOACTIVATE)`; instead, the
+//! body's subclass keeps it synchronously aligned immediately behind the body in the same
+//! topmost band.
+use std::cell::Cell;
 use std::ffi::c_void;
 
 const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOPMOST: usize = 0x0000_0008;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const GWL_EXSTYLE: i32 = -20;
+const GW_HWNDNEXT: u32 = 2;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 const SW_HIDE: i32 = 0;
-const SW_SHOWNOACTIVATE: i32 = 4;
 const ULW_ALPHA: u32 = 2;
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const HWND_TOPMOST: *mut c_void = (-1isize) as *mut c_void;
+const HWND_NOTOPMOST: *mut c_void = (-2isize) as *mut c_void;
 /// Room around the body for the key shadow (offset plus about three sigma), in DIP.
 pub(super) const MARGIN_DIP: f32 = 28.0;
+
+thread_local! {
+    static SYNC_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct SyncGuard;
+
+impl SyncGuard {
+    fn enter() -> Self {
+        SYNC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        SYNC_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn is_syncing() -> bool {
+    SYNC_DEPTH.with(|depth| depth.get() != 0)
+}
 
 #[repr(C)]
 struct WndClassExW {
@@ -88,6 +121,9 @@ unsafe extern "system" {
     fn DefWindowProcW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize;
     fn ShowWindow(hwnd: *mut c_void, command: i32) -> i32;
     fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+    fn GetWindow(hwnd: *mut c_void, cmd: u32) -> *mut c_void;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
     fn SetWindowPos(
         hwnd: *mut c_void,
         after: *mut c_void,
@@ -134,19 +170,24 @@ unsafe extern "system" {
 }
 
 unsafe extern "system" fn shadow_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
-    // SAFETY: plain default processing; the shadow window handles no messages itself.
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    // SAFETY: forwards all window messages to default processing first.
+    let result = unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    if msg == WM_WINDOWPOSCHANGED && !is_syncing() {
+        super::on_shadow_pos_changed(hwnd);
+    }
+    result
 }
 
 fn class_name() -> Vec<u16> {
     "NxToolsWindowShadow\0".encode_utf16().collect()
 }
 
-/// Creates the hidden shadow window owned by `owner`.
-pub(super) fn create(owner: *mut c_void) -> *mut c_void {
+/// Creates a hidden unowned companion shadow window on the body window's thread.
+pub(super) fn create() -> *mut c_void {
     let name = class_name();
+    let _guard = SyncGuard::enter();
     // SAFETY: registers a class with a static procedure (repeat registration fails harmlessly)
-    // and creates a hidden popup owned by a live window of this thread.
+    // and creates a hidden unowned popup on the body window's thread.
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class = WndClassExW {
@@ -173,7 +214,7 @@ pub(super) fn create(owner: *mut c_void) -> *mut c_void {
             0,
             1,
             1,
-            owner,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
             std::ptr::null_mut(),
@@ -181,31 +222,97 @@ pub(super) fn create(owner: *mut c_void) -> *mut c_void {
     }
 }
 
-/// Destroys the shadow window; called while its owner is being destroyed.
+/// Destroys the shadow window; called while its body is being destroyed.
 pub(super) fn destroy(shadow: *mut c_void) {
+    let _guard = SyncGuard::enter();
     // SAFETY: shadow is a live window of this thread created by create.
     unsafe { DestroyWindow(shadow) };
 }
 
 pub(super) fn hide(shadow: *mut c_void) {
+    let _guard = SyncGuard::enter();
     // SAFETY: `shadow` is a live window of this thread.
     unsafe { ShowWindow(shadow, SW_HIDE) };
 }
 
-/// Moves the shadow so its bitmap frames a body whose top-left corner is at (`x`, `y`).
-pub(super) fn move_to(shadow: *mut c_void, x: i32, y: i32, margin: i32) {
+pub(super) fn is_visible(shadow: *mut c_void) -> bool {
     // SAFETY: `shadow` is a live window of this thread.
+    unsafe { IsWindowVisible(shadow) != 0 }
+}
+
+fn is_topmost(hwnd: *mut c_void) -> bool {
+    // SAFETY: `hwnd` is a live window of this thread.
+    (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as usize & WS_EX_TOPMOST) != 0
+}
+
+/// True when `shadow` is visible, in the same topmost band as `body`, and immediately behind it.
+pub(super) fn z_order_aligned(shadow: *mut c_void, body: *mut c_void) -> bool {
+    is_visible(shadow)
+        && is_topmost(shadow) == is_topmost(body)
+        && unsafe { GetWindow(body, GW_HWNDNEXT) } == shadow
+}
+
+/// Moves `shadow` into `body`'s topmost band before inserting it directly behind `body`.
+/// `SetWindowPos(shadow, body, ...)` alone does not cross the topmost / non-topmost boundary.
+fn match_topmost_band(shadow: *mut c_void, body: *mut c_void) {
+    let body_topmost = is_topmost(body);
+    if is_topmost(shadow) == body_topmost {
+        return;
+    }
+    let band = if body_topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: both windows live on this thread.
     unsafe {
         SetWindowPos(
             shadow,
-            std::ptr::null_mut(),
-            x - margin,
-            y - margin,
+            band,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        ShowWindow(shadow, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// Places `shadow` directly behind `body` in `body`'s topmost band, moving its origin only when
+/// `moved` is true and preserving `SWP_NOZORDER` on pure drags where Z-order is already aligned.
+pub(super) fn sync_placement(
+    shadow: *mut c_void,
+    body: *mut c_void,
+    x: i32,
+    y: i32,
+    margin: i32,
+    moved: bool,
+) {
+    let visible = is_visible(shadow);
+    let aligned = visible
+        && is_topmost(shadow) == is_topmost(body)
+        && unsafe { GetWindow(body, GW_HWNDNEXT) } == shadow;
+    if !moved && aligned {
+        return;
+    }
+    let _guard = SyncGuard::enter();
+    if !aligned {
+        match_topmost_band(shadow, body);
+    }
+    let mut flags = SWP_NOSIZE | SWP_NOACTIVATE;
+    if !moved {
+        flags |= SWP_NOMOVE;
+    }
+    if aligned {
+        flags |= SWP_NOZORDER;
+    }
+    if !visible {
+        flags |= SWP_SHOWWINDOW;
+    }
+    let after = if aligned { std::ptr::null_mut() } else { body };
+    // SAFETY: both windows live on this thread.
+    unsafe {
+        SetWindowPos(shadow, after, x - margin, y - margin, 0, 0, flags);
     }
 }
 
@@ -225,12 +332,13 @@ fn blurred(distance: f32, sigma: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Renders and shows the shadow for a body of `width` x `height` device pixels at (`x`, `y`).
-/// When `draw_rim` is true (GDI `SetWindowRgn` fallback), paints an antialiased rim over the
-/// 1-bit region staircase; when DirectComposition GPU rounded clipping is active, GPUI paints
-/// its own antialiased contour directly and `draw_rim` is false.
+/// Renders and shows the shadow directly behind `body` for a body of `width` x `height` device
+/// pixels at (`x`, `y`). When `draw_rim` is true (GDI `SetWindowRgn` fallback), paints an
+/// antialiased rim over the 1-bit region staircase; when DirectComposition GPU rounded clipping
+/// is active, GPUI paints its own antialiased contour directly and `draw_rim` is false.
 pub(super) fn render(
     shadow: *mut c_void,
+    body: *mut c_void,
     x: i32,
     y: i32,
     width: i32,
@@ -266,15 +374,15 @@ pub(super) fn render(
         let py = row as f32 + 0.5;
         for column in 0..total_w {
             let px = column as f32 + 0.5;
-            let body = rounded_distance(px, py, cx, cy, hx, hy, radius);
+            let body_dist = rounded_distance(px, py, cx, cy, hx, hy, radius);
             let key = rounded_distance(px, py, cx, cy + key_offset, hx, hy, radius);
             let shadow_alpha = (key_alpha * blurred(key, key_sigma)
-                + ambient_alpha * blurred(body, ambient_sigma))
+                + ambient_alpha * blurred(body_dist, ambient_sigma))
             .min(1.0);
             // Transparent over the body: only what lies outside the rounded shape shows.
-            let outside = (body + 0.5).clamp(0.0, 1.0);
+            let outside = (body_dist + 0.5).clamp(0.0, 1.0);
             let shadow_alpha = shadow_alpha * outside;
-            let rim = rim_alpha * (1.0 - (body - 0.25).abs()).clamp(0.0, 1.0);
+            let rim = rim_alpha * (1.0 - (body_dist - 0.25).abs()).clamp(0.0, 1.0);
             let alpha = rim + shadow_alpha * (1.0 - rim);
             if alpha <= 0.0 {
                 continue;
@@ -285,6 +393,7 @@ pub(super) fn render(
                 (a << 24) | (color << 16) | (color << 8) | color;
         }
     }
+    let _guard = SyncGuard::enter();
     // SAFETY: a top-down 32-bit DIB of the exact size receives the premultiplied pixels and is
     // handed to UpdateLayeredWindow; every GDI object created here is released before return.
     unsafe {
@@ -332,7 +441,20 @@ pub(super) fn render(
         }
         DeleteDC(memory);
         ReleaseDC(std::ptr::null_mut(), screen);
-        ShowWindow(shadow, SW_SHOWNOACTIVATE);
-        updated != 0
+        if updated != 0 {
+            match_topmost_band(shadow, body);
+            SetWindowPos(
+                shadow,
+                body,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            true
+        } else {
+            false
+        }
     }
 }
