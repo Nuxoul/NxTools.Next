@@ -6,6 +6,7 @@ use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Sizable, Size};
 use gpui_kit::{AnyElement, App, Entity, IntoElement, Window, div, prelude::*, px};
 use nxtools_core::CustomCommandSettings;
@@ -110,7 +111,7 @@ pub(crate) fn custom_command_editor(
     let add = Rc::clone(&actions.add);
     let add_action =
         labelled_icon_action("quick-launch-add-custom-command", MaterialIcon::Add, "新增")
-            .ghost()
+            .outline()
             .on_click(move |_event, window, cx| add(&(), window, cx));
 
     let master = div()
@@ -152,7 +153,7 @@ pub(crate) fn custom_command_editor(
         let command = commands.get(index).cloned().unwrap_or_default();
         command_detail(
             theme,
-            command.enabled,
+            command,
             inputs,
             run_as_admin,
             run_silently,
@@ -165,13 +166,26 @@ pub(crate) fn custom_command_editor(
             .min_w_0()
             .h_full()
             .flex_1()
+            .px_4()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
-            .text_size(ordinary_rem(TEXT_LABEL))
-            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
-            .text_color(theme.text_muted)
-            .child("选择左侧命令后编辑")
+            .gap_1()
+            .child(
+                div()
+                    .text_size(ordinary_rem(TEXT_BODY))
+                    .line_height(ordinary_rem(LINE_HEIGHT_BODY))
+                    .text_color(theme.text_secondary)
+                    .child("选择左侧命令后编辑"),
+            )
+            .child(
+                div()
+                    .text_size(ordinary_rem(TEXT_LABEL))
+                    .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                    .text_color(theme.text_muted)
+                    .child("或点击左上角「新增」创建新的快捷命令"),
+            )
             .into_any_element()
     };
 
@@ -274,13 +288,21 @@ fn command_master_row(
 
 fn command_detail(
     theme: Theme,
-    enabled: bool,
+    command: CustomCommandSettings,
     inputs: CustomCommandEditorInputs,
     run_as_admin: bool,
     run_silently: bool,
     actions: CustomCommandEditorActions,
     cx: &App,
 ) -> AnyElement {
+    let enabled = command.enabled;
+    let dirty = inputs.keyword.read(cx).value().trim() != command.keyword
+        || inputs.title.read(cx).value().trim() != command.title
+        || inputs.program.read(cx).value().trim() != command.program
+        || inputs.arguments.read(cx).value().trim() != command.argument_template
+        || inputs.working_directory.read(cx).value().trim() != command.working_directory
+        || run_as_admin != command.run_as_admin
+        || run_silently != command.run_silently;
     let set_enabled = Rc::clone(&actions.set_enabled);
     let enabled_control = command_checkbox(
         "quick-launch-command-enabled",
@@ -299,7 +321,7 @@ fn command_detail(
         MaterialIcon::Folder,
         "选择程序",
     )
-    .ghost()
+    .outline()
     .with_size(Size::Medium)
     .on_click(move |_event, window, cx| pick_program(&(), window, cx));
 
@@ -343,9 +365,18 @@ fn command_detail(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_size(ordinary_rem(TEXT_BODY))
-                        .line_height(ordinary_rem(LINE_HEIGHT_BODY))
-                        .child("命令详情"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(ordinary_rem(TEXT_BODY))
+                                .line_height(ordinary_rem(LINE_HEIGHT_BODY))
+                                .child("命令详情"),
+                        )
+                        .when(dirty, |header| {
+                            header.child(Tag::warning().small().child("未保存"))
+                        }),
                 )
                 .child(enabled_control)
                 .child(bounded_action_slot(

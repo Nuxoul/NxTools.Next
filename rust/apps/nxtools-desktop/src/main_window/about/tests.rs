@@ -55,6 +55,7 @@ fn about_copy_and_license_navigation_at_fixed_size(cx: &mut TestAppContext) {
     let clipboard = window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
     let clipboard = clipboard.expect("copy writes diagnostic text");
     assert!(clipboard.contains(&format!("NxTools v{VERSION}")));
+    assert!(clipboard.contains("发布序号:"));
     assert!(clipboard.contains(TARGET));
     assert!(clipboard.contains(COMPILER));
     time.advance_clock(Duration::from_secs(2));
@@ -234,6 +235,23 @@ fn about_updates_compare_versions_numerically_and_reject_unknown_tags() {
         Some(UpdateStatus::Current)
     ));
     assert!(compare_release("0.7.9", "nightly").is_none());
+}
+
+#[test]
+fn about_version_badge_formats_release_sequence_and_commit() {
+    assert_eq!(
+        format_version_badge("0.7.6", Some(144), Some("1e04041ba6f67fb")),
+        "v0.7.6 #144 (1e04041)"
+    );
+    assert_eq!(
+        format_version_badge("0.7.6", Some(144), None),
+        "v0.7.6 #144"
+    );
+    assert_eq!(
+        format_version_badge("0.7.6", None, Some("1e04041ba6f67fb")),
+        "v0.7.6 (1e04041)"
+    );
+    assert_eq!(format_version_badge("0.7.6", None, None), "v0.7.6");
 }
 
 #[gpui_kit::test]

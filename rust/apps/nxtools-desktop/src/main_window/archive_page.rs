@@ -10,6 +10,7 @@ use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::{SharedString, WeakEntity};
 use nxtools_core::AppConfig;
 use nxtools_core::archive::*;
@@ -387,9 +388,16 @@ impl ArchiveSettingsView {
     fn exclusions_item(&self, owner: WeakEntity<Self>) -> SettingItem {
         let conflict = self.exclusion_conflict;
         let inputs = self.exclusions.clone();
+        let baseline = self.exclusion_baseline.clone();
         SettingItem::new(
             "排除规则",
-            SettingField::render(move |_, _, _| {
+            SettingField::render(move |_, _, cx| {
+                let theme = Theme::active(cx);
+                let current_patterns: Vec<String> = inputs
+                    .iter()
+                    .map(|input| input.read(cx).value().to_string())
+                    .collect();
+                let dirty = current_patterns != baseline;
                 let mut rules = div().w_full().flex().flex_col().gap_2();
                 for (index, input) in inputs.iter().enumerate() {
                     let owner = owner.clone();
@@ -410,7 +418,11 @@ impl ArchiveSettingsView {
                                 Button::new(selector.clone())
                                     .debug_selector(move || selector.to_string())
                                     .label("删除")
-                                    .outline()
+                                    .custom(
+                                        crate::ui::components::action::danger_ghost_button_variant(
+                                            theme, cx,
+                                        ),
+                                    )
                                     .with_size(Size::Small)
                                     .on_click(move |_, _, cx| {
                                         let owner = owner.clone();
@@ -430,10 +442,14 @@ impl ArchiveSettingsView {
                 let save_owner = owner.clone();
                 let reload_owner = owner.clone();
                 rules
-                    .child("每项是一条文件名或相对路径规则，支持 * 和 ?；增删后请保存。")
+                    .child(div().text_xs().text_color(theme.text_muted).child(
+                        "每项是一条文件名或相对路径规则，支持 * 和 ?；增删后点击「保存排除规则」。",
+                    ))
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("archive-exclusions-add")
@@ -458,7 +474,8 @@ impl ArchiveSettingsView {
                                 Button::new("archive-exclusions-save")
                                     .debug_selector(|| "archive-exclusions-save".into())
                                     .label("保存排除规则")
-                                    .outline()
+                                    .when(dirty, |btn| btn.primary())
+                                    .when(!dirty, |btn| btn.outline())
                                     .with_size(Size::Small)
                                     .on_click(move |_, _, cx| {
                                         let owner = save_owner.clone();
@@ -469,6 +486,9 @@ impl ArchiveSettingsView {
                                         });
                                     }),
                             )
+                            .when(dirty, |actions| {
+                                actions.child(Tag::warning().small().child("未保存"))
+                            })
                             .when(conflict, |actions| {
                                 actions.child(
                                     Button::new("archive-exclusions-reload")
@@ -746,48 +766,50 @@ impl ArchiveSettingsView {
         SettingItem::new(
             "菜单命令",
             SettingField::render(move |_, _, _| {
-                let mut controls = div().w_full().flex().flex_col().gap_2();
+                let mut grid = div().w_full().flex().flex_wrap().gap_3();
                 for command in ArchiveMenuCommand::ALL {
                     let owner = owner.clone();
                     let id =
                         SharedString::from(format!("archive-menu-command-{}", command.wire_name()));
-                    controls = controls.child(
-                        Checkbox::new(id.clone())
-                            .debug_selector(move || id.to_string())
-                            .label(match command {
-                                ArchiveMenuCommand::Create => "新建压缩包…（普通文件或文件夹）",
-                                _ => command.label(),
-                            })
-                            .checked(selected.contains(&command))
-                            .on_change(move |requested, _, cx| {
-                                let requested = *requested;
-                                let owner = owner.clone();
-                                cx.defer(move |cx| {
-                                    let _ = owner.update(cx, |view, cx| {
-                                        view.save_integration(
-                                            |settings| {
-                                                settings
-                                                    .menu_commands
-                                                    .retain(|value| *value != command);
-                                                if requested {
-                                                    settings.menu_commands.push(command);
-                                                }
-                                                settings.menu_commands.sort_by_key(|value| {
-                                                    ArchiveMenuCommand::ALL
-                                                        .iter()
-                                                        .position(|candidate| candidate == value)
-                                                });
-                                            },
-                                            cx,
-                                        )
+                    grid = grid.child(
+                        div().min_w(crate::ui::metrics::ordinary_rem(200.0)).child(
+                            Checkbox::new(id.clone())
+                                .debug_selector(move || id.to_string())
+                                .label(match command {
+                                    ArchiveMenuCommand::Create => "新建压缩包…（普通文件或文件夹）",
+                                    _ => command.label(),
+                                })
+                                .checked(selected.contains(&command))
+                                .on_change(move |requested, _, cx| {
+                                    let requested = *requested;
+                                    let owner = owner.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = owner.update(cx, |view, cx| {
+                                            view.save_integration(
+                                                |settings| {
+                                                    settings
+                                                        .menu_commands
+                                                        .retain(|value| *value != command);
+                                                    if requested {
+                                                        settings.menu_commands.push(command);
+                                                    }
+                                                    settings.menu_commands.sort_by_key(|value| {
+                                                        ArchiveMenuCommand::ALL.iter().position(
+                                                            |candidate| candidate == value,
+                                                        )
+                                                    });
+                                                },
+                                                cx,
+                                            )
+                                        });
                                     });
-                                });
-                            }),
+                                }),
+                        ),
                     );
                 }
                 let all_owner = owner.clone();
                 let none_owner = owner.clone();
-                controls.child(
+                div().w_full().flex().flex_col().gap_2().child(grid).child(
                     div()
                         .flex()
                         .gap_2()
@@ -872,34 +894,41 @@ impl ArchiveSettingsView {
         )
         .layout(gpui_kit::Axis::Vertical)
     }
-    fn integration_items(&self, owner: WeakEntity<Self>) -> Vec<SettingItem> {
+    fn integration_groups(&self, owner: WeakEntity<Self>) -> Vec<SettingGroup> {
         let desired = self.settings.shell_integration.clone();
         let pending = self.integration_pending;
         let flag = |id: &'static str,
                     label: &'static str,
+                    help: &'static str,
                     value: bool,
                     apply: fn(&mut ArchiveShellIntegrationSettings, bool)| {
             let owner = owner.clone();
-            SettingItem::new(
-                label,
-                SettingField::render(move |_, _, _| {
-                    let owner = owner.clone();
-                    div().debug_selector(move || id.into()).child(
-                        Switch::new(id)
-                            .checked(value)
-                            .accessibility_label(label)
-                            .on_change(move |requested, _, cx| {
-                                let requested = *requested;
-                                let owner = owner.clone();
-                                cx.defer(move |cx| {
-                                    let _ = owner.update(cx, |view, cx| {
-                                        view.save_integration(|s| apply(s, requested), cx)
-                                    });
+            SettingItem::render(move |_, _, _| {
+                let owner = owner.clone();
+                let control = div().debug_selector(move || id.into()).child(
+                    Switch::new(id)
+                        .checked(value)
+                        .accessibility_label(label)
+                        .on_change(move |requested, _, cx| {
+                            let requested = *requested;
+                            let owner = owner.clone();
+                            cx.defer(move |cx| {
+                                let _ = owner.update(cx, |view, cx| {
+                                    view.save_integration(|s| apply(s, requested), cx)
                                 });
-                            }),
-                    )
-                }),
-            )
+                            });
+                        }),
+                );
+                crate::ui::components::settings::aligned_setting_row(
+                    format!("archive-setting-{label}"),
+                    label,
+                    help,
+                    format!("archive-setting-{label}-help"),
+                    crate::ui::metrics::ordinary_rem(440.),
+                    control.into_any_element(),
+                )
+            })
+            .keywords([label, help])
         };
         let extensions_owner = owner.clone();
         let selected = desired.extensions.clone();
@@ -1010,12 +1039,13 @@ impl ArchiveSettingsView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("archive-shell-apply")
                                     .debug_selector(|| "archive-shell-apply".into())
                                     .label("应用")
-                                    .outline()
+                                    .primary()
                                     .loading(pending)
                                     .disabled(pending)
                                     .on_click(move |_, _, cx| {
@@ -1071,60 +1101,72 @@ impl ArchiveSettingsView {
         )
         .layout(gpui_kit::Axis::Vertical);
         vec![
-            note(
-                "范围",
-                "仅影响当前用户。开启“设为默认程序”后，所选格式的图标和双击立即改由 NxTools 处理；撤销会还原原来的默认程序。",
-            ),
-            flag(
-                "archive-shell-cascade",
-                "资源管理器右键菜单",
-                desired.classic_cascade,
-                |s, value| s.classic_cascade = value,
-            ),
-            flag(
-                "archive-shell-open-with",
-                "加入“打开方式”",
-                desired.open_with,
-                |s, value| s.open_with = value,
-            ),
-            flag(
-                "archive-shell-set-default",
-                "设为默认程序（图标与双击）",
-                desired.set_default,
-                |s, value| s.set_default = value,
-            ),
-            extensions,
-            self.default_apps_item(owner.clone()),
-            self.integration_choice(
-                owner.clone(),
-                "双击动作",
-                desired.double_click_action,
-                &[
-                    (ArchiveDoubleClickAction::Open, "在 NxTools 中打开"),
-                    (ArchiveDoubleClickAction::Smart, "智能解压（确认后开始）"),
-                    (
-                        ArchiveDoubleClickAction::Name,
-                        "解压到同名文件夹（确认后开始）",
+            SettingGroup::new()
+                .title("状态与操作")
+                .items([actions, self.default_apps_item(owner.clone())])
+                .footer(|_, _| {
+                    "选择会自动保存；点击「应用」会直接替换已应用的旧版本并刷新资源管理器，无需重启或先撤销。"
+                }),
+            SettingGroup::new()
+                .title("关联方式")
+                .items([
+                    flag(
+                        "archive-shell-cascade",
+                        "资源管理器右键菜单",
+                        "在文件资源管理器右键菜单中显示 NxTools 压缩与解压命令",
+                        desired.classic_cascade,
+                        |s, value| s.classic_cascade = value,
                     ),
-                ],
-                |settings, value| settings.double_click_action = value,
-            ),
-            self.integration_choice(
-                owner.clone(),
-                "经典菜单组织",
-                desired.menu_layout,
-                &[
-                    (ArchiveMenuLayout::Cascade, "级联到 NxTools 子菜单"),
-                    (ArchiveMenuLayout::Flat, "平铺经典菜单命令"),
-                ],
-                |settings, value| settings.menu_layout = value,
-            ),
-            self.menu_commands_item(owner.clone()),
-            note(
-                "保存与应用",
-                "选择会自动保存；点击“应用”会直接替换已应用的旧版本并刷新资源管理器，无需重启或先撤销。",
-            ),
-            actions,
+                    flag(
+                        "archive-shell-open-with",
+                        "加入“打开方式”",
+                        "将 NxTools 注册为所选压缩格式的候选打开程序",
+                        desired.open_with,
+                        |s, value| s.open_with = value,
+                    ),
+                    flag(
+                        "archive-shell-set-default",
+                        "设为默认程序（图标与双击）",
+                        "所选格式的图标和双击改由 NxTools 处理；撤销可还原原默认程序",
+                        desired.set_default,
+                        |s, value| s.set_default = value,
+                    ),
+                    self.integration_choice(
+                        owner.clone(),
+                        "双击动作",
+                        desired.double_click_action,
+                        &[
+                            (ArchiveDoubleClickAction::Open, "在 NxTools 中打开"),
+                            (ArchiveDoubleClickAction::Smart, "智能解压（确认后开始）"),
+                            (
+                                ArchiveDoubleClickAction::Name,
+                                "解压到同名文件夹（确认后开始）",
+                            ),
+                        ],
+                        |settings, value| settings.double_click_action = value,
+                    ),
+                ])
+                .footer(|_, _| {
+                    "仅影响当前用户，不修改系统级全局策略。"
+                }),
+            SettingGroup::new()
+                .title("支持格式")
+                .items([extensions]),
+            SettingGroup::new()
+                .title("右键菜单")
+                .items([
+                    self.integration_choice(
+                        owner.clone(),
+                        "经典菜单组织",
+                        desired.menu_layout,
+                        &[
+                            (ArchiveMenuLayout::Cascade, "级联到 NxTools 子菜单"),
+                            (ArchiveMenuLayout::Flat, "平铺经典菜单命令"),
+                        ],
+                        |settings, value| settings.menu_layout = value,
+                    ),
+                    self.menu_commands_item(owner),
+                ]),
         ]
     }
     pub(super) fn inline_integration_controls(&self, owner: WeakEntity<Self>) -> AnyElement {
@@ -1443,17 +1485,11 @@ fn integration_failure_label(failure: Option<&str>) -> String {
         None => "未知原因".into(),
     }
 }
-fn note(label: &'static str, text: &'static str) -> SettingItem {
-    SettingItem::new(
-        label,
-        SettingField::render(move |_, _, _| div().min_w_0().w_full().text_sm().child(text)),
-    )
-    .layout(gpui_kit::Axis::Vertical)
-}
 impl Render for ArchiveSettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.entity().downgrade();
         let settings = &self.settings;
+        let theme = Theme::active(cx);
         let extract = vec![
             self.choice(
                 owner.clone(),
@@ -1525,10 +1561,6 @@ impl Render for ArchiveSettingsView {
                 settings.smart_single_file_folder,
                 |settings, value| settings.smart_single_file_folder = value,
             ),
-            note(
-                "文件名识别",
-                "自动检测可能不确定；压缩包中有效的 Unicode 文件名优先，不会被手动代码页覆盖。",
-            ),
         ];
         let create = vec![
             self.choice(
@@ -1595,40 +1627,56 @@ impl Render for ArchiveSettingsView {
         ];
         let pages = [
             SettingPage::new("常规")
+                .icon(Icon::new(MaterialIcon::Settings))
                 .resettable(false)
-                .group(SettingGroup::new().title("打开与关闭").items([
-                    self.switch(
-                        owner.clone(),
-                        "archive-open-in-nxtools",
-                        "使用 NxTools 打开压缩包",
-                        settings.open_in_nxtools,
-                        |settings, value| settings.open_in_nxtools = value,
-                    ),
-                    self.switch(
-                        owner.clone(),
-                        "archive-escape-closes-window",
-                        "按 Esc 关闭压缩包窗口",
-                        settings.escape_closes_window,
-                        |settings, value| settings.escape_closes_window = value,
-                    ),
-                    note(
-                        "修改后验证",
-                        "添加、删除、重命名及编辑注释后，提交前始终验证压缩包完整性。",
-                    ),
-                ]))
+                .group(
+                    SettingGroup::new()
+                        .title("打开与关闭")
+                        .items([
+                            self.switch(
+                                owner.clone(),
+                                "archive-open-in-nxtools",
+                                "使用 NxTools 打开压缩包",
+                                settings.open_in_nxtools,
+                                |settings, value| settings.open_in_nxtools = value,
+                            ),
+                            self.switch(
+                                owner.clone(),
+                                "archive-escape-closes-window",
+                                "按 Esc 关闭压缩包窗口",
+                                settings.escape_closes_window,
+                                |settings, value| settings.escape_closes_window = value,
+                            ),
+                        ])
+                        .footer(|_, _| {
+                            "添加、删除、重命名及编辑注释后，提交前始终验证压缩包完整性。"
+                        }),
+                )
                 .group(
                     SettingGroup::new()
                         .title("最近记录")
                         .items(self.recent_items(owner.clone())),
                 ),
             SettingPage::new("解压")
+                .icon(Icon::new(MaterialIcon::FolderZip))
                 .resettable(false)
-                .group(SettingGroup::new().title("解压默认参数").items(extract)),
+                .group(
+                    SettingGroup::new()
+                        .title("解压默认参数")
+                        .items(extract)
+                        .footer(|_, _| {
+                            "自动检测可能不确定；压缩包中有效的 Unicode 文件名优先，不会被手动代码页覆盖。"
+                        }),
+                ),
             SettingPage::new("压缩")
+                .icon(Icon::new(MaterialIcon::Add))
                 .resettable(false)
                 .group(SettingGroup::new().title("新建默认参数").items(create)),
-            SettingPage::new("查看").resettable(false).group(
-                SettingGroup::new().title("压缩包浏览器").items([
+            SettingPage::new("查看")
+                .icon(Icon::new(MaterialIcon::Dashboard))
+                .description("压缩包浏览器窗口的列表与目录树偏好")
+                .resettable(false)
+                .group(SettingGroup::new().title("列表与交互").items([
                     self.switch(
                         owner.clone(),
                         "archive-show-parent-row",
@@ -1657,6 +1705,8 @@ impl Render for ArchiveSettingsView {
                         settings.single_click_open,
                         |settings, value| settings.single_click_open = value,
                     ),
+                ]))
+                .group(SettingGroup::new().title("目录树与窗口").items([
                     self.switch(
                         owner.clone(),
                         "archive-show-tree",
@@ -1666,44 +1716,45 @@ impl Render for ArchiveSettingsView {
                     ),
                     self.switch(
                         owner.clone(),
-                        "archive-show-full-path",
-                        "标题栏显示完整路径",
-                        settings.show_full_path,
-                        |settings, value| settings.show_full_path = value,
-                    ),
-                    self.switch(
-                        owner.clone(),
                         "archive-auto-expand-tree",
                         "自动展开当前目录树",
                         settings.auto_expand_tree,
                         |settings, value| settings.auto_expand_tree = value,
                     ),
-                ]),
-            ),
-            SettingPage::new("集成").resettable(false).group(
-                SettingGroup::new()
-                    .title("Windows 集成")
-                    .items(self.integration_items(owner.clone())),
-            ),
-            SettingPage::new("高级")
-                .resettable(false)
-                .group(SettingGroup::new().title("安全").items([
                     self.switch(
                         owner.clone(),
-                        "archive-copy-motw",
-                        "保留下载文件安全标记",
-                        settings.copy_motw,
-                        |settings, value| settings.copy_motw = value,
+                        "archive-show-full-path",
+                        "标题栏显示完整路径",
+                        settings.show_full_path,
+                        |settings, value| settings.show_full_path = value,
                     ),
-                    note(
-                        "来源保护",
-                        "源文件始终保留。取消操作不保证撤销已完成的输出。",
-                    ),
-                ]))
+                ])),
+            SettingPage::new("集成")
+                .icon(Icon::new(MaterialIcon::OpenInNew))
+                .resettable(false)
+                .groups(self.integration_groups(owner.clone())),
+            SettingPage::new("高级")
+                .icon(Icon::new(MaterialIcon::Terminal))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .title("安全")
+                        .items([self.switch(
+                            owner.clone(),
+                            "archive-copy-motw",
+                            "保留下载文件安全标记",
+                            settings.copy_motw,
+                            |settings, value| settings.copy_motw = value,
+                        )])
+                        .footer(|_, _| "源文件始终保留。取消操作不保证撤销已完成的输出。"),
+                )
                 .group(
                     SettingGroup::new()
                         .title("临时文件")
-                        .items(self.temp_items(owner.clone())),
+                        .items(self.temp_items(owner.clone()))
+                        .footer(|_, _| {
+                            "只影响新打开条目的专属缓存；活动租约、被编辑或锁定文件不会强制删除，保留期不是删除期限。"
+                        }),
                 ),
             self.preview_page(owner.clone()),
         ];
@@ -1723,13 +1774,15 @@ impl Render for ArchiveSettingsView {
                     "压缩",
                     "打开、新建或解压压缩包",
                 )
-                .render(Theme::active(cx)),
+                .render(theme),
             )
-            .child(div().flex_none().px_4().pt_2().child("选择操作"))
             .child(
                 div()
                     .flex_none()
                     .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
                     .debug_selector(|| "archive-primary-tasks".into())
                     .flex()
                     .items_center()
@@ -1737,6 +1790,7 @@ impl Render for ArchiveSettingsView {
                     .child(
                         Button::new("archive-open")
                             .debug_selector(|| "archive-open".into())
+                            .icon(Icon::new(MaterialIcon::Folder))
                             .label("打开压缩包…")
                             .outline()
                             .with_size(Size::Medium)
@@ -1747,6 +1801,7 @@ impl Render for ArchiveSettingsView {
                     .child(
                         Button::new("archive-create")
                             .debug_selector(|| "archive-create".into())
+                            .icon(Icon::new(MaterialIcon::Add))
                             .label("新建压缩包…")
                             .outline()
                             .with_size(Size::Medium)
@@ -1755,13 +1810,13 @@ impl Render for ArchiveSettingsView {
                     .child(
                         Button::new("archive-extract")
                             .debug_selector(|| "archive-extract".into())
+                            .icon(Icon::new(MaterialIcon::FolderZip))
                             .label("解压到…")
                             .outline()
                             .with_size(Size::Medium)
                             .on_click(|_, _, cx| crate::archive::extract_from_window(cx)),
                     ),
             )
-            .child(div().flex_none().px_4().pt_2().child("偏好设置"))
             .child(
                 div()
                     .debug_selector(|| "archive-settings-viewport".into())
@@ -1771,9 +1826,9 @@ impl Render for ArchiveSettingsView {
                     .child(
                         Settings::new("archive-official-settings")
                             .sidebar_width(
-                                crate::ui::metrics::ordinary_rem(164.).to_pixels(window.rem_size()),
+                                crate::ui::metrics::ordinary_rem(188.).to_pixels(window.rem_size()),
                             )
-                            .sidebar_size_range(px(160.0)..px(208.0))
+                            .sidebar_size_range(px(172.0)..px(240.0))
                             .with_group_variant(GroupBoxVariant::Fill)
                             .pages(pages),
                     ),

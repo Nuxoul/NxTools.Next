@@ -15,11 +15,34 @@ internal static class FileDialogWindowAdapter
 {
     internal static bool IsPotentialHost(ForegroundContext foreground) =>
         foreground.WindowHandle != 0 &&
-        Win32FileDialogWindowOperations.IsDialogWindowClass(
-            foreground.WindowHandle);
+        (Win32FileDialogWindowOperations.IsDialogWindowClass(
+             foreground.WindowHandle) ||
+         RustyFilesFileManagerOperations.IsRustyFilesProcessName(
+             foreground.ProcessName));
 
-    public static FileDialogContext? TryCapture(ForegroundContext foreground) =>
-        TryCapture(foreground, new Win32FileDialogWindowOperations());
+    public static FileDialogContext? TryCapture(ForegroundContext foreground)
+    {
+        if (foreground.WindowHandle == 0)
+        {
+            return null;
+        }
+        if (!Win32FileDialogWindowOperations.IsDialogWindowClass(
+                foreground.WindowHandle))
+        {
+            if (RustyFilesFileManagerOperations.IsRustyFilesProcessName(
+                    foreground.ProcessName) &&
+                PipeRustyFilesWindowOperations.Shared.TryInspectPickerWindow(
+                    foreground.WindowHandle,
+                    out var pickerDirectory))
+            {
+                return new FileDialogContext(
+                    foreground.WindowHandle,
+                    pickerDirectory);
+            }
+            return null;
+        }
+        return TryCapture(foreground, new Win32FileDialogWindowOperations());
+    }
 
     internal static FileDialogContext? TryCapture(
         ForegroundContext foreground,
@@ -130,6 +153,19 @@ internal sealed class Win32FileDialogWindowOperations : IFileDialogWindowOperati
     public bool TryNavigate(long windowHandle, string targetDirectory, out string? error)
     {
         error = null;
+        if (!IsDialogWindowClass(windowHandle) &&
+            PipeRustyFilesWindowOperations.Shared.IsMainWindow(windowHandle))
+        {
+            var navigated = PipeRustyFilesWindowOperations.Shared.Navigate(
+                windowHandle,
+                targetDirectory);
+            if (!navigated.Success)
+            {
+                error = navigated.Error ?? "The captured RustyFiles file dialog could not be navigated.";
+                return false;
+            }
+            return true;
+        }
         if (!TryFindDialogControls(new IntPtr(windowHandle), out var controls))
         {
             error = "The captured window is no longer a supported Windows file dialog.";
@@ -219,6 +255,14 @@ internal sealed class Win32FileDialogWindowOperations : IFileDialogWindowOperati
     public bool TryOpenFile(long windowHandle, string filePath, out string? error)
     {
         error = null;
+        if (!IsDialogWindowClass(windowHandle) &&
+            PipeRustyFilesWindowOperations.Shared.IsMainWindow(windowHandle))
+        {
+            return PipeRustyFilesWindowOperations.Shared.TryOpenFile(
+                windowHandle,
+                filePath,
+                out error);
+        }
         if (!TryFindDialogControls(new IntPtr(windowHandle), out var controls))
         {
             error = "The captured window is no longer a supported Windows file dialog.";

@@ -66,6 +66,7 @@ fn environment(cursor: &str, displays: Vec<DesktopDisplay>) -> DesktopEnvironmen
     DesktopEnvironment {
         documents_directory: None,
         desktop_directory: r"C:\Desktop".into(),
+        public_desktop_directory: None,
         cursor_device_name: cursor.into(),
         displays,
     }

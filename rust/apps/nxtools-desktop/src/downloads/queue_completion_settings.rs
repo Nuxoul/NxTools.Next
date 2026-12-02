@@ -66,9 +66,23 @@ impl DownloadSettingsView {
                         });
                         let directory_owner = owner.clone();
                         let save_owner = owner.clone();
+                        let dirty = *draft != queue.completion_intention;
+                        let queue_name = queue.name.clone();
                         Field::new()
-                            .label(queue.name.clone())
-                            .description("动作保存在队列；关闭任务窗口不会清除。")
+                            .label_fn(move |_, _| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(queue_name.clone())
+                                    .when(dirty, |row| {
+                                        row.child(
+                                            gpui_kit::component::tag::Tag::warning()
+                                                .small()
+                                                .child("未保存"),
+                                        )
+                                    })
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -113,12 +127,11 @@ impl DownloadSettingsView {
                                             "queue-completion-save-{queue_id}"
                                         )))
                                         .label("保存队列动作")
-                                        .outline()
+                                        .when(dirty, |btn| btn.primary())
+                                        .when(!dirty, |btn| btn.outline())
                                         .small()
                                         .debug_selector(|| "download-queue-completion-save".into())
-                                        .disabled(
-                                            self.saving || *draft == queue.completion_intention,
-                                        )
+                                        .disabled(self.saving || !dirty)
                                         .on_click(
                                             move |_, _, cx| {
                                                 let owner = save_owner.clone();

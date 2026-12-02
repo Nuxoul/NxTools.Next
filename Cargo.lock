@@ -5057,7 +5057,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-archive"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "aes 0.8.4",
  "ar",
@@ -5099,7 +5099,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-browser-host"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "nxtools-core",
@@ -5113,7 +5113,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-cli"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5132,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-clipboard"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "rusqlite",
  "serde",
@@ -5146,7 +5146,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-core"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "directories",
@@ -5165,7 +5165,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-desktop"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5210,7 +5210,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-download"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "aes 0.8.4",
  "async-channel",
@@ -5239,7 +5239,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-download-ipc"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5257,7 +5257,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-extensions"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "base64",
  "fs2",
@@ -5276,7 +5276,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-finder"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -5289,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-indexer"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -5309,7 +5309,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-ipc"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5323,7 +5323,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-network"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "nxtools-core",
  "reqwest",
@@ -5333,7 +5333,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-protocol"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "serde",
  "serde_json",

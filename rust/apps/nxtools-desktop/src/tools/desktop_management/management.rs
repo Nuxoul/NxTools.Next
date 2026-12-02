@@ -14,6 +14,7 @@ use gpui_kit::component::{
     label::Label,
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
     tag::Tag,
 };
 use gpui_kit::{
@@ -827,6 +828,80 @@ impl Render for DesktopManagementManager {
                     cx.listener(|this, _, window, cx| this.decide(Decision::Create, window, cx)),
                 ),
         );
+        let auto_sync_shortcuts = application.settings().auto_sync_desktop_shortcuts;
+        let sync_busy = application.shortcut_sync_busy();
+        let has_baskets = !application.settings().baskets.is_empty();
+        let can_scan_shortcuts = application.settings().enabled
+            && has_baskets
+            && environment.is_some()
+            && !busy
+            && !sync_busy;
+        let shortcut_sync_card = div()
+            .id("desktop-management-shortcut-sync-row")
+            .debug_selector(|| "desktop-management-shortcut-sync-row".into())
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .bg(cx.theme().secondary.opacity(0.28))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        Label::new("自动同步更新重创的桌面快捷方式")
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground),
+                    )
+                    .child(
+                        Label::new(
+                            "软件更新在桌面重新生成已收纳的快捷方式时，自动同步更新收纳筐版本并将桌面重复项移至回收站。",
+                        )
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("desktop-management-scan-shortcuts")
+                            .label(if sync_busy { "扫描中…" } else { "立即扫描" })
+                            .tooltip("立即检查用户桌面与公共桌面是否存在已收纳的重复快捷方式")
+                            .outline()
+                            .with_size(Size::Small)
+                            .disabled(!can_scan_shortcuts)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let owner = this.owner.clone();
+                                cx.defer(move |cx| {
+                                    let _ = owner.update(cx, |app, cx| {
+                                        app.trigger_shortcut_sync(true, cx);
+                                    });
+                                });
+                            })),
+                    )
+                    .child(
+                        Switch::new("desktop-management-auto-sync-shortcuts")
+                            .checked(auto_sync_shortcuts)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.edit(Edit::SetAutoSyncShortcuts(*checked), cx);
+                            })),
+                    ),
+            );
         body = body.child(
             div()
                 .id("desktop-management-header-bar")
@@ -839,6 +914,7 @@ impl Render for DesktopManagementManager {
                 .child(header_left)
                 .child(header_actions),
         );
+        body = body.child(shortcut_sync_card);
 
         if rows.is_empty() {
             body = body.child(

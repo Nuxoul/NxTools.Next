@@ -1438,6 +1438,7 @@ pub fn clipboard_image_paste_profile(process_name: &str) -> ClipboardImagePasteP
             | "totalcmd64"
             | "onecommander"
             | "files"
+            | "rustyfiles"
             | "freecommander"
             | "freecommanderxe"
             | "doublecmd"
@@ -2165,6 +2166,14 @@ mod tests {
         );
         assert_eq!(
             clipboard_image_paste_profile("WindowsTerminal.exe"),
+            ClipboardImagePasteProfile::NativeImageWithFileDrop
+        );
+        assert_eq!(
+            clipboard_image_paste_profile("rustyfiles.exe"),
+            ClipboardImagePasteProfile::NativeImageWithFileDrop
+        );
+        assert_eq!(
+            clipboard_image_paste_profile("RustyFiles"),
             ClipboardImagePasteProfile::NativeImageWithFileDrop
         );
     }

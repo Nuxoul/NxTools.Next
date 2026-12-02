@@ -76,7 +76,7 @@ internal static class DesktopTabMoveService
                 command.ResizeEdges, minWidth, minHeight, maxBounds);
             if (next != current)
             {
-                if (!ApplyBottomClientRect(window, next, insetLeft, insetTop, insetRight, insetBottom))
+                if (!ApplyResizeClientRect(window, next, insetLeft, insetTop, insetRight, insetBottom))
                     return new("failed", initial, current, Marshal.GetLastPInvokeError());
                 current = next;
             }
@@ -84,7 +84,7 @@ internal static class DesktopTabMoveService
         }
         if (cancelled)
         {
-            _ = ApplyBottomClientRect(window, initial, insetLeft, insetTop, insetRight, insetBottom);
+            _ = ApplyResizeClientRect(window, initial, insetLeft, insetTop, insetRight, insetBottom);
             return new("cancelled", initial, initial, null);
         }
         if (!TryReadClient(window, out var final, out var nativeError))
@@ -122,14 +122,15 @@ internal static class DesktopTabMoveService
         return new(left, top, right, bottom);
     }
 
-    private static bool ApplyBottomClientRect(
+    private static bool ApplyResizeClientRect(
         nint window, DesktopTabRect client, int insetLeft, int insetTop, int insetRight, int insetBottom)
     {
         var x = client.Left - insetLeft;
         var y = client.Top - insetTop;
         var width = client.Right - client.Left + insetLeft + insetRight;
         var height = client.Bottom - client.Top + insetTop + insetBottom;
-        return SetWindowPos(window, new nint(1), x, y, width, height, 0x0010);
+        // Preserve the expanded drawer's existing topmost Z-order during live edge resize.
+        return SetWindowPos(window, nint.Zero, x, y, width, height, 0x0004 | 0x0010);
     }
 
     private static (int X, int Y) ReadSystemCursor() =>

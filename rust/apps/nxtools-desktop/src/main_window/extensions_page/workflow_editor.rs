@@ -44,6 +44,7 @@ use nxtools_extensions::{
     DeclarativeAction, Handler, InstalledPackage,
     workflow::{WorkflowDefinition, WorkflowDraft, WorkflowError, WorkflowInput, WorkflowRole},
 };
+use std::collections::HashSet;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -97,9 +98,12 @@ pub(in crate::main_window) struct WorkflowEditor {
     name: Entity<InputState>,
     description: Entity<TextareaState>,
     search: Entity<InputState>,
+    step_filter: Entity<InputState>,
     variable_search: Entity<InputState>,
     palette_category: Option<&'static str>,
     inspector_mode: InspectorMode,
+    highlighted_variable: Option<Uuid>,
+    collapsed_blocks: HashSet<Uuid>,
     inline_step: Option<dialogs::InlineStep>,
     inline_undo_step: Option<Uuid>,
     inline_apply_scheduled: bool,
@@ -187,8 +191,11 @@ impl WorkflowEditor {
         };
         let name = input(saved.name.clone(), window, cx);
         let description = dialogs::textarea(saved.description.clone(), window, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索操作"));
-        let variable_search = cx.new(|cx| InputState::new(window, cx).placeholder("筛选变量"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索组件（跨全部分类）…"));
+        let step_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选步骤或高亮关键字…"));
+        let variable_search = cx.new(|cx| InputState::new(window, cx).placeholder("筛选变量…"));
         let validation_error = validate_for(&saved.definition, registration::role(&saved.handler));
         let observers = vec![
             cx.observe_in(&application, window, |editor, application, _, cx| {
@@ -198,6 +205,7 @@ impl WorkflowEditor {
             cx.observe(&name, |_, _, cx| cx.notify()),
             cx.observe(&description, |_, _, cx| cx.notify()),
             cx.observe(&search, |_, _, cx| cx.notify()),
+            cx.observe(&step_filter, |_, _, cx| cx.notify()),
             cx.observe(&variable_search, |_, _, cx| cx.notify()),
         ];
         Self {
@@ -213,9 +221,12 @@ impl WorkflowEditor {
             name,
             description,
             search,
+            step_filter,
             variable_search,
             palette_category: None,
             inspector_mode: InspectorMode::Entry,
+            highlighted_variable: None,
+            collapsed_blocks: HashSet::new(),
             inline_step: None,
             inline_undo_step: None,
             inline_apply_scheduled: false,
@@ -316,6 +327,11 @@ impl WorkflowEditor {
         self.variable_selection = self
             .variable_selection
             .filter(|id| steps.variables.iter().any(|variable| variable.id == *id));
+        self.highlighted_variable = self
+            .highlighted_variable
+            .filter(|id| steps.variables.iter().any(|variable| variable.id == *id));
+        self.collapsed_blocks
+            .retain(|id| steps.steps.iter().any(|step| step.id == *id));
         if let InspectorMode::Step(id) = self.inspector_mode
             && !steps.steps.iter().any(|step| step.id == id)
         {
@@ -323,6 +339,147 @@ impl WorkflowEditor {
             self.inline_step = None;
         }
         cx.notify();
+    }
+
+    pub(super) fn step_uses_variable(
+        step: &nxtools_extensions::workflow::WorkflowStep,
+        variable_id: Uuid,
+    ) -> (bool, bool) {
+        use nxtools_extensions::workflow::{TextBinding, ValueBinding, WorkflowAction};
+        let mut reads = step.action.bindings().any(|(_, binding)| {
+            matches!(binding, TextBinding::Variable { variable_id: id } if *id == variable_id)
+        });
+        if let Some(ValueBinding::Variable { variable_id: id }) = step.action.value_binding()
+            && *id == variable_id
+        {
+            reads = true;
+        }
+        let mut writes = step
+            .outputs
+            .iter()
+            .any(|mapping| mapping.variable_id == variable_id);
+        match &step.action {
+            WorkflowAction::Join {
+                variable_id: id, ..
+            }
+            | WorkflowAction::IfVariable {
+                variable_id: id, ..
+            } if *id == variable_id => reads = true,
+            WorkflowAction::SetVariable {
+                variable_id: id, ..
+            }
+            | WorkflowAction::BindVariable {
+                variable_id: id, ..
+            } if *id == variable_id => writes = true,
+            _ => {}
+        }
+        (reads, writes)
+    }
+
+    pub(super) fn variable_usage_counts(&self, variable_id: Uuid) -> (usize, usize) {
+        let mut reads = 0;
+        let mut writes = 0;
+        for step in &self.definition().steps {
+            let (r, w) = Self::step_uses_variable(step, variable_id);
+            reads += usize::from(r);
+            writes += usize::from(w);
+        }
+        (reads, writes)
+    }
+
+    pub(super) fn clear_unused_variables(&mut self, cx: &mut Context<Self>) {
+        if self.locked() {
+            return;
+        }
+        let unused: Vec<Uuid> = self
+            .definition()
+            .variables
+            .iter()
+            .filter(|variable| self.variable_usage_counts(variable.id) == (0, 0))
+            .map(|variable| variable.id)
+            .collect();
+        if unused.is_empty() {
+            return;
+        }
+        self.checkpoint = self.snapshot(cx);
+        let mut removed = false;
+        for id in unused {
+            if self.draft.delete_variable(id).is_ok() {
+                removed = true;
+            }
+        }
+        if removed {
+            self.inline_step = None;
+            self.changed(cx);
+        }
+    }
+
+    pub(super) fn quick_create_and_bind_output(
+        &mut self,
+        step_id: Uuid,
+        output: nxtools_extensions::workflow::WorkflowOutput,
+        cx: &mut Context<Self>,
+    ) {
+        use nxtools_extensions::workflow::{OutputMapping, WorkflowValue, WorkflowVariable};
+        if self.locked() || self.definition().variables.len() >= 64 {
+            return;
+        }
+        let Some(mut step) = self
+            .definition()
+            .steps
+            .iter()
+            .find(|s| s.id == step_id)
+            .cloned()
+        else {
+            return;
+        };
+        let base_name = expansion_parameters::suggested_output_variable_name(output);
+        let mut candidate_name = base_name.to_owned();
+        let mut suffix = 2_usize;
+        while self
+            .definition()
+            .variables
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(&candidate_name))
+        {
+            candidate_name = format!("{base_name}{suffix}");
+            suffix += 1;
+        }
+        let default = match output.value_type() {
+            nxtools_extensions::workflow::WorkflowValueType::Text => {
+                WorkflowValue::Text(String::new())
+            }
+            nxtools_extensions::workflow::WorkflowValueType::Boolean => {
+                WorkflowValue::Boolean(false)
+            }
+            nxtools_extensions::workflow::WorkflowValueType::Number => WorkflowValue::Number(0),
+            nxtools_extensions::workflow::WorkflowValueType::TextList => {
+                WorkflowValue::TextList(Vec::new())
+            }
+        };
+        let variable_id = Uuid::new_v4();
+        let variable = WorkflowVariable {
+            id: variable_id,
+            name: candidate_name,
+            default,
+        };
+        self.checkpoint = self.snapshot(cx);
+        if self.draft.upsert_variable(variable).is_err() {
+            return;
+        }
+        if let Some(existing) = step.outputs.iter_mut().find(|m| m.output == output) {
+            existing.variable_id = variable_id;
+        } else {
+            step.outputs.push(OutputMapping {
+                output,
+                variable_id,
+            });
+        }
+        if self.draft.update(step).is_ok() {
+            self.variable_selection = Some(variable_id);
+            self.inline_step = None;
+            self.changed(cx);
+        }
     }
 
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {

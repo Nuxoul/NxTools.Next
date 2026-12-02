@@ -116,11 +116,11 @@ fn workflow_palette_keeps_its_full_height_beside_the_variable_pane(cx: &mut Test
         .expect("procedure");
     assert!(palette.right() <= procedure.left());
     assert!(procedure.right() <= inspector.left());
-    click(window, "workflow-variables-tab", Modifiers::default());
     let variables = window
         .debug_bounds("workflow-variables")
-        .expect("variable pane");
+        .expect("always-visible Quicker variable pane");
     assert!(procedure.right() <= variables.left());
+    assert!(variables.bottom() <= inspector.top() + px(2.));
 }
 
 #[gpui_kit::test]
@@ -246,12 +246,17 @@ fn procedure_pointer_selection_and_edit_do_not_execute_and_shortcuts_are_scoped(
     settle(window);
     editor.update(window, |editor, _| {
         assert!(
-            !editor.dialog_open,
-            "double-click edits inline without modal"
+            editor.dialog_open,
+            "double-click opens Quicker-style wide step parameter dialog"
         );
         assert_eq!(editor.inspector_mode, InspectorMode::Step(ids[1]));
         assert!(editor.trial.is_none());
         assert_eq!(editor.draft.revision(), 3);
+    });
+    window.simulate_keystrokes("escape");
+    settle(window);
+    editor.update(window, |editor, _| {
+        assert!(!editor.dialog_open);
     });
     assert!(window.debug_bounds("workflow-inline-step").is_some());
     window.update(|window, cx| {
@@ -603,7 +608,6 @@ fn cancelling_test_closes_the_picker_without_a_run(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn workflow_variable_dialog_cancel_save_and_undo_are_real_draft_edits(cx: &mut TestAppContext) {
     let (editor, window) = mount(cx);
-    click(window, "workflow-variables-tab", Modifiers::default());
     click(window, "workflow-variable-add", Modifiers::default());
     click(window, "workflow-variable-name", Modifiers::default());
     window.simulate_input("待读文本");
@@ -676,7 +680,6 @@ fn workflow_variable_rename_preserves_bound_ids_and_delete_rejects_live_referenc
             .expect("rename variable");
         editor.changed(cx);
     });
-    click(window, "workflow-variables-tab", Modifiers::default());
     click(window, "workflow-variable-delete", Modifiers::default());
     editor.update(window, |editor, _| {
         assert_eq!(editor.definition().variables[0].name, "已重命名");
@@ -928,7 +931,6 @@ fn workflow_workbench_panels_do_not_mutate_the_authoring_snapshot(cx: &mut TestA
     click(window, "workflow-io-tab", Modifiers::default());
     assert!(window.debug_bounds("workflow-result-edit").is_some());
     assert!(window.debug_bounds("workflow-save").is_some());
-    click(window, "workflow-variables-tab", Modifiers::default());
     assert!(window.debug_bounds("workflow-variables").is_some());
     click(window, "workflow-properties-tab", Modifiers::default());
     click(window, "workflow-trial-toggle", Modifiers::default());
@@ -1098,4 +1100,128 @@ fn workflow_inline_step_edit_updates_draft_live_and_coalesces_undo(cx: &mut Test
             Some("当前系统剪贴板".to_owned())
         );
     });
+}
+
+#[gpui_kit::test]
+fn quicker_palette_search_crosses_categories_and_hides_raw_end_markers(cx: &mut TestAppContext) {
+    let (editor, window) = mount(cx);
+    click(
+        window,
+        "workflow-palette-category-flow",
+        Modifiers::default(),
+    );
+    assert!(
+        window.debug_bounds("workflow-action-end-if").is_none(),
+        "raw EndIf marker must stay hidden from default palette browse"
+    );
+    assert!(
+        window.debug_bounds("workflow-action-end-repeat").is_none(),
+        "raw EndRepeat marker must stay hidden from default palette browse"
+    );
+    assert!(window.debug_bounds("workflow-action-trim").is_none());
+    window.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor
+                .search
+                .update(cx, |input, cx| input.set_value("去除首尾空白", window, cx));
+        });
+    });
+    settle(window);
+    assert!(
+        window.debug_bounds("workflow-action-trim").is_some(),
+        "palette search must scan across all categories even when Flow category is selected"
+    );
+}
+
+#[gpui_kit::test]
+fn quicker_output_quick_create_binds_variable_and_variable_highlight_plus_clear_unused(
+    cx: &mut TestAppContext,
+) {
+    use nxtools_extensions::workflow::{WorkflowOutput, WorkflowValue, WorkflowVariable};
+    let (editor, window) = mount(cx);
+    click(window, "workflow-action-trim", Modifiers::default());
+    let step_id = editor.read_with(window, |editor, _| editor.definition().steps[0].id);
+    editor.update(window, |editor, cx| {
+        editor.quick_create_and_bind_output(step_id, WorkflowOutput::Content, cx);
+        editor
+            .commit_variable(
+                WorkflowVariable {
+                    id: uuid::Uuid::new_v4(),
+                    name: "多余变量".into(),
+                    default: WorkflowValue::Text(String::new()),
+                },
+                cx,
+            )
+            .expect("insert unused variable");
+    });
+    settle(window);
+    let bound_var_id = editor.read_with(window, |editor, _| {
+        assert_eq!(editor.definition().variables.len(), 2);
+        let mapping = &editor.definition().steps[0].outputs[0];
+        assert_eq!(mapping.output, WorkflowOutput::Content);
+        mapping.variable_id
+    });
+    click(
+        window,
+        "workflow-variable-highlight-0",
+        Modifiers::default(),
+    );
+    editor.read_with(window, |editor, _| {
+        assert_eq!(editor.highlighted_variable, Some(bound_var_id));
+        assert_eq!(editor.variable_usage_counts(bound_var_id), (0, 1));
+    });
+    click(
+        window,
+        "workflow-variable-clear-unused",
+        Modifiers::default(),
+    );
+    editor.read_with(window, |editor, _| {
+        assert_eq!(
+            editor.definition().variables.len(),
+            1,
+            "clearing unused variables must remove only unreferenced variables"
+        );
+        assert_eq!(editor.definition().variables[0].id, bound_var_id);
+    });
+}
+
+#[gpui_kit::test]
+fn quicker_block_fold_alt_click_toggle_and_ctrl_i_wrap(cx: &mut TestAppContext) {
+    let (editor, window) = mount(cx);
+    click(window, "workflow-action-trim", Modifiers::default());
+    // Alt+Click toggles disabled state immediately.
+    click(
+        window,
+        "workflow-step-0",
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    editor.read_with(window, |editor, _| {
+        assert!(!editor.definition().steps[0].enabled);
+    });
+    // Ctrl+I wraps selected step into an If ... EndIf control block.
+    click(window, "workflow-step-0", Modifiers::default());
+    window.update(|window, cx| {
+        let focus = editor.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    frame(window);
+    window.simulate_keystrokes("ctrl-i");
+    settle(window);
+    editor.read_with(window, |editor, _| {
+        assert_eq!(editor.definition().steps.len(), 3);
+        assert_eq!(editor.definition().steps[0].action.kind(), Kind::If);
+        assert_eq!(editor.definition().steps[1].action.kind(), Kind::Trim);
+        assert_eq!(editor.definition().steps[2].action.kind(), Kind::EndIf);
+    });
+    // Folding the If block hides the inner step while keeping the header visible.
+    click(window, "workflow-fold-0", Modifiers::default());
+    assert!(window.debug_bounds("workflow-step-0").is_some());
+    assert!(
+        window.debug_bounds("workflow-step-1").is_none(),
+        "inner step must collapse when If block is folded"
+    );
+    assert!(window.debug_bounds("workflow-step-2").is_none());
 }

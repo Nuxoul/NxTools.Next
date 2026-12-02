@@ -3459,6 +3459,7 @@ impl ClipboardApplication {
             | PlatformEvent::QuickLaunchFileDialogSearchHostChanged(_)
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
             | PlatformEvent::ElevatedDirectoryHelperRequested(_)
+            | PlatformEvent::DesktopShortcutsChanged(_)
             | PlatformEvent::MouseGesture(_) => {}
         }
     }

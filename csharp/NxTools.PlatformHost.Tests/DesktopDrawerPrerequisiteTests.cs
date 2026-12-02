@@ -34,7 +34,7 @@ internal static class DesktopDrawerPrerequisiteTests
         foreach (var (field, value) in new (string, JsonNode?)[]
         {
             ("version", 2), ("session_id", Guid.Empty.ToString()), ("operation_id", Guid.Empty.ToString()),
-            ("generation", 0), ("source_window_handle", 0), ("source_process_id", 0), ("extra", true),
+            ("generation", 0), ("source_window_handle", 0), ("source_process_id", 0), ("topmost", "true"), ("extra", true),
             ("bounds", new JsonObject { ["left"] = 0, ["top"] = 0, ["right"] = 0, ["bottom"] = 1 }),
             ("bounds", new JsonObject { ["left"] = int.MinValue, ["top"] = 0, ["right"] = int.MaxValue, ["bottom"] = 1 }),
             ("bounds", new JsonObject { ["left"] = 0, ["top"] = 0, ["right"] = 10, ["bottom"] = 10, ["extra"] = 0 }),
@@ -103,6 +103,85 @@ internal static class DesktopDrawerPrerequisiteTests
             if (cursor == drawer.Handle) { belowNormal = true; break; }
         }
         Check(belowNormal, "Drawer was not placed behind normal windows at HWND_BOTTOM.");
+
+        // Expanding promotes the drawer panel to HWND_TOPMOST above normal windows without activation.
+        var expandedResult = await session.Dispatch(Command(Data(drawer.Handle.ToInt64(), new(100, 100, 520, 480), topmost: true))).WaitAsync(Deadline);
+        Check(expandedResult.Success, "Expanded topmost bounds apply failed: " + expandedResult.Error);
+        Check((GetWindowLongPtrW(drawer.Handle, -20).ToInt64() & 0x00000008L) != 0,
+            "Expanded drawer did not acquire WS_EX_TOPMOST.");
+        var aboveNormal = false;
+        for (var cursor = GetWindow(drawer.Handle, 2); cursor != 0; cursor = GetWindow(cursor, 2))
+        {
+            if (cursor == normal.Handle) { aboveNormal = true; break; }
+        }
+        Check(aboveNormal, "Expanded topmost drawer was not placed above normal windows.");
+
+        // Collapsing back strips WS_EX_TOPMOST and returns the edge tab to HWND_BOTTOM.
+        var collapsedAgain = await session.Dispatch(Command(Data(drawer.Handle.ToInt64(), new(120, 120, 152, 240), topmost: false))).WaitAsync(Deadline);
+        Check(collapsedAgain.Success, "Collapsed bottom bounds apply failed: " + collapsedAgain.Error);
+        Check((GetWindowLongPtrW(drawer.Handle, -20).ToInt64() & 0x00000008L) == 0,
+            "Collapsed drawer retained WS_EX_TOPMOST after collapsing.");
+        var belowNormalAgain = false;
+        for (var cursor = GetWindow(normal.Handle, 2); cursor != 0; cursor = GetWindow(cursor, 2))
+        {
+            if (cursor == drawer.Handle) { belowNormalAgain = true; break; }
+        }
+        Check(belowNormalAgain, "Collapsed drawer did not return behind normal windows at HWND_BOTTOM.");
+    }
+
+    internal static async Task ExpandedTopmostRecoversAndDefersWhenOsBlocksTopmost()
+    {
+        var log = new RecordingLog();
+        await using var moves = new DesktopMoveCoordinator((_, _, _) => throw new InvalidOperationException());
+        await using var session = new DesktopManagementSession((uint)Environment.ProcessId, moves, log);
+
+        // 1. Combined move+resize+HWND_TOPMOST drops Z-order, but dedicated pure Z-order HWND_TOPMOST succeeds.
+        using (var drawer = new OwnedWindow(exStyle: 0x08000080))
+        {
+            _ = ShowWindow(drawer.Handle, 4);
+            drawer.BlockCombinedTopmost = true;
+            var target = new DesktopRect(120, 120, 520, 440);
+            var recovered = await session.Dispatch(Command(Data(drawer.Handle.ToInt64(), target, topmost: true))).WaitAsync(Deadline);
+            Check(recovered.Success, "Expanded bounds apply did not recover topmost via dedicated Z-order pass: " + recovered.Error);
+            var reply = JsonSerializer.Deserialize<DesktopClientBoundsReply>(recovered.Data!, JsonDefaults.Options)!;
+            Check(reply.ActualBounds == target, "Recovered apply returned mismatched client bounds.");
+            Check((GetWindowLongPtrW(drawer.Handle, -20).ToInt64() & 0x00000008L) != 0,
+                "Dedicated Z-order retry did not acquire WS_EX_TOPMOST.");
+        }
+
+        // 2. When Windows persistently blocks WS_EX_TOPMOST on an expanded drawer whose client bounds match,
+        // Apply succeeds instead of hiding the drawer, and logs desktop_management.bounds.topmost_deferred.
+        using (var drawer = new OwnedWindow(exStyle: 0x08000080))
+        {
+            _ = ShowWindow(drawer.Handle, 4);
+            drawer.BlockAllTopmost = true;
+            var target = new DesktopRect(140, 140, 560, 460);
+            var request = Data(drawer.Handle.ToInt64(), target, topmost: true);
+            var deferred = await session.Dispatch(Command(request)).WaitAsync(Deadline);
+            Check(deferred.Success, "Expanded bounds apply failed even though client bounds matched: " + deferred.Error);
+            var reply = JsonSerializer.Deserialize<DesktopClientBoundsReply>(deferred.Data!, JsonDefaults.Options)!;
+            Check(reply.ActualBounds == target && reply.ActualBounds == ReadClient(drawer.Handle),
+                "Deferred-topmost reply did not confirm actual client bounds.");
+            var opId = request["operation_id"]!.GetValue<Guid>();
+            Check(log.Entries.Any(entry => entry.Name == "desktop_management.bounds.topmost_deferred" && entry.Correlation == opId),
+                "Deferred topmost did not emit correlated diagnostic warning.");
+
+            // Genuine client geometry mismatch must still fail even when topmost is requested.
+            drawer.ClampWidth = true;
+            var badSize = await session.Dispatch(Command(Data(drawer.Handle.ToInt64(), new(140, 140, 560, 460), topmost: true))).WaitAsync(Deadline);
+            Check(badSize is { Success: false, Error: "desktop_management_bounds_mismatch", NativeErrorCode: 13 },
+                "Geometry mismatch was silently accepted when topmost=true.");
+        }
+
+        // 3. Collapsed tabs must still strictly fail if WS_EX_TOPMOST cannot be stripped.
+        using (var stuckTopmost = new OwnedWindow(exStyle: 0x08000088))
+        {
+            _ = ShowWindow(stuckTopmost.Handle, 4);
+            stuckTopmost.BlockStripTopmost = true;
+            var stuck = await session.Dispatch(Command(Data(stuckTopmost.Handle.ToInt64(), new(120, 120, 220, 160), topmost: false))).WaitAsync(Deadline);
+            Check(stuck is { Success: false, Error: "desktop_management_bounds_mismatch", NativeErrorCode: 13 },
+                "Collapsed tab retained WS_EX_TOPMOST without reporting mismatch.");
+        }
     }
 
     internal static async Task SerialReaderAndRetainedApply()
@@ -273,11 +352,12 @@ internal static class DesktopDrawerPrerequisiteTests
         await Forward(true);
     }
 
-    private static JsonObject Data(long window, DesktopRect bounds) => new()
+    private static JsonObject Data(long window, DesktopRect bounds, bool topmost = false) => new()
     {
         ["version"] = 1, ["operation_id"] = Guid.NewGuid(), ["session_id"] = Guid.NewGuid(), ["generation"] = 7,
         ["source_window_handle"] = window, ["source_process_id"] = Environment.ProcessId,
         ["bounds"] = JsonSerializer.SerializeToNode(bounds, JsonDefaults.Options),
+        ["topmost"] = topmost,
     };
     private static ProtocolEnvelope Command(JsonObject data) => ProtocolEnvelope.Create("platform_command",
         new { Command = "desktop_management", Data = new { Action = "apply_client_bounds", Data = data } });
@@ -315,6 +395,9 @@ internal static class DesktopDrawerPrerequisiteTests
         internal bool Block;
         internal bool ClampWidth;
         internal bool ShowOnApply;
+        internal bool BlockCombinedTopmost;
+        internal bool BlockAllTopmost;
+        internal bool BlockStripTopmost;
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal OwnedWindow(int exStyle = 0x08000080)
@@ -341,6 +424,14 @@ internal static class DesktopDrawerPrerequisiteTests
                 if (ShowOnApply) { ShowOnApply = false; position.Flags |= 0x0040; Marshal.StructureToPtr(position, message.LParam, false); }
                 inset = position.X < 0 ? 17 : 9;
                 if (ClampWidth) { position.Width = 180; Marshal.StructureToPtr(position, message.LParam, false); }
+                var isPureZOrder = (position.Flags & 0x0003u) == 0x0003u; // SWP_NOSIZE | SWP_NOMOVE
+                if ((BlockAllTopmost && (position.Flags & 0x0004u) == 0) ||
+                    (BlockCombinedTopmost && !isPureZOrder && (position.Flags & 0x0004u) == 0) ||
+                    (BlockStripTopmost && (position.Flags & 0x0004u) == 0))
+                {
+                    position.Flags |= 0x0004u; // SWP_NOZORDER
+                    Marshal.StructureToPtr(position, message.LParam, false);
+                }
             }
             if (message.Msg == 0x83)
             {

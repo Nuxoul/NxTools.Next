@@ -1390,7 +1390,7 @@ internal sealed class PlatformPipeClient(
             keyboardHealthAccepted, keyboardHealthSnapshot, cancellationToken))
         {
             if (!CanForwardMaterialEvent(platformEvent, materialAccepted, materialSession)) continue;
-            if (platformEvent is DesktopEnvironmentChangedEvent && !desktopEnvironmentAccepted) continue;
+            if (platformEvent is DesktopEnvironmentChangedEvent or DesktopShortcutsChangedEvent && !desktopEnvironmentAccepted) continue;
             ProtocolEnvelope envelope;
             int frameBytes;
             try

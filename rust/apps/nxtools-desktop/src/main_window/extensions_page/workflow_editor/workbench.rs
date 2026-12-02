@@ -1,8 +1,10 @@
 use super::*;
+use crate::icons::MaterialIcon;
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Icon, IconName,
     button::ButtonVariants as _,
+    menu::{DropdownMenu as _, PopupMenuItem},
     tab::{Tab, TabBar},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,9 +16,15 @@ impl WorkflowEditor {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let locked = self.locked();
-        let viewport = window.viewport_size().width;
+        let viewport_size = window.viewport_size();
+        let viewport = viewport_size.width;
         let palette_width = if viewport < px(1120.) { 224. } else { 240. };
         let inspector_width = if viewport < px(1160.) { 320. } else { 348. };
+        let variable_pane_height = if viewport_size.height < px(680.) {
+            184.
+        } else {
+            224.
+        };
         let (border, info, foreground, muted, warning) = {
             let theme = cx.theme();
             (
@@ -39,6 +47,16 @@ impl WorkflowEditor {
         };
         let role_text = registration::role_label(self.role());
         let step_count = self.definition().steps.len();
+        let selected_step_for_test = (self.draft.selection().len() == 1)
+            .then(|| self.draft.selection()[0])
+            .filter(|id| {
+                self.definition()
+                    .steps
+                    .iter()
+                    .any(|s| s.id == *id && s.enabled)
+            });
+        let trial_open = self.trial_panel_open;
+        let run_view = cx.weak_entity();
         let top_bar = div()
             .id("workflow-toolbar")
             .h(px(46.))
@@ -72,8 +90,8 @@ impl WorkflowEditor {
                     .items_center()
                     .gap_1()
                     .px_2()
-                    .py(px(3.))
-                    .rounded(px(6.))
+                    .py_0p5()
+                    .rounded_md()
                     .border_1()
                     .border_color(info.opacity(0.42))
                     .bg(info.opacity(0.14))
@@ -115,43 +133,100 @@ impl WorkflowEditor {
                     .items_center()
                     .gap_1()
                     .child(
-                        button("workflow-run", "测试运行")
+                        Button::new("workflow-run")
+                            .debug_selector(|| "workflow-run".into())
+                            .icon(Icon::new(IconName::Play).size(px(13.)))
+                            .label("运行")
                             .small()
+                            .outline()
                             .disabled(locked)
+                            .tooltip("测试运行当前功能")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_test(None, window, cx)),
                             ),
                     )
                     .child(
-                        button("workflow-context-test", "入口样本")
+                        Button::new("workflow-run-menu")
+                            .debug_selector(|| "workflow-run-menu".into())
+                            .icon(Icon::new(MaterialIcon::ExpandMore).size(px(14.)))
                             .small()
+                            .outline()
                             .disabled(locked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_context_test(None, window, cx)
-                            })),
+                            .tooltip("更多调试与测试选项")
+                            .dropdown_menu(move |menu, _, _| {
+                                let v1 = run_view.clone();
+                                let v2 = run_view.clone();
+                                let v3 = run_view.clone();
+                                menu.item(PopupMenuItem::new("配置入口样本并运行…").on_click(
+                                    move |_, window, cx| {
+                                        let v = v1.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = v.update(cx, |editor, cx| {
+                                                editor.open_context_test(None, window, cx)
+                                            });
+                                        });
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("测试当前选中步骤")
+                                        .disabled(selected_step_for_test.is_none())
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(step_id) = selected_step_for_test {
+                                                let v = v2.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = v.update(cx, |editor, cx| {
+                                                        editor.open_test(Some(step_id), window, cx)
+                                                    });
+                                                });
+                                            }
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(if trial_open {
+                                        "收起测试结果面板"
+                                    } else {
+                                        "展开测试结果面板"
+                                    })
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let v = v3.clone();
+                                            cx.defer(move |cx| {
+                                                let _ = v.update(cx, |editor, cx| {
+                                                    editor.trial_panel_open =
+                                                        !editor.trial_panel_open;
+                                                    cx.notify();
+                                                });
+                                            });
+                                        },
+                                    ),
+                                )
+                            }),
                     )
+                    .when(self.running(), |row| {
+                        row.child(
+                            Button::new("workflow-stop")
+                                .debug_selector(|| "workflow-stop".into())
+                                .label("停止")
+                                .small()
+                                .danger()
+                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        )
+                    })
                     .child(
-                        button("workflow-stop", "停止")
-                            .small()
-                            .disabled(!self.running())
-                            .debug_selector(|| "workflow-stop".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                    )
-                    .child(
-                        button(
-                            "workflow-trial-toggle",
-                            if self.trial_panel_open {
+                        Button::new("workflow-trial-toggle")
+                            .debug_selector(|| "workflow-trial-toggle".into())
+                            .label(if self.trial_panel_open {
                                 "收起结果"
                             } else {
                                 "测试结果"
-                            },
-                        )
-                        .small()
-                        .debug_selector(|| "workflow-trial-toggle".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trial_panel_open = !this.trial_panel_open;
-                            cx.notify();
-                        })),
+                            })
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trial_panel_open = !this.trial_panel_open;
+                                cx.notify();
+                            })),
                     ),
             )
             .child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(border))
@@ -169,6 +244,7 @@ impl WorkflowEditor {
                     .when(dirty, |btn| btn.primary())
                     .when(!dirty, |btn| btn.outline())
                     .debug_selector(|| "workflow-save".into())
+                    .tooltip("保存更改 (Ctrl+S)")
                     .loading(self.pending_save.is_some())
                     .disabled(locked || self.application.read(cx).busy)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
@@ -197,11 +273,22 @@ impl WorkflowEditor {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .on_key_down(|event, window, cx| {
-                if event.keystroke.key == "escape" && cx.stop_active_drag(window) {
-                    cx.stop_propagation();
-                }
-            })
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && cx.stop_active_drag(window) {
+                        cx.stop_propagation();
+                    } else if event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.shift
+                        && !event.keystroke.modifiers.alt
+                        && event.keystroke.key.eq_ignore_ascii_case("s")
+                        && !this.dialog_open
+                        && !this.locked()
+                    {
+                        this.save(cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(top_bar)
             .child(
                 div()
@@ -230,6 +317,15 @@ impl WorkflowEditor {
                             .min_h_0()
                             .border_l_1()
                             .border_color(border)
+                            .child(
+                                div()
+                                    .h(px(variable_pane_height))
+                                    .flex_shrink_0()
+                                    .min_h_0()
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .child(self.render_variables(cx)),
+                            )
                             .child(self.render_inspector(cx)),
                     ),
             )
@@ -237,24 +333,23 @@ impl WorkflowEditor {
     }
 
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let var_count = self.definition().variables.len();
         let selected_tab = match self.inspector_mode {
-            InspectorMode::Entry => 0,
+            InspectorMode::Entry | InspectorMode::Variables => 0,
             InspectorMode::Step(_) => 1,
             InspectorMode::Result => 2,
-            InspectorMode::Variables => 3,
         };
         let error = self
             .operation_error
             .clone()
             .or_else(|| self.validation_error.clone());
         let body: gpui_kit::AnyElement = match self.inspector_mode {
-            InspectorMode::Entry => self.render_entry_inspector(cx).into_any_element(),
+            InspectorMode::Entry | InspectorMode::Variables => {
+                self.render_entry_inspector(cx).into_any_element()
+            }
             InspectorMode::Step(step_id) => {
                 self.render_step_inspector(step_id, cx).into_any_element()
             }
             InspectorMode::Result => self.render_result_inspector(cx).into_any_element(),
-            InspectorMode::Variables => self.render_variables(cx).into_any_element(),
         };
         div()
             .id("workflow-inspector")
@@ -271,23 +366,18 @@ impl WorkflowEditor {
                     .selected_index(selected_tab)
                     .child(
                         Tab::new()
-                            .label("入口")
+                            .label("基本与接入")
                             .debug_selector(|| "workflow-properties-tab".into()),
                     )
                     .child(
                         Tab::new()
-                            .label("步骤")
+                            .label("步骤参数")
                             .debug_selector(|| "workflow-step-tab".into()),
                     )
                     .child(
                         Tab::new()
-                            .label("结果")
+                            .label("返回结果")
                             .debug_selector(|| "workflow-io-tab".into()),
-                    )
-                    .child(
-                        Tab::new()
-                            .label(format!("变量 ({var_count})"))
-                            .debug_selector(|| "workflow-variables-tab".into()),
                     )
                     .on_click(cx.listener(|this, index: &usize, _, cx| {
                         this.inspector_mode = match *index {
@@ -299,8 +389,7 @@ impl WorkflowEditor {
                                 .copied()
                                 .or_else(|| this.definition().steps.first().map(|s| s.id))
                                 .map_or(InspectorMode::Step(Uuid::nil()), InspectorMode::Step),
-                            2 => InspectorMode::Result,
-                            _ => InspectorMode::Variables,
+                            _ => InspectorMode::Result,
                         };
                         cx.notify();
                     })),
@@ -309,7 +398,7 @@ impl WorkflowEditor {
                 div()
                     .id("workflow-inspector-error")
                     .flex_shrink_0()
-                    .max_h(px(96.))
+                    .max_h(px(88.))
                     .overflow_y_scroll()
                     .px_2()
                     .pt_2()
@@ -337,7 +426,7 @@ impl WorkflowEditor {
                     .flex_col()
                     .gap_2()
                     .p_2()
-                    .rounded(px(7.))
+                    .rounded_md()
                     .border_1()
                     .border_color(info.opacity(0.35))
                     .bg(info.opacity(0.08))
@@ -543,9 +632,9 @@ impl WorkflowEditor {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
                                     .bg(secondary)
                                     .text_xs()
                                     .text_color(muted)
@@ -561,8 +650,21 @@ impl WorkflowEditor {
                                     .child(step_name),
                             )
                             .child(
+                                Button::new("workflow-inline-step-open-dialog")
+                                    .debug_selector(|| "workflow-inline-step-open-dialog".into())
+                                    .icon(Icon::new(MaterialIcon::OpenInFull).size(px(12.)))
+                                    .label("宽窗")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(locked)
+                                    .tooltip("打开宽栏步骤参数编辑窗（双击步骤也可打开）")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_edit(step_id, window, cx)
+                                    })),
+                            )
+                            .child(
                                 button("workflow-inline-step-help", "帮助")
-                                    .small()
+                                    .xsmall()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.show_help(kind, window, cx)
                                     })),

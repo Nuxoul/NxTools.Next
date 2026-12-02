@@ -95,7 +95,8 @@ impl MaterialSettingsDraft {
     }
 
     pub(super) fn render_content(&self, saving: bool, cx: &App) -> AnyElement {
-        slider_row(&self.content, "内容层不透明度", saving, cx)
+        let solid = self.selected(cx) == MaterialStyle::Solid;
+        slider_row(&self.content, "内容层不透明度", saving || solid, solid, cx)
     }
 }
 
@@ -109,9 +110,13 @@ fn percent(state: &Entity<SliderState>, cx: &App) -> u8 {
 fn slider_row(
     state: &Entity<SliderState>,
     label: &'static str,
-    saving: bool,
+    disabled: bool,
+    solid: bool,
     cx: &App,
 ) -> AnyElement {
+    let muted = gpui_kit::component::Theme::global(cx)
+        .colors
+        .muted_foreground;
     div()
         .flex()
         .items_center()
@@ -120,7 +125,7 @@ fn slider_row(
         .child(
             Slider::new(state)
                 .accessibility_label(label)
-                .disabled(saving)
+                .disabled(disabled)
                 .flex_1(),
         )
         .child(
@@ -130,6 +135,7 @@ fn slider_row(
                 .flex_none()
                 .whitespace_nowrap()
                 .text_right()
+                .when(solid, |value| value.text_color(muted))
                 .child(format!("{}%", percent(state, cx))),
         )
         .into_any_element()

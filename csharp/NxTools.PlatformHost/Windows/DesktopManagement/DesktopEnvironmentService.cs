@@ -7,12 +7,26 @@ namespace NxTools.PlatformHost.Windows.DesktopManagement;
 internal static class DesktopEnvironmentService
 {
     private static readonly Guid DesktopFolder = new("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
+    private static readonly Guid PublicDesktopFolder = new("C4AA340D-F20F-4863-AFEF-F87EF2E6BA25");
     private static readonly Guid DocumentsFolder = new("FDD39AD0-238F-46AF-ADB4-6C85480369C7");
     private const uint VerifyWithoutCreating = 0;
     private const uint MonitorDefaultToNull = 0;
     private const uint MonitorPrimary = 1;
     private const int EffectiveDpi = 0;
     private const int InvalidData = 13;
+
+    internal static IReadOnlyList<string> ResolveDesktopDirectories()
+    {
+        var results = new List<string>(2);
+        var user = ReadKnownFolder(DesktopFolder, VerifyWithoutCreating);
+        if (user.Code == 0 && DesktopManagementContract.IsDesktopPath(user.Path))
+            results.Add(user.Path!);
+        var pub = ReadKnownFolder(PublicDesktopFolder, VerifyWithoutCreating);
+        if (pub.Code == 0 && DesktopManagementContract.IsDesktopPath(pub.Path)
+            && !results.Contains(pub.Path!, StringComparer.OrdinalIgnoreCase))
+            results.Add(pub.Path!);
+        return results;
+    }
 
     internal static WindowsCommandResult Query() => Query(ReadKnownFolder);
 
@@ -23,6 +37,8 @@ internal static class DesktopEnvironmentService
             return Failed("desktop_management_desktop_directory_unavailable", desktop.Code != 0 ? desktop.Code : InvalidData);
         var documents = resolveFolder(DocumentsFolder, VerifyWithoutCreating);
         var documentsPath = documents.Code == 0 && DesktopManagementContract.IsDesktopPath(documents.Path) ? documents.Path : null;
+        var publicDesktop = resolveFolder(PublicDesktopFolder, VerifyWithoutCreating);
+        var publicDesktopPath = publicDesktop.Code == 0 && DesktopManagementContract.IsDesktopPath(publicDesktop.Path) ? publicDesktop.Path : null;
 
         if (!GetCursorPos(out var cursor)) return Failed("desktop_management_cursor_unavailable", LastError());
         var cursorMonitor = MonitorFromPoint(cursor, MonitorDefaultToNull);
@@ -63,7 +79,7 @@ internal static class DesktopEnvironmentService
             return failure ?? Failed("desktop_management_monitor_enumeration_failed", LastError());
         if (cursorDevice is null || displays.Count(display => display.IsPrimary) != 1)
             return Failed("desktop_management_invalid_display_facts", InvalidData);
-        var environment = new DesktopEnvironment(documentsPath, desktop.Path!, cursorDevice, displays);
+        var environment = new DesktopEnvironment(documentsPath, desktop.Path!, publicDesktopPath, cursorDevice, displays);
         return new WindowsCommandResult(true, Data: JsonSerializer.Serialize(environment, JsonDefaults.Options));
     }
 
@@ -78,7 +94,7 @@ internal static class DesktopEnvironmentService
     }
 
     private sealed record DesktopEnvironment(string? DocumentsDirectory, string DesktopDirectory,
-        string CursorDeviceName, IReadOnlyList<DesktopDisplay> Displays);
+        string? PublicDesktopDirectory, string CursorDeviceName, IReadOnlyList<DesktopDisplay> Displays);
     private sealed record DesktopDisplay(string DeviceName, bool IsPrimary, uint Dpi, DesktopRect Bounds, DesktopRect WorkArea);
     private sealed record DesktopRect(int Left, int Top, int Right, int Bottom)
     {

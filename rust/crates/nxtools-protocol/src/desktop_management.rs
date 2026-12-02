@@ -14,6 +14,13 @@ pub struct DesktopEnvironmentChanged {
     pub correlation_id: Uuid,
 }
 
+/// Path-free notification that shortcut files (.lnk/.url/.website) changed on a desktop folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopShortcutsChanged {
+    pub correlation_id: Uuid,
+}
+
 /// Absolute client bounds in device pixels; policy/material and reveal are separate commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +32,8 @@ pub struct DesktopClientBoundsCommand {
     pub source_window_handle: i64,
     pub source_process_id: u32,
     pub bounds: DesktopRect,
+    #[serde(default)]
+    pub topmost: bool,
 }
 
 impl DesktopClientBoundsCommand {
@@ -88,6 +97,10 @@ pub enum DesktopManagementCommand {
     Cancel(DesktopMoveIdentity),
     QueryEnvironment,
     ApplyClientBounds(DesktopClientBoundsCommand),
+    InspectShortcuts(DesktopInspectShortcutsCommand),
+    SyncDuplicateShortcut(DesktopSyncDuplicateShortcutCommand),
+    RenameItem(DesktopRenameItemCommand),
+    DeleteItems(DesktopDeleteItemsCommand),
 }
 
 impl DesktopManagementCommand {
@@ -97,8 +110,303 @@ impl DesktopManagementCommand {
             Self::Cancel(identity) => identity.is_valid(),
             Self::QueryEnvironment => true,
             Self::ApplyClientBounds(command) => command.is_valid(),
+            Self::InspectShortcuts(command) => command.is_valid(),
+            Self::SyncDuplicateShortcut(command) => command.is_valid(),
+            Self::RenameItem(command) => command.is_valid(),
+            Self::DeleteItems(command) => command.is_valid(),
         }
     }
+}
+
+pub const MAX_INSPECT_SHORTCUTS: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopInspectShortcutsCommand {
+    pub paths: Vec<String>,
+}
+
+impl std::fmt::Debug for DesktopInspectShortcutsCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopInspectShortcutsCommand")
+            .field("path_count", &self.paths.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopInspectShortcutsCommand {
+    pub fn is_valid(&self) -> bool {
+        !self.paths.is_empty()
+            && self.paths.len() <= MAX_INSPECT_SHORTCUTS
+            && self.paths.iter().all(|path| valid_desktop_path(path))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopShortcutMetadata {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_user_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_exists: Option<bool>,
+}
+
+impl std::fmt::Debug for DesktopShortcutMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopShortcutMetadata")
+            .field("has_target", &self.target_path.is_some())
+            .field("has_arguments", &self.arguments.is_some())
+            .field("has_aumid", &self.app_user_model_id.is_some())
+            .field("has_url", &self.url.is_some())
+            .field("target_exists", &self.target_exists)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopInspectShortcutsReply {
+    pub items: Vec<DesktopShortcutMetadata>,
+}
+
+impl std::fmt::Debug for DesktopInspectShortcutsReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopInspectShortcutsReply")
+            .field("item_count", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSyncDuplicateShortcutCommand {
+    pub version: u16,
+    pub operation_id: Uuid,
+    pub desktop_path: String,
+    pub basket_path: String,
+    pub update_basket_copy: bool,
+}
+
+impl std::fmt::Debug for DesktopSyncDuplicateShortcutCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopSyncDuplicateShortcutCommand")
+            .field("operation_id", &self.operation_id)
+            .field("update_basket_copy", &self.update_basket_copy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopSyncDuplicateShortcutCommand {
+    pub fn is_valid(&self) -> bool {
+        self.version == 1
+            && !self.operation_id.is_nil()
+            && valid_desktop_path(&self.desktop_path)
+            && valid_desktop_path(&self.basket_path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopShortcutSyncOutcome {
+    Synced,
+    AccessDenied,
+    NotFound,
+    Locked,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSyncDuplicateShortcutReply {
+    pub version: u16,
+    pub operation_id: Uuid,
+    pub outcome: DesktopShortcutSyncOutcome,
+    pub basket_updated: bool,
+    pub native_error_code: Option<i32>,
+}
+
+impl DesktopSyncDuplicateShortcutReply {
+    pub fn is_for(&self, command: &DesktopSyncDuplicateShortcutCommand) -> bool {
+        self.version == command.version && self.operation_id == command.operation_id
+    }
+}
+
+pub const MAX_DELETE_ITEMS: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopItemActionOutcome {
+    Completed,
+    Partial,
+    AlreadyExists,
+    NotFound,
+    AccessDenied,
+    Locked,
+    InvalidName,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopRenameItemCommand {
+    pub version: u16,
+    pub operation_id: Uuid,
+    pub source_window_handle: i64,
+    pub source_process_id: u32,
+    pub path: String,
+    pub new_name: String,
+}
+
+impl std::fmt::Debug for DesktopRenameItemCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopRenameItemCommand")
+            .field("operation_id", &self.operation_id)
+            .field("source_window_handle", &self.source_window_handle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopRenameItemCommand {
+    pub fn is_valid(&self) -> bool {
+        self.version == 1
+            && !self.operation_id.is_nil()
+            && self.source_window_handle != 0
+            && self.source_process_id != 0
+            && valid_desktop_path(&self.path)
+            && valid_desktop_item_name(&self.new_name)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopRenameItemReply {
+    pub version: u16,
+    pub operation_id: Uuid,
+    pub outcome: DesktopItemActionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_error_code: Option<i32>,
+}
+
+impl std::fmt::Debug for DesktopRenameItemReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopRenameItemReply")
+            .field("operation_id", &self.operation_id)
+            .field("outcome", &self.outcome)
+            .field("has_new_path", &self.new_path.is_some())
+            .field("native_error_code", &self.native_error_code)
+            .finish()
+    }
+}
+
+impl DesktopRenameItemReply {
+    pub fn is_for(&self, command: &DesktopRenameItemCommand) -> bool {
+        self.version == command.version && self.operation_id == command.operation_id
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopDeleteItemsCommand {
+    pub version: u16,
+    pub operation_id: Uuid,
+    pub source_window_handle: i64,
+    pub source_process_id: u32,
+    pub paths: Vec<String>,
+    pub recycle: bool,
+}
+
+impl std::fmt::Debug for DesktopDeleteItemsCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopDeleteItemsCommand")
+            .field("operation_id", &self.operation_id)
+            .field("item_count", &self.paths.len())
+            .field("recycle", &self.recycle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopDeleteItemsCommand {
+    pub fn is_valid(&self) -> bool {
+        self.version == 1
+            && !self.operation_id.is_nil()
+            && self.source_window_handle != 0
+            && self.source_process_id != 0
+            && !self.paths.is_empty()
+            && self.paths.len() <= MAX_DELETE_ITEMS
+            && self.paths.iter().all(|path| valid_desktop_path(path))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopDeleteItemsReply {
+    pub version: u16,
+    pub operation_id: Uuid,
+    pub outcome: DesktopItemActionOutcome,
+    pub deleted_count: u32,
+    pub failed_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_error_code: Option<i32>,
+}
+
+impl DesktopDeleteItemsReply {
+    pub fn is_for(&self, command: &DesktopDeleteItemsCommand) -> bool {
+        self.version == command.version && self.operation_id == command.operation_id
+    }
+}
+
+pub fn valid_desktop_item_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('.')
+        || trimmed.encode_utf16().count() > 255
+        || trimmed.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +585,8 @@ pub struct DesktopDisplay {
 pub struct DesktopEnvironment {
     pub documents_directory: Option<String>,
     pub desktop_directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_desktop_directory: Option<String>,
     pub cursor_device_name: String,
     pub displays: Vec<DesktopDisplay>,
 }
@@ -292,6 +602,10 @@ impl std::fmt::Debug for DesktopEnvironment {
 impl DesktopEnvironment {
     pub fn is_valid(&self) -> bool {
         valid_desktop_path(&self.desktop_directory)
+            && self
+                .public_desktop_directory
+                .as_deref()
+                .is_none_or(valid_desktop_path)
             && self
                 .documents_directory
                 .as_deref()
@@ -471,6 +785,7 @@ mod drawer_tests {
                 right: -238,
                 bottom: -199,
             },
+            topmost: false,
         };
         assert!(command.is_valid());
         let wire = serde_json::json!({"command": "desktop_management", "data": {
@@ -554,5 +869,82 @@ mod drawer_tests {
         let mut extra = value;
         extra["data"]["documents_directory"] = "C:/private".into();
         assert!(serde_json::from_value::<PlatformEvent>(extra).is_err());
+    }
+
+    #[test]
+    fn desktop_management_item_rename_and_delete_wire_roundtrip() {
+        assert!(valid_desktop_item_name("新建文档.txt"));
+        assert!(valid_desktop_item_name("app.lnk"));
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            r"a\b",
+            "a:b",
+            "trailing.",
+            " leading",
+            "CON",
+            "nul.txt",
+            "bad\nname",
+        ] {
+            assert!(!valid_desktop_item_name(bad), "expected invalid name: {bad:?}");
+        }
+
+        let rename = DesktopRenameItemCommand {
+            version: 1,
+            operation_id: Uuid::new_v4(),
+            source_window_handle: 71,
+            source_process_id: 42,
+            path: r"C:\Users\demo\Documents\NxTools\Baskets\a\old.txt".into(),
+            new_name: "new.txt".into(),
+        };
+        assert!(rename.is_valid());
+        let wire = serde_json::json!({"command": "desktop_management", "data": {
+            "action": "rename_item", "data": rename
+        }});
+        let decoded: PlatformCommand =
+            serde_json::from_value(wire.clone()).expect("decode rename command");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode rename command"),
+            wire
+        );
+        let reply = DesktopRenameItemReply {
+            version: 1,
+            operation_id: rename.operation_id,
+            outcome: DesktopItemActionOutcome::Completed,
+            new_path: Some(r"C:\Users\demo\Documents\NxTools\Baskets\a\new.txt".into()),
+            native_error_code: None,
+        };
+        assert!(reply.is_for(&rename));
+
+        let delete = DesktopDeleteItemsCommand {
+            version: 1,
+            operation_id: Uuid::new_v4(),
+            source_window_handle: 71,
+            source_process_id: 42,
+            paths: vec![r"C:\Users\demo\Documents\NxTools\Baskets\a\one.txt".into()],
+            recycle: true,
+        };
+        assert!(delete.is_valid());
+        let wire = serde_json::json!({"command": "desktop_management", "data": {
+            "action": "delete_items", "data": delete
+        }});
+        let decoded: PlatformCommand =
+            serde_json::from_value(wire.clone()).expect("decode delete command");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode delete command"),
+            wire
+        );
+        let reply = DesktopDeleteItemsReply {
+            version: 1,
+            operation_id: delete.operation_id,
+            outcome: DesktopItemActionOutcome::Completed,
+            deleted_count: 1,
+            failed_count: 0,
+            native_error_code: None,
+        };
+        assert!(reply.is_for(&delete));
     }
 }

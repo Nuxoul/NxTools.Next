@@ -24,6 +24,7 @@ fn environment() -> DesktopEnvironment {
     DesktopEnvironment {
         documents_directory: Some(r"C:\Documents".into()),
         desktop_directory: r"C:\Desktop".into(),
+        public_desktop_directory: None,
         cursor_device_name: "DISPLAY-LEFT".into(),
         displays: vec![
             DesktopDisplay {
@@ -114,9 +115,11 @@ fn success(data: Option<String>) -> PlatformCommandResult {
         data,
     }
 }
-fn bounds_stage(
+fn bounds_stage_for(
     owner: &Entity<DesktopManagementApplication>,
     endpoint: &PlatformServerEndpoint,
+    expected_no_activate: bool,
+    expected_topmost: bool,
     cx: &mut TestAppContext,
 ) -> (
     Uuid,
@@ -126,17 +129,17 @@ fn bounds_stage(
     assert!(matches!(
         policy.message,
         Message::PlatformCommand(PlatformCommand::SetWindowNoActivate(
-            SetWindowNoActivateCommand { enabled: true, .. }
-        ))
+            SetWindowNoActivateCommand { enabled, .. }
+        )) if enabled == expected_no_activate
     ));
     deliver(owner, policy.id, success(None), cx);
     let topmost = next(endpoint);
     assert!(matches!(
         topmost.message,
         Message::PlatformCommand(PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
-            enabled: false,
+            enabled,
             ..
-        }))
+        })) if enabled == expected_topmost
     ));
     deliver(owner, topmost.id, success(None), cx);
     let bounds = next(endpoint);
@@ -146,7 +149,18 @@ fn bounds_stage(
     else {
         panic!("exact native client command")
     };
+    assert_eq!(command.topmost, expected_topmost);
     (bounds.id, command)
+}
+fn bounds_stage(
+    owner: &Entity<DesktopManagementApplication>,
+    endpoint: &PlatformServerEndpoint,
+    cx: &mut TestAppContext,
+) -> (
+    Uuid,
+    nxtools_protocol::desktop_management::DesktopClientBoundsCommand,
+) {
+    bounds_stage_for(owner, endpoint, true, false, cx)
 }
 fn bounds_reply(
     command: nxtools_protocol::desktop_management::DesktopClientBoundsCommand,
@@ -169,7 +183,10 @@ fn complete_show(
     basket: Uuid,
     cx: &mut TestAppContext,
 ) {
-    let phase = owner.read_with(cx, |owner, _| owner.surfaces[&basket].phase);
+    let (phase, expanded, explicit) = owner.read_with(cx, |owner, _| {
+        let surface = &owner.surfaces[&basket];
+        (surface.phase, surface.expanded, surface.explicit)
+    });
     let (id, command) = if phase == Phase::Bounds {
         let bounds = next(endpoint);
         let Message::PlatformCommand(PlatformCommand::DesktopManagement(
@@ -178,9 +195,10 @@ fn complete_show(
         else {
             panic!("fast-path visible drawer must send ApplyClientBounds directly")
         };
+        assert_eq!(command.topmost, expanded);
         (bounds.id, command)
     } else {
-        bounds_stage(owner, endpoint, cx)
+        bounds_stage_for(owner, endpoint, !explicit, expanded, cx)
     };
     let window = owner.read_with(cx, |owner, _| owner.surfaces[&basket].window);
     let (dpi, visible) = owner.read_with(cx, |owner, _| {
@@ -609,7 +627,8 @@ fn desktop_management_drawer_rejects_wrong_dpi_or_premature_visible_readback(
         command.generation,
         command.source_window_handle,
         command.bounds,
-        (144, false)
+        command.topmost,
+        (144, false),
     ));
 }
 
@@ -1219,5 +1238,252 @@ fn desktop_management_drawer_open_completion_auto_collapses_unpinned(cx: &mut Te
     assert!(
         owner.read_with(cx, |owner, _| owner.surfaces[&basket].expanded),
         "disabling auto_collapse_on_open must keep the drawer open after launching"
+    );
+}
+
+#[gpui_kit::test]
+fn desktop_management_search_activation_clears_noactivate_and_focuses_search_input(
+    cx: &mut TestAppContext,
+) {
+    let (owner, endpoint, _dir, basket) = fixture(cx);
+    complete_show(&owner, &endpoint, basket, cx);
+    owner.update(cx, |owner, cx| owner.open_drawer_by_click(basket, cx));
+    cx.run_until_parked();
+    complete_show(&owner, &endpoint, basket, cx);
+    assert!(owner.read_with(cx, |owner, _| {
+        let s = &owner.surfaces[&basket];
+        s.expanded && s.sticky && !s.explicit && s.no_activate_applied == Some(true)
+    }));
+
+    // Activating the drawer for search clears WS_EX_NOACTIVATE so Win32 keyboard/IME reaches Input.
+    owner.update(cx, |owner, cx| {
+        owner.activate_drawer_for_search(basket, true, cx)
+    });
+    cx.run_until_parked();
+    let policy = next(&endpoint);
+    match policy.message {
+        Message::PlatformCommand(PlatformCommand::SetWindowNoActivate(cmd)) => {
+            assert!(
+                !cmd.enabled,
+                "search activation must clear WS_EX_NOACTIVATE"
+            );
+        }
+        other => panic!("expected SetWindowNoActivate(false), got {other:?}"),
+    }
+    deliver(&owner, policy.id, success(None), cx);
+    let topmost = next(&endpoint);
+    assert!(matches!(
+        topmost.message,
+        Message::PlatformCommand(PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
+            enabled: true,
+            ..
+        }))
+    ));
+    deliver(&owner, topmost.id, success(None), cx);
+    complete_show(&owner, &endpoint, basket, cx);
+    // Drain ActivateWindow dispatched by focus_drawer.
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+    assert!(owner.read_with(cx, |owner, _| {
+        let s = &owner.surfaces[&basket];
+        s.expanded
+            && s.sticky
+            && s.explicit
+            && s.no_activate_applied == Some(false)
+            && s.topmost_applied == Some(true)
+            && s.origin.is_none()
+    }));
+
+    // Collapsing restores passive non-activating bottom policy.
+    owner.update(cx, |owner, cx| owner.dismiss_drawer(basket, cx));
+    cx.run_until_parked();
+    let collapse_policy = next(&endpoint);
+    match collapse_policy.message {
+        Message::PlatformCommand(PlatformCommand::SetWindowNoActivate(cmd)) => {
+            assert!(cmd.enabled, "collapse must re-enable WS_EX_NOACTIVATE");
+        }
+        other => panic!("expected SetWindowNoActivate(true), got {other:?}"),
+    }
+    deliver(&owner, collapse_policy.id, success(None), cx);
+    let collapse_topmost = next(&endpoint);
+    assert!(matches!(
+        collapse_topmost.message,
+        Message::PlatformCommand(PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
+            enabled: false,
+            ..
+        }))
+    ));
+}
+
+#[gpui_kit::test]
+fn desktop_management_drawer_expanded_is_topmost_and_collapsed_returns_to_bottom(
+    cx: &mut TestAppContext,
+) {
+    let (owner, endpoint, _dir, basket) = fixture(cx);
+    // Initial collapsed tab applies bottom layer (topmost == false).
+    complete_show(&owner, &endpoint, basket, cx);
+    assert_eq!(
+        owner.read_with(cx, |owner, _| owner.surfaces[&basket].topmost_applied),
+        Some(false)
+    );
+
+    // Expanding by clicking the tab dispatches ApplyClientBounds(topmost: true) on the fast path.
+    owner.update(cx, |owner, cx| owner.open_drawer_by_click(basket, cx));
+    cx.run_until_parked();
+    let expand_bounds = next(&endpoint);
+    let Message::PlatformCommand(PlatformCommand::DesktopManagement(
+        DesktopManagementCommand::ApplyClientBounds(expand_cmd),
+    )) = expand_bounds.message
+    else {
+        panic!("expanding visible drawer must send ApplyClientBounds");
+    };
+    assert!(
+        expand_cmd.topmost,
+        "expanded drawer panel must request topmost Z-order"
+    );
+    let window = owner.read_with(cx, |owner, _| owner.surfaces[&basket].window);
+    let dpi = owner.read_with(cx, |owner, _| owner.surfaces[&basket].placement.dpi);
+    let scale = dpi as f32 / 96.;
+    cx.simulate_window_resize(
+        window,
+        size(
+            px((expand_cmd.bounds.right - expand_cmd.bounds.left) as f32 / scale),
+            px((expand_cmd.bounds.bottom - expand_cmd.bounds.top) as f32 / scale),
+        ),
+    );
+    deliver(
+        &owner,
+        expand_bounds.id,
+        success(Some(
+            serde_json::to_string(&DesktopClientBoundsReply {
+                dpi,
+                visible: true,
+                ..bounds_reply(expand_cmd)
+            })
+            .expect("expanded bounds receipt"),
+        )),
+        cx,
+    );
+    assert_eq!(
+        owner.read_with(cx, |owner, _| owner.surfaces[&basket].topmost_applied),
+        Some(true)
+    );
+
+    // Collapsing back sends ApplyClientBounds(topmost: false) to sink the tab to HWND_BOTTOM.
+    owner.update(cx, |owner, cx| {
+        owner.set_drawer_expanded(basket, false, false, cx)
+    });
+    cx.run_until_parked();
+    let collapse_bounds = next(&endpoint);
+    let Message::PlatformCommand(PlatformCommand::DesktopManagement(
+        DesktopManagementCommand::ApplyClientBounds(collapse_cmd),
+    )) = collapse_bounds.message
+    else {
+        panic!("collapsing visible drawer must send ApplyClientBounds");
+    };
+    assert!(
+        !collapse_cmd.topmost,
+        "collapsed desktop tab must return to non-topmost bottom Z-order"
+    );
+    deliver(
+        &owner,
+        collapse_bounds.id,
+        success(Some(
+            serde_json::to_string(&DesktopClientBoundsReply {
+                dpi,
+                visible: true,
+                ..bounds_reply(collapse_cmd)
+            })
+            .expect("collapsed bounds receipt"),
+        )),
+        cx,
+    );
+    assert_eq!(
+        owner.read_with(cx, |owner, _| owner.surfaces[&basket].topmost_applied),
+        Some(false)
+    );
+}
+
+#[gpui_kit::test]
+fn desktop_management_rename_activation_focuses_rename_without_gpui_window_activate(
+    cx: &mut TestAppContext,
+) {
+    let (owner, endpoint, _dir, basket) = fixture(cx);
+    complete_show(&owner, &endpoint, basket, cx);
+    owner.update(cx, |owner, cx| owner.open_drawer_by_click(basket, cx));
+    cx.run_until_parked();
+    complete_show(&owner, &endpoint, basket, cx);
+
+    let window = owner.read_with(cx, |owner, _| owner.surfaces[&basket].window);
+    assert!(
+        !window
+            .update(cx, |_, window, _| window.is_window_active())
+            .expect("drawer window"),
+        "passive expanded drawer must start inactive"
+    );
+
+    owner.update(cx, |owner, cx| {
+        owner.activate_drawer_for_rename(basket, true, cx);
+        // Echoed focus notification while preparation is in flight must not double-activate.
+        owner.activate_drawer_for_rename(basket, false, cx);
+    });
+    cx.run_until_parked();
+
+    let policy = next(&endpoint);
+    assert!(matches!(
+        policy.message,
+        Message::PlatformCommand(PlatformCommand::SetWindowNoActivate(
+            SetWindowNoActivateCommand { enabled: false, .. }
+        ))
+    ));
+    deliver(&owner, policy.id, success(None), cx);
+    let topmost = next(&endpoint);
+    assert!(matches!(
+        topmost.message,
+        Message::PlatformCommand(PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
+            enabled: true,
+            ..
+        }))
+    ));
+    deliver(&owner, topmost.id, success(None), cx);
+    complete_show(&owner, &endpoint, basket, cx);
+
+    let mut activate_count = 0usize;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if matches!(
+            envelope.message,
+            Message::PlatformCommand(PlatformCommand::ActivateWindow(_))
+        ) {
+            activate_count += 1;
+        }
+    }
+    assert_eq!(
+        activate_count, 1,
+        "rename activation must dispatch exactly one native ActivateWindow command"
+    );
+
+    // Passive focus echo after Ready must not dispatch another native ActivateWindow.
+    owner.update(cx, |owner, cx| {
+        owner.activate_drawer_for_rename(basket, false, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        endpoint.try_receive_command_for_contract_test().is_err(),
+        "focus echo on an already-explicit ready drawer must not re-send ActivateWindow"
+    );
+
+    let view = owner.read_with(cx, |owner, _| owner.surfaces[&basket].view.clone());
+    assert!(
+        window
+            .update(cx, |_, window, cx| {
+                view.read(cx).rename_focus_handle(cx).is_focused(window)
+            })
+            .expect("drawer focus"),
+        "focus_drawer must focus the rename input"
+    );
+    assert!(
+        !window
+            .update(cx, |_, window, _| window.is_window_active())
+            .expect("drawer window"),
+        "focus_drawer must never call GPUI window.activate_window() on a hidden-created drawer (replays initial_placement)"
     );
 }

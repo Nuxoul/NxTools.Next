@@ -13,7 +13,14 @@ internal abstract record DesktopManagementCommand
     internal sealed record Cancel(DesktopMoveIdentity Identity) : DesktopManagementCommand;
     internal sealed record QueryEnvironment : DesktopManagementCommand;
     internal sealed record ApplyClientBounds(DesktopMoveIdentity Identity, long SourceWindowHandle,
-        uint SourceProcessId, DesktopRect Bounds) : DesktopManagementCommand;
+        uint SourceProcessId, DesktopRect Bounds, bool Topmost = false) : DesktopManagementCommand;
+    internal sealed record InspectShortcuts(string[] Paths) : DesktopManagementCommand;
+    internal sealed record SyncDuplicateShortcut(ushort Version, Guid OperationId, string DesktopPath,
+        string BasketPath, bool UpdateBasketCopy) : DesktopManagementCommand;
+    internal sealed record RenameItem(ushort Version, Guid OperationId, long SourceWindowHandle,
+        uint SourceProcessId, string Path, string NewName) : DesktopManagementCommand;
+    internal sealed record DeleteItems(ushort Version, Guid OperationId, long SourceWindowHandle,
+        uint SourceProcessId, string[] Paths, bool Recycle) : DesktopManagementCommand;
 }
 
 internal sealed record DesktopMoveReply(ushort Version, Guid OperationId, Guid SessionId, ulong Generation,
@@ -55,12 +62,79 @@ internal static class DesktopManagementContract
                 ? new DesktopManagementCommand.Cancel(cancelled) : null;
         if (action.ValueEquals("apply_client_bounds"))
         {
-            if (!HasFields(data, [.. IdentityFields, "source_window_handle", "source_process_id", "bounds"]) ||
+            if (!HasFields(data, [.. IdentityFields, "source_window_handle", "source_process_id", "bounds", "topmost"]) ||
                 !TryReadIdentity(data, out var boundsIdentity) ||
                 !IsNumber(data, "source_window_handle", out var source) || !source.TryGetInt64(out var sourceHwnd) || sourceHwnd == 0 ||
                 !IsNumber(data, "source_process_id", out var owner) || !owner.TryGetUInt32(out var ownerPid) || ownerPid == 0 ||
-                !TryReadRect(data.GetProperty("bounds"), out var bounds)) return null;
-            return new DesktopManagementCommand.ApplyClientBounds(boundsIdentity, sourceHwnd, ownerPid, bounds);
+                !TryReadRect(data.GetProperty("bounds"), out var bounds) ||
+                data.GetProperty("topmost") is not { ValueKind: JsonValueKind.True or JsonValueKind.False } topmostFlag) return null;
+            return new DesktopManagementCommand.ApplyClientBounds(boundsIdentity, sourceHwnd, ownerPid, bounds, topmostFlag.GetBoolean());
+        }
+        if (action.ValueEquals("inspect_shortcuts"))
+        {
+            if (!HasFields(data, "paths")) return null;
+            var inspectPaths = data.GetProperty("paths");
+            if (inspectPaths.ValueKind != JsonValueKind.Array) return null;
+            var count = inspectPaths.GetArrayLength();
+            if (count is <= 0 or > 512) return null;
+            var resolved = new string[count];
+            var i = 0;
+            foreach (var item in inspectPaths.EnumerateArray())
+            {
+                if (ReadPath(item) is not { } itemPath) return null;
+                resolved[i++] = itemPath;
+            }
+            return new DesktopManagementCommand.InspectShortcuts(resolved);
+        }
+        if (action.ValueEquals("sync_duplicate_shortcut"))
+        {
+            if (!HasFields(data, "version", "operation_id", "desktop_path", "basket_path", "update_basket_copy") ||
+                !IsNumber(data, "version", out var ver) || !ver.TryGetUInt16(out var version) || version != Version ||
+                !TryReadGuid(data, "operation_id", out var opId) ||
+                ReadPath(data.GetProperty("desktop_path")) is not { } desktopPath ||
+                ReadPath(data.GetProperty("basket_path")) is not { } basketPath ||
+                data.GetProperty("update_basket_copy") is not { ValueKind: JsonValueKind.True or JsonValueKind.False } updateFlag)
+                return null;
+            return new DesktopManagementCommand.SyncDuplicateShortcut(
+                version, opId, desktopPath, basketPath, updateFlag.GetBoolean());
+        }
+        if (action.ValueEquals("rename_item"))
+        {
+            if (!HasFields(data, "version", "operation_id", "source_window_handle", "source_process_id", "path", "new_name") ||
+                !IsNumber(data, "version", out var ver) || !ver.TryGetUInt16(out var version) || version != Version ||
+                !TryReadGuid(data, "operation_id", out var opId) ||
+                !IsNumber(data, "source_window_handle", out var renameWindow) || !renameWindow.TryGetInt64(out var renameHwnd) || renameHwnd == 0 ||
+                !IsNumber(data, "source_process_id", out var renameProcess) || !renameProcess.TryGetUInt32(out var renamePid) || renamePid == 0 ||
+                ReadPath(data.GetProperty("path")) is not { } itemPath ||
+                data.GetProperty("new_name") is not { ValueKind: JsonValueKind.String } rawName ||
+                rawName.GetString() is not { } newName ||
+                !DesktopItemActionService.IsValidItemName(newName))
+                return null;
+            return new DesktopManagementCommand.RenameItem(
+                version, opId, renameHwnd, renamePid, itemPath, newName);
+        }
+        if (action.ValueEquals("delete_items"))
+        {
+            if (!HasFields(data, "version", "operation_id", "source_window_handle", "source_process_id", "paths", "recycle") ||
+                !IsNumber(data, "version", out var ver) || !ver.TryGetUInt16(out var version) || version != Version ||
+                !TryReadGuid(data, "operation_id", out var opId) ||
+                !IsNumber(data, "source_window_handle", out var deleteWindow) || !deleteWindow.TryGetInt64(out var deleteHwnd) || deleteHwnd == 0 ||
+                !IsNumber(data, "source_process_id", out var deleteProcess) || !deleteProcess.TryGetUInt32(out var deletePid) || deletePid == 0 ||
+                data.GetProperty("recycle") is not { ValueKind: JsonValueKind.True or JsonValueKind.False } recycleFlag)
+                return null;
+            var deletePaths = data.GetProperty("paths");
+            if (deletePaths.ValueKind != JsonValueKind.Array) return null;
+            var deleteCount = deletePaths.GetArrayLength();
+            if (deleteCount is <= 0 or > 512) return null;
+            var resolvedDelete = new string[deleteCount];
+            var di = 0;
+            foreach (var item in deletePaths.EnumerateArray())
+            {
+                if (ReadPath(item) is not { } deletePath) return null;
+                resolvedDelete[di++] = deletePath;
+            }
+            return new DesktopManagementCommand.DeleteItems(
+                version, opId, deleteHwnd, deletePid, resolvedDelete, recycleFlag.GetBoolean());
         }
         if (!action.ValueEquals("move") || !HasFields(data, MoveFields) || !TryReadIdentity(data, out var identity) ||
             !IsNumber(data, "source_window_handle", out var window) || !window.TryGetInt64(out var hwnd) || hwnd == 0 ||

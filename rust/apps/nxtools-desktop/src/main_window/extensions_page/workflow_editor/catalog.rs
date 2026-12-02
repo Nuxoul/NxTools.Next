@@ -1,12 +1,16 @@
+use crate::icons::MaterialIcon;
 pub(super) use nxtools_extensions::workflow::WorkflowActionKind as Kind;
 use nxtools_extensions::workflow::{
     NotificationLevel, TextBinding, TextComparison, ValueBinding, WorkflowAction,
-    WorkflowDownloadOperation, WorkflowRole, WorkflowStep, WorkflowTextSource, WorkflowValue,
+    WorkflowDefinition, WorkflowDownloadOperation, WorkflowRole, WorkflowStep, WorkflowTextSource,
+    WorkflowValue,
 };
 
 pub(super) trait Catalog {
     fn label(self) -> &'static str;
     fn category(self) -> &'static str;
+    fn icon(self) -> MaterialIcon;
+    fn show_in_palette(self) -> bool;
     fn help(self) -> &'static str;
     fn fresh(self) -> WorkflowStep;
     fn fresh_for(self, role: WorkflowRole) -> WorkflowStep;
@@ -60,13 +64,56 @@ impl Catalog for Kind {
             | Self::Concat
             | Self::Split
             | Self::Join
+            | Self::JoinValues
             | Self::Find
             | Self::Extract
             | Self::UrlEncode
             | Self::UrlDecode => "文本处理",
-            Self::Copy | Self::DerivedHistory | Self::GetText => "剪贴板",
-            _ => "流程",
+            Self::Copy | Self::DerivedHistory | Self::GetText | Self::ReadClipboard => "剪贴板",
+            Self::Open
+            | Self::Program
+            | Self::Notify
+            | Self::ReadDownload
+            | Self::DownloadOperation => "系统与宿主",
+            _ => "流程与变量",
         }
+    }
+
+    fn icon(self) -> MaterialIcon {
+        match self {
+            Self::Trim
+            | Self::Replace
+            | Self::UniqueLines
+            | Self::Uppercase
+            | Self::Lowercase
+            | Self::Concat
+            | Self::Split
+            | Self::Join
+            | Self::JoinValues
+            | Self::Extract => MaterialIcon::TextFields,
+            Self::Find => MaterialIcon::Search,
+            Self::UrlEncode | Self::UrlDecode => MaterialIcon::Language,
+            Self::Copy => MaterialIcon::ContentCopy,
+            Self::GetText | Self::ReadClipboard => MaterialIcon::ContentPaste,
+            Self::DerivedHistory => MaterialIcon::History,
+            Self::Notify => MaterialIcon::Info,
+            Self::Delay => MaterialIcon::ProgressActivity,
+            Self::Open => MaterialIcon::OpenInNew,
+            Self::Program => MaterialIcon::Terminal,
+            Self::ReadDownload | Self::DownloadOperation => MaterialIcon::Download,
+            Self::SetVariable | Self::BindVariable => MaterialIcon::DataObject,
+            Self::If
+            | Self::IfVariable
+            | Self::IfValue
+            | Self::Else
+            | Self::EndIf
+            | Self::Repeat
+            | Self::EndRepeat => MaterialIcon::Dashboard,
+        }
+    }
+
+    fn show_in_palette(self) -> bool {
+        !matches!(self, Self::EndIf | Self::EndRepeat)
     }
 
     fn help(self) -> &'static str {
@@ -296,5 +343,163 @@ impl Catalog for Kind {
             };
         }
         step
+    }
+}
+
+fn short_preview(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    if raw.chars().count() > max_chars {
+        format!("{single}…")
+    } else {
+        single
+    }
+}
+
+/// Quicker-style concise inline summary shown on each step row (`StepNode.StepInfo`).
+pub(super) fn step_summary(
+    step: &WorkflowStep,
+    definition: &WorkflowDefinition,
+    _role: WorkflowRole,
+) -> Option<String> {
+    let comment = step.comment.trim();
+    if !comment.is_empty() {
+        return Some(short_preview(comment, 36));
+    }
+    let var_name = |id: uuid::Uuid| -> String {
+        definition
+            .variables
+            .iter()
+            .find(|v| v.id == id)
+            .map_or_else(|| "未选变量".to_owned(), |v| v.name.clone())
+    };
+    match &step.action {
+        WorkflowAction::Replace { find, replace, .. } => {
+            if find.is_empty() {
+                Some("请填写查找文字".into())
+            } else {
+                Some(format!(
+                    "「{}」→「{}」",
+                    short_preview(find, 12),
+                    short_preview(replace, 12)
+                ))
+            }
+        }
+        WorkflowAction::Concat { separator, .. } => {
+            if separator.is_empty() {
+                Some("直接拼接两段文本".into())
+            } else {
+                Some(format!("分隔符「{}」", short_preview(separator, 10)))
+            }
+        }
+        WorkflowAction::Split { separator, .. } => Some(format!(
+            "按「{}」分割",
+            if separator == "\n" {
+                "换行".into()
+            } else {
+                short_preview(separator, 10)
+            }
+        )),
+        WorkflowAction::Join {
+            variable_id,
+            separator,
+        } => Some(format!(
+            "合并「{}」（分隔「{}」）",
+            var_name(*variable_id),
+            if separator == "\n" {
+                "换行".into()
+            } else {
+                short_preview(separator, 8)
+            }
+        )),
+        WorkflowAction::JoinValues { separator, .. } => Some(format!(
+            "分隔符「{}」",
+            if separator == "\n" {
+                "换行".into()
+            } else {
+                short_preview(separator, 8)
+            }
+        )),
+        WorkflowAction::Find { find, .. } => {
+            if find.is_empty() {
+                Some("请填写查找文字".into())
+            } else {
+                Some(format!("查找「{}」", short_preview(find, 16)))
+            }
+        }
+        WorkflowAction::Extract { start, end, .. } => {
+            if start.is_empty() && end.is_empty() {
+                Some("请填写起止标记".into())
+            } else {
+                Some(format!(
+                    "「{}」…「{}」",
+                    short_preview(start, 10),
+                    short_preview(end, 10)
+                ))
+            }
+        }
+        WorkflowAction::Notify { title, .. } => {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("标题「{}」", short_preview(trimmed, 18)))
+            }
+        }
+        WorkflowAction::Delay { milliseconds } => Some(format!("等待 {milliseconds} ms")),
+        WorkflowAction::Repeat { count } => Some(format!("重复执行 {count} 次")),
+        WorkflowAction::If {
+            comparison, value, ..
+        } => {
+            let op = match comparison {
+                TextComparison::Equals => "等于",
+                TextComparison::NotEquals => "不等于",
+                TextComparison::Contains => "包含",
+                TextComparison::IsEmpty => "为空",
+            };
+            if *comparison == TextComparison::IsEmpty {
+                Some("条件：文本为空".into())
+            } else {
+                Some(format!("条件：{op}「{}」", short_preview(value, 14)))
+            }
+        }
+        WorkflowAction::IfVariable {
+            variable_id,
+            equals,
+        } => Some(format!(
+            "{} == {}",
+            var_name(*variable_id),
+            short_preview(&super::variables::value_summary(equals), 14)
+        )),
+        WorkflowAction::IfValue { equals, .. } => Some(format!(
+            "== {}",
+            short_preview(&super::variables::value_summary(equals), 14)
+        )),
+        WorkflowAction::SetVariable { variable_id, value } => Some(format!(
+            "{} = {}",
+            var_name(*variable_id),
+            short_preview(&super::variables::value_summary(value), 16)
+        )),
+        WorkflowAction::BindVariable { variable_id, .. } => {
+            Some(format!("写入「{}」", var_name(*variable_id)))
+        }
+        WorkflowAction::DownloadOperation { operation, .. } => Some(
+            match operation {
+                WorkflowDownloadOperation::Pause => "暂停任务",
+                WorkflowDownloadOperation::Resume => "继续任务",
+                WorkflowDownloadOperation::Cancel => "取消任务",
+            }
+            .into(),
+        ),
+        WorkflowAction::Program { arguments, .. } if !arguments.is_empty() => {
+            Some(format!("{} 个启动参数", arguments.len()))
+        }
+        WorkflowAction::Else {} => Some("条件不成立时执行".into()),
+        WorkflowAction::EndIf {} => Some("结束（如果）".into()),
+        WorkflowAction::EndRepeat {} => Some("结束（重复）".into()),
+        _ => None,
     }
 }

@@ -29,24 +29,8 @@ fn workflow_window_creation_keeps_the_catalog_in_its_own_window(cx: &mut TestApp
     settle(main);
     assert_eq!(
         main.read(|cx| cx.windows().len()),
-        1,
-        "choosing an entry does not create a draft"
-    );
-    assert!(main.debug_bounds("workflow-create-accept").is_some());
-    click(main, "workflow-create-cancel");
-    assert_eq!(
-        main.read(|cx| cx.windows().len()),
-        1,
-        "cancel must not create a hidden editor"
-    );
-    main.update(|window, cx| {
-        manager.update(cx, |manager, cx| manager.open_workflow(None, window, cx))
-    });
-    click(main, "workflow-create-accept");
-    assert_eq!(
-        main.read(|cx| cx.windows().len()),
         2,
-        "creation must open a separate top-level editor window"
+        "creating a workflow must open the standalone editor window immediately without a blocking role wizard"
     );
     main.update(|window, cx| window.draw(cx).clear(cx));
     assert!(

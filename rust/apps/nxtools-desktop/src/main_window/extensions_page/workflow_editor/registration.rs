@@ -21,9 +21,7 @@ use gpui_kit::{
 };
 use nxtools_extensions::{
     AcceptedInput, DeclarativeAction, Handler, InputKind, UrlMatch,
-    workflow::{
-        WorkflowDefinition, WorkflowDraft, WorkflowResultBinding, WorkflowRole, context_schema,
-    },
+    workflow::{WorkflowDefinition, WorkflowDraft, WorkflowRole, context_schema},
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -384,18 +382,7 @@ impl WorkflowEditor {
         };
         h
     }
-    pub(in crate::main_window) fn initialize_registration_named(
-        &mut self,
-        handler: Handler,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.name.update(cx, |state, cx| {
-            state.set_value(handler.title.clone(), window, cx)
-        });
-        self.initialize_registration(handler, cx);
-    }
-
+    #[cfg(test)]
     pub(in crate::main_window) fn initialize_registration(
         &mut self,
         mut handler: Handler,
@@ -405,6 +392,7 @@ impl WorkflowEditor {
         let role = role(&handler);
         self.checkpoint = self.snapshot(cx);
         if self.definition().steps.is_empty() {
+            use nxtools_extensions::workflow::WorkflowResultBinding;
             self.draft.set_result(match role {
                 WorkflowRole::DownloadResolve => WorkflowResultBinding::NotHandled,
                 WorkflowRole::QuickLaunchCommand | WorkflowRole::QuickLaunchProvider => {

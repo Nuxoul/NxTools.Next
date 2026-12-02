@@ -37,6 +37,11 @@ impl DesktopManagementApplication {
                 .values()
                 .any(|(pending, _, _)| pending == path)
     }
+    pub(super) fn invalidate_drawer_icon(&mut self, path: &Path) {
+        self.icons.cache.remove(path);
+        self.icons.failed.remove(path);
+        self.icons.retries.remove(path);
+    }
     pub(super) fn clear_failed_icons_for_directory(&mut self, directory: &Path) {
         self.icons.failed.retain(|path| {
             path.parent()

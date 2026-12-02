@@ -28,7 +28,7 @@ internal interface IThirdPartyFileManagerOperations
 }
 
 internal sealed record ThirdPartyFileManagerCapture(
-    string CurrentDirectory,
+    string? CurrentDirectory,
     object PaneState);
 
 internal sealed record ThirdPartyFileManagerCaptureAttempt(
@@ -44,7 +44,8 @@ internal static class ThirdPartyFileManagerAdapter
             new DirectoryOpusFileManagerOperations(),
             new TotalCommanderFileManagerOperations(),
             OneCommander,
-            new FilesFileManagerOperations()
+            new FilesFileManagerOperations(),
+            new RustyFilesFileManagerOperations()
         ]);
 
     public static IDisposable BeginLifetime(IPlatformLog log, string role)
@@ -80,7 +81,8 @@ internal static class ThirdPartyFileManagerAdapter
             processName.Equals("totalcmd", StringComparison.OrdinalIgnoreCase) ||
             processName.Equals("totalcmd64", StringComparison.OrdinalIgnoreCase) ||
             processName.Equals("OneCommander", StringComparison.OrdinalIgnoreCase) ||
-            FilesFileManagerOperations.IsFilesProcessName(processName);
+            FilesFileManagerOperations.IsFilesProcessName(processName) ||
+            RustyFilesFileManagerOperations.IsRustyFilesProcessName(processName);
     }
 
     public static ThirdPartyFileManagerCaptureAttempt TryCapture(
@@ -99,6 +101,15 @@ internal static class ThirdPartyFileManagerAdapter
         long windowHandle,
         string? hostContextId) =>
         Registry.IsDirectoryOpusSource(windowHandle, hostContextId);
+    public static ThirdPartyFileManagerContext? TryRefreshRustyFilesSource(
+        long windowHandle,
+        string? hostContextId,
+        ForegroundContext foreground) =>
+        Registry.TryRefreshRustyFilesSource(windowHandle, hostContextId, foreground);
+    public static bool IsRustyFilesSource(
+        long windowHandle,
+        string? hostContextId) =>
+        Registry.IsRustyFilesSource(windowHandle, hostContextId);
 }
 
 internal sealed class ThirdPartyFileManagerSessionRegistry
@@ -174,7 +185,28 @@ internal sealed class ThirdPartyFileManagerSessionRegistry
     public ThirdPartyFileManagerContext? TryRefreshDirectoryOpusSource(
         long windowHandle,
         string? hostContextId,
-        ForegroundContext foreground)
+        ForegroundContext foreground) =>
+        TryRefreshAdapterSource(
+            windowHandle,
+            hostContextId,
+            foreground,
+            "Directory Opus");
+
+    public ThirdPartyFileManagerContext? TryRefreshRustyFilesSource(
+        long windowHandle,
+        string? hostContextId,
+        ForegroundContext foreground) =>
+        TryRefreshAdapterSource(
+            windowHandle,
+            hostContextId,
+            foreground,
+            "RustyFiles");
+
+    private ThirdPartyFileManagerContext? TryRefreshAdapterSource(
+        long windowHandle,
+        string? hostContextId,
+        ForegroundContext foreground,
+        string adapterId)
     {
         if (windowHandle == 0 ||
             foreground.WindowHandle != windowHandle ||
@@ -192,13 +224,14 @@ internal sealed class ThirdPartyFileManagerSessionRegistry
             if (_sessions.TryGetValue(hostContextId, out var active) &&
                 active.WindowHandle == windowHandle &&
                 active.ProcessId == foreground.ProcessId &&
-                active.Adapter.Id.Equals("Directory Opus", StringComparison.Ordinal))
+                active.Adapter.Id.Equals(adapterId, StringComparison.Ordinal))
             {
                 previous = active;
             }
             else if (_consumedDirectoryOpusSources.TryGetValue(hostContextId, out var retired) &&
                      retired.WindowHandle == windowHandle &&
-                     retired.ProcessId == foreground.ProcessId)
+                     retired.ProcessId == foreground.ProcessId &&
+                     retired.Adapter.Id.Equals(adapterId, StringComparison.Ordinal))
             {
                 consumed = retired;
             }
@@ -260,7 +293,18 @@ internal sealed class ThirdPartyFileManagerSessionRegistry
 
     public bool IsDirectoryOpusSource(
         long windowHandle,
-        string? hostContextId)
+        string? hostContextId) =>
+        IsAdapterSource(windowHandle, hostContextId, "Directory Opus");
+
+    public bool IsRustyFilesSource(
+        long windowHandle,
+        string? hostContextId) =>
+        IsAdapterSource(windowHandle, hostContextId, "RustyFiles");
+
+    private bool IsAdapterSource(
+        long windowHandle,
+        string? hostContextId,
+        string adapterId)
     {
         if (windowHandle == 0 || string.IsNullOrWhiteSpace(hostContextId))
         {
@@ -271,9 +315,10 @@ internal sealed class ThirdPartyFileManagerSessionRegistry
             Cleanup(DateTimeOffset.UtcNow);
             return (_sessions.TryGetValue(hostContextId, out var session) &&
                     session.WindowHandle == windowHandle &&
-                    session.Adapter.Id.Equals("Directory Opus", StringComparison.Ordinal)) ||
+                    session.Adapter.Id.Equals(adapterId, StringComparison.Ordinal)) ||
                 (_consumedDirectoryOpusSources.TryGetValue(hostContextId, out var consumed) &&
-                 consumed.WindowHandle == windowHandle);
+                 consumed.WindowHandle == windowHandle &&
+                 consumed.Adapter.Id.Equals(adapterId, StringComparison.Ordinal));
         }
     }
 
@@ -341,7 +386,8 @@ internal sealed class ThirdPartyFileManagerSessionRegistry
         }
         lock (_gate)
         {
-            if (session.Adapter.Id.Equals("Directory Opus", StringComparison.Ordinal))
+            if (session.Adapter.Id.Equals("Directory Opus", StringComparison.Ordinal) ||
+                session.Adapter.Id.Equals("RustyFiles", StringComparison.Ordinal))
             {
                 _consumedDirectoryOpusSources[command.HostContextId!] =
                     new ConsumedDirectoryOpusSource(

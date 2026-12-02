@@ -3,18 +3,22 @@ use super::{
     dialogs::{actions, scroll_body, textarea},
     input,
 };
+use crate::icons::MaterialIcon;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
     alert::Alert,
+    button::{Button, ButtonVariants as _},
     dialog::Dialog,
     form::{Field, Form},
     input::{Input, InputState, Textarea, TextareaState},
     list::ListItem,
     menu::{DropdownMenu as _, PopupMenuItem},
     select::{Select, SelectEvent, SelectState},
+    tag::Tag,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, div, px,
 };
@@ -169,24 +173,63 @@ impl WorkflowEditor {
         let query = self.variable_search.read(cx).value().trim().to_lowercase();
         let locked = self.locked() || self.dialog_open;
         let current = self.variable_selection;
+        let highlighted = self.highlighted_variable;
+        let total = self.definition().variables.len();
+        let unused_count = self
+            .definition()
+            .variables
+            .iter()
+            .filter(|v| self.variable_usage_counts(v.id) == (0, 0))
+            .count();
+        let (info_color, muted_color) = {
+            let theme = cx.theme();
+            (theme.info, theme.muted_foreground)
+        };
         let mut list = div()
             .id("workflow-variable-list")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        let mut matched = 0;
+        let mut matched = 0usize;
         for variable in
             self.definition().variables.iter().filter(|variable| {
                 query.is_empty() || variable.name.to_lowercase().contains(&query)
             })
         {
+            let row_index = matched;
             matched += 1;
             let id = variable.id;
             let name = variable.name.clone();
+            let value_type = variable.default.value_type();
+            let default_preview = format!(
+                "{}（{}）· 默认值：{}",
+                name,
+                type_label(value_type),
+                value_summary(&variable.default)
+            );
+            let (reads, writes) = self.variable_usage_counts(id);
+            let is_highlighted = highlighted == Some(id);
+            let type_tag = match value_type {
+                WorkflowValueType::Text => Tag::info().small().child("文本"),
+                WorkflowValueType::Boolean => Tag::success().small().child("布尔"),
+                WorkflowValueType::Number => Tag::warning().small().child("整数"),
+                WorkflowValueType::TextList => Tag::secondary().small().child("列表"),
+            };
+            let usage_label = if reads == 0 && writes == 0 {
+                "未使用".to_owned()
+            } else {
+                format!("写{writes} 读{reads}")
+            };
+            let usage_color = if is_highlighted {
+                info_color
+            } else {
+                muted_color
+            };
             list = list.child(
                 ListItem::new(id.to_string())
                     .h(px(28.))
                     .py_0()
+                    .px_1()
                     .selected(current == Some(id))
                     .debug_selector(move || format!("workflow-variable-{id}"))
                     .accessibility_label(format!("变量 {name}"))
@@ -203,31 +246,82 @@ impl WorkflowEditor {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .min_w_0()
                             .w_full()
-                            .child(div().truncate().flex_1().child(name))
+                            .child(div().flex_shrink_0().child(type_tag))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(type_label(variable.default.value_type())),
+                                    .id(SharedString::from(format!("workflow-variable-name-{id}")))
+                                    .truncate()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .when(is_highlighted, |row| {
+                                        row.font_semibold().text_color(info_color)
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            default_preview.clone(),
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(usage_color)
+                                    .child(usage_label),
+                            )
+                            .child(
+                                Button::new(format!("workflow-variable-highlight-{id}"))
+                                    .debug_selector(move || {
+                                        format!("workflow-variable-highlight-{row_index}")
+                                    })
+                                    .xsmall()
+                                    .when(is_highlighted, |btn| btn.outline())
+                                    .when(!is_highlighted, |btn| btn.ghost())
+                                    .icon(
+                                        Icon::new(MaterialIcon::ManageSearch)
+                                            .size(px(12.))
+                                            .text_color(if is_highlighted {
+                                                info_color
+                                            } else {
+                                                muted_color
+                                            }),
+                                    )
+                                    .tooltip(if is_highlighted {
+                                        "取消步骤读写高亮"
+                                    } else {
+                                        "在步骤列表中高亮读写此变量的步骤"
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.highlighted_variable =
+                                            if this.highlighted_variable == Some(id) {
+                                                None
+                                            } else {
+                                                Some(id)
+                                            };
+                                        this.variable_selection = Some(id);
+                                        cx.notify();
+                                    })),
                             ),
                     ),
             );
         }
         if matched == 0 {
-            list = list.child(
-                div()
-                    .py_4()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.definition().variables.is_empty() {
-                        "暂无变量。新建变量后，可在步骤中选择输入或保存输出。"
-                    } else {
-                        "没有匹配的变量"
-                    }),
-            );
+            list = list.child(div().py_3().px_1().text_xs().text_color(muted_color).child(
+                if total == 0 {
+                    "暂无变量。点击「新建」或在步骤输出行点「+ 新建」自动生成。"
+                } else {
+                    "没有匹配的变量"
+                },
+            ));
         }
         let mut panel = div()
             .id("workflow-variables")
@@ -241,34 +335,47 @@ impl WorkflowEditor {
             .p_2()
             .child(
                 div()
-                    .font_semibold()
-                    .child(format!("变量 · {}", self.definition().variables.len())),
-            )
-            .child(
-                div()
                     .flex()
-                    .gap_2()
                     .items_center()
+                    .justify_between()
+                    .gap_1()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.variable_search)),
+                            .text_xs()
+                            .font_semibold()
+                            .child(format!("变量定义 ({total})")),
                     )
                     .child(
-                        button("workflow-variable-add", "新建")
-                            .debug_selector(|| "workflow-variable-add".into())
-                            .disabled(locked || self.definition().variables.len() >= 64)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_variable(None, window, cx)
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("workflow-variable-clear-unused")
+                                    .debug_selector(|| "workflow-variable-clear-unused".into())
+                                    .label("清理未使用")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(locked || unused_count == 0)
+                                    .tooltip("一键删除未被任何步骤读写的变量")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_unused_variables(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("workflow-variable-add")
+                                    .debug_selector(|| "workflow-variable-add".into())
+                                    .label("+ 新建")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(locked || total >= 64)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_variable(None, window, cx)
+                                    })),
+                            ),
                     ),
             )
-            .children(
-                self.operation_error
-                    .clone()
-                    .map(|error| Alert::error("workflow-variable-operation-error", error).small()),
-            )
+            .child(Input::new(&self.variable_search).xsmall().cleanable(true))
             .child(list);
         if current.is_some() {
             let view = cx.weak_entity();
@@ -282,9 +389,14 @@ impl WorkflowEditor {
             panel = panel.child(
                 div()
                     .flex()
-                    .gap_2()
+                    .items_center()
+                    .gap_1()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
                         button("workflow-variable-edit", "编辑")
+                            .xsmall()
                             .debug_selector(|| "workflow-variable-edit".into())
                             .disabled(locked)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -293,6 +405,7 @@ impl WorkflowEditor {
                     )
                     .child(
                         button("workflow-variable-delete", "删除")
+                            .xsmall()
                             .debug_selector(|| "workflow-variable-delete".into())
                             .disabled(locked)
                             .on_click(
@@ -301,6 +414,7 @@ impl WorkflowEditor {
                     )
                     .child(
                         button("workflow-variable-order", "排序")
+                            .xsmall()
                             .disabled(locked)
                             .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu;

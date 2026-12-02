@@ -4,16 +4,19 @@ use super::{
     variables::{Choices, ValueFields, choices, refresh_selection, selected, type_label},
 };
 use gpui_kit::component::{
+    Sizable as _, Size,
+    button::Button,
     form::{Field, Form},
     input::{Input, InputState, Textarea, TextareaState},
     select::Select,
 };
 use gpui_kit::{
-    App, Entity, InteractiveElement as _, ParentElement as _, Subscription, Window, div, px,
+    App, Entity, InteractiveElement as _, ParentElement as _, Styled as _, Subscription,
+    WeakEntity, Window, div, px,
 };
 use nxtools_extensions::workflow::{
     OutputMapping, TextComparison, WorkflowAction, WorkflowOutput, WorkflowTextSource,
-    WorkflowValueType, WorkflowVariable,
+    WorkflowValue, WorkflowValueType, WorkflowVariable,
 };
 use uuid::Uuid;
 
@@ -21,6 +24,10 @@ pub(super) struct VariablePicker {
     select: Choices,
     ids: Vec<Option<Uuid>>,
     variables: Vec<WorkflowVariable>,
+    create_index: Option<usize>,
+    create_id: Uuid,
+    create_kind: WorkflowValueType,
+    create_name: Option<Entity<InputState>>,
     _changed: Subscription,
 }
 impl VariablePicker {
@@ -29,6 +36,38 @@ impl VariablePicker {
         kind: Option<WorkflowValueType>,
         current: Option<Uuid>,
         empty: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self::new_inner(variables, kind, current, empty, None, window, cx)
+    }
+
+    pub(super) fn new_with_create(
+        variables: &[WorkflowVariable],
+        kind: WorkflowValueType,
+        current: Option<Uuid>,
+        empty: &'static str,
+        suggested_name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self::new_inner(
+            variables,
+            Some(kind),
+            current,
+            empty,
+            Some(suggested_name),
+            window,
+            cx,
+        )
+    }
+
+    fn new_inner(
+        variables: &[WorkflowVariable],
+        kind: Option<WorkflowValueType>,
+        current: Option<Uuid>,
+        empty: &'static str,
+        suggested_name: Option<&str>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -48,6 +87,32 @@ impl VariablePicker {
                 .into(),
             );
         }
+        let create_id = Uuid::new_v4();
+        let mut create_index = None;
+        let mut create_name = None;
+        if let Some(base_name) = suggested_name
+            && variables.len() < 64
+        {
+            let mut unique = base_name.to_owned();
+            let mut suffix = 2_usize;
+            while variables
+                .iter()
+                .any(|v| v.name.eq_ignore_ascii_case(&unique))
+            {
+                unique = format!("{base_name}{suffix}");
+                suffix += 1;
+            }
+            create_index = Some(ids.len());
+            ids.push(Some(create_id));
+            labels.push(
+                format!(
+                    "＋ 新建{}变量「{unique}」…",
+                    type_label(kind.unwrap_or(WorkflowValueType::Text))
+                )
+                .into(),
+            );
+            create_name = Some(input(unique, window, cx));
+        }
         if current.is_some() && !ids.contains(&current) {
             ids.push(current);
             labels.push("原变量不可用（请重新选择）".into());
@@ -59,6 +124,10 @@ impl VariablePicker {
             select,
             ids,
             variables: variables.to_vec(),
+            create_index,
+            create_id,
+            create_kind: kind.unwrap_or(WorkflowValueType::Text),
+            create_name,
             _changed: changed,
         }
     }
@@ -68,18 +137,54 @@ impl VariablePicker {
         cx: &mut gpui_kit::Context<super::WorkflowEditor>,
     ) {
         super::dialogs::observe_inline(&self.select, subs, cx);
+        if let Some(name) = &self.create_name {
+            super::dialogs::observe_inline(name, subs, cx);
+        }
+    }
+    pub(super) fn is_creating(&self, cx: &App) -> bool {
+        self.create_index
+            .is_some_and(|idx| selected(&self.select, cx) == idx)
+    }
+    pub(super) fn created(&self, cx: &App) -> Option<WorkflowVariable> {
+        if !self.is_creating(cx) {
+            return None;
+        }
+        let name = self
+            .create_name
+            .as_ref()?
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let default = match self.create_kind {
+            WorkflowValueType::Text => WorkflowValue::Text(String::new()),
+            WorkflowValueType::Boolean => WorkflowValue::Boolean(false),
+            WorkflowValueType::Number => WorkflowValue::Number(0),
+            WorkflowValueType::TextList => WorkflowValue::TextList(Vec::new()),
+        };
+        Some(WorkflowVariable {
+            id: self.create_id,
+            name,
+            default,
+        })
     }
     pub(super) fn id(&self, cx: &App) -> Option<Uuid> {
         self.ids.get(selected(&self.select, cx)).copied().flatten()
     }
     pub(super) fn required(&self, cx: &App) -> Result<Uuid, String> {
         let id = self.id(cx).ok_or("请先定义并选择变量。")?;
+        if self.is_creating(cx) {
+            return Ok(id);
+        }
         if !self.variables.iter().any(|variable| variable.id == id) {
             return Err("引用的变量已不存在。".into());
         }
         Ok(id)
     }
     fn kind(&self, cx: &App) -> WorkflowValueType {
+        if self.is_creating(cx) {
+            return self.create_kind;
+        }
         self.variables
             .iter()
             .find(|variable| Some(variable.id) == self.id(cx))
@@ -116,11 +221,12 @@ impl OutputFields {
                         .map(|mapping| mapping.variable_id);
                     (
                         output,
-                        VariablePicker::new(
+                        VariablePicker::new_with_create(
                             variables,
-                            Some(output.value_type()),
+                            output.value_type(),
                             current,
                             "不保存到变量",
+                            suggested_output_variable_name(output),
                             window,
                             cx,
                         ),
@@ -129,19 +235,69 @@ impl OutputFields {
                 .collect(),
         )
     }
-    pub(super) fn fields(&self, mut form: Form) -> Form {
+    pub(super) fn has_pending_new_variable(&self, cx: &App) -> bool {
+        self.0.iter().any(|(_, picker)| picker.is_creating(cx))
+    }
+    pub(super) fn created(&self, cx: &App) -> Vec<WorkflowVariable> {
+        self.0
+            .iter()
+            .filter_map(|(_, picker)| picker.created(cx))
+            .collect()
+    }
+    pub(super) fn fields(
+        &self,
+        mut form: Form,
+        step_id: Uuid,
+        inline_editor: Option<WeakEntity<super::WorkflowEditor>>,
+        cx: &App,
+    ) -> Form {
         if !self.0.is_empty() {
             form = form.child(
                 Field::new()
                     .label("输出到变量")
-                    .description("只列出类型匹配的变量；不保存的输出可以留空。"),
+                    .description("选择已有变量，或点击右侧「+ 新建」一键建好并绑定。"),
             );
         }
         for (output, picker) in &self.0 {
-            form = form.child(picker.field(
-                output_label(*output),
-                format!("workflow-output-{}", output_key(*output)),
-            ));
+            let selector = format!("workflow-output-{}", output_key(*output));
+            let create_btn = inline_editor.clone().map(|editor| {
+                let output_val = *output;
+                let btn_id = format!("workflow-output-quick-create-{}", output_key(*output));
+                Button::new(btn_id.clone())
+                    .debug_selector(move || btn_id.clone())
+                    .label("+ 新建")
+                    .tooltip("立即新建并绑定此输出的匹配变量")
+                    .outline()
+                    .with_size(Size::Small)
+                    .on_click(move |_, window, cx| {
+                        let editor = editor.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = editor.update(cx, |editor, cx| {
+                                editor.quick_create_and_bind_output(step_id, output_val, cx)
+                            });
+                        });
+                    })
+            });
+            let mut row = div().w_full().flex().items_center().gap_2().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(move || selector.clone())
+                    .child(Select::new(&picker.select)),
+            );
+            if let Some(btn) = create_btn {
+                row = row.child(btn);
+            }
+            form = form.child(Field::new().label(output_label(*output)).child(row));
+            if picker.is_creating(cx)
+                && let Some(name_input) = &picker.create_name
+            {
+                form = form.child(
+                    Field::new()
+                        .label("新输出变量名")
+                        .child(Input::new(name_input)),
+                );
+            }
         }
         form
     }
@@ -164,6 +320,29 @@ impl OutputFields {
                 })
             })
             .collect()
+    }
+}
+
+pub(super) fn suggested_output_variable_name(output: WorkflowOutput) -> &'static str {
+    match output {
+        WorkflowOutput::Success => "是否成功",
+        WorkflowOutput::Content => "文本内容",
+        WorkflowOutput::UrlEncodedContent => "编码文本",
+        WorkflowOutput::SourceUrl => "来源网址",
+        WorkflowOutput::ErrorMessage => "错误消息",
+        WorkflowOutput::Items => "文本列表",
+        WorkflowOutput::Count => "项数",
+        WorkflowOutput::Found => "是否找到",
+        WorkflowOutput::Index => "匹配位置",
+        WorkflowOutput::ItemId => "记录ID",
+        WorkflowOutput::Kind => "内容类型",
+        WorkflowOutput::Paths => "文件路径",
+        WorkflowOutput::Width => "图片宽度",
+        WorkflowOutput::Height => "图片高度",
+        WorkflowOutput::TaskId => "任务ID",
+        WorkflowOutput::Status => "任务状态",
+        WorkflowOutput::FileName => "文件名",
+        WorkflowOutput::SaveDirectory => "保存目录",
     }
 }
 fn output_key(output: WorkflowOutput) -> &'static str {
@@ -513,13 +692,13 @@ mod tests {
                 .iter()
                 .find(|(output, _)| *output == WorkflowOutput::Success)
                 .expect("success output");
-            assert_eq!(success.ids, [None, Some(flag.id)]);
+            assert_eq!(success.ids, [None, Some(flag.id), Some(success.create_id)]);
             let (_, content) = form
                 .0
                 .iter()
                 .find(|(output, _)| *output == WorkflowOutput::Content)
                 .expect("content output");
-            assert_eq!(content.ids, [None, Some(text.id)]);
+            assert_eq!(content.ids, [None, Some(text.id), Some(content.create_id)]);
             success.select.update(cx, |select, cx| {
                 select.set_selected_index(Some(IndexPath::default().row(1)), window, cx)
             });

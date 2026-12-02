@@ -98,6 +98,7 @@ internal sealed partial class WindowsPlatformAdapter
         private readonly WindowMaterialOwner? _windowMaterials;
         private readonly PendingMaterialPublication _pendingMaterial = new();
         private readonly DesktopEnvironmentNotifier? _desktopEnvironment;
+        private readonly DesktopShortcutWatcher? _desktopShortcuts;
         private readonly FileDialogRecognitionRetry _fileDialogRecognitionRetry =
             new(FileDialogRecognitionMaxAttempts);
         private readonly FileDialogRecognitionRetry _directorySourceRecognitionRetry =
@@ -268,6 +269,7 @@ internal sealed partial class WindowsPlatformAdapter
             _directoryOpusFocusHook = InstallOptionalWindowEventHook(EventObjectFocus);
             _taskbarOverlayMoveSizeEndHook = InstallOptionalWindowEventHook(EventSystemMoveSizeEnd);
             _desktopEnvironment = new((value, token) => _events.WriteAsync(value, token), _log);
+            _desktopShortcuts = new((value, token) => _events.WriteAsync(value, token), _log);
             SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
             SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
             SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
@@ -1319,9 +1321,7 @@ internal sealed partial class WindowsPlatformAdapter
                         snapshot,
                         context.WindowHandle,
                         _autoQuickSwitch.LatestSource is { } source &&
-                        ThirdPartyFileManagerAdapter.IsDirectoryOpusSource(
-                            source.Context.WindowHandle,
-                            source.Context.HostContextId)))
+                        IsDialogReturnRefreshableSource(source)))
                 {
                     var reusedFileDialog = FileDialogWindowAdapter.TryCapture(context);
                     if (reusedFileDialog is not null)
@@ -1470,6 +1470,23 @@ internal sealed partial class WindowsPlatformAdapter
             var source = attempt.Context;
             if (source is not null &&
                 source.Host.Equals(
+                    DirectoryNavigationAdapter.FileDialogHost,
+                    StringComparison.Ordinal))
+            {
+                CompleteDirectorySourceRecognition(windowHandle);
+                if (foreground.WindowHandle == windowHandle)
+                {
+                    var recognized = new FileDialogContext(
+                        source.WindowHandle,
+                        source.CurrentDirectory);
+                    CompleteFileDialogRecognition(windowHandle);
+                    ProcessFileDialogSearchHost(foreground, recognized);
+                    ProcessRecognizedFileDialog(recognized);
+                }
+                return;
+            }
+            if (source is not null &&
+                source.Host.Equals(
                     DirectoryNavigationAdapter.ThirdPartyFileManagerHost,
                     StringComparison.Ordinal))
             {
@@ -1577,6 +1594,96 @@ internal sealed partial class WindowsPlatformAdapter
                 (UIntPtr)DirectorySourceRecognitionTimerId);
             _directorySourceRecognitionStartedAt = 0;
             _directorySourceRecognitionWindowHandle = 0;
+        }
+
+        private static bool IsDialogReturnRefreshableSource(
+            AutoQuickSwitchDirectorySource source) =>
+            ThirdPartyFileManagerAdapter.IsDirectoryOpusSource(
+                source.Context.WindowHandle,
+                source.Context.HostContextId) ||
+            ThirdPartyFileManagerAdapter.IsRustyFilesSource(
+                source.Context.WindowHandle,
+                source.Context.HostContextId);
+
+        private bool RefreshDialogReturnSourceFromWindow(
+            AutoQuickSwitchDirectorySource previous,
+            string stage) =>
+            ThirdPartyFileManagerAdapter.IsRustyFilesSource(
+                previous.Context.WindowHandle,
+                previous.Context.HostContextId)
+                ? RefreshRustyFilesSourceFromWindow(previous, stage)
+                : RefreshDirectoryOpusSourceFromWindow(previous, stage);
+
+        private bool RefreshRustyFilesSourceFromWindow(
+            AutoQuickSwitchDirectorySource previous,
+            string stage)
+        {
+            if (string.IsNullOrWhiteSpace(previous.Context.HostContextId))
+            {
+                return false;
+            }
+            var started = Stopwatch.GetTimestamp();
+            var correlationId = Guid.NewGuid();
+            _log.Write(
+                "info",
+                "quick_launch.rustyfiles_source_refresh_started",
+                correlationId,
+                new Dictionary<string, object?>
+                {
+                    ["source_window_handle"] = previous.Context.WindowHandle,
+                    ["stage"] = stage
+                });
+            var foreground = _foregroundContextProvider.Capture(
+                new IntPtr(previous.Context.WindowHandle));
+            var refreshed = ThirdPartyFileManagerAdapter.TryRefreshRustyFilesSource(
+                previous.Context.WindowHandle,
+                previous.Context.HostContextId,
+                foreground);
+            if (refreshed is null)
+            {
+                _log.Write(
+                    "warning",
+                    "quick_launch.rustyfiles_source_refresh_failed",
+                    correlationId,
+                    fields: new Dictionary<string, object?>
+                    {
+                        ["source_window_handle"] = previous.Context.WindowHandle,
+                        ["stage"] = stage,
+                        ["success"] = false,
+                        ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+                    });
+                return false;
+            }
+
+            var refreshedContext = previous.Context with
+            {
+                CurrentDirectory = refreshed.CurrentDirectory,
+                HostContextId = refreshed.HostContextId
+            };
+            var changed = _autoQuickSwitch.RefreshDirectorySource(
+                refreshedContext,
+                DirectorySourceDisplayName(foreground.ProcessName, refreshedContext));
+            _log.Write(
+                "info",
+                changed
+                    ? "quick_launch.rustyfiles_source_refresh_succeeded"
+                    : "quick_launch.rustyfiles_source_refresh_unchanged",
+                correlationId,
+                fields: new Dictionary<string, object?>
+                {
+                    ["source_window_handle"] = refreshed.WindowHandle,
+                    ["stage"] = stage,
+                    ["success"] = true,
+                    ["path_changed"] = changed,
+                    ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+                });
+            if (changed &&
+                _fileDialogSearchHostVisible &&
+                _activeFileDialogSearchHost is { } snapshot)
+            {
+                PublishFileDialogSearchHost(snapshot, force: true);
+            }
+            return true;
         }
 
         private bool RefreshDirectoryOpusSourceFromWindow(
@@ -1778,10 +1885,8 @@ internal sealed partial class WindowsPlatformAdapter
             var candidate = DirectoryOpusDialogReturnRefresh.Observe(
                 _autoQuickSwitch,
                 target,
-                source => ThirdPartyFileManagerAdapter.IsDirectoryOpusSource(
-                    source.Context.WindowHandle,
-                    source.Context.HostContextId),
-                source => RefreshDirectoryOpusSourceFromWindow(
+                IsDialogReturnRefreshableSource,
+                source => RefreshDialogReturnSourceFromWindow(
                     source,
                     "dialog_return"));
             if (candidate is not null)
@@ -1936,6 +2041,7 @@ internal sealed partial class WindowsPlatformAdapter
                         "totalcmd" or "totalcmd64" => "Total Commander",
                         "onecommander" => "OneCommander",
                         "files" => "Files",
+                        "rustyfiles" => "RustyFiles",
                         _ => "File Manager"
                     },
                 _ => "File Manager"
@@ -2072,6 +2178,13 @@ internal sealed partial class WindowsPlatformAdapter
             }
             if (fileDialog is not null)
             {
+                if (_autoQuickSwitch.LatestSource is { } latest &&
+                    ThirdPartyFileManagerAdapter.IsRustyFilesSource(
+                        latest.Context.WindowHandle,
+                        latest.Context.HostContextId))
+                {
+                    _ = RefreshRustyFilesSourceFromWindow(latest, "dialog_open");
+                }
                 PublishFileDialogSearchHost(fileDialog);
                 return;
             }
@@ -3312,6 +3425,7 @@ internal sealed partial class WindowsPlatformAdapter
             CancelExplorerDirectoryCapture("stopped", stop: true);
             ConfigureTrayIcon(false, string.Empty);
             _desktopEnvironment?.Dispose();
+            _desktopShortcuts?.Dispose();
             _systemMotionStopped = true;
             _pendingMotion.Stop();
             _pendingTheme.Stop();

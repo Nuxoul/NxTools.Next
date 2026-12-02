@@ -16,7 +16,7 @@ internal sealed record DesktopClientBoundsReply(ushort Version, Guid OperationId
 internal static class DesktopClientBoundsService
 {
     internal static WindowsCommandResult Apply(DesktopManagementCommand.ApplyClientBounds command, uint peerProcessId,
-        Action? registerOwnedWindow = null)
+        Action? registerOwnedWindow = null, Action<string, string>? onDiagnostic = null)
     {
         var ownerError = new WindowMaterialNative().ValidateWindow(command.SourceWindowHandle, peerProcessId);
         if (peerProcessId == 0 || peerProcessId != command.SourceProcessId || ownerError != 0)
@@ -43,21 +43,52 @@ internal static class DesktopClientBoundsService
                 if (x is < int.MinValue or > int.MaxValue || y is < int.MinValue or > int.MaxValue ||
                     width is <= 0 or > int.MaxValue || height is <= 0 or > int.MaxValue)
                     return Failed("desktop_management_bounds_out_of_range", 87);
-                // Strip WS_EX_TOPMOST (GPUI PopUp starts topmost) and sink behind normal windows.
+                // Expanded drawers promote to HWND_TOPMOST above normal apps; collapsed edge tabs
+                // strip WS_EX_TOPMOST (GPUI PopUp starts topmost) and sink behind normal windows.
                 // No SHOWWINDOW or activation mutation; hidden stays hidden until frame-qualified reveal.
-                if ((GetWindowLongPtrW(window, -20).ToInt64() & 0x00000008L) != 0)
-                    _ = SetWindowPos(window, new nint(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-                if (!SetWindowPos(window, new nint(1), (int)x, (int)y, (int)width, (int)height, 0x0010 | 0x0020))
-                    return Failed("desktop_management_bounds_apply_failed", Marshal.GetLastPInvokeError());
+                if (command.Topmost)
+                {
+                    if (!SetWindowPos(window, new nint(-1), (int)x, (int)y, (int)width, (int)height, 0x0010 | 0x0020))
+                        return Failed("desktop_management_bounds_apply_failed", Marshal.GetLastPInvokeError());
+                    if ((GetWindowLongPtrW(window, -20).ToInt64() & 0x00000008L) == 0)
+                    {
+                        // Windows 11 can ignore HWND_TOPMOST when combined with move/size/frame-changed
+                        // from a non-activating cross-process call; retry pure Z-order promotion alone.
+                        _ = SetWindowPos(window, new nint(0), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                        _ = SetWindowPos(window, new nint(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                    }
+                }
+                else
+                {
+                    if ((GetWindowLongPtrW(window, -20).ToInt64() & 0x00000008L) != 0)
+                        _ = SetWindowPos(window, new nint(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                    if (!SetWindowPos(window, new nint(1), (int)x, (int)y, (int)width, (int)height, 0x0010 | 0x0020))
+                        return Failed("desktop_management_bounds_apply_failed", Marshal.GetLastPInvokeError());
+                }
                 if (!TryRead(window, out outer, out client))
                     return Failed("desktop_management_bounds_read_failed", Marshal.GetLastPInvokeError());
                 var id = command.Identity;
                 var dpi = GetDpiForWindow(window);
+                var actualTopmost = (GetWindowLongPtrW(window, -20).ToInt64() & 0x00000008L) != 0;
                 var reply = new DesktopClientBoundsReply(id.Version, id.OperationId, id.SessionId, id.Generation,
                     command.SourceWindowHandle, client, outer, dpi, IsWindowVisible(window));
                 var data = JsonSerializer.Serialize(reply, JsonDefaults.Options);
-                if (client == target && dpi is >= 48 and <= 960) return new(true, Data: data);
-                if (attempt == 2) return new(false, "desktop_management_bounds_mismatch", Data: data, NativeErrorCode: 13);
+                var geometryOk = client == target && dpi is >= 48 and <= 960;
+                if (geometryOk && actualTopmost == command.Topmost) return new(true, Data: data);
+                if (attempt == 2)
+                {
+                    // If Windows blocked WS_EX_TOPMOST on an expanded drawer whose exact client bounds
+                    // and DPI are confirmed, keep the window usable at HWND_TOP and log the deferral
+                    // instead of hiding the basket with a hard bounds failure.
+                    if (command.Topmost && geometryOk && !actualTopmost)
+                    {
+                        _ = SetWindowPos(window, new nint(0), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                        onDiagnostic?.Invoke("bounds.topmost_deferred", "desktop_management_topmost_deferred");
+                        return new(true, Data: data);
+                    }
+                    return new(false, "desktop_management_bounds_mismatch", Data: data, NativeErrorCode: 13);
+                }
+                if (geometryOk && actualTopmost != command.Topmost) Thread.Sleep(10);
             }
             return Failed("desktop_management_bounds_mismatch", 13);
         }

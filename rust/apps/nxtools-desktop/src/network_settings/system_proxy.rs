@@ -131,7 +131,7 @@ impl NetworkSettingsView {
         }
         cx.notify();
     }
-    pub(super) fn render_system_proxy(&self) -> gpui_kit::AnyElement {
+    pub(super) fn render_system_proxy(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let mut body = div()
             .debug_selector(|| "network-settings-system-proxy".into())
             .flex()
@@ -140,7 +140,7 @@ impl NetworkSettingsView {
         let message = if self.proxy_loading {
             "正在读取系统代理…"
         } else if self.proxy_read_failed {
-            "无法读取系统代理，请重新选择系统代理重试。"
+            "无法读取系统代理，请点击重试或检查系统网络配置。"
         } else if let Some(snapshot) = &self.proxy_snapshot {
             if snapshot.pac_configured || snapshot.auto_detect {
                 "系统启用了自动代理配置（PAC / 自动检测），实际地址可能随目标变化。"
@@ -153,7 +153,35 @@ impl NetworkSettingsView {
             "系统代理尚未读取。"
         };
         if !message.is_empty() {
-            body = body.child(gpui_kit::component::label::Label::new(message).text_sm());
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        gpui_kit::component::label::Label::new(message)
+                            .text_sm()
+                            .text_color(if self.proxy_read_failed {
+                                self.theme.danger
+                            } else {
+                                self.theme.text_secondary
+                            }),
+                    )
+                    .when(self.proxy_read_failed, |row| {
+                        row.child(
+                            action_button("network-settings-system-proxy-retry", "重新读取")
+                                .outline()
+                                .small()
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.saving {
+                                        this.select_proxy_mode(NetworkProxyMode::System, cx);
+                                    }
+                                })),
+                        )
+                    }),
+            );
         }
         for (protocol, host, port) in &self.proxy_rows {
             body = body.child(

@@ -70,6 +70,13 @@ impl FontSettingsDraft {
         }
     }
 
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.selector
+            .read(cx)
+            .selected_value()
+            .is_some_and(|selected| selected != &self.baseline)
+    }
+
     pub(super) fn validated_family(&self, cx: &App) -> Result<String, String> {
         let selected = self
             .selector

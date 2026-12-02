@@ -3,6 +3,7 @@ use crate::theme::Theme;
 use crate::ui::metrics::SETTINGS_FOOTER_HEIGHT;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::{
     AnyElement, FontWeight, IntoElement, Length, SharedString, Window, div, prelude::*, px,
 };
@@ -206,13 +207,11 @@ pub(crate) fn feature_settings_window(
                                             div()
                                                 .id(ids.status)
                                                 .debug_selector(move || ids.status.into())
-                                                .text_xs()
-                                                .text_color(if enabled {
-                                                    theme.success
+                                                .child(if enabled {
+                                                    Tag::success().small().child(status)
                                                 } else {
-                                                    theme.text_secondary
-                                                })
-                                                .child(status),
+                                                    Tag::secondary().small().child(status)
+                                                }),
                                         )
                                         .child(
                                             div()

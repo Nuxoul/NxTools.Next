@@ -112,11 +112,23 @@ fn default_panel_height() -> f32 {
     320.0
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DesktopManagementSettings {
     pub enabled: bool,
     pub baskets: Vec<DesktopBasket>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_sync_desktop_shortcuts: bool,
+}
+
+impl Default for DesktopManagementSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            baskets: Vec::new(),
+            auto_sync_desktop_shortcuts: true,
+        }
+    }
 }
 
 impl DesktopManagementSettings {
@@ -234,6 +246,9 @@ impl DesktopManagementSettings {
         }
         if desired.enabled != baseline.enabled {
             self.enabled = desired.enabled;
+        }
+        if desired.auto_sync_desktop_shortcuts != baseline.auto_sync_desktop_shortcuts {
+            self.auto_sync_desktop_shortcuts = desired.auto_sync_desktop_shortcuts;
         }
         Ok(())
     }

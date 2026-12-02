@@ -3,7 +3,8 @@ use super::*;
 use gpui_kit::component::{
     ActiveTheme as _, StyledExt as _, label::Label, list::ListItem, tag::Tag,
 };
-use nxtools_extensions::InstalledPackage;
+use gpui_kit::{MouseButton, SharedString};
+use nxtools_extensions::{DeclarativeAction, InstalledPackage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttentionReason {
@@ -60,6 +61,21 @@ impl ExtensionManagerView {
                 .handlers
                 .iter()
                 .all(|handler| handler.feature == "downloads" && handler.entry == "resolve");
+        let is_workflow = package.manifest.runtime.is_none()
+            && package
+                .manifest
+                .handlers
+                .iter()
+                .any(|handler| matches!(handler.action, DeclarativeAction::Workflow { .. }));
+        let runnable_tool_handler = (is_workflow && package.enabled)
+            .then(|| {
+                package.manifest.handlers.iter().find(|handler| {
+                    handler.feature == "tools"
+                        && matches!(handler.action, DeclarativeAction::Workflow { .. })
+                })
+            })
+            .flatten()
+            .map(|handler| handler.id.clone());
         let action = if configure { "设置" } else { "查看使用" };
         let reason = self.attention_reason(package, cx);
         let status = reason
@@ -94,6 +110,95 @@ impl ExtensionManagerView {
         } else {
             locations.join("、")
         };
+        let busy = self.application.read(cx).busy;
+        let quick_edit_view = cx.entity().downgrade();
+        let quick_edit_id = id.clone();
+        let quick_run_app = self.application.downgrade();
+        let quick_run_id = id.clone();
+        let primary_color = cx.theme().primary;
+        let border_color = cx.theme().border;
+        let mut footer_actions = div().flex().items_center().flex_shrink_0().gap_2();
+        if let Some(handler_id) = runnable_tool_handler {
+            footer_actions = footer_actions.child(
+                div()
+                    .id(SharedString::from(format!("extension-quick-run-{id}")))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("extension-quick-run-{id}")
+                    })
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(primary_color.opacity(0.45))
+                    .bg(primary_color.opacity(0.10))
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(primary_color)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(primary_color.opacity(0.18)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        if busy {
+                            return;
+                        }
+                        if let Some(application) = quick_run_app.upgrade() {
+                            workspace::workflow_manual_input(
+                                application,
+                                quick_run_id.clone(),
+                                handler_id.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .child("运行"),
+            );
+        }
+        if is_workflow {
+            footer_actions = footer_actions.child(
+                div()
+                    .id(SharedString::from(format!("extension-quick-edit-{id}")))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("extension-quick-edit-{id}")
+                    })
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(border_color)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(primary_color)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(primary_color.opacity(0.12)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        if busy {
+                            return;
+                        }
+                        let view = quick_edit_view.clone();
+                        let id = quick_edit_id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.open_workflow(Some(id), window, cx);
+                            });
+                        });
+                    })
+                    .child("编辑流程"),
+            );
+        }
+        footer_actions = footer_actions.child(
+            div()
+                .debug_selector(move || format!("extension-catalog-action:{action}"))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(primary_color)
+                .child(Label::new(format!("{action} →"))),
+        );
         let content = ListItem::new(format!("extension-package-{id}"))
             .w_full()
             .min_w_0()
@@ -160,16 +265,7 @@ impl ExtensionManagerView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(location),
                             )
-                            .child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("extension-catalog-action:{action}")
-                                    })
-                                    .flex_shrink_0()
-                                    .text_sm()
-                                    .text_color(cx.theme().primary)
-                                    .child(Label::new(format!("{action} →"))),
-                            ),
+                            .child(footer_actions),
                     ),
             );
         let selector = format!("extension-manage-{id}");

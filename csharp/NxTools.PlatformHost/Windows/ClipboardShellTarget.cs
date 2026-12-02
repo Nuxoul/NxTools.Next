@@ -126,7 +126,11 @@ internal sealed record ShellTarget(ShellTargetKind Kind, string Target)
         }
         var extension = Path.GetExtension(value);
         return extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
-               extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
+               extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".msi", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".msc", StringComparison.OrdinalIgnoreCase);
     }
 
     public WindowsCommandResult Launch(Action<string>? stageChanged = null) => LaunchCore(stageChanged, null, Process.Start);

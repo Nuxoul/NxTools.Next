@@ -114,6 +114,7 @@ impl ArchiveSettingsView {
 
     pub(super) fn temp_items(&self, owner: WeakEntity<Self>) -> Vec<SettingItem> {
         let path = self.temp_path.clone();
+        let baseline = self.temp_baseline.clone();
         let temp_policy = self.settings.temp.clone();
         let pending = self.temp_picker_pending;
         let path_owner = owner.clone();
@@ -121,11 +122,13 @@ impl ArchiveSettingsView {
         let hours_owner = owner.clone();
         vec![
             SettingItem::new("临时目录", SettingField::render(move |_, _, cx| {
+                let theme = Theme::active(cx);
                 let browse_owner = path_owner.clone();
                 let save_owner = path_owner.clone();
                 let default_owner = path_owner.clone();
                 let reload_owner = path_owner.clone();
                 let raw = path.read(cx).value().to_string();
+                let dirty = raw != baseline;
                 let mut candidate_policy = temp_policy.clone();
                 candidate_policy.base_directory = raw.clone();
                 let effective = candidate_policy.validate().is_ok().then(|| {
@@ -136,22 +139,65 @@ impl ArchiveSettingsView {
                 }).flatten();
                 let copy_value = effective.as_ref().map(|value| value.display().to_string());
                 let copy_disabled = copy_value.is_none();
+                let status_tag = if copy_disabled {
+                    Tag::danger().small().child("不可用")
+                } else if raw.is_empty() {
+                    Tag::secondary().small().child("默认")
+                } else {
+                    Tag::info().small().child("自定义")
+                };
                 div().w_full().flex().flex_col().gap_2()
-                    .child(Input::new(&path).aria_label("压缩包临时目录").w_full())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(Input::new(&path).aria_label("压缩包临时目录").w_full()))
+                            .child(Button::new("archive-temp-browse").debug_selector(|| "archive-temp-browse".into()).label("浏览…").outline().with_size(Size::Medium).loading(pending).disabled(pending).on_click(move |_, _, cx| {
+                                let owner = browse_owner.clone();
+                                cx.defer(move |cx| { let _ = owner.update(cx, |view, cx| view.pick_temp_path(cx)); });
+                            })),
+                    )
                     .child(
                         div()
                             .debug_selector(|| "archive-temp-effective-path".into())
                             .w_full()
                             .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border_subtle)
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(gpui_kit::component::label::Label::new(
-                                if copy_disabled { "当前目录 · 不可用" } else if raw.is_empty() { "当前有效目录 · 默认" } else { "当前有效目录 · 自定义" }
-                            ).text_sm())
-                            .child(gpui_kit::component::label::Label::new(
-                                copy_value.clone().unwrap_or_else(|| "请输入有效绝对目录，或使用默认目录".into())
-                            ).text_sm().w_full())
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(gpui_kit::component::label::Label::new("当前有效目录").text_xs().text_color(theme.text_muted))
+                                            .child(status_tag),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .font_family(crate::ui::typography::UI_MONO_FONT_FAMILY)
+                                            .text_xs()
+                                            .whitespace_normal()
+                                            .child(copy_value.clone().unwrap_or_else(|| "请输入有效绝对目录，或使用默认目录".into())),
+                                    ),
+                            )
                             .child(Button::new("archive-temp-copy-effective")
                                 .label("复制有效路径")
                                 .outline()
@@ -163,15 +209,12 @@ impl ArchiveSettingsView {
                                     }
                                 })),
                     )
-                    .child(div().flex().flex_wrap().gap_2()
-                        .child(Button::new("archive-temp-browse").debug_selector(|| "archive-temp-browse".into()).label("浏览…").outline().with_size(Size::Small).loading(pending).disabled(pending).on_click(move |_, _, cx| {
-                            let owner = browse_owner.clone();
-                            cx.defer(move |cx| { let _ = owner.update(cx, |view, cx| view.pick_temp_path(cx)); });
-                        }))
-                        .child(Button::new("archive-temp-save").debug_selector(|| "archive-temp-save".into()).label("保存目录").outline().with_size(Size::Small).on_click(move |_, window, cx| {
+                    .child(div().flex().items_center().flex_wrap().gap_2()
+                        .child(Button::new("archive-temp-save").debug_selector(|| "archive-temp-save".into()).label("保存目录").when(dirty, |btn| btn.primary()).when(!dirty, |btn| btn.outline()).with_size(Size::Small).on_click(move |_, window, cx| {
                             let owner = save_owner.clone(); let source = window.window_handle();
                             cx.defer(move |cx| { let _ = source.update(cx, |_, window, cx| { let _ = owner.update(cx, |view, cx| view.save_temp_path(window, cx)); }); });
                         }))
+                        .when(dirty, |row| row.child(Tag::warning().small().child("未保存")))
                         .child(Button::new("archive-temp-default").debug_selector(|| "archive-temp-default".into()).label("使用默认目录").outline().with_size(Size::Small).on_click(move |_, window, cx| {
                             let owner = default_owner.clone(); let source = window.window_handle();
                             cx.defer(move |cx| { let _ = source.update(cx, |_, window, cx| { let _ = owner.update(cx, |view, cx| {
@@ -200,7 +243,6 @@ impl ArchiveSettingsView {
                 },
             ).w(crate::ui::metrics::ordinary_rem(200.))),
             self.switch(owner, "archive-temp-child-exit", "可追踪子进程退出后尝试清理", self.settings.temp.cleanup_on_child_exit, |settings, value| settings.temp.cleanup_on_child_exit = value),
-            note("清理范围", "只影响新打开条目的专属缓存。活动租约、被编辑或锁定文件不会强制删除；无可追踪进程时保留原关闭／到期清理。保留期不是删除期限。"),
         ]
     }
 }

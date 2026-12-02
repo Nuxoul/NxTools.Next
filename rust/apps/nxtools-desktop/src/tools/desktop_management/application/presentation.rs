@@ -36,6 +36,12 @@ enum Phase {
     Hidden,
     Failed,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawerFocusTarget {
+    Search,
+    Rename,
+}
+
 pub(super) struct DrawerSurface {
     window: AnyWindowHandle,
     view: Entity<DrawerView>,
@@ -47,8 +53,9 @@ pub(super) struct DrawerSurface {
     hovered: bool,
     drag_over: bool,
     explicit: bool,
+    pending_focus: Option<DrawerFocusTarget>,
     no_activate_applied: Option<bool>,
-    topmost_cleared: bool,
+    topmost_applied: Option<bool>,
     opened_at: Option<Instant>,
     origin: Option<(AnyWindowHandle, Option<FocusHandle>)>,
     epoch: Uuid,
@@ -214,7 +221,7 @@ impl DesktopManagementApplication {
         let epoch = surface.epoch;
         let desired_no_activate = !surface.explicit;
         let fast_visible = surface.visible
-            && surface.topmost_cleared
+            && surface.topmost_applied.is_some()
             && surface.no_activate_applied == Some(desired_no_activate)
             && runtime::receipt(surface.window, cx).is_some();
         surface.phase = if fast_visible {
@@ -263,7 +270,7 @@ impl DesktopManagementApplication {
             }),
             Phase::Topmost => PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
                 window_handle: hwnd,
-                enabled: false,
+                enabled: surface.expanded,
             }),
             Phase::Bounds => unreachable!("serialized client-bounds owner"),
             Phase::Show => PlatformCommand::SetWindowVisibility(SetWindowVisibilityCommand {
@@ -304,6 +311,7 @@ impl DesktopManagementApplication {
                 self.session,
                 self.generation,
                 surface.rect(),
+                surface.expanded,
             );
             surface.phase = Phase::Bounds;
             surface.pending = Some((receipt, Phase::Bounds));
@@ -366,7 +374,7 @@ impl DesktopManagementApplication {
             }
             Phase::Topmost => {
                 if let Some(surface) = self.surfaces.get_mut(&basket) {
-                    surface.topmost_cleared = true;
+                    surface.topmost_applied = Some(surface.expanded);
                 }
                 self.send_drawer_stage(basket, Phase::Bounds, cx);
             }
@@ -379,6 +387,7 @@ impl DesktopManagementApplication {
                     surface.bounds_generation,
                     surface.hwnd,
                     surface.rect(),
+                    surface.expanded,
                     (surface.placement.dpi, surface.visible),
                 ) {
                     self.drawer_failed(
@@ -388,6 +397,10 @@ impl DesktopManagementApplication {
                     );
                     return true;
                 }
+                if let Some(surface) = self.surfaces.get_mut(&basket) {
+                    surface.topmost_applied = Some(surface.expanded);
+                }
+                let surface = self.surfaces.get(&basket).expect("current drawer");
                 if surface.visible && runtime::receipt(surface.window, cx).is_some() {
                     let surface = self.surfaces.get_mut(&basket).expect("current drawer");
                     surface.phase = Phase::Ready;
@@ -559,7 +572,7 @@ impl DesktopManagementApplication {
             surface.sticky = false;
             surface.explicit = false;
             surface.no_activate_applied = None;
-            surface.topmost_cleared = false;
+            surface.topmost_applied = None;
             surface.opened_at = None;
             surface.origin = None;
             surface.hovered = false;
@@ -586,9 +599,56 @@ impl DesktopManagementApplication {
         cx.notify();
     }
     pub(crate) fn open_drawer_by_click(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        // Clicking the desktop tab expands the drawer and keeps it open until collapsed,
-        // while retaining WS_EX_NOACTIVATE so it stays at desktop bottom Z-order.
+        // Clicking the desktop tab expands the drawer above normal windows (HWND_TOPMOST)
+        // while retaining WS_EX_NOACTIVATE until search/explicit focus.
         self.change_drawer_expanded(id, true, false, true, false, cx);
+    }
+    pub(crate) fn activate_drawer_for_search(
+        &mut self,
+        id: Uuid,
+        focus_search: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_drawer_for_text_input(id, DrawerFocusTarget::Search, focus_search, cx);
+    }
+    pub(crate) fn activate_drawer_for_rename(
+        &mut self,
+        id: Uuid,
+        focus_rename: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_drawer_for_text_input(id, DrawerFocusTarget::Rename, focus_rename, cx);
+    }
+    fn activate_drawer_for_text_input(
+        &mut self,
+        id: Uuid,
+        target: DrawerFocusTarget,
+        refocus_if_ready: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.enabled {
+            return;
+        }
+        let Some(surface) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        if !surface.expanded || surface.closing {
+            return;
+        }
+        surface.sticky = true;
+        if surface.explicit && surface.phase == Phase::Ready {
+            if refocus_if_ready {
+                surface.pending_focus = Some(target);
+                self.focus_drawer(id, cx);
+            }
+            return;
+        }
+        surface.pending_focus = Some(target);
+        if !surface.explicit {
+            surface.explicit = true;
+            self.prepare_drawer(id, false, cx);
+            cx.notify();
+        }
     }
     pub(super) fn dismiss_drawer(&mut self, id: Uuid, cx: &mut Context<Self>) {
         // External dismissal (clicking outside or launching an item) must not yank focus
@@ -617,6 +677,7 @@ impl DesktopManagementApplication {
                     && !surface.closing
                     && !surface.pinned
                     && !surface.drag_over
+                    && !surface.view.read(cx).is_text_input_active()
                     && surface.phase == Phase::Ready
                     && surface.hwnd != pointer.root_window_handle
                     && surface.hwnd != pointer.window_handle
@@ -755,6 +816,7 @@ impl DesktopManagementApplication {
         }
         let return_to = if !expanded {
             surface.explicit = false;
+            surface.pending_focus = None;
             surface.origin.take()
         } else {
             None
@@ -776,9 +838,10 @@ impl DesktopManagementApplication {
         cx.notify();
     }
     fn focus_drawer(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(surface) = self.surfaces.get(&id) else {
+        let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
+        let target = surface.pending_focus.take();
         let view = surface.view.clone();
         let window = surface.window;
         let _ = self.platform.send_command(PlatformCommand::ActivateWindow(
@@ -800,9 +863,16 @@ impl DesktopManagementApplication {
             if !current {
                 return;
             }
+            // Never call GPUI window.activate_window() on a hidden-created drawer:
+            // WindowsWindow retains initial_placement (0, 0, 112, 32) and activate() replays it
+            // through SetWindowPlacement, shrinking/teleporting the expanded drawer.
+            // Native foreground/focus activation is owned by PlatformCommand::ActivateWindow.
             let _ = window.update(cx, |_, window, cx| {
-                window.activate_window();
-                let focus = view.read(cx).focus_handle();
+                let focus = match target {
+                    Some(DrawerFocusTarget::Search) => view.read(cx).search_focus_handle(cx),
+                    Some(DrawerFocusTarget::Rename) => view.read(cx).rename_focus_handle(cx),
+                    None => view.read(cx).focus_handle(),
+                };
                 focus.focus(window, cx);
             });
         });
@@ -812,6 +882,7 @@ impl DesktopManagementApplication {
             || self.restore_scan.is_some()
             || self.editing.is_some()
             || self.picker_receipt.is_some()
+            || self.item_action_receipt.is_some()
             || self.drag.as_ref().is_some_and(|drag| !drag.finished)
             || self.tab_drag.is_some()
     }
@@ -1259,6 +1330,7 @@ fn client_bounds_command(
     session_id: Uuid,
     generation: u64,
     bounds: DesktopRect,
+    topmost: bool,
 ) -> PlatformCommand {
     PlatformCommand::DesktopManagement(DesktopManagementCommand::ApplyClientBounds(
         nxtools_protocol::desktop_management::DesktopClientBoundsCommand {
@@ -1269,9 +1341,14 @@ fn client_bounds_command(
             source_window_handle: hwnd,
             source_process_id: std::process::id(),
             bounds,
+            topmost,
         },
     ))
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "verifies exact bounds command identity, geometry, Z-order and native facts"
+)]
 fn client_bounds_match(
     result: &PlatformCommandResult,
     operation_id: Uuid,
@@ -1279,6 +1356,7 @@ fn client_bounds_match(
     generation: u64,
     hwnd: i64,
     bounds: DesktopRect,
+    topmost: bool,
     facts: (u32, bool),
 ) -> bool {
     let command = nxtools_protocol::desktop_management::DesktopClientBoundsCommand {
@@ -1289,6 +1367,7 @@ fn client_bounds_match(
         source_window_handle: hwnd,
         source_process_id: std::process::id(),
         bounds,
+        topmost,
     };
     result
         .data
@@ -1341,7 +1420,7 @@ fn create_drawer_surface(
                     std::sync::atomic::AtomicI64::new(1000);
                 hwnd = NEXT_HWND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let content = cx.new(|cx| DrawerView::new(owner, id, cx));
+            let content = cx.new(|cx| DrawerView::new(owner, id, window, cx));
             view = Some(content.clone());
             cx.new(|cx| crate::ui::popup_surface::root(content, window, cx))
         },
@@ -1362,8 +1441,9 @@ fn create_drawer_surface(
                 hovered: false,
                 drag_over: false,
                 explicit: false,
+                pending_focus: None,
                 no_activate_applied: None,
-                topmost_cleared: false,
+                topmost_applied: None,
                 opened_at: None,
                 origin: None,
                 epoch: Uuid::new_v4(),

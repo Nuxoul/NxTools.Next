@@ -6,9 +6,6 @@ use gpui_kit::component::{
     form::{Field, Form},
     select::{Select, SelectState},
 };
-use nxtools_extensions::workflow::WorkflowRole;
-use std::{cell::RefCell, rc::Rc};
-use workflow_editor::registration::{RegistrationForm, default_handler};
 
 impl ExtensionManagerView {
     pub(super) fn open_workflow(
@@ -121,82 +118,15 @@ impl ExtensionManagerView {
                 });
             }
         } else {
-            window.defer(cx, move |window, cx| {
-                let fields = Rc::new(RegistrationForm::new(
-                    default_handler(WorkflowRole::ClipboardAction),
-                    window,
-                    cx,
-                ));
-                let error = Rc::new(RefCell::new(None::<String>));
-                window.open_dialog(cx, move |dialog: Dialog, window, cx| {
-                    let accepted = fields.clone();
-                    let error_ok = error.clone();
-                    let application = application.clone();
-                    let manager = manager.clone();
-                    dialog
-                        .title("创建功能 · 接入与触发")
-                        .w(px(560.))
-                        .overlay_closable(false)
-                        .bg(crate::theme::overlay_background(cx))
-                        .child(
-                            workflow_editor::dialogs::scroll_body("workflow-create-body", window)
-                                .child(fields.fields(cx)),
-                        )
-                        .footer(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .children(
-                                    error
-                                        .borrow()
-                                        .clone()
-                                        .map(|e| Alert::error("workflow-create-error", e).small()),
-                                )
-                                .child(workflow_editor::dialogs::actions(
-                                    "workflow-create-accept",
-                                    "创建功能",
-                                    "workflow-create-cancel",
-                                    "取消",
-                                )),
-                        )
-                        .on_ok(move |_, window, cx| match accepted.finish(cx) {
-                            Err(e) => {
-                                *error_ok.borrow_mut() = Some(e);
-                                window.refresh();
-                                false
-                            }
-                            Ok(handler) => {
-                                let application = application.clone();
-                                let manager = manager.clone();
-                                cx.defer(move |cx| {
-                                    match workflow_window::open(application, None, cx).and_then(
-                                        |handle| {
-                                            workflow_window::editor(handle, cx)
-                                                .map(|editor| (handle, editor))
-                                        },
-                                    ) {
-                                        Ok((handle, editor)) => {
-                                            let _ = handle.update(cx, |_, window, cx| {
-                                                editor.update(cx, |editor, cx| {
-                                                    editor.initialize_registration_named(
-                                                        handler, window, cx,
-                                                    )
-                                                })
-                                            });
-                                        }
-                                        Err(_) => {
-                                            let _ = manager.update(cx, |manager, cx| {
-                                                manager.draft_error =
-                                                    Some("无法创建功能编辑器，请重试。".into());
-                                                cx.notify();
-                                            });
-                                        }
-                                    }
-                                });
-                                true
-                            }
-                        })
-                });
+            // Open the standalone action editor immediately without a blocking upfront role wizard;
+            // entry/trigger binding remains editable inside the editor's properties panel.
+            cx.defer(move |cx| {
+                if workflow_window::open(application, None, cx).is_err() {
+                    let _ = manager.update(cx, |manager, cx| {
+                        manager.draft_error = Some("无法创建功能编辑器，请重试。".into());
+                        cx.notify();
+                    });
+                }
             });
         }
         cx.notify();

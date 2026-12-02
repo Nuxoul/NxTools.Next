@@ -279,6 +279,7 @@ private static extern bool GetClientRect(
 
         internal static bool ActivateWindow(IntPtr target, IntPtr focusWindow)
         {
+            WindowsKeyboardHookPlatform.EnsureThreadMessageQueue();
             if (IsIconic(target))
             {
                 _ = ShowWindow(target, SwRestore);

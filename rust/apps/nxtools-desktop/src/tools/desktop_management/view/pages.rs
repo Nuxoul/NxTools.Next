@@ -20,7 +20,7 @@ impl DrawerView {
     pub(super) fn reconcile_pages(
         &mut self,
         basket: &nxtools_core::DesktopBasket,
-        snapshot: Option<(u64, usize, bool, Option<EntryCategory>)>,
+        snapshot: Option<(u64, usize, bool, Option<EntryCategory>, u64)>,
         count: usize,
         cx: &App,
     ) {

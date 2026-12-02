@@ -25,16 +25,19 @@ use nxtools_network::{NetworkPolicy, proxy_mode_name};
 use nxtools_protocol::{ConfigureDesktopShellCommand, PlatformCommand};
 use tracing::{info, warn};
 
+use crate::icons::MaterialIcon;
 use crate::notifications::NotificationCenter;
 use crate::theme::Theme;
 use crate::ui::components::action::{SegmentedOption, action_button, primary_action_button};
 use crate::ui::components::field::inline_error;
 use crate::ui::components::settings::{SettingsShellIds, dialog_footer, settings_shell};
 use crate::ui::components::titlebar::client_titlebar;
+use gpui_kit::component::Icon;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::setting::{SelectIndex, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 
 mod blacklist;
 mod data_directory;
@@ -68,6 +71,14 @@ enum GlobalSettingsTab {
     Blacklist,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum BlacklistScopeFilter {
+    #[default]
+    All,
+    Clipboard,
+    QuickLaunch,
+}
+
 const GLOBAL_SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 const GLOBAL_SETTINGS_WINDOW_HEIGHT: f32 = 480.0;
 
@@ -82,6 +93,7 @@ pub(crate) struct NetworkSettingsApplication {
     draft_busy: Rc<std::cell::Cell<bool>>,
     clipboard: Option<WeakEntity<crate::clipboard::ClipboardApplication>>,
     quick_launch: Option<WeakEntity<crate::quick_launch::QuickLaunchApplication>>,
+    active_view: Option<WeakEntity<NetworkSettingsView>>,
     #[cfg(test)]
     settings_view: Option<Entity<NetworkSettingsView>>,
     pending_apply: Option<PendingGlobalSettingsApply>,
@@ -171,6 +183,7 @@ impl NetworkSettingsApplication {
             draft_busy: Rc::new(std::cell::Cell::new(false)),
             clipboard: None,
             quick_launch: None,
+            active_view: None,
             #[cfg(test)]
             settings_view: None,
             pending_apply: None,
@@ -215,12 +228,23 @@ impl NetworkSettingsApplication {
     }
 
     pub(crate) fn open_window(&mut self, cx: &mut Context<Self>) {
+        self.open_window_on_page(0, cx);
+    }
+
+    pub(crate) fn open_window_on_page(&mut self, initial_page: usize, cx: &mut Context<Self>) {
+        let target_page = initial_page.min(4);
         if let Some(window) = self.window {
             if cx.windows().contains(&window) {
+                if let Some(view) = self.active_view.clone() {
+                    let _ = view.update(cx, |view, cx| {
+                        view.select_initial_page(target_page, cx);
+                    });
+                }
                 self.prepare_material_window(window, false, cx);
                 return;
             }
             self.window = None;
+            self.active_view = None;
         }
 
         match AppConfig::load_from(&self.config_path) {
@@ -246,6 +270,8 @@ impl NetworkSettingsApplication {
         let application = cx.entity();
         let settings = self.config.network.clone();
         let system = self.config.system.clone();
+        let active_view_slot = Rc::new(RefCell::new(None));
+        let opened_active_view_slot = Rc::clone(&active_view_slot);
         #[cfg(test)]
         let view_slot = Rc::new(RefCell::new(None));
         #[cfg(test)]
@@ -291,6 +317,7 @@ impl NetworkSettingsApplication {
                                 application.cancel_process_window_pick(id, "closed", cx);
                             }
                             application.window = None;
+                            application.active_view = None;
                             #[cfg(test)]
                             {
                                 application.settings_view = None;
@@ -300,7 +327,7 @@ impl NetworkSettingsApplication {
                     })
                 });
                 let view = cx.new(|cx| {
-                    NetworkSettingsView::new(
+                    let mut view = NetworkSettingsView::new(
                         application,
                         settings,
                         system,
@@ -308,8 +335,20 @@ impl NetworkSettingsApplication {
                         draft_busy,
                         window,
                         cx,
-                    )
+                    );
+                    if target_page != 0 {
+                        view.initial_page = Some(target_page);
+                        view.tab = match target_page {
+                            1 => GlobalSettingsTab::Network,
+                            2 => GlobalSettingsTab::Blacklist,
+                            _ => GlobalSettingsTab::General,
+                        };
+                    }
+                    view
                 });
+                opened_active_view_slot
+                    .borrow_mut()
+                    .replace(view.downgrade());
                 #[cfg(test)]
                 opened_view_slot.borrow_mut().replace(view.clone());
                 cx.new(|cx| Root::new(view, window, cx))
@@ -318,6 +357,7 @@ impl NetworkSettingsApplication {
         match opened {
             Ok(window) => {
                 self.window = Some(window.into());
+                self.active_view = active_view_slot.borrow_mut().take();
                 #[cfg(test)]
                 {
                     self.settings_view = view_slot.borrow_mut().take();
@@ -349,6 +389,7 @@ impl NetworkSettingsApplication {
         let Some(window) = self.window.take() else {
             return;
         };
+        self.active_view = None;
         #[cfg(test)]
         {
             self.settings_view = None;
@@ -881,10 +922,18 @@ struct NetworkSettingsView {
     proxy_loading: bool,
     proxy_read_failed: bool,
     tab: GlobalSettingsTab,
+    initial_page: Option<usize>,
+    page_revision: u64,
+    baseline_network: NetworkSettings,
+    baseline_rules: Vec<ProcessBlacklistRule>,
+    baseline_suppress_in_fullscreen: bool,
     rules: Vec<ProcessBlacklistRule>,
     suppress_in_fullscreen: bool,
     process_input: Entity<InputState>,
     _process_enter: gpui_kit::Subscription,
+    blacklist_filter_input: Entity<InputState>,
+    _blacklist_filter_change: gpui_kit::Subscription,
+    blacklist_scope_filter: BlacklistScopeFilter,
     editing_rule: Option<usize>,
     process_window_pick: Option<uuid::Uuid>,
     new_disable_clipboard: bool,
@@ -908,6 +957,9 @@ impl NetworkSettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let baseline_network = settings.clone();
+        let baseline_rules = blacklist.entries();
+        let baseline_suppress_in_fullscreen = blacklist.suppress_in_fullscreen.unwrap_or(true);
         let host = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(settings.proxy.host)
@@ -929,6 +981,17 @@ impl NetworkSettingsView {
                     && this.process_window_pick.is_none()
                 {
                     this.add_rule(window, cx);
+                }
+            },
+        );
+        let blacklist_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索已添加的应用..."));
+        let blacklist_filter_change = cx.subscribe_in(
+            &blacklist_filter_input,
+            window,
+            |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         );
@@ -998,10 +1061,18 @@ impl NetworkSettingsView {
             proxy_loading: settings.proxy.mode == NetworkProxyMode::System,
             proxy_read_failed: false,
             tab: GlobalSettingsTab::General,
-            rules: blacklist.entries(),
-            suppress_in_fullscreen: blacklist.suppress_in_fullscreen.unwrap_or(true),
+            initial_page: None,
+            page_revision: 0,
+            baseline_network,
+            baseline_rules: baseline_rules.clone(),
+            baseline_suppress_in_fullscreen,
+            rules: baseline_rules,
+            suppress_in_fullscreen: baseline_suppress_in_fullscreen,
             process_input,
             _process_enter: process_enter,
+            blacklist_filter_input,
+            _blacklist_filter_change: blacklist_filter_change,
+            blacklist_scope_filter: BlacklistScopeFilter::All,
             editing_rule: None,
             process_window_pick: None,
             new_disable_clipboard: true,
@@ -1010,6 +1081,46 @@ impl NetworkSettingsView {
             draft_busy,
             error: None,
         }
+    }
+
+    fn select_initial_page(&mut self, page_ix: usize, cx: &mut Context<Self>) {
+        self.initial_page = Some(page_ix.min(4));
+        self.tab = match page_ix {
+            1 => GlobalSettingsTab::Network,
+            2 => GlobalSettingsTab::Blacklist,
+            _ => GlobalSettingsTab::General,
+        };
+        self.page_revision = self.page_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn is_dirty(&self, cx: &gpui_kit::App) -> bool {
+        let duration_changed = self
+            .notification_duration
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            != Some(self.baseline_system.notification_duration_seconds);
+        let proxy_changed = self.mode != self.baseline_network.proxy.mode
+            || (self.mode == NetworkProxyMode::ManualHttp
+                && (self.host.read(cx).value().trim() != self.baseline_network.proxy.host
+                    || self.port.read(cx).value().trim()
+                        != self.baseline_network.proxy.port.to_string()));
+        self.start_on_login_silently != self.baseline_system.start_on_login_silently
+            || self.close_to_tray != self.baseline_system.close_to_tray
+            || self.theme_preference != self.baseline_system.theme
+            || self.notification_position != self.baseline_system.notification_position
+            || duration_changed
+            || self.material.selected(cx) != self.baseline_system.material_style
+            || self.material.tuning(cx) != self.baseline_system.material_tuning
+            || self.ui_font.is_dirty(cx)
+            || proxy_changed
+            || self.rules != self.baseline_rules
+            || self.suppress_in_fullscreen != self.baseline_suppress_in_fullscreen
+            || !self.process_input.read(cx).value().trim().is_empty()
+            || self.editing_rule.is_some()
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1210,7 +1321,7 @@ impl NetworkSettingsView {
             }
             3 => {
                 if self.mode == NetworkProxyMode::System {
-                    return self.render_system_proxy();
+                    return self.render_system_proxy(cx);
                 }
                 let disabled = self.mode != NetworkProxyMode::ManualHttp || self.saving;
                 Form::vertical()
@@ -1250,6 +1361,7 @@ impl NetworkSettingsView {
                 let selected = self.notification_position;
                 action_button("global-notification-position", selected.label())
                     .outline()
+                    .dropdown_caret(true)
                     .with_size(gpui_kit::component::Size::Medium)
                     .disabled(self.saving)
                     .dropdown_menu(move |menu, window, _| {
@@ -1338,38 +1450,108 @@ impl Render for NetworkSettingsView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .when(slot != 3, |body| body.px_3())
+                    .when(matches!(slot, 4..=6), |body| body.px_3())
                     .child(control)
             })
             .keywords([keywords])
         };
         let pages = vec![
-            SettingPage::new("常规").resettable(false).group(SettingGroup::new().items([
-                ordinary(0, "开机静默启动", "登录 Windows 后在后台启动，不主动弹出主窗口"),
-                ordinary(1, "关闭到托盘", "关闭主窗口时继续在后台运行；托盘左键恢复，右键可退出"),
-                ordinary(7, "通知位置", "通知相对操作所在屏幕的工作区显示在左上、上中、右上、左下、下中或右下；保存后生效"),
-                ordinary(8, "通知停留时间", "1–60 秒，默认 6 秒；仅影响新通知。鼠标悬停任一通知时暂停整个通知列表的剩余时间，移开后继续倒计时"),
-            ])),
-            SettingPage::new("网络").resettable(false).group(SettingGroup::new().items([
-                ordinary(2, "代理模式", "下载、剪贴板和速启中的实际联网操作共享；本地 IPC 与索引不使用"),
-                complex(3, "代理服务器 地址 端口 HTTP"),
-                SettingItem::render(|_, _, _| div().debug_selector(|| "network-settings-policy-note".into())
-                    .text_sm().child("仅支持 HTTP 代理；修改只影响新开始或重新继续的操作。选择手动 HTTP 后填写地址和端口。\n不支持 PAC 或代理密码；敏感凭据不会写入配置。"))
-                    .keywords(["支持 HTTP PAC 密码"]),
-            ])),
-            SettingPage::new("应用黑名单").resettable(false).group(SettingGroup::new().items([
-                complex(5, "添加应用 编辑应用 进程名 更新"),
-                complex(4, "应用黑名单 进程 禁用剪贴板 禁用速启 应用规则 全屏 独占全屏 无边框全屏 呼出"),
-            ])),
-            SettingPage::new("外观").resettable(false).group(SettingGroup::new().items([
-                ordinary(11, "主题风格", "实底或亚克力（Windows 10 为“磨砂”）；所有窗口与弹出面板统一使用该材质。配色、深浅色和字体独立，应用后生效。"),
-                ordinary(13, "内容层不透明度", "磨砂风格下内容区的不透明度；越高文字越清晰，应用后生效。"),
-                complex(6, "主题 浅色 深色 石墨 雾蓝 松石 暖砂 Latte Frappe Catppuccin Gruvbox Solarized 跟随系统"),
-                ordinary(10, "界面字体", "搜索并选择已安装的中文或英文字体；应用后生效。不支持的字形使用系统回退，等宽诊断字体不变。"),
-            ])),
-            SettingPage::new("数据").resettable(false).group(SettingGroup::new().items([
-                complex(9, "软件数据目录 存储位置 迁移 重启"),
-            ])),
+            SettingPage::new("常规")
+                .icon(Icon::new(MaterialIcon::Settings))
+                .resettable(false)
+                .group(SettingGroup::new().title("启动与托盘").items([
+                    ordinary(
+                        0,
+                        "开机静默启动",
+                        "登录 Windows 后在后台启动，不主动弹出主窗口",
+                    ),
+                    ordinary(
+                        1,
+                        "关闭到托盘",
+                        "关闭主窗口时继续在后台运行；托盘左键恢复，右键可退出",
+                    ),
+                ]))
+                .group(SettingGroup::new().title("通知").items([
+                    ordinary(
+                        7,
+                        "通知位置",
+                        "通知相对操作所在屏幕的工作区显示在左上、上中、右上、左下、下中或右下；保存后生效",
+                    ),
+                    ordinary(
+                        8,
+                        "通知停留时间",
+                        "1–60 秒，默认 6 秒；仅影响新通知。鼠标悬停任一通知时暂停整个通知列表的剩余时间，移开后继续倒计时",
+                    ),
+                ])),
+            SettingPage::new("网络")
+                .icon(Icon::new(MaterialIcon::Language))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .title("代理设置")
+                        .items([
+                            ordinary(
+                                2,
+                                "代理模式",
+                                "下载、剪贴板和速启中的实际联网操作共享；本地 IPC 与索引不使用",
+                            ),
+                            complex(3, "代理服务器 地址 端口 HTTP"),
+                        ])
+                        .footer(|_, _| {
+                            div()
+                                .debug_selector(|| "network-settings-policy-note".into())
+                                .child("仅支持 HTTP 代理；修改只影响新开始或重新继续的操作。不支持 PAC 或代理密码，敏感凭据不会写入配置。")
+                        }),
+                ),
+            SettingPage::new("应用黑名单")
+                .icon(Icon::new(MaterialIcon::Cancel))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .items([
+                            complex(5, "添加应用 编辑应用 进程名 更新"),
+                            complex(
+                                4,
+                                "应用黑名单 进程 禁用剪贴板 禁用速启 应用规则 全屏 独占全屏 无边框全屏 呼出",
+                            ),
+                        ]),
+                ),
+            SettingPage::new("外观")
+                .icon(Icon::new(MaterialIcon::Dashboard))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .items([
+                            ordinary(
+                                11,
+                                "主题风格",
+                                "实底或亚克力（Windows 10 为“磨砂”）；所有窗口与弹出面板统一使用该材质。配色、深浅色和字体独立，应用后生效。",
+                            ),
+                            ordinary(
+                                13,
+                                "内容层不透明度",
+                                "磨砂／亚克力风格下内容区的不透明度；越高文字越清晰，实底风格下不生效。",
+                            ),
+                            complex(
+                                6,
+                                "主题 浅色 深色 石墨 雾蓝 松石 暖砂 Latte Frappe Catppuccin Gruvbox Solarized 跟随系统",
+                            ),
+                            ordinary(
+                                10,
+                                "界面字体",
+                                "搜索并选择已安装的中文或英文字体；应用后生效。不支持的字形使用系统回退，等宽诊断字体不变。",
+                            ),
+                        ]),
+                ),
+            SettingPage::new("数据")
+                .icon(Icon::new(MaterialIcon::Folder))
+                .resettable(false)
+                .group(SettingGroup::new().title("软件数据目录").items([complex(
+                    9,
+                    "软件数据目录 存储位置 迁移 重启",
+                )])),
         ];
         let application = self.application.clone();
         let titlebar = client_titlebar(
@@ -1384,24 +1566,33 @@ impl Render for NetworkSettingsView {
                 });
             },
         );
-        let page_seed = [
-            GlobalSettingsTab::General,
-            GlobalSettingsTab::Network,
-            GlobalSettingsTab::Blacklist,
-        ]
-        .iter()
-        .position(|tab| *tab == self.tab)
-        .unwrap_or(0);
-        let settings = Settings::new("global-official-settings")
-            .small()
-            .sidebar_width(px(128.0))
-            .sidebar_size_range(px(128.0)..px(200.0))
-            .with_group_variant(GroupBoxVariant::Normal)
-            .default_selected_index(SelectIndex {
-                page_ix: page_seed,
-                ..Default::default()
-            })
-            .pages(pages);
+        let page_seed = self.initial_page.unwrap_or_else(|| {
+            [
+                GlobalSettingsTab::General,
+                GlobalSettingsTab::Network,
+                GlobalSettingsTab::Blacklist,
+            ]
+            .iter()
+            .position(|tab| *tab == self.tab)
+            .unwrap_or(0)
+        });
+        let settings = if self.page_revision == 0 {
+            Settings::new("global-official-settings")
+        } else {
+            Settings::new(gpui_kit::SharedString::from(format!(
+                "global-official-settings-{}",
+                self.page_revision
+            )))
+        }
+        .small()
+        .sidebar_width(px(164.0))
+        .sidebar_size_range(px(148.0)..px(200.0))
+        .with_group_variant(GroupBoxVariant::Outline)
+        .default_selected_index(SelectIndex {
+            page_ix: page_seed,
+            ..Default::default()
+        })
+        .pages(pages);
         let content =
             div()
                 .debug_selector(|| "global-settings-workspace".into())
@@ -1435,43 +1626,56 @@ impl Render for NetworkSettingsView {
                     )
                 })
                 .into_any_element();
+        let dirty = self.is_dirty(cx);
         let footer_application = self.application.clone();
         let footer_actions = div()
+            .w_full()
             .flex()
             .items_center()
+            .justify_between()
             .gap_2()
+            .child(div().flex().items_center().gap_2().when(dirty, |row| {
+                row.child(Tag::warning().small().child("有未应用的更改"))
+            }))
             .child(
                 div()
-                    .debug_selector(|| "network-settings-cancel".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        action_button("network-settings-cancel-button", "取消")
-                            .disabled(self.saving)
-                            .on_click(move |_, _, cx| {
-                                let application = footer_application.clone();
-                                cx.defer(move |cx| {
-                                    application
-                                        .update(cx, |application, cx| application.close_window(cx));
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "network-settings-save".into())
+                        div()
+                            .debug_selector(|| "network-settings-cancel".into())
+                            .child(
+                                action_button("network-settings-cancel-button", "取消")
+                                    .disabled(self.saving)
+                                    .on_click(move |_, _, cx| {
+                                        let application = footer_application.clone();
+                                        cx.defer(move |cx| {
+                                            application.update(cx, |application, cx| {
+                                                application.close_window(cx)
+                                            });
+                                        });
+                                    }),
+                            ),
+                    )
                     .child(
-                        primary_action_button(
-                            "network-settings-save-button",
-                            "应用全局设置",
-                            if self.saving {
-                                "正在应用…"
-                            } else {
-                                "应用"
-                            },
-                            theme,
-                            self.saving,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        div()
+                            .debug_selector(|| "network-settings-save".into())
+                            .child(
+                                primary_action_button(
+                                    "network-settings-save-button",
+                                    "应用全局设置",
+                                    if self.saving {
+                                        "正在应用…"
+                                    } else {
+                                        "应用"
+                                    },
+                                    theme,
+                                    self.saving,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                            ),
                     ),
             )
             .into_any_element();

@@ -653,7 +653,7 @@ fn package_matches(package: &nxtools_extensions::InstalledPackage, query: &str) 
         })
 }
 
-fn workflow_manual_input(
+pub(super) fn workflow_manual_input(
     application: Entity<ExtensionApplication>,
     package_id: String,
     handler_id: String,

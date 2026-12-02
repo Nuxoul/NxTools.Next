@@ -79,6 +79,14 @@ fn emit_build_metadata() {
     }
 
     println!("cargo:rerun-if-env-changed=RUSTC");
+    println!("cargo:rerun-if-env-changed=NXTOOLS_RELEASE_SEQUENCE");
+    if let Some(sequence) = env::var("NXTOOLS_RELEASE_SEQUENCE")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&value| value > 0)
+    {
+        println!("cargo:rustc-env=NXTOOLS_RELEASE_SEQUENCE={sequence}");
+    }
     if let Some(target) = env::var_os("TARGET") {
         println!(
             "cargo:rustc-env=NXTOOLS_BUILD_TARGET={}",

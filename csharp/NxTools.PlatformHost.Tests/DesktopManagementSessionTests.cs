@@ -381,9 +381,14 @@ internal static class DesktopManagementSessionTests
         await PlatformPipeClient.DispatchDesktopManagementAsync(request, session,
             new PlatformCommandSequenceDispatcher(), queue.Writer, CancellationToken.None).WaitAsync(Deadline);
         var response = await queue.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
-        var snapshot = ParseEnvironment(response.Payload.GetProperty("success").GetBoolean(), response.Payload.GetProperty("data").GetString());
+        var snapshot = ParseEnvironment(
+            response.Payload.GetProperty("success").GetBoolean(),
+            response.Payload.GetProperty("data").GetString(),
+            response.Payload.TryGetProperty("error", out var err) ? err.GetString() : null);
         Check(response.CorrelationId == request.Id && snapshot.GetProperty("desktop_directory").GetString() == missingDesktop &&
-            snapshot.GetProperty("documents_directory").ValueKind == JsonValueKind.Null && knownFolders.Count == 2 && !Directory.Exists(missing),
+            snapshot.GetProperty("documents_directory").ValueKind == JsonValueKind.Null &&
+            snapshot.GetProperty("public_desktop_directory").ValueKind == JsonValueKind.Null &&
+            knownFolders.Count == 3 && !Directory.Exists(missing),
             "Query redirected an absent Documents/Desktop path, created storage or lost correlation.");
         var missingDesktopResult = DesktopEnvironmentService.Query((_, _) => (unchecked((int)0x80070003), null));
         Check(!missingDesktopResult.Success && missingDesktopResult.Data is null && missingDesktopResult.NativeErrorCode == unchecked((int)0x80070003),
@@ -393,9 +398,9 @@ internal static class DesktopManagementSessionTests
     private static void WindowsCommandEnvironmentCheck()
     {
         var first = DesktopEnvironmentService.Query();
-        var firstSnapshot = ParseEnvironment(first.Success, first.Data);
+        var firstSnapshot = ParseEnvironment(first.Success, first.Data, first.Error);
         var second = DesktopEnvironmentService.Query();
-        var secondSnapshot = ParseEnvironment(second.Success, second.Data);
+        var secondSnapshot = ParseEnvironment(second.Success, second.Data, second.Error);
         Check(Path.IsPathFullyQualified(firstSnapshot.GetProperty("desktop_directory").GetString()!) &&
             (firstSnapshot.GetProperty("documents_directory").ValueKind == JsonValueKind.Null ||
                 Path.IsPathFullyQualified(firstSnapshot.GetProperty("documents_directory").GetString()!)), "Known-folder paths were not absolute.");
@@ -406,12 +411,12 @@ internal static class DesktopManagementSessionTests
     private static HashSet<string> Displays(JsonElement snapshot) => snapshot.GetProperty("displays").EnumerateArray()
         .Select(display => display.GetProperty("device_name").GetString()!).ToHashSet(StringComparer.Ordinal);
 
-    private static JsonElement ParseEnvironment(bool success, string? data)
+    private static JsonElement ParseEnvironment(bool success, string? data, string? error = null)
     {
-        Check(success && data is not null, "The desktop environment query did not return native facts.");
+        Check(success && data is not null, $"The desktop environment query did not return native facts ({error ?? "none"}).");
         using var document = JsonDocument.Parse(data!);
         var root = document.RootElement;
-        ExactFields(root, "documents_directory", "desktop_directory", "cursor_device_name", "displays");
+        ExactFields(root, "documents_directory", "desktop_directory", "public_desktop_directory", "cursor_device_name", "displays");
         var cursor = root.GetProperty("cursor_device_name").GetString();
         var displays = root.GetProperty("displays").EnumerateArray().ToArray();
         Check(displays.Count(display => display.GetProperty("is_primary").GetBoolean()) == 1 &&

@@ -36,6 +36,36 @@ struct ToolCard {
     description: &'static str,
     icon: MaterialIcon,
 }
+
+fn tool_card_artwork(id: &str) -> Option<Arc<gpui_kit::Image>> {
+    use std::sync::LazyLock;
+    macro_rules! cached_png {
+        ($path:literal) => {{
+            static IMAGE: LazyLock<Arc<gpui_kit::Image>> = LazyLock::new(|| {
+                Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Png,
+                    include_bytes!($path).to_vec(),
+                ))
+            });
+            Arc::clone(&IMAGE)
+        }};
+    }
+    match id {
+        "tool-link-detector" => Some(cached_png!("../../assets/icons/tools/link-detector.png")),
+        "tool-currency" => Some(cached_png!("../../assets/icons/tools/currency.png")),
+        "tool-floating-assistant" => {
+            Some(cached_png!("../../assets/icons/tools/floating-assistant.png"))
+        }
+        "tool-desktop-management" => {
+            Some(cached_png!("../../assets/icons/tools/desktop-management.png"))
+        }
+        "tool-mouse-gestures" => Some(cached_png!("../../assets/icons/tools/mouse-gestures.png")),
+        "tool-markdown-reader" => {
+            Some(cached_png!("../../assets/icons/tools/markdown-reader.png"))
+        }
+        _ => None,
+    }
+}
 fn link_panel_position_label(position: LinkPanelPosition) -> &'static str {
     match position {
         LinkPanelPosition::TopLeft => "左上角",
@@ -215,15 +245,22 @@ fn render_tool_card(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(
-                                                    Icon::new(card.icon).size(px(18.0)).text_color(
-                                                        if enabled {
+                                                .child(if let Some(artwork) = tool_card_artwork(id)
+                                                {
+                                                    gpui_kit::img(artwork)
+                                                        .size(px(20.0))
+                                                        .when(!enabled, |image| image.opacity(0.58))
+                                                        .into_any_element()
+                                                } else {
+                                                    Icon::new(card.icon)
+                                                        .size(px(18.0))
+                                                        .text_color(if enabled {
                                                             theme.accent
                                                         } else {
                                                             theme.text_secondary
-                                                        },
-                                                    ),
-                                                ),
+                                                        })
+                                                        .into_any_element()
+                                                }),
                                         )
                                         .child(
                                             div()

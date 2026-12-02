@@ -22,6 +22,7 @@ fn mount(
     let config = AppConfig {
         desktop_management: DesktopManagementSettings {
             enabled: true,
+            auto_sync_desktop_shortcuts: true,
             baskets: vec![DesktopBasket {
                 id: basket,
                 name: "原名".into(),
@@ -274,6 +275,7 @@ fn desktop_management_manager_rename_and_open_uses_shell_open_and_short_guid_dir
             .join("Desktop")
             .to_string_lossy()
             .into_owned(),
+        public_desktop_directory: None,
         cursor_device_name: r"\\.\DISPLAY1".into(),
         displays: vec![nxtools_protocol::desktop_management::DesktopDisplay {
             device_name: r"\\.\DISPLAY1".into(),

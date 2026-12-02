@@ -11,10 +11,13 @@ internal static class TestEffects
         "MouseGestureTests.ExclusionsFullscreenAndRecordingPassThroughWithoutSwallowing",
         "MouseGestureTests.EscapeAndLeftClickCancelSuppressTrailingRightUp",
         "MouseGestureTests.StrictWireAndVirtualKeyMapping",
+        // Owned temp directory and injected window validation only; recycle disabled in fixture so Recycle Bin stays untouched.
+        "DesktopItemActionTests.RenameAndDeleteRoundtripAndAuth",
         // Hidden self-owned HWNDs, owned pipe/reader and injected topology clock; no hooks/input/product startup.
         "DesktopDrawerPrerequisiteTests.StrictClientWire",
         "DesktopDrawerPrerequisiteTests.OwnedClientReadbackAndPeer",
         "DesktopDrawerPrerequisiteTests.AppliesBottomDesktopZOrderWithoutTopmost",
+        "DesktopDrawerPrerequisiteTests.ExpandedTopmostRecoversAndDefersWhenOsBlocksTopmost",
         "DesktopDrawerPrerequisiteTests.SerialReaderAndRetainedApply",
         "DesktopDrawerPrerequisiteTests.TopologyNotificationRoute",
         // Passive self-owned HWND show/hide and delayed owner messages only; no external windows or input.
@@ -622,6 +625,10 @@ internal static class TestEffects
         "StaDispatcherFocusTests.OneCommanderProcessGatePrecedesTreeWalk",
         "FilesIdentityMatchesListaryContract",
         "FilesNavigationRequiresReadback",
+        "RustyFilesFileManagerTests.IdentityMatchesContract",
+        "RustyFilesFileManagerTests.AdapterPreservesCapturedWindowAndNavigates",
+        "RustyFilesFileManagerTests.RealNamedPipeRoundtripMatchesRustyFilesProtocol",
+        "RustyFilesFileManagerTests.RegistryRefreshesTrackedRustyFilesSourceOnDialogReturn",
         "BoundedStaCompletionSignalContainsCallbackFailures",
         "BoundedStaOperationsReleaseCompletionWaitHandles",
         "StaDispatcherFocusTests.DispatcherOwnersShutdownBeforeRelease",
@@ -825,6 +832,10 @@ internal static class TestEffects
                 (TestEffect.Fixture, "Reviewed read-only native display/cursor/known-folder path observation and absent GUID scratch path check; no cursor/window change, user-file access, folder creation, registry writes or services"),
             "DesktopManagementSessionTests.TerminalFrameBudget" =>
                 (TestEffect.Fixture, "Reviewed GUID-owned pipe, original frame writer to a null stream and injected native results; no filesystem probes, Shell operations, input, registry writes or services"),
+            "DesktopShortcutServiceTests.InspectResolvesLnkAndUrlMetadata" or
+            "DesktopShortcutServiceTests.SyncDuplicateUpdatesBasketAndRemovesDesktopCopy" or
+            "DesktopShortcutServiceTests.WatcherCoalescesShortcutsAndIgnoresRegularFiles" =>
+                (TestEffect.Fixture, "Reviewed GUID-owned temp directory fixtures testing IShellLinkW/URL inspection, non-recycling IFileOperation duplicate cleanup, and FileSystemWatcher coalescing; no real desktop, Recycle Bin, registry or service effects"),
             "DesktopManagementDragTests.DragWireSeparatesBasketAndDownload" =>
                 (TestEffect.Fixture, "Reviewed original begin_file_drag envelope/parser with synthetic path strings; no filesystem, COM, UI or external effects"),
             "DesktopManagementDragTests.OleOffersBasketVectorAndLegacyCopy" =>
@@ -872,7 +883,7 @@ internal static class TestEffects
                 (TestEffect.NativeAcceptance, "Actual HKCU test-key writes/deletes or NotifyIcon/tray registration"),
             "CompletionActionsUseTypedWindowsAdapter" =>
                 (TestEffect.NativeAcceptance, "Adapter constructor starts global clipboard/window/keyboard hooks and hotkey registration"),
-            "FilesAdapterPreservesCapturedWindow" or "BoundedStaOperationsCancelLateWork" or
+            "FilesAdapterPreservesCapturedWindow" or "RustyFilesFileManagerTests.PotentialHostRegistrationRecognizesRustyFiles" or "BoundedStaOperationsCancelLateWork" or
             "ElevatedDirectoryContextsUseSameIntegrityChannel" =>
                 (TestEffect.NativeAcceptance, "Production third-party static initialization can start global OneCommander UIA focus observation"),
             "ShellActionSessionEnumeratesFilesystemTarget" =>

@@ -383,6 +383,7 @@ fn desktop_management_partial_restore_reads_actual_children_and_keeps_basket(
         owner.environment = Some(DesktopEnvironment {
             documents_directory: None,
             desktop_directory: desktop.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
             cursor_device_name: "LEFT".into(),
             displays: Vec::new(),
         })
@@ -891,6 +892,7 @@ fn desktop_management_records_item_origins_preserves_across_transfer_and_restore
         owner.environment = Some(DesktopEnvironment {
             documents_directory: None,
             desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
             cursor_device_name: "DISPLAY-LEFT".into(),
             displays: Vec::new(),
         });
@@ -1061,6 +1063,7 @@ fn desktop_management_multi_batch_restore_stops_and_keeps_basket_when_first_batc
         owner.environment = Some(DesktopEnvironment {
             documents_directory: None,
             desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
             cursor_device_name: "DISPLAY-LEFT".into(),
             displays: Vec::new(),
         });
@@ -1114,4 +1117,175 @@ fn desktop_management_multi_batch_restore_stops_and_keeps_basket_when_first_batc
         owner.settings.baskets.iter().any(|b| b.id == basket) && !owner.busy()
     }));
     assert!(basket_dir.join("a.txt").is_file() && basket_dir.join("b.txt").is_file());
+}
+
+#[gpui_kit::test]
+fn shortcut_sync_dispatches_inspect_sync_and_respects_suppression_and_toggle(
+    cx: &mut TestAppContext,
+) {
+    let (owner, endpoint, dir, basket) = fixture(cx);
+    let desktop_dir = dir.path().join("Desktop");
+    std::fs::create_dir(&desktop_dir).expect("desktop dir");
+    let basket_dir = owner.read_with(cx, |owner, _| owner.settings.baskets[0].directory.clone());
+    let desktop_lnk = desktop_dir.join("WeChat.lnk");
+    let basket_lnk = basket_dir.join("WeChat.lnk");
+    std::fs::write(&desktop_lnk, "v2").expect("desktop shortcut");
+    std::fs::write(&basket_lnk, "v1").expect("basket shortcut");
+
+    owner.update(cx, |owner, _| {
+        owner.settings.baskets[0]
+            .item_origins
+            .insert("WeChat.lnk".into(), desktop_dir.clone());
+        owner.environment = Some(DesktopEnvironment {
+            documents_directory: None,
+            desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
+            cursor_device_name: "DISPLAY-LEFT".into(),
+            displays: Vec::new(),
+        });
+    });
+
+    // Event triggers scan -> InspectShortcuts.
+    owner.update(cx, |owner, cx| {
+        owner.handle(
+            PlatformNotification::Event(PlatformEvent::DesktopShortcutsChanged(
+                nxtools_protocol::desktop_management::DesktopShortcutsChanged {
+                    correlation_id: Uuid::new_v4(),
+                },
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let inspect_env = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("InspectShortcuts command");
+    let Message::PlatformCommand(PlatformCommand::DesktopManagement(
+        DesktopManagementCommand::InspectShortcuts(inspect_cmd),
+    )) = inspect_env.message
+    else {
+        panic!("expected InspectShortcuts");
+    };
+    assert_eq!(inspect_cmd.paths.len(), 2);
+
+    // Reply with upgraded target -> Rust dispatches SyncDuplicateShortcut with update_basket_copy = true.
+    let inspect_reply = nxtools_protocol::desktop_management::DesktopInspectShortcutsReply {
+        items: vec![
+            nxtools_protocol::desktop_management::DesktopShortcutMetadata {
+                path: desktop_lnk.to_string_lossy().into_owned(),
+                target_path: Some(r"C:\Apps\WeChat\4.0.2\WeChat.exe".into()),
+                arguments: None,
+                app_user_model_id: None,
+                url: None,
+                target_exists: Some(true),
+            },
+            nxtools_protocol::desktop_management::DesktopShortcutMetadata {
+                path: basket_lnk.to_string_lossy().into_owned(),
+                target_path: Some(r"C:\Apps\WeChat\4.0.1\WeChat.exe".into()),
+                arguments: None,
+                app_user_model_id: None,
+                url: None,
+                target_exists: Some(false),
+            },
+        ],
+    };
+    owner.update(cx, |owner, cx| {
+        owner.handle(
+            PlatformNotification::CommandResult {
+                correlation_id: inspect_env.id,
+                result: PlatformCommandResult {
+                    success: true,
+                    error: None,
+                    native_error_code: None,
+                    data: Some(serde_json::to_string(&inspect_reply).expect("inspect reply")),
+                },
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let sync_env = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("SyncDuplicateShortcut command");
+    let Message::PlatformCommand(PlatformCommand::DesktopManagement(
+        DesktopManagementCommand::SyncDuplicateShortcut(sync_cmd),
+    )) = sync_env.message
+    else {
+        panic!("expected SyncDuplicateShortcut");
+    };
+    assert!(sync_cmd.update_basket_copy);
+    assert_eq!(PathBuf::from(&sync_cmd.desktop_path), desktop_lnk);
+    assert_eq!(PathBuf::from(&sync_cmd.basket_path), basket_lnk);
+
+    // Complete SyncDuplicateShortcut.
+    let sync_reply = nxtools_protocol::desktop_management::DesktopSyncDuplicateShortcutReply {
+        version: 1,
+        operation_id: sync_cmd.operation_id,
+        outcome: nxtools_protocol::desktop_management::DesktopShortcutSyncOutcome::Synced,
+        basket_updated: true,
+        native_error_code: None,
+    };
+    owner.update(cx, |owner, cx| {
+        owner.handle(
+            PlatformNotification::CommandResult {
+                correlation_id: sync_env.id,
+                result: PlatformCommandResult {
+                    success: true,
+                    error: None,
+                    native_error_code: None,
+                    data: Some(serde_json::to_string(&sync_reply).expect("sync reply")),
+                },
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!owner.read_with(cx, |owner, _| owner.shortcut_sync_busy()));
+
+    // Suppressing a restored/dragged-out filename prevents automatic sync.
+    owner.update(cx, |owner, cx| {
+        owner.suppress_desktop_shortcuts(std::slice::from_ref(&desktop_lnk));
+        owner.handle(
+            PlatformNotification::Event(PlatformEvent::DesktopShortcutsChanged(
+                nxtools_protocol::desktop_management::DesktopShortcutsChanged {
+                    correlation_id: Uuid::new_v4(),
+                },
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        endpoint.try_receive_command_for_contract_test().is_err(),
+        "suppressed filename must not trigger automatic InspectShortcuts"
+    );
+
+    // Disabling auto_sync_desktop_shortcuts prevents automatic scans on event.
+    let corr = Uuid::new_v4();
+    owner.update(cx, |owner, cx| {
+        owner.edit(Edit::SetAutoSyncShortcuts(false), corr, cx);
+    });
+    cx.run_until_parked();
+    assert!(!owner.read_with(cx, |owner, _| owner.settings.auto_sync_desktop_shortcuts));
+    let other_desktop = desktop_dir.join("Other.lnk");
+    let other_basket = basket_dir.join("Other.lnk");
+    std::fs::write(&other_desktop, "a").expect("other desktop");
+    std::fs::write(&other_basket, "b").expect("other basket");
+    owner.update(cx, |owner, cx| {
+        owner.handle(
+            PlatformNotification::Event(PlatformEvent::DesktopShortcutsChanged(
+                nxtools_protocol::desktop_management::DesktopShortcutsChanged {
+                    correlation_id: Uuid::new_v4(),
+                },
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        endpoint.try_receive_command_for_contract_test().is_err(),
+        "disabling auto_sync_desktop_shortcuts must ignore DesktopShortcutsChanged events"
+    );
+    let _ = basket;
 }

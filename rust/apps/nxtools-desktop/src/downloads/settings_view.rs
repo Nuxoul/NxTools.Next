@@ -13,6 +13,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SelectEvent, SelectItem};
 use gpui_kit::component::setting::{SelectIndex, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_kit::component::tag::Tag;
 
 #[path = "category_extensions.rs"]
 mod category_extensions;
@@ -1246,8 +1247,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-accept-invalid-certificates",
             self.accept_invalid_certificates,
-            cx.listener(|this, _, _, cx| {
-                this.accept_invalid_certificates = !this.accept_invalid_certificates;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.accept_invalid_certificates = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1256,8 +1257,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-automatic-categories",
             self.automatic_categories_enabled,
-            cx.listener(|this, _, _, cx| {
-                this.automatic_categories_enabled = !this.automatic_categories_enabled;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.automatic_categories_enabled = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1357,9 +1358,9 @@ impl DownloadSettingsView {
                     theme,
                     "download-settings-category-enabled-button",
                     enabled,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, requested: &bool, _, cx| {
                         if let Some(category) = this.categories.get_mut(index) {
-                            category.enabled = !category.enabled;
+                            category.enabled = *requested;
                         }
                         cx.stop_propagation();
                         cx.notify();
@@ -1378,8 +1379,6 @@ impl DownloadSettingsView {
                             .w_full()
                             .min_h(ordinary_rem(CONTROL_HEIGHT_INPUT))
                             .flex_none()
-                            .border_b_1()
-                            .border_color(theme.border_subtle)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1432,12 +1431,15 @@ impl DownloadSettingsView {
                                         &directory,
                                     ))
                                     .child(self.category_extension_field(category, cx))
-                                    .child(download_draft_field(
-                                        "URL 通配规则",
-                                        "逗号分隔；与扩展名规则同时存在时均须命中",
-                                        "download-settings-category-url-field",
-                                        &url_patterns,
-                                    )),
+                                    .child(
+                                        download_draft_field(
+                                            "URL 通配规则",
+                                            "逗号分隔；与扩展名规则同时存在时均须命中",
+                                            "download-settings-category-url-field",
+                                            &url_patterns,
+                                        )
+                                        .col_span(2),
+                                    ),
                             ),
                     )
                     .child(
@@ -1616,6 +1618,11 @@ impl DownloadSettingsView {
             .child(category_header)
             .child(category_editor)
             .into_any_element();
+        let ffmpeg_status_tag = match self.ffmpeg_discovery_state {
+            FfmpegDiscoveryState::Checking => Tag::secondary().small().child("检查中"),
+            FfmpegDiscoveryState::Found(_) => Tag::success().small().child("已发现"),
+            FfmpegDiscoveryState::Missing => Tag::warning().small().child("未发现"),
+        };
         let ffmpeg_description = match self.ffmpeg_discovery_state {
             FfmpegDiscoveryState::Checking => "正在后台检查用户路径、FFMPEG_PATH 与系统 PATH",
             FfmpegDiscoveryState::Found(nxtools_download::FfmpegResolutionSource::Configured) => {
@@ -1748,18 +1755,18 @@ impl DownloadSettingsView {
                 div()
                     .debug_selector(|| "download-settings-ffmpeg-install".into())
                     .child(
-                        crate::ui::components::action::primary_action_button(
+                        action_button(
                             "download-settings-ffmpeg-install-button",
-                            "自动下载 FFmpeg",
                             if install_active {
                                 "正在下载…"
                             } else {
                                 "自动下载"
                             },
-                            theme,
-                            install_active,
-                            cx,
                         )
+                        .accessibility_label("自动下载 FFmpeg")
+                        .outline()
+                        .loading(install_active)
+                        .disabled(install_active)
                         .on_click(move |_, _, cx| {
                             let application = install_application.clone();
                             cx.defer(move |cx| {
@@ -1836,20 +1843,41 @@ impl DownloadSettingsView {
                     ),
             )
             .into_any_element();
-        let connection_control = download_settings_input(
-            theme,
-            "download-settings-connection-limit-field",
-            &self.connection_limit,
-            ordinary_rem(88.0),
-        )
-        .into_any_element();
-        let concurrent_control = download_settings_input(
-            theme,
-            "download-settings-concurrent-tasks-field",
-            &self.concurrent_tasks,
-            ordinary_rem(88.0),
-        )
-        .into_any_element();
+        let with_unit = |control: AnyElement, unit: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(control)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(unit),
+                )
+                .into_any_element()
+        };
+        let connection_control = with_unit(
+            download_settings_input(
+                theme,
+                "download-settings-connection-limit-field",
+                &self.connection_limit,
+                ordinary_rem(88.0),
+            )
+            .into_any_element(),
+            "连接",
+        );
+        let concurrent_control = with_unit(
+            download_settings_input(
+                theme,
+                "download-settings-concurrent-tasks-field",
+                &self.concurrent_tasks,
+                ordinary_rem(88.0),
+            )
+            .into_any_element(),
+            "任务",
+        );
         let speed_control = div()
             .flex()
             .flex_col()
@@ -1860,14 +1888,18 @@ impl DownloadSettingsView {
                     this.defer_global_speed_restore(window, cx);
                 }),
             )
-            .child(
-                div().w(ordinary_rem(88.0)).child(field_shell(
-                    theme,
-                    "download-settings-speed-limit-field",
-                    Input::new(&self.speed_limit_kib)
-                        .disabled(self.saving || self.speed_limit_edit.pending.is_some()),
-                )),
-            )
+            .child(with_unit(
+                div()
+                    .w(ordinary_rem(88.0))
+                    .child(field_shell(
+                        theme,
+                        "download-settings-speed-limit-field",
+                        Input::new(&self.speed_limit_kib)
+                            .disabled(self.saving || self.speed_limit_edit.pending.is_some()),
+                    ))
+                    .into_any_element(),
+                "KiB/s",
+            ))
             .when_some(self.speed_limit_edit.error.clone(), |field, error| {
                 field.child(
                     div()
@@ -1884,8 +1916,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-progress-window",
             self.show_progress_window,
-            cx.listener(|this, _, _, cx| {
-                this.show_progress_window = !this.show_progress_window;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.show_progress_window = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1894,8 +1926,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-completion-window",
             self.show_completion_window,
-            cx.listener(|this, _, _, cx| {
-                this.show_completion_window = !this.show_completion_window;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.show_completion_window = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1904,8 +1936,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-completion-sound",
             self.completion_sound_enabled,
-            cx.listener(|this, _, _, cx| {
-                this.completion_sound_enabled = !this.completion_sound_enabled;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.completion_sound_enabled = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1914,8 +1946,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-completion-directory",
             self.open_directory_on_completion,
-            cx.listener(|this, _, _, cx| {
-                this.open_directory_on_completion = !this.open_directory_on_completion;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.open_directory_on_completion = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1924,8 +1956,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-task-removal-delete-file",
             self.task_removal_deletes_file,
-            cx.listener(|this, _, _, cx| {
-                this.task_removal_deletes_file = !this.task_removal_deletes_file;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.task_removal_deletes_file = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1934,8 +1966,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-overlay",
             self.taskbar_overlay_enabled,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_enabled = !this.taskbar_overlay_enabled;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_enabled = *requested;
                 this.error = None;
                 cx.notify();
             }),
@@ -1957,34 +1989,46 @@ impl DownloadSettingsView {
             }),
             cx,
         );
-        let taskbar_offset_x = download_settings_input(
-            theme,
-            "download-settings-taskbar-x-field",
-            &self.taskbar_overlay_offset_x,
-            ordinary_rem(88.0),
-        )
-        .into_any_element();
-        let taskbar_offset_y = download_settings_input(
-            theme,
-            "download-settings-taskbar-y-field",
-            &self.taskbar_overlay_offset_y,
-            ordinary_rem(88.0),
-        )
-        .into_any_element();
-        let taskbar_width = download_settings_input(
-            theme,
-            "download-settings-taskbar-width-field",
-            &self.taskbar_overlay_width,
-            ordinary_rem(88.0),
-        )
-        .into_any_element();
-        let taskbar_height = download_settings_input(
-            theme,
-            "download-settings-taskbar-height-field",
-            &self.taskbar_overlay_height,
-            ordinary_rem(88.0),
-        )
-        .into_any_element();
+        let taskbar_offset_x = with_unit(
+            download_settings_input(
+                theme,
+                "download-settings-taskbar-x-field",
+                &self.taskbar_overlay_offset_x,
+                ordinary_rem(88.0),
+            )
+            .into_any_element(),
+            "px",
+        );
+        let taskbar_offset_y = with_unit(
+            download_settings_input(
+                theme,
+                "download-settings-taskbar-y-field",
+                &self.taskbar_overlay_offset_y,
+                ordinary_rem(88.0),
+            )
+            .into_any_element(),
+            "px",
+        );
+        let taskbar_width = with_unit(
+            download_settings_input(
+                theme,
+                "download-settings-taskbar-width-field",
+                &self.taskbar_overlay_width,
+                ordinary_rem(88.0),
+            )
+            .into_any_element(),
+            "px",
+        );
+        let taskbar_height = with_unit(
+            download_settings_input(
+                theme,
+                "download-settings-taskbar-height-field",
+                &self.taskbar_overlay_height,
+                ordinary_rem(88.0),
+            )
+            .into_any_element(),
+            "px",
+        );
         let taskbar_progress_mode = download_settings_progress_mode(
             theme,
             self.taskbar_overlay_progress_mode,
@@ -2012,8 +2056,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-show-progress",
             self.taskbar_overlay_show_progress,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_show_progress = !this.taskbar_overlay_show_progress;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_show_progress = *requested;
                 this.error = None;
                 this.sync_taskbar_overlay_edit(cx);
                 cx.notify();
@@ -2023,8 +2067,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-show-speed",
             self.taskbar_overlay_show_speed,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_show_speed = !this.taskbar_overlay_show_speed;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_show_speed = *requested;
                 this.error = None;
                 this.sync_taskbar_overlay_edit(cx);
                 cx.notify();
@@ -2034,9 +2078,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-show-remaining",
             self.taskbar_overlay_show_remaining_time,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_show_remaining_time =
-                    !this.taskbar_overlay_show_remaining_time;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_show_remaining_time = *requested;
                 this.error = None;
                 this.sync_taskbar_overlay_edit(cx);
                 cx.notify();
@@ -2046,8 +2089,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-show-tasks",
             self.taskbar_overlay_show_active_tasks,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_show_active_tasks = !this.taskbar_overlay_show_active_tasks;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_show_active_tasks = *requested;
                 this.error = None;
                 this.sync_taskbar_overlay_edit(cx);
                 cx.notify();
@@ -2057,9 +2100,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-show-connections",
             self.taskbar_overlay_show_active_connections,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_show_active_connections =
-                    !this.taskbar_overlay_show_active_connections;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_show_active_connections = *requested;
                 this.error = None;
                 this.sync_taskbar_overlay_edit(cx);
                 cx.notify();
@@ -2069,9 +2111,8 @@ impl DownloadSettingsView {
             theme,
             "download-settings-taskbar-show-bytes",
             self.taskbar_overlay_show_transferred_bytes,
-            cx.listener(|this, _, _, cx| {
-                this.taskbar_overlay_show_transferred_bytes =
-                    !this.taskbar_overlay_show_transferred_bytes;
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.taskbar_overlay_show_transferred_bytes = *requested;
                 this.error = None;
                 this.sync_taskbar_overlay_edit(cx);
                 cx.notify();
@@ -2126,6 +2167,7 @@ impl DownloadSettingsView {
                                 "download-settings-extension-export-chrome-button",
                                 "导出 Chrome / Edge (.crx)…",
                             )
+                            .outline()
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     let operation_id = uuid::Uuid::new_v4();
@@ -2173,6 +2215,7 @@ impl DownloadSettingsView {
                                 "download-settings-extension-export-firefox-button",
                                 "导出 Firefox (.xpi)…",
                             )
+                            .outline()
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     let operation_id = uuid::Uuid::new_v4();
@@ -2319,8 +2362,18 @@ impl DownloadSettingsView {
                 .child(
                     div()
                         .debug_selector(|| "download-settings-ffmpeg-discovery-status".into())
-                        .text_sm()
-                        .child(ffmpeg_description),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ffmpeg_status_tag)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(theme.text_secondary)
+                                .child(ffmpeg_description),
+                        ),
                 )
                 .child(ffmpeg_control)
                 .into_any_element(),
@@ -2355,24 +2408,27 @@ impl DownloadSettingsView {
                 theme,
                 "download-settings-background-limit",
                 self.background_speed_limit_enabled,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, requested: &bool, _, cx| {
                     if !this.saving {
-                        this.background_speed_limit_enabled = !this.background_speed_limit_enabled;
+                        this.background_speed_limit_enabled = *requested;
                         this.error = None;
                         cx.notify();
                     }
                 }),
             ),
-            (DownloadSettingsPage::Transfer, 10) => div()
-                .debug_selector(|| "download-settings-background-limit-field".into())
-                .w(ordinary_rem(120.0))
-                .max_w_full()
-                .child(
-                    Input::new(&self.background_speed_limit_kib)
-                        .aria_label("后台限速 KiB/s")
-                        .disabled(self.saving || !self.background_speed_limit_enabled),
-                )
-                .into_any_element(),
+            (DownloadSettingsPage::Transfer, 10) => with_unit(
+                div()
+                    .debug_selector(|| "download-settings-background-limit-field".into())
+                    .w(ordinary_rem(120.0))
+                    .max_w_full()
+                    .child(
+                        Input::new(&self.background_speed_limit_kib)
+                            .aria_label("后台限速 KiB/s")
+                            .disabled(self.saving || !self.background_speed_limit_enabled),
+                    )
+                    .into_any_element(),
+                "KiB/s",
+            ),
             (DownloadSettingsPage::Transfer, 8) => ffmpeg_source_control,
             (DownloadSettingsPage::Window, 0) => progress_toggle,
             (DownloadSettingsPage::Window, 1) => completion_toggle,
@@ -2452,13 +2508,14 @@ impl Render for DownloadSettingsView {
             };
             if wide {
                 SettingItem::render(move |options, window, cx| {
-                    let category_header_owned = page == DownloadSettingsPage::General && slot == 2;
+                    let header_owned = (page == DownloadSettingsPage::General && slot == 2)
+                        || (page == DownloadSettingsPage::Window && slot == 19);
                     div()
                         .w_full()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .when(!category_header_owned, |item| {
+                        .when(!header_owned, |item| {
                             item.gap_2().child(
                                 div().flex().items_center().gap_1().child(title).when(
                                     !help.is_empty(),
@@ -2501,14 +2558,22 @@ impl Render for DownloadSettingsView {
             let groups = download_setting_groups(page)
                 .into_iter()
                 .map(|(title, fields)| {
-                    SettingGroup::new().title(title).items(
+                    let group = SettingGroup::new().title(title).items(
                         fields
                             .into_iter()
                             .map(|(slot, label, help, wide)| item(page, slot, label, help, wide)),
-                    )
+                    );
+                    if page == DownloadSettingsPage::Window && title == "队列完成动作" {
+                        group.footer(|_, _| {
+                            "仅在当前非空轮次全部成功后执行，多个队列共用一个可取消倒计时；动作保存在队列中，关闭任务窗口不会清除。"
+                        })
+                    } else {
+                        group
+                    }
                 });
             pages.push(
                 SettingPage::new(page.label())
+                    .icon(Icon::new(page.icon()))
                     .resettable(false)
                     .groups(groups),
             );
@@ -2522,7 +2587,8 @@ impl Render for DownloadSettingsView {
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     Settings::new("download-settings-kit")
-                        .sidebar_width(ordinary_rem(164.0).to_pixels(window.rem_size()))
+                        .sidebar_width(ordinary_rem(188.0).to_pixels(window.rem_size()))
+                        .sidebar_size_range(px(168.0)..px(240.0))
                         .default_selected_index(SelectIndex {
                             page_ix: self.page.index(),
                             group_ix: None,
@@ -2543,56 +2609,79 @@ impl Render for DownloadSettingsView {
                 )
             })
             .into_any_element();
+        let queue_completion_dirty = self
+            .completion_queues
+            .iter()
+            .any(|(queue, draft)| *draft != queue.completion_intention);
         let footer_actions = div()
+            .w_full()
             .flex()
             .items_center()
+            .justify_between()
             .gap_2()
             .child(
                 div()
-                    .debug_selector(|| "download-settings-cancel".into())
-                    .child(
-                        action_button("download-settings-cancel-button", "取消")
-                            .ghost()
-                            .disabled(self.saving)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.taskbar_overlay_editing {
-                                    let application = this.application.clone();
-                                    let correlation_id = uuid::Uuid::new_v4();
-                                    cx.defer(move |cx| {
-                                        application.update(cx, |application, cx| {
-                                            application.finish_taskbar_overlay_edit(
-                                                false,
-                                                correlation_id,
-                                                cx,
-                                            );
-                                        });
-                                    });
-                                    this.taskbar_overlay_editing = false;
-                                }
-                                window.remove_window();
-                            })),
-                    ),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(queue_completion_dirty, |row| {
+                        row.child(Tag::warning().small().child("队列完成动作有未保存更改"))
+                    }),
             )
             .child(
                 div()
-                    .debug_selector(|| "download-settings-apply".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        crate::ui::components::action::primary_action_button(
-                            "download-settings-apply-button",
-                            "应用下载设置",
-                            if self.saving {
-                                "正在保存…"
-                            } else {
-                                "应用"
-                            },
-                            theme,
-                            self.saving,
-                            cx,
-                        )
-                        .icon(Icon::new(MaterialIcon::Check))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save(window, cx);
-                        })),
+                        div()
+                            .debug_selector(|| "download-settings-cancel".into())
+                            .child(
+                                action_button("download-settings-cancel-button", "取消")
+                                    .ghost()
+                                    .disabled(self.saving)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.taskbar_overlay_editing {
+                                            let application = this.application.clone();
+                                            let correlation_id = uuid::Uuid::new_v4();
+                                            cx.defer(move |cx| {
+                                                application.update(cx, |application, cx| {
+                                                    application.finish_taskbar_overlay_edit(
+                                                        false,
+                                                        correlation_id,
+                                                        cx,
+                                                    );
+                                                });
+                                            });
+                                            this.taskbar_overlay_editing = false;
+                                        }
+                                        window.remove_window();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "download-settings-apply".into())
+                            .child(
+                                crate::ui::components::action::primary_action_button(
+                                    "download-settings-apply-button",
+                                    "应用下载设置",
+                                    if self.saving {
+                                        "正在保存…"
+                                    } else {
+                                        "应用"
+                                    },
+                                    theme,
+                                    self.saving,
+                                    cx,
+                                )
+                                .icon(Icon::new(MaterialIcon::Check))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.save(window, cx);
+                                    },
+                                )),
+                            ),
                     ),
             )
             .into_any_element();
@@ -2883,6 +2972,15 @@ impl DownloadSettingsPage {
             Self::Diagnostics => "诊断",
         }
     }
+    pub(crate) fn icon(self) -> MaterialIcon {
+        match self {
+            Self::General => MaterialIcon::Settings,
+            Self::Request => MaterialIcon::Language,
+            Self::Transfer => MaterialIcon::Download,
+            Self::Window => MaterialIcon::Dashboard,
+            Self::Diagnostics => MaterialIcon::ManageSearch,
+        }
+    }
     pub(crate) fn index(self) -> usize {
         match self {
             Self::General => 0,
@@ -2938,6 +3036,12 @@ fn download_setting_groups(
                 "浏览器扩展",
                 vec![
                     (
+                        6,
+                        "Chrome 商店",
+                        "打开已发布的 Chrome 下载拦截扩展；商店版和本地安装版自动连接，无需填写 ID",
+                        false,
+                    ),
+                    (
                         7,
                         "Firefox 商店",
                         "打开已发布的 Firefox 下载拦截扩展页面",
@@ -2948,12 +3052,6 @@ fn download_setting_groups(
                         "下载拦截扩展",
                         "本地安装包与 Chrome 商店上传包分别导出",
                         true,
-                    ),
-                    (
-                        6,
-                        "Chrome 商店",
-                        "打开已发布的 Chrome 下载拦截扩展；商店版和本地安装版自动连接，无需填写 ID",
-                        false,
                     ),
                 ],
             ),
@@ -3037,16 +3135,19 @@ fn download_setting_groups(
                         "关闭后，删除文件只从列表移除任务记录",
                         false,
                     ),
-                    (
-                        19,
-                        "队列完成动作",
-                        "仅在当前非空轮次全部成功后执行；多个队列共用一个可取消倒计时",
-                        true,
-                    ),
                 ],
             ),
             (
-                "任务栏进度",
+                "队列完成动作",
+                vec![(
+                    19,
+                    "队列完成动作",
+                    "仅在当前非空轮次全部成功后执行；多个队列共用一个可取消倒计时",
+                    true,
+                )],
+            ),
+            (
+                "任务栏外观",
                 vec![
                     (
                         5,
@@ -3061,6 +3162,11 @@ fn download_setting_groups(
                     (10, "Y 偏移", "0 表示紧贴任务栏上沿", false),
                     (11, "宽度", "逻辑像素，范围 72–640", false),
                     (12, "高度", "逻辑像素，范围 6–72", false),
+                ],
+            ),
+            (
+                "任务栏内容",
+                vec![
                     (13, "进度条", "显示所选模式的进度槽", false),
                     (14, "速度", "显示当前合计下载速度", false),
                     (15, "剩余时间", "按当前合计速度估算", false),

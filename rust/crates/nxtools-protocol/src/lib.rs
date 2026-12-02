@@ -138,6 +138,7 @@ pub enum PlatformEvent {
     FloatingAssistant(floating_assistant::FloatingAssistantEvent),
     DesktopManagementProgress(desktop_management::DesktopMoveProgress),
     DesktopEnvironmentChanged(desktop_management::DesktopEnvironmentChanged),
+    DesktopShortcutsChanged(desktop_management::DesktopShortcutsChanged),
     MouseGesture(mouse_gestures::MouseGestureEvent),
     ProcessWindowPickChanged(process_window_pick::ProcessWindowPickChanged),
     TrayActionRequested(TrayActionRequest),

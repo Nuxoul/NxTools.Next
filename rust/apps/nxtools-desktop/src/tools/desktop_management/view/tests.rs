@@ -21,6 +21,7 @@ fn mount(
     let config = AppConfig {
         desktop_management: DesktopManagementSettings {
             enabled: true,
+            auto_sync_desktop_shortcuts: true,
             baskets: vec![DesktopBasket {
                 id: basket,
                 name: "收纳筐完整名称".into(),
@@ -68,7 +69,7 @@ fn mount(
     let view_slot = slot.clone();
     let application = owner.downgrade();
     let (_, surface) = cx.add_window_view(move |window, cx| {
-        let view = cx.new(|cx| DrawerView::new(application, basket, cx));
+        let view = cx.new(|cx| DrawerView::new(application, basket, window, cx));
         *view_slot.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx)
     });
@@ -1521,4 +1522,345 @@ fn drawer_category_filter_shows_only_when_multiple_types_exist_and_filters_entri
         None
     );
     assert!(surface.debug_bounds("desktop-drawer-item-0").is_some());
+}
+
+#[gpui_kit::test]
+fn drawer_search_bar_appears_when_multi_page_supports_pinyin_escape_and_enter_open(
+    cx: &mut TestAppContext,
+) {
+    let (view, owner, directory, basket, endpoint, surface) = mount(cx);
+    endpoint.set_connected_for_contract_test(true);
+
+    // Default mount has 12 items (2 pages at 360x320) -> search bar must appear.
+    assert!(
+        surface.debug_bounds("desktop-drawer-search-bar").is_some(),
+        "multi-page basket must show search bar"
+    );
+
+    // Shrink to 4 items (1 page) -> search bar hides automatically.
+    owner.update(surface, |app, cx| {
+        app.snapshots.insert(
+            basket,
+            super::super::application::Snapshot {
+                generation: 2,
+                entries: (0..4)
+                    .map(|i| Entry {
+                        name: format!("app-{i}.lnk"),
+                        path: directory.path().join(format!("app-{i}.lnk")),
+                        is_directory: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("single-page frame");
+    assert!(
+        surface.debug_bounds("desktop-drawer-search-bar").is_none(),
+        "single-page basket must hide search bar"
+    );
+
+    // Populate 8 mixed items (>1 page) including Chinese names for pinyin search.
+    let mut entries: Vec<Entry> = (0..6)
+        .map(|i| Entry {
+            name: format!("tool-{i}.lnk"),
+            path: directory.path().join(format!("tool-{i}.lnk")),
+            is_directory: false,
+        })
+        .collect();
+    entries.push(Entry {
+        name: "微信.lnk".into(),
+        path: directory.path().join("微信.lnk"),
+        is_directory: false,
+    });
+    entries.push(Entry {
+        name: "项目笔记.txt".into(),
+        path: directory.path().join("项目笔记.txt"),
+        is_directory: false,
+    });
+    owner.update(surface, |app, cx| {
+        app.snapshots.insert(
+            basket,
+            super::super::application::Snapshot {
+                generation: 3,
+                entries,
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("multi-page mixed frame");
+    assert!(surface.debug_bounds("desktop-drawer-search-bar").is_some());
+    assert!(
+        surface
+            .debug_bounds("desktop-drawer-category-bar")
+            .is_some()
+    );
+
+    // Type pinyin "wx" -> matches 微信.lnk even though result fits on 1 page; search bar stays visible.
+    let search_input = view.read_with(surface, |view, _| view.search_input.clone());
+    surface.update(|window, cx| {
+        search_input.focus_handle(cx).focus(window, cx);
+        search_input.update(cx, |state, cx| state.set_value("wx", window, cx));
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("pinyin search frame");
+    assert!(
+        surface.debug_bounds("desktop-drawer-search-bar").is_some(),
+        "search bar must remain visible while query is active"
+    );
+    assert!(surface.debug_bounds("desktop-drawer-item-0").is_some());
+    assert!(surface.debug_bounds("desktop-drawer-item-1").is_none());
+    let matched = view.read_with(surface, |view, cx| view.entries(cx));
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].name, "微信.lnk");
+
+    // Press Enter while focused in search -> launches matched entry via OpenShellTarget.
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+    surface.simulate_keystrokes("enter");
+    surface.run_until_parked();
+    let mut opened_target = None;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(
+            nxtools_protocol::PlatformCommand::OpenShellTarget(cmd),
+        ) = envelope.message
+        {
+            opened_target = Some(cmd.target);
+        }
+    }
+    assert_eq!(
+        opened_target.as_deref(),
+        Some(directory.path().join("微信.lnk").to_string_lossy().as_ref()),
+        "Enter in search input must dispatch OpenShellTarget for top matched item"
+    );
+
+    // Non-matching query shows search-empty state (not basket-empty) and Escape clears query first.
+    surface.update(|window, cx| {
+        search_input.focus_handle(cx).focus(window, cx);
+        search_input.update(cx, |state, cx| state.set_value("zzzzzz", window, cx));
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("no-match frame");
+    assert!(
+        surface
+            .debug_bounds("desktop-drawer-search-empty")
+            .is_some()
+    );
+    assert!(surface.debug_bounds("desktop-drawer-empty").is_none());
+
+    surface.simulate_keystrokes("escape");
+    surface.run_until_parked();
+    surface.refresh().expect("cleared search frame");
+    assert!(view.read_with(surface, |view, _| view.search_query.is_empty()));
+    assert!(surface.debug_bounds("desktop-drawer-item-0").is_some());
+}
+
+#[gpui_kit::test]
+fn desktop_drawer_context_menu_open_elevated_rename_and_delete(cx: &mut TestAppContext) {
+    let (view, owner, directory, basket, endpoint, surface) = mount(cx);
+    endpoint.set_connected_for_contract_test(true);
+    let lnk_path = directory.path().join("微信.lnk");
+    let txt_path = directory.path().join("笔记.txt");
+    let dir_path = directory.path().join("资料夹");
+    std::fs::write(&lnk_path, b"lnk").expect("fixture lnk");
+    std::fs::write(&txt_path, b"txt").expect("fixture txt");
+    std::fs::create_dir(&dir_path).expect("fixture dir");
+    owner.update(surface, |app, cx| {
+        app.snapshots.insert(
+            basket,
+            super::super::application::Snapshot {
+                generation: 2,
+                entries: vec![
+                    Entry {
+                        name: "微信.lnk".into(),
+                        path: lnk_path.clone(),
+                        is_directory: false,
+                    },
+                    Entry {
+                        name: "笔记.txt".into(),
+                        path: txt_path.clone(),
+                        is_directory: false,
+                    },
+                    Entry {
+                        name: "资料夹".into(),
+                        path: dir_path.clone(),
+                        is_directory: true,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    surface.update(|window, cx| {
+        crate::ui::material::runtime::set_test_window_handle(window.window_handle(), 71, cx);
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("drawer entries frame");
+
+    // Helper predicate checks for elevated eligibility and shortcut stem preservation
+    assert!(is_elevatable_entry(&Entry {
+        name: "微信.lnk".into(),
+        path: lnk_path.clone(),
+        is_directory: false,
+    }));
+    assert!(!is_elevatable_entry(&Entry {
+        name: "笔记.txt".into(),
+        path: txt_path.clone(),
+        is_directory: false,
+    }));
+    assert!(!is_elevatable_entry(&Entry {
+        name: "资料夹".into(),
+        path: dir_path.clone(),
+        is_directory: true,
+    }));
+    assert_eq!(
+        split_editable_entry_name(&Entry {
+            name: "微信.lnk".into(),
+            path: lnk_path.clone(),
+            is_directory: false,
+        }),
+        ("微信".into(), Some(".lnk".into()))
+    );
+
+    // 1. Right-click first item (.lnk) -> context menu renders all actions; click "管理员权限打开".
+    let item0 = surface
+        .debug_bounds("desktop-drawer-item-0")
+        .expect("lnk cell");
+    surface.simulate_mouse_down(item0.center(), MouseButton::Right, Modifiers::default());
+    surface.run_until_parked();
+    surface.refresh().expect("context menu frame");
+    assert!(surface.debug_bounds("desktop-drawer-menu-open").is_some());
+    let elevated_bounds = surface
+        .debug_bounds("desktop-drawer-menu-run-elevated")
+        .expect("run elevated menu item");
+    assert!(surface.debug_bounds("desktop-drawer-menu-rename").is_some());
+    assert!(surface.debug_bounds("desktop-drawer-menu-delete").is_some());
+
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+    surface.simulate_click(elevated_bounds.center(), Modifiers::default());
+    surface.run_until_parked();
+    let mut saw_elevated = false;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(
+            nxtools_protocol::PlatformCommand::OpenShellTarget(cmd),
+        ) = envelope.message
+            && cmd.action == ShellOpenAction::RunElevated
+            && cmd.target == lnk_path.to_string_lossy()
+        {
+            saw_elevated = true;
+        }
+    }
+    assert!(
+        saw_elevated,
+        "clicking 管理员权限打开 must dispatch OpenShellTarget(RunElevated)"
+    );
+
+    // 2. Right-click .lnk -> click 重命名 -> inline rename bar preserves .lnk extension on submit.
+    let item0 = surface
+        .debug_bounds("desktop-drawer-item-0")
+        .expect("lnk cell");
+    surface.simulate_mouse_down(item0.center(), MouseButton::Right, Modifiers::default());
+    surface.run_until_parked();
+    surface.refresh().expect("rename menu frame");
+    let rename_bounds = surface
+        .debug_bounds("desktop-drawer-menu-rename")
+        .expect("rename menu item");
+    surface.simulate_click(rename_bounds.center(), Modifiers::default());
+    surface.run_until_parked();
+    surface.refresh().expect("rename bar frame");
+    assert!(surface.debug_bounds("desktop-drawer-rename-bar").is_some());
+
+    let rename_input = view.read_with(surface, |view, _| view.rename_input.clone());
+    assert_eq!(rename_input.read_with(surface, |state, _| state.value().to_string()), "微信");
+    surface.update(|window, cx| {
+        rename_input.update(cx, |state, cx| state.set_value("微信桌面", window, cx));
+    });
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+    let confirm_bounds = surface
+        .debug_bounds("desktop-drawer-rename-confirm")
+        .expect("rename confirm button");
+    surface.simulate_click(confirm_bounds.center(), Modifiers::default());
+    surface.run_until_parked();
+    let mut rename_cmd = None;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(
+            nxtools_protocol::PlatformCommand::DesktopManagement(
+                nxtools_protocol::desktop_management::DesktopManagementCommand::RenameItem(cmd),
+            ),
+        ) = envelope.message
+        {
+            rename_cmd = Some(cmd);
+        }
+    }
+    let rename_cmd = rename_cmd.expect("RenameItem command must be dispatched");
+    assert_eq!(rename_cmd.new_name, "微信桌面.lnk");
+    assert_eq!(rename_cmd.path, lnk_path.to_string_lossy());
+
+    // Simulate rename completion reply so busy flag clears cleanly before delete test
+    let renamed_path = directory.path().join("微信桌面.lnk");
+    std::fs::rename(&lnk_path, &renamed_path).expect("simulate disk rename");
+    let reply = nxtools_protocol::desktop_management::DesktopRenameItemReply {
+        version: 1,
+        operation_id: rename_cmd.operation_id,
+        outcome: nxtools_protocol::desktop_management::DesktopItemActionOutcome::Completed,
+        new_path: Some(renamed_path.to_string_lossy().into_owned()),
+        native_error_code: None,
+    };
+    owner.update(surface, |app, cx| {
+        app.handle(
+            nxtools_ipc::PlatformNotification::CommandResult {
+                correlation_id: rename_cmd.operation_id,
+                result: nxtools_protocol::PlatformCommandResult {
+                    success: true,
+                    error: None,
+                    native_error_code: None,
+                    data: Some(serde_json::to_string(&reply).expect("encode rename reply")),
+                },
+            },
+            cx,
+        );
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("post-rename refreshed frame");
+
+    // 3. Right-click 笔记.txt -> click 删除 -> dispatches DeleteItems(recycle=true).
+    let txt_index = view
+        .read_with(surface, |view, cx| view.entries(cx))
+        .iter()
+        .position(|entry| entry.name == "笔记.txt")
+        .expect("txt entry still present after rename refresh");
+    let txt_selector = match txt_index {
+        0 => "desktop-drawer-item-0",
+        1 => "desktop-drawer-item-1",
+        2 => "desktop-drawer-item-2",
+        other => panic!("unexpected txt entry index {other}"),
+    };
+    let item1 = surface.debug_bounds(txt_selector).expect("txt cell");
+    surface.simulate_mouse_down(item1.center(), MouseButton::Right, Modifiers::default());
+    surface.run_until_parked();
+    surface.refresh().expect("delete menu frame");
+    let delete_bounds = surface
+        .debug_bounds("desktop-drawer-menu-delete")
+        .expect("delete menu item");
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+    surface.simulate_click(delete_bounds.center(), Modifiers::default());
+    surface.run_until_parked();
+    let mut delete_cmd = None;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(
+            nxtools_protocol::PlatformCommand::DesktopManagement(
+                nxtools_protocol::desktop_management::DesktopManagementCommand::DeleteItems(cmd),
+            ),
+        ) = envelope.message
+        {
+            delete_cmd = Some(cmd);
+        }
+    }
+    let delete_cmd = delete_cmd.expect("DeleteItems command must be dispatched");
+    assert!(delete_cmd.recycle);
+    assert_eq!(delete_cmd.paths, vec![txt_path.to_string_lossy().into_owned()]);
 }

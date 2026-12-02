@@ -15,30 +15,99 @@ impl NetworkSettingsView {
         let paths = self.application.read(cx).data_paths.clone();
         let current = paths
             .as_ref()
-            .map(|paths| paths.software_root().display().to_string())
+            .map(|paths| {
+                paths
+                    .software_root()
+                    .display()
+                    .to_string()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned()
+            })
             .unwrap_or_default();
-        div().w_full().min_w_0().flex().flex_col().gap_2()
-            .child(div().text_sm().child("软件数据目录"))
-            .child(div().text_sm().child(current.trim_start_matches(r"\\?\").to_owned()))
-            .child(div().text_sm().text_color(self.theme.text_secondary)
-                .child("选择空的本地目录后立即迁移并重启；未应用的设置草稿不保存。下载文件、独立剪贴板目录和索引服务数据不移动，原目录保留为备份。"))
-            .child(action_button("global-data-directory-pick", "选择目录并迁移…")
-                .outline().with_size(gpui_kit::component::Size::Medium)
-                .disabled(self.saving || paths.is_none())
-                .on_click(cx.listener(|view, _, window, cx| {
-                    if view.saving { return; }
-                    let source_window_handle = crate::ui::native_window_handle(window).unwrap_or_default();
-                    let source_window = window.window_handle();
-                    let origin = cx.entity().downgrade();
-                    let application = view.application.clone();
-                    view.saving = true;
-                    view.draft_busy.set(true);
-                    view.error = None;
-                    cx.defer(move |cx| application.update(cx, |app, cx| {
-                        app.pick_data_directory(origin, source_window, source_window_handle, cx)
-                    }));
-                    cx.notify();
-                })))
+        let copy_path = current.clone();
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(self.theme.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(crate::ui::typography::UI_MONO_FONT_FAMILY)
+                            .text_xs()
+                            .whitespace_normal()
+                            .child(if current.is_empty() {
+                                "未检测到数据目录".to_owned()
+                            } else {
+                                current
+                            }),
+                    )
+                    .child(
+                        action_button("global-data-directory-copy", "复制路径")
+                            .outline()
+                            .small()
+                            .disabled(copy_path.is_empty())
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    copy_path.clone(),
+                                ));
+                            }),
+                    ),
+            )
+            .child(
+                gpui_kit::component::alert::Alert::warning(
+                    "global-data-directory-warning",
+                    "选择空的本地目录后将立即迁移并重启，未应用的全局设置草稿不会保存。下载文件、独立剪贴板目录和索引服务数据不移动，原目录保留为备份。",
+                )
+                .small(),
+            )
+            .child(
+                div().flex().items_center().gap_2().child(
+                    action_button("global-data-directory-pick", "选择目录并迁移…")
+                        .outline()
+                        .with_size(gpui_kit::component::Size::Medium)
+                        .disabled(self.saving || paths.is_none())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            if view.saving {
+                                return;
+                            }
+                            let source_window_handle =
+                                crate::ui::native_window_handle(window).unwrap_or_default();
+                            let source_window = window.window_handle();
+                            let origin = cx.entity().downgrade();
+                            let application = view.application.clone();
+                            view.saving = true;
+                            view.draft_busy.set(true);
+                            view.error = None;
+                            cx.defer(move |cx| {
+                                application.update(cx, |app, cx| {
+                                    app.pick_data_directory(
+                                        origin,
+                                        source_window,
+                                        source_window_handle,
+                                        cx,
+                                    )
+                                })
+                            });
+                            cx.notify();
+                        })),
+                ),
+            )
             .into_any_element()
     }
 }

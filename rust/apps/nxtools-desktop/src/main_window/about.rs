@@ -1,5 +1,5 @@
 use std::{
-    cmp::Ordering,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -23,7 +23,10 @@ use crate::ui::{motion::motion_allowed, typography::UI_MONO_FONT_FAMILY};
 
 mod emblem;
 mod update_download;
-use update_download::{Release, ReleaseCheck, checked_release};
+use update_download::{
+    Release, ReleaseCheck, checked_release, parse_verification, resolve_release_sequence,
+    verification_asset_url,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TARGET: &str = env!("NXTOOLS_BUILD_TARGET");
@@ -32,9 +35,35 @@ const COMPILER: &str = match option_env!("NXTOOLS_RUSTC") {
     None => "未记录",
 };
 const COMMIT: Option<&str> = option_env!("NXTOOLS_BUILD_COMMIT");
+const RELEASE_SEQUENCE: Option<&str> = option_env!("NXTOOLS_RELEASE_SEQUENCE");
 const RENDERER: &str = "GPUI GPU-Accelerated";
 const GITHUB: &str = "https://github.com/Nuxoul/NxTools.Next";
 const LATEST_RELEASE: &str = "https://api.github.com/repos/Nuxoul/NxTools.Next/releases/latest";
+
+fn compile_time_release_sequence() -> Option<u64> {
+    RELEASE_SEQUENCE
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&value| value > 0)
+}
+
+fn local_release_sequence() -> Option<u64> {
+    static SEQUENCE: OnceLock<Option<u64>> = OnceLock::new();
+    *SEQUENCE.get_or_init(|| {
+        resolve_release_sequence(
+            compile_time_release_sequence(),
+            std::env::current_exe().ok().as_deref(),
+        )
+    })
+}
+
+fn format_version_badge(version: &str, sequence: Option<u64>, commit: Option<&str>) -> String {
+    match (sequence, commit.and_then(|value| value.get(..7))) {
+        (Some(sequence), Some(commit)) => format!("v{version} #{sequence} ({commit})"),
+        (Some(sequence), None) => format!("v{version} #{sequence}"),
+        (None, Some(commit)) => format!("v{version} ({commit})"),
+        (None, None) => format!("v{version}"),
+    }
+}
 
 fn about_window_options(cx: &gpui_kit::App) -> WindowOptions {
     let dimensions = size(px(420.), px(480.));
@@ -191,8 +220,11 @@ impl About {
         let id = Uuid::new_v4();
         let start = Instant::now();
         info!(event = "desktop.about.copy.start", correlation_id = %id);
+        let sequence = local_release_sequence()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "未记录".into());
         cx.write_to_clipboard(ClipboardItem::new_string(format!(
-            "NxTools v{VERSION}\nCommit: {}\n构建架构: {TARGET}\n渲染管线: {RENDERER}\n编译工具链: {COMPILER}",
+            "NxTools v{VERSION}\n发布序号: {sequence}\nCommit: {}\n构建架构: {TARGET}\n渲染管线: {RENDERER}\n编译工具链: {COMPILER}",
             COMMIT.unwrap_or("未记录")
         )));
         info!(event = "desktop.about.copy.dispatched", correlation_id = %id, elapsed_ms = start.elapsed().as_millis() as u64);
@@ -214,22 +246,36 @@ impl About {
         }
         let id = Uuid::new_v4();
         let started = Instant::now();
+        let local_sequence = local_release_sequence();
         self.update_request = Some(id);
         self.update = UpdateStatus::Checking;
-        info!(event = "desktop.about.update.start", correlation_id = %id);
+        info!(
+            event = "desktop.about.update.start",
+            correlation_id = %id,
+            local_version = VERSION,
+            local_sequence = ?local_sequence
+        );
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         let spawn = std::thread::Builder::new().name("nxtools-update-check".into()).spawn(move || {
             let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime.block_on(async {
                     tokio::select! {
                         _ = tx.closed() => None,
-                        status = latest_release() => Some(status),
+                        status = latest_release(local_sequence) => Some(status),
                     }
                 }),
                 Err(error) => Some(ReleaseCheck::status(UpdateStatus::Failed(UpdateFailure::Worker(error.raw_os_error())))),
             };
             if let Some(result) = result {
-                info!(event = "desktop.about.update.finished", correlation_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, outcome = result.status.outcome(), code = ?result.status.code());
+                info!(
+                    event = "desktop.about.update.finished",
+                    correlation_id = %id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = result.status.outcome(),
+                    code = ?result.status.code(),
+                    local_sequence = ?local_sequence,
+                    remote_sequence = ?result.remote_sequence
+                );
                 let _ = tx.send(result);
             } else {
                 info!(event = "desktop.about.update.cancelled", correlation_id = %id, elapsed_ms = started.elapsed().as_millis() as u64);
@@ -264,10 +310,7 @@ impl About {
 
     fn overview(&self, palette: Palette, compact: bool, cx: &Context<Self>) -> AnyElement {
         let gap = px(if compact { 10. } else { 16. });
-        let version = COMMIT.and_then(|commit| commit.get(..7)).map_or_else(
-            || format!("v{VERSION}"),
-            |commit| format!("v{VERSION} ({commit})"),
-        );
+        let version = format_version_badge(VERSION, local_release_sequence(), COMMIT);
         let hint = if self.copied {
             "已复制 ✓"
         } else {
@@ -792,9 +835,24 @@ impl UpdateStatus {
     }
 }
 
-async fn latest_release() -> ReleaseCheck {
-    async fn request() -> Result<ReleaseCheck, UpdateFailure> {
+async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, UpdateFailure> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| UpdateFailure::Network)? {
+        if body.len() + chunk.len() > limit {
+            return Err(UpdateFailure::InvalidRelease);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn latest_release(local_sequence: Option<u64>) -> ReleaseCheck {
+    async fn request(local_sequence: Option<u64>) -> Result<ReleaseCheck, UpdateFailure> {
         let client = reqwest::Client::builder()
+            .https_only(true)
             .timeout(Duration::from_secs(6))
             .user_agent("NxTools")
             .build()
@@ -811,34 +869,47 @@ async fn latest_release() -> ReleaseCheck {
             status if !status.is_success() => return Err(UpdateFailure::Http(status.as_u16())),
             _ => {}
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| UpdateFailure::Network)? {
-            if body.len() + chunk.len() > 256 * 1024 {
-                return Err(UpdateFailure::InvalidRelease);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_bounded_body(&mut response, 256 * 1024).await?;
         let release: Release =
             serde_json::from_slice(&body).map_err(|_| UpdateFailure::InvalidRelease)?;
-        checked_release(VERSION, TARGET, release)
+        let verification =
+            if let Some(url) = verification_asset_url(VERSION, local_sequence, &release)? {
+                let mut verification_response = client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|_| UpdateFailure::Network)?;
+                let status = verification_response.status();
+                if !status.is_success() {
+                    return Err(UpdateFailure::Http(status.as_u16()));
+                }
+                let verification_body =
+                    read_bounded_body(&mut verification_response, 64 * 1024).await?;
+                Some(parse_verification(&verification_body)?)
+            } else {
+                None
+            };
+        checked_release(VERSION, local_sequence, TARGET, release, verification)
     }
-    request()
+    request(local_sequence)
         .await
         .unwrap_or_else(|failure| ReleaseCheck::status(UpdateStatus::Failed(failure)))
 }
 
+fn parse_version(tag: &str) -> Option<[u32; 3]> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let parsed = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(parsed)
+}
+
+#[cfg(test)]
 fn compare_release(current: &str, latest: &str) -> Option<UpdateStatus> {
-    fn version(tag: &str) -> Option<[u32; 3]> {
-        let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
-        let parsed = [
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        ];
-        parts.next().is_none().then_some(parsed)
-    }
-    Some(match version(current)?.cmp(&version(latest)?) {
-        Ordering::Less => UpdateStatus::Newer,
+    Some(match parse_version(current)?.cmp(&parse_version(latest)?) {
+        std::cmp::Ordering::Less => UpdateStatus::Newer,
         _ => UpdateStatus::Current,
     })
 }

@@ -1,9 +1,34 @@
 use super::*;
 use nxtools_protocol::desktop_management::{
+    DesktopDeleteItemsCommand, DesktopDeleteItemsReply, DesktopItemActionOutcome,
     DesktopMoveIdentity, DesktopMoveItemOutcome, DesktopMoveOutcome, DesktopMoveReply,
+    DesktopRenameItemCommand, DesktopRenameItemReply, valid_desktop_item_name,
 };
 use nxtools_protocol::{BeginFileDragCommand, OpenShellTargetCommand, ShellOpenAction};
 use std::{collections::BTreeMap, path::Path};
+
+pub(super) enum PendingItemAction {
+    Rename {
+        command: DesktopRenameItemCommand,
+        basket: Uuid,
+        old_name: String,
+        started: Instant,
+    },
+    Delete {
+        command: DesktopDeleteItemsCommand,
+        basket: Uuid,
+        started: Instant,
+    },
+}
+
+impl PendingItemAction {
+    fn operation_id(&self) -> Uuid {
+        match self {
+            Self::Rename { command, .. } => command.operation_id,
+            Self::Delete { command, .. } => command.operation_id,
+        }
+    }
+}
 
 pub(crate) struct OriginUpdate {
     pub basket: Uuid,
@@ -115,6 +140,21 @@ impl DesktopManagementApplication {
             destination_directory: storage::shell_path_string(&destination),
         };
         self.pending_move = Some(command.clone());
+        if restore.is_some() {
+            self.suppress_desktop_shortcuts(&paths);
+        } else if let Some(env) = self.environment.as_ref() {
+            let is_desktop_dest =
+                storage::same_path(&destination, std::path::Path::new(&env.desktop_directory))
+                    || env
+                        .public_desktop_directory
+                        .as_deref()
+                        .is_some_and(|pub_dir| {
+                            storage::same_path(&destination, std::path::Path::new(pub_dir))
+                        });
+            if is_desktop_dest {
+                self.suppress_desktop_shortcuts(&paths);
+            }
+        }
         self.move_dispatched = false;
         self.move_cancelled = false;
         self.move_restore = restore;
@@ -255,6 +295,322 @@ impl DesktopManagementApplication {
         self.open_target(path, action, Some(basket), cx);
     }
 
+    pub(crate) fn rename_item_from_drawer(
+        &mut self,
+        basket: Uuid,
+        path: PathBuf,
+        new_name: String,
+        source_hwnd: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.busy() {
+            self.fail("请等待当前文件操作或配置保存完成。", cx);
+            return false;
+        }
+        let trimmed = new_name.trim().to_owned();
+        if !valid_desktop_item_name(&trimmed) {
+            self.fail("名称无效：不能包含 \\ / : * ? \" < > | 等非法字符或保留名。", cx);
+            return false;
+        }
+        let Some(old_name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+        else {
+            self.fail("无法识别要重命名的项目。", cx);
+            return false;
+        };
+        if old_name == trimmed {
+            self.error = None;
+            cx.notify();
+            return true;
+        }
+        if source_hwnd == 0 || !self.platform.is_connected() {
+            self.fail("Windows 平台未连接，无法重命名。", cx);
+            return false;
+        }
+        let operation_id = Uuid::new_v4();
+        let command = DesktopRenameItemCommand {
+            version: 1,
+            operation_id,
+            source_window_handle: source_hwnd,
+            source_process_id: std::process::id(),
+            path: storage::shell_path_string(&path),
+            new_name: trimmed,
+        };
+        if !command.is_valid() {
+            self.fail("重命名参数无效。", cx);
+            return false;
+        }
+        if self
+            .platform
+            .send_command_with_id_correlated(
+                PlatformCommand::DesktopManagement(DesktopManagementCommand::RenameItem(
+                    command.clone(),
+                )),
+                operation_id,
+                operation_id,
+            )
+            .is_err()
+        {
+            self.fail("Windows 平台未连接或繁忙，无法重命名。", cx);
+            return false;
+        }
+        self.item_action_receipt = Some(PendingItemAction::Rename {
+            command,
+            basket,
+            old_name,
+            started: Instant::now(),
+        });
+        self.error = None;
+        self.cancel_drawer_content_exits(cx);
+        tracing::info!(
+            event = "desktop_management.item_rename.started",
+            correlation_id = %operation_id,
+            basket_id = %basket,
+            "desktop basket item rename dispatched"
+        );
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn delete_items_from_drawer(
+        &mut self,
+        basket: Uuid,
+        paths: Vec<PathBuf>,
+        source_hwnd: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        if self.busy() {
+            self.fail("请等待当前文件操作或配置保存完成。", cx);
+            return false;
+        }
+        if source_hwnd == 0 || !self.platform.is_connected() {
+            self.fail("Windows 平台未连接，无法删除项目。", cx);
+            return false;
+        }
+        let operation_id = Uuid::new_v4();
+        let command = DesktopDeleteItemsCommand {
+            version: 1,
+            operation_id,
+            source_window_handle: source_hwnd,
+            source_process_id: std::process::id(),
+            paths: paths
+                .iter()
+                .map(|path| storage::shell_path_string(path))
+                .collect(),
+            recycle: true,
+        };
+        if !command.is_valid() {
+            self.fail("删除参数无效或选中数量过多。", cx);
+            return false;
+        }
+        if self
+            .platform
+            .send_command_with_id_correlated(
+                PlatformCommand::DesktopManagement(DesktopManagementCommand::DeleteItems(
+                    command.clone(),
+                )),
+                operation_id,
+                operation_id,
+            )
+            .is_err()
+        {
+            self.fail("Windows 平台未连接或繁忙，无法删除项目。", cx);
+            return false;
+        }
+        let count = command.paths.len();
+        self.item_action_receipt = Some(PendingItemAction::Delete {
+            command,
+            basket,
+            started: Instant::now(),
+        });
+        self.error = None;
+        self.cancel_drawer_content_exits(cx);
+        tracing::info!(
+            event = "desktop_management.item_delete.started",
+            correlation_id = %operation_id,
+            basket_id = %basket,
+            item_count = count,
+            "desktop basket item delete dispatched"
+        );
+        cx.notify();
+        true
+    }
+
+    pub(super) fn item_action_result(
+        &mut self,
+        id: Uuid,
+        result: &nxtools_protocol::PlatformCommandResult,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .item_action_receipt
+            .as_ref()
+            .is_none_or(|pending| pending.operation_id() != id)
+        {
+            return false;
+        }
+        let pending = self
+            .item_action_receipt
+            .take()
+            .expect("matched item action receipt");
+        match pending {
+            PendingItemAction::Rename {
+                command,
+                basket,
+                old_name,
+                started,
+            } => {
+                let reply = result
+                    .success
+                    .then(|| {
+                        result
+                            .data
+                            .as_deref()
+                            .and_then(|data| serde_json::from_str::<DesktopRenameItemReply>(data).ok())
+                    })
+                    .flatten()
+                    .filter(|reply| reply.is_for(&command));
+                let Some(reply) = reply else {
+                    tracing::warn!(
+                        event = "desktop_management.item_rename.failed",
+                        correlation_id = %id,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        native_error_code = ?result.native_error_code,
+                        "desktop basket item rename transport failed"
+                    );
+                    self.fail("重命名未能完成，请重试。", cx);
+                    self.refresh(basket, cx);
+                    self.resume_drawer_retracts(cx);
+                    return true;
+                };
+                tracing::info!(
+                    event = "desktop_management.item_rename.completed",
+                    correlation_id = %id,
+                    outcome = ?reply.outcome,
+                    native_error_code = ?reply.native_error_code,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "desktop basket item rename returned"
+                );
+                match reply.outcome {
+                    DesktopItemActionOutcome::Completed => {
+                        self.error = None;
+                        let new_name = command.new_name;
+                        if self.editing.is_none() {
+                            self.edit(
+                                Edit::ItemRenamed {
+                                    basket,
+                                    old_name,
+                                    new_name,
+                                },
+                                Uuid::new_v4(),
+                                cx,
+                            );
+                        }
+                        self.refresh(basket, cx);
+                    }
+                    DesktopItemActionOutcome::AlreadyExists => {
+                        self.fail("重命名失败：已存在同名文件或文件夹。", cx);
+                    }
+                    DesktopItemActionOutcome::Locked => {
+                        self.fail("重命名失败：文件正在被其他程序占用。", cx);
+                    }
+                    DesktopItemActionOutcome::AccessDenied => {
+                        self.fail("重命名失败：没有足够权限修改该项目。", cx);
+                    }
+                    DesktopItemActionOutcome::NotFound => {
+                        self.fail("重命名失败：原项目已不存在。", cx);
+                        self.refresh(basket, cx);
+                    }
+                    DesktopItemActionOutcome::InvalidName => {
+                        self.fail("重命名失败：文件名不符合 Windows 命名规则。", cx);
+                    }
+                    DesktopItemActionOutcome::Cancelled => {}
+                    DesktopItemActionOutcome::Partial | DesktopItemActionOutcome::Failed => {
+                        self.fail("重命名失败，请检查文件状态后重试。", cx);
+                        self.refresh(basket, cx);
+                    }
+                }
+            }
+            PendingItemAction::Delete {
+                command,
+                basket,
+                started,
+            } => {
+                let reply = result
+                    .success
+                    .then(|| {
+                        result
+                            .data
+                            .as_deref()
+                            .and_then(|data| serde_json::from_str::<DesktopDeleteItemsReply>(data).ok())
+                    })
+                    .flatten()
+                    .filter(|reply| reply.is_for(&command));
+                let Some(reply) = reply else {
+                    tracing::warn!(
+                        event = "desktop_management.item_delete.failed",
+                        correlation_id = %id,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        native_error_code = ?result.native_error_code,
+                        "desktop basket item delete transport failed"
+                    );
+                    self.fail("删除未能完成，请重试。", cx);
+                    self.refresh(basket, cx);
+                    self.resume_drawer_retracts(cx);
+                    return true;
+                };
+                tracing::info!(
+                    event = "desktop_management.item_delete.completed",
+                    correlation_id = %id,
+                    outcome = ?reply.outcome,
+                    deleted_count = reply.deleted_count,
+                    failed_count = reply.failed_count,
+                    native_error_code = ?reply.native_error_code,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "desktop basket item delete returned"
+                );
+                match reply.outcome {
+                    DesktopItemActionOutcome::Completed => {
+                        self.error = None;
+                    }
+                    DesktopItemActionOutcome::Partial => {
+                        self.fail(
+                            &format!(
+                                "已移入回收站 {} 项，仍有 {} 项未能删除。",
+                                reply.deleted_count, reply.failed_count
+                            ),
+                            cx,
+                        );
+                    }
+                    DesktopItemActionOutcome::Locked => {
+                        self.fail("删除失败：文件正在被其他程序占用。", cx);
+                    }
+                    DesktopItemActionOutcome::AccessDenied => {
+                        self.fail("删除失败：没有足够权限删除该项目。", cx);
+                    }
+                    DesktopItemActionOutcome::NotFound => {
+                        self.error = None;
+                    }
+                    DesktopItemActionOutcome::Cancelled => {}
+                    DesktopItemActionOutcome::AlreadyExists
+                    | DesktopItemActionOutcome::InvalidName
+                    | DesktopItemActionOutcome::Failed => {
+                        self.fail("删除失败：无法移入回收站，请检查权限或文件占用。", cx);
+                    }
+                }
+                self.refresh(basket, cx);
+            }
+        }
+        self.resume_drawer_retracts(cx);
+        cx.notify();
+        true
+    }
+
     fn open_target(
         &mut self,
         path: PathBuf,
@@ -364,6 +720,7 @@ impl DesktopManagementApplication {
 
     pub(crate) fn adopt_item_drag(&mut self, prepared: PreparedItemDrag, cx: &mut Context<Self>) {
         let source = prepared.drag.source;
+        self.suppress_desktop_shortcuts(&prepared.drag.paths);
         self.drag = Some(prepared.drag);
         self.cancel_drawer_content_exits(cx);
         tracing::info!(event="desktop_management.drag.started",correlation_id=%prepared.token,basket_id=%source,"desktop item drag dispatched");
@@ -448,9 +805,12 @@ impl DesktopManagementApplication {
         };
         drag.finished = true;
         let source = drag.source;
+        let dragged_paths = drag.paths.clone();
+        self.suppress_desktop_shortcuts(&dragged_paths);
         tracing::info!(event="desktop_management.drag.completed",correlation_id=%id,basket_id=%source,"desktop native drag returned");
         self.refresh(source, cx);
         self.resume_drawer_retracts(cx);
+        self.pump_dirty_shortcut_sync(cx);
         cx.notify();
         true
     }
@@ -600,6 +960,7 @@ impl DesktopManagementApplication {
             self.edit(Edit::RecordOrigins(origin_updates), Uuid::new_v4(), cx);
         }
         self.resume_drawer_retracts(cx);
+        self.pump_dirty_shortcut_sync(cx);
         cx.notify();
         true
     }

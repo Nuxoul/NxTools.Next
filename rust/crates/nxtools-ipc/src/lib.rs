@@ -210,7 +210,9 @@ impl CommandRouter {
                 nxtools_protocol::desktop_management::DesktopManagementCommand::Move(_)
                 | nxtools_protocol::desktop_management::DesktopManagementCommand::ApplyClientBounds(
                     _,
-                ),
+                )
+                | nxtools_protocol::desktop_management::DesktopManagementCommand::RenameItem(_)
+                | nxtools_protocol::desktop_management::DesktopManagementCommand::DeleteItems(_),
             )) => None,
             Message::PlatformCommand(PlatformCommand::OpenShellTarget(command))
                 if matches!(
@@ -1477,6 +1479,7 @@ mod tests {
                                 right: -960,
                                 bottom: -52,
                             },
+                            topmost: false,
                         },
                     ),
                 ),

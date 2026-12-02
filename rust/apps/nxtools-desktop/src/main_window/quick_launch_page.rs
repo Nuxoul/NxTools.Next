@@ -11,6 +11,7 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::setting::{SelectIndex, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 
 #[cfg(test)]
 pub(crate) fn quick_find_scroll_target(
@@ -347,7 +348,6 @@ fn quick_launch_result_entrance_setting(
             },
         ),
     )
-    .description("仅新出现的结果播放一次短动画；系统减少动态效果时立即显示，搜索窗口大小保持稳定。")
 }
 
 impl MainWindow {
@@ -409,13 +409,18 @@ impl MainWindow {
             if wide {
                 SettingItem::render(content).keywords([title, help])
             } else {
+                let control_width = if page == QuickLaunchSettingsPage::Index && slot == 2 {
+                    crate::ui::metrics::ordinary_rem(420.0)
+                } else {
+                    crate::ui::metrics::ordinary_rem(320.0)
+                };
                 SettingItem::render(move |options, window, cx| {
                     crate::ui::components::settings::aligned_setting_row(
                         format!("quick-setting-{title}"),
                         title,
                         help,
                         format!("quick-settings-{title}-help"),
-                        crate::ui::metrics::ordinary_rem(280.0),
+                        control_width,
                         div()
                             .w_full()
                             .flex()
@@ -428,8 +433,16 @@ impl MainWindow {
                 .keywords([title, help])
             }
         };
-        let page = |kind: QuickLaunchSettingsPage, group: SettingGroup| {
+        let page_icon = |kind: QuickLaunchSettingsPage| match kind {
+            QuickLaunchSettingsPage::General => MaterialIcon::Settings,
+            QuickLaunchSettingsPage::Index => MaterialIcon::ManageSearch,
+            QuickLaunchSettingsPage::Context => MaterialIcon::OpenInNew,
+            QuickLaunchSettingsPage::Commands => MaterialIcon::Terminal,
+            QuickLaunchSettingsPage::Diagnostics => MaterialIcon::Info,
+        };
+        let page = |kind: QuickLaunchSettingsPage, groups: Vec<SettingGroup>| {
             SettingPage::new(kind.metadata().label)
+                .icon(Icon::new(page_icon(kind)))
                 .resettable(false)
                 .title_suffix(move |_, _| {
                     crate::ui::components::tooltip::description_help(
@@ -437,7 +450,7 @@ impl MainWindow {
                         kind.metadata().description,
                     )
                 })
-                .group(group)
+                .groups(groups)
         };
         let row_owner = self.quick_launch.clone();
         let current_style = row_owner
@@ -469,50 +482,59 @@ impl MainWindow {
                     }
                 },
             ),
-        )
-        .description("连续列表没有条目间隙；分隔列表保留 4 DIP 小间隙，不改变内容行高。");
+        );
         let entrance_setting = quick_launch_result_entrance_setting(self.quick_launch.clone(), cx);
         let pages = vec![
             page(
                 QuickLaunchSettingsPage::General,
-                SettingGroup::new().title("呼出与执行").items([
-                    item(
-                        QuickLaunchSettingsPage::General,
-                        0,
-                        "全局呼出热键",
-                        "点击字段开始录制；Esc 或失焦取消",
-                        false,
-                    ),
-                    item(QuickLaunchSettingsPage::General, 2, "键盘动作", "", false),
-                    row_setting,
-                    entrance_setting,
-                ]),
+                vec![
+                    SettingGroup::new().title("呼出与快捷键").items([
+                        item(
+                            QuickLaunchSettingsPage::General,
+                            0,
+                            "全局呼出热键",
+                            "点击字段开始录制；Esc 或失焦取消",
+                            true,
+                        ),
+                        item(QuickLaunchSettingsPage::General, 2, "键盘动作", "", false),
+                    ]),
+                    SettingGroup::new()
+                        .title("结果外观")
+                        .items([row_setting, entrance_setting])
+                        .footer(|_, _| {
+                            "分隔列表在条目间保留 4 DIP 小间隙；系统开启减少动态效果时结果将立即显示。"
+                        }),
+                ],
             ),
             page(
                 QuickLaunchSettingsPage::Index,
-                SettingGroup::new().title("应用与文件索引").items([
-                    item(QuickLaunchSettingsPage::Index, 0, "扫描状态", "", false),
-                    item(QuickLaunchSettingsPage::Index, 1, "当前范围", "", false),
-                    item(QuickLaunchSettingsPage::Index, 2, "本地文件索引", "", false),
-                    item(
-                        QuickLaunchSettingsPage::Index,
-                        3,
-                        "索引卷范围",
-                        "NTFS 卷 自动 手动",
-                        true,
-                    ),
-                    item(
-                        QuickLaunchSettingsPage::Index,
-                        4,
-                        "排除目录",
-                        "索引排除路径",
-                        true,
-                    ),
-                ]),
+                vec![
+                    SettingGroup::new().title("应用与文件状态").items([
+                        item(QuickLaunchSettingsPage::Index, 0, "扫描状态", "", false),
+                        item(QuickLaunchSettingsPage::Index, 1, "当前范围", "", false),
+                        item(QuickLaunchSettingsPage::Index, 2, "本地文件索引", "", false),
+                    ]),
+                    SettingGroup::new().title("范围与排除").items([
+                        item(
+                            QuickLaunchSettingsPage::Index,
+                            3,
+                            "索引卷范围",
+                            "NTFS 卷 自动 手动",
+                            true,
+                        ),
+                        item(
+                            QuickLaunchSettingsPage::Index,
+                            4,
+                            "排除目录",
+                            "索引排除路径",
+                            true,
+                        ),
+                    ]),
+                ],
             ),
             page(
                 QuickLaunchSettingsPage::Context,
-                SettingGroup::new().title("上下文联动").items([
+                vec![SettingGroup::new().title("上下文联动").items([
                     item(
                         QuickLaunchSettingsPage::Context,
                         0,
@@ -527,31 +549,35 @@ impl MainWindow {
                         "在受支持的打开/保存窗口底部显示当前目录搜索",
                         false,
                     ),
-                ]),
+                ])],
             ),
             page(
                 QuickLaunchSettingsPage::Commands,
-                SettingGroup::new()
-                    .variant(GroupBoxVariant::Normal)
-                    .item(item(
-                        QuickLaunchSettingsPage::Commands,
-                        0,
-                        "自定义命令",
-                        "关键词 程序 参数 工作目录 管理员 静默",
-                        true,
-                    )),
+                vec![
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .item(item(
+                            QuickLaunchSettingsPage::Commands,
+                            0,
+                            "自定义命令",
+                            "关键词 程序 参数 工作目录 管理员 静默",
+                            true,
+                        )),
+                ],
             ),
             page(
                 QuickLaunchSettingsPage::Diagnostics,
-                SettingGroup::new()
-                    .variant(GroupBoxVariant::Normal)
-                    .item(item(
-                        QuickLaunchSettingsPage::Diagnostics,
-                        0,
-                        "诊断",
-                        "历史 排序 性能 日志",
-                        true,
-                    )),
+                vec![
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .item(item(
+                            QuickLaunchSettingsPage::Diagnostics,
+                            0,
+                            "诊断",
+                            "历史 排序 性能 日志",
+                            true,
+                        )),
+                ],
             ),
         ];
         div()
@@ -576,6 +602,8 @@ impl MainWindow {
                     .gap_3()
                     .px_4()
                     .py_2()
+                    .border_b_1()
+                    .border_color(self.theme.border_subtle)
                     .child(
                         Switch::new("quick-launch-enabled")
                             .label("启用速启")
@@ -590,7 +618,23 @@ impl MainWindow {
                                 });
                             }),
                     )
-                    .child(div().text_color(self.theme.text_muted).child(status)),
+                    .child(if enabled {
+                        Tag::success().small().child("已启用")
+                    } else {
+                        Tag::secondary().small().child("已停用")
+                    })
+                    .when(
+                        !status.is_empty()
+                            && status != if enabled { "已启用" } else { "已停用" },
+                        |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.theme.text_muted)
+                                    .child(status),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -600,6 +644,7 @@ impl MainWindow {
                     .child(
                         Settings::new("quick-launch-official-settings")
                             .sidebar_width(px(QUICK_LAUNCH_SETTINGS_NAV_WIDTH))
+                            .sidebar_size_range(px(172.0)..px(240.0))
                             .with_group_variant(GroupBoxVariant::Fill)
                             .default_selected_index(SelectIndex {
                                 page_ix: QuickLaunchSettingsPage::ALL
@@ -750,21 +795,38 @@ impl MainWindow {
             .upgrade()
             .and_then(|application| application.read(cx).keyboard_health_warning());
         let hotkey_control = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_2()
-            .child(hotkey_control)
+            .child(crate::ui::components::settings::aligned_setting_row(
+                "quick-setting-全局呼出热键",
+                "全局呼出热键",
+                "点击字段开始录制；Esc 或失焦取消",
+                "quick-settings-全局呼出热键-help",
+                crate::ui::metrics::ordinary_rem(320.0),
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(hotkey_control)
+                    .into_any_element(),
+            ))
             .when_some(keyboard_warning, |surface, (reason, pending)| {
                 surface.child(
                     div()
+                        .w_full()
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap_2()
                         .child(
                             div()
                                 .id("quick-launch-keyboard-health-alert-host")
                                 .debug_selector(|| "quick-launch-keyboard-health-alert-host".into())
                                 .test_support()
+                                .flex_1()
+                                .min_w_0()
                                 .child(
                                     Alert::warning("quick-launch-keyboard-health-alert", reason)
                                         .title("双击 Ctrl 已失效")
@@ -776,6 +838,7 @@ impl MainWindow {
                                 .id("quick-launch-keyboard-health-retry-host")
                                 .debug_selector(|| "quick-launch-keyboard-health-retry".into())
                                 .test_support()
+                                .flex_none()
                                 .child(
                                     Button::new("quick-launch-keyboard-health-retry")
                                         .label("重新启用")
@@ -839,7 +902,7 @@ impl MainWindow {
                 "安装"
             },
         )
-        .ghost()
+        .outline()
         .on_click(move |_event, _window, cx| {
             let application = refresh_volumes.clone();
             cx.defer(move |cx| {
@@ -1223,11 +1286,19 @@ impl MainWindow {
             )
         };
         let (file_index_state, file_index_badge) = file_index_summary(index_status.as_ref());
-        let file_index_badge_color = match file_index_badge {
+        let file_index_tag = match file_index_badge {
+            "READY" => Tag::success().small().child("就绪"),
+            "UPDATING" => Tag::info().small().child("更新中"),
+            "ERROR" => Tag::danger().small().child("异常"),
+            "PARTIAL" => Tag::warning().small().child("部分失败"),
+            "VOLUMES" => Tag::info().small().child("已发现"),
+            "EMPTY" => Tag::secondary().small().child("未建立"),
+            _ => Tag::secondary().small().child("离线"),
+        };
+        let file_index_text_color = match file_index_badge {
             "ERROR" | "PARTIAL" => theme.danger,
             "OFFLINE" | "EMPTY" => theme.text_muted,
-            "UPDATING" => theme.accent_text,
-            _ => theme.accent_text,
+            _ => theme.text_secondary,
         };
         match (selected_page, slot) {
             (QuickLaunchSettingsPage::General, 0) => hotkey_control,
@@ -1266,15 +1337,15 @@ impl MainWindow {
                 ))
                 .into_any_element(),
             (QuickLaunchSettingsPage::Index, 2) => {
-                let summary_text = format!("{file_index_state} · {file_index_badge}");
-                let tooltip_text = summary_text.clone();
+                let tooltip_text = format!("{file_index_state} ({file_index_badge})");
                 div()
-                    .max_w(px(420.0))
+                    .w_full()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap_2()
+                    .child(div().flex_none().child(file_index_tag))
                     .child(
                         div()
                             .id("quick-launch-file-index-summary")
@@ -1286,9 +1357,9 @@ impl MainWindow {
                                 Tooltip::new(tooltip_text.clone()).build(window, cx)
                             })
                             .child(
-                                gpui_kit::component::label::Label::new(summary_text)
+                                gpui_kit::component::label::Label::new(file_index_state)
                                     .text_sm()
-                                    .text_color(file_index_badge_color)
+                                    .text_color(file_index_text_color)
                                     .truncate(),
                             ),
                     )

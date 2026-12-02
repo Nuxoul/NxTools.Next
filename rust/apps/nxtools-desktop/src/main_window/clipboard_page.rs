@@ -3,6 +3,7 @@ use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 use tracing::error;
 
 pub(crate) fn custom_command_selection_after_removal(
@@ -278,6 +279,16 @@ impl MainWindow {
         edits_days: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let label = if edits_days {
+            "自动清理天数"
+        } else {
+            "最大普通记录"
+        };
+        let display = if edits_days {
+            format!("{value} 天")
+        } else {
+            format!("{value} 条")
+        };
         div()
             .id(id)
             .flex()
@@ -288,7 +299,7 @@ impl MainWindow {
                     .small()
                     .outline()
                     .icon(gpui_kit::component::IconName::Minus)
-                    .accessibility_label(format!("减少 {id}"))
+                    .accessibility_label(format!("减少{label}"))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         let clipboard = this.clipboard.clone();
@@ -313,18 +324,18 @@ impl MainWindow {
             )
             .child(
                 div()
-                    .min_w(px(72.0))
+                    .min_w(px(76.0))
                     .text_sm()
                     .font_family(UI_MONO_FONT_FAMILY)
                     .text_center()
-                    .child(value.to_string()),
+                    .child(display),
             )
             .child(
                 Button::new(gpui_kit::SharedString::from(format!("{id}-plus")))
                     .small()
                     .outline()
                     .icon(MaterialIcon::Add)
-                    .accessibility_label(format!("增加 {id}"))
+                    .accessibility_label(format!("增加{label}"))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         let clipboard = this.clipboard.clone();
@@ -361,6 +372,11 @@ impl MainWindow {
         suffix: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let label = match kind {
+            ClipboardCaptureLimitKind::TextBytes => "文本大小上限",
+            ClipboardCaptureLimitKind::ImageBytes => "图片文件上限",
+            ClipboardCaptureLimitKind::ImagePixels => "图片像素上限",
+        };
         let clipboard = self.clipboard.clone();
         let value_label = format!("{display_value} {suffix}");
         let minus_clipboard = clipboard.clone();
@@ -375,7 +391,7 @@ impl MainWindow {
                     .small()
                     .outline()
                     .icon(gpui_kit::component::IconName::Minus)
-                    .accessibility_label(format!("减少 {id}"))
+                    .accessibility_label(format!("减少{label}"))
                     .on_click(cx.listener(move |_, _event, _window, cx| {
                         cx.stop_propagation();
                         let clipboard = minus_clipboard.clone();
@@ -404,7 +420,7 @@ impl MainWindow {
                     .small()
                     .outline()
                     .icon(MaterialIcon::Add)
-                    .accessibility_label(format!("增加 {id}"))
+                    .accessibility_label(format!("增加{label}"))
                     .on_click(cx.listener(move |_, _event, _window, cx| {
                         cx.stop_propagation();
                         let clipboard = plus_clipboard.clone();
@@ -584,22 +600,32 @@ impl MainWindow {
                     step: 1.0,
                 },
                 move |cx| {
-                    height_reader.upgrade().map(|owner| f64::from(owner.read(cx).clipboard_settings().text_card_max_height))
-                        .unwrap_or(f64::from(nxtools_core::default_clipboard_text_card_max_height()))
+                    height_reader
+                        .upgrade()
+                        .map(|owner| {
+                            f64::from(owner.read(cx).clipboard_settings().text_card_max_height)
+                        })
+                        .unwrap_or(f64::from(
+                            nxtools_core::default_clipboard_text_card_max_height(),
+                        ))
                 },
                 move |value, cx| {
-                    if value.is_finite() && value.fract() == 0.0
-                        && (f64::from(nxtools_core::CLIPBOARD_TEXT_CARD_MIN_HEIGHT)..=f64::from(nxtools_core::CLIPBOARD_TEXT_CARD_MAX_HEIGHT)).contains(&value)
+                    if value.is_finite()
+                        && value.fract() == 0.0
+                        && (f64::from(nxtools_core::CLIPBOARD_TEXT_CARD_MIN_HEIGHT)
+                            ..=f64::from(nxtools_core::CLIPBOARD_TEXT_CARD_MAX_HEIGHT))
+                            .contains(&value)
                     {
                         let owner = height_owner.clone();
                         let height = value as u32;
                         cx.defer(move |cx| {
-                            let _ = owner.update(cx, |owner, cx| owner.set_text_card_max_height(height, cx));
+                            let _ = owner
+                                .update(cx, |owner, cx| owner.set_text_card_max_height(height, cx));
                         });
                     }
                 },
             ),
-        ).description("整张文本卡片的最大高度，120–320 DIP，默认 160；短文本按内容自然收缩，不影响完整原文。卡片间距另计。");
+        );
         let image_owner = self.clipboard.clone();
         let image_mode = settings.image_view_mode;
         let image_choices = nxtools_core::ClipboardImageViewMode::ALL
@@ -611,6 +637,11 @@ impl MainWindow {
                 )
             })
             .collect();
+        let image_mode_summary = nxtools_core::ClipboardImageViewMode::ALL
+            .into_iter()
+            .map(|mode| format!("{}：{}", mode.label(), mode.description()))
+            .collect::<Vec<_>>()
+            .join("；");
         let image_setting = SettingItem::new(
             "视图模式",
             gpui_kit::component::setting::SettingField::scrollable_dropdown(
@@ -629,100 +660,114 @@ impl MainWindow {
                     }
                 },
             ),
-        )
-        .description(
-            nxtools_core::ClipboardImageViewMode::ALL
-                .into_iter()
-                .map(|mode| format!("{}：{}", mode.label(), mode.description()))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
         );
         let pages = [
-            SettingPage::new("呼出与快捷操作").resettable(false).group(
-                SettingGroup::new().title("热键与点击动作").items([
-                    item(0, "全局呼出热键", "热键 Windows 注册", false, true),
-                    item(
-                        1,
-                        "Ctrl + 单击",
-                        "按住 Ctrl 点击历史条目时执行",
-                        false,
-                        false,
-                    ),
-                    item(2, "Alt + 单击", "按住 Alt 点击历史条目时执行", false, false),
-                    item(
-                        3,
-                        "Shift + 单击",
-                        "按住 Shift 点击历史条目时执行",
-                        false,
-                        false,
-                    ),
-                ]),
-            ),
-            SettingPage::new("保留与隐私").resettable(false).group(
-                SettingGroup::new().title("保留规则与捕获上限").items([
+            SettingPage::new("呼出与快捷操作")
+                .icon(Icon::new(MaterialIcon::Settings))
+                .resettable(false)
+                .group(
+                    SettingGroup::new().title("热键与点击动作").items([
+                        item(0, "全局呼出热键", "热键 Windows 注册", false, true),
+                        item(
+                            1,
+                            "Ctrl + 单击",
+                            "按住 Ctrl 点击历史条目时执行",
+                            false,
+                            false,
+                        ),
+                        item(2, "Alt + 单击", "按住 Alt 点击历史条目时执行", false, false),
+                        item(
+                            3,
+                            "Shift + 单击",
+                            "按住 Shift 点击历史条目时执行",
+                            false,
+                            false,
+                        ),
+                    ]),
+                ),
+            SettingPage::new("保留与隐私")
+                .icon(Icon::new(MaterialIcon::History))
+                .resettable(false)
+                .group(SettingGroup::new().title("历史保留").items([
                     item(
                         4,
                         "最大普通记录",
                         "100–100000；收藏和置顶不计入淘汰队列",
-                        true,
+                        false,
                         false,
                     ),
                     item(
                         5,
                         "自动清理天数",
                         "1–3650 天；过期记录先进入回收状态，不立即物理删除",
-                        true,
+                        false,
                         false,
                     ),
+                ]))
+                .group(SettingGroup::new().title("捕获上限").items([
                     item(
                         6,
                         "文本大小上限",
                         "按 UTF-8 字节计算；超限文本跳过，不截断保存",
-                        true,
+                        false,
                         false,
                     ),
                     item(
                         7,
                         "图片文件上限",
                         "输出文件大小；超限图片跳过并保留其他格式",
-                        true,
+                        false,
                         false,
                     ),
                     item(
                         8,
                         "图片像素上限",
                         "宽 × 高；超限图片跳过并保留其他格式",
-                        true,
-                        false,
-                    ),
-                    item(
-                        9,
-                        "应用黑名单",
-                        "在全局设置中为每个应用分别禁用剪贴板或速启",
                         false,
                         false,
                     ),
-                ]),
-            ),
-            SettingPage::new("压缩包与存储").resettable(false).group(
-                SettingGroup::new().title("数据管理").items([
-                    item(
-                        10,
-                        "历史压缩包",
-                        "便携 .nxtclip；图片与原生格式随包迁移",
-                        false,
-                        false,
-                    ),
-                    item(11, "数据库维护", "在线备份；压缩前自动备份", true, false),
+                ]))
+                .group(SettingGroup::new().title("隐私过滤").items([item(
+                    9,
+                    "应用黑名单",
+                    "在全局设置中为每个应用分别禁用剪贴板或速启",
+                    false,
+                    false,
+                )])),
+            SettingPage::new("压缩包与存储")
+                .icon(Icon::new(MaterialIcon::Folder))
+                .resettable(false)
+                .group(SettingGroup::new().title("导出与导入").items([item(
+                    10,
+                    "历史压缩包",
+                    "便携 .nxtclip；图片与原生格式随包迁移",
+                    false,
+                    false,
+                )]))
+                .group(SettingGroup::new().title("数据库与存储").items([
+                    item(11, "数据库维护", "在线备份；压缩前自动备份", false, false),
                     item(12, "存储位置", "迁移", false, true),
-                ]),
-            ),
+                ])),
             SettingPage::new("历史显示")
+                .icon(Icon::new(MaterialIcon::TextFields))
                 .resettable(false)
-                .group(SettingGroup::new().title("文本密度").item(height_setting)),
+                .group(
+                    SettingGroup::new()
+                        .title("文本密度")
+                        .item(height_setting)
+                        .footer(|_, _| {
+                            "整张文本卡片的最大高度为 120–320 DIP（默认 160）；短文本按内容自然收缩，不影响完整原文。"
+                        }),
+                ),
             SettingPage::new("图片预览")
+                .icon(Icon::new(MaterialIcon::Image))
                 .resettable(false)
-                .group(SettingGroup::new().title("大图浮窗").item(image_setting)),
+                .group(
+                    SettingGroup::new()
+                        .title("大图浮窗")
+                        .item(image_setting)
+                        .footer(move |_, _| image_mode_summary.clone()),
+                ),
         ];
         let clipboard = self.clipboard.clone();
         let status = clipboard.upgrade().map_or_else(
@@ -756,6 +801,8 @@ impl MainWindow {
                     .gap_3()
                     .px_4()
                     .py_2()
+                    .border_b_1()
+                    .border_color(self.theme.border_subtle)
                     .child(
                         Switch::new("clipboard-enabled")
                             .label("启用剪贴板")
@@ -775,9 +822,28 @@ impl MainWindow {
                             .id("clipboard-feature-status")
                             .flex_1()
                             .min_w_0()
+                            .h(px(22.0))
                             .debug_selector(|| "clipboard-feature-status".into())
-                            .text_color(self.theme.text_muted)
-                            .child(status),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(if settings.enabled {
+                                Tag::success().small().child("已启用")
+                            } else {
+                                Tag::secondary().small().child("已停用")
+                            })
+                            .when(
+                                !status.is_empty()
+                                    && status != if settings.enabled { "已启用" } else { "已停用" },
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.theme.text_muted)
+                                            .child(status),
+                                    )
+                                },
+                            ),
                     ),
             )
             .child(
@@ -787,7 +853,8 @@ impl MainWindow {
                     .min_h_0()
                     .child(
                         Settings::new("clipboard-official-settings")
-                            .sidebar_width(px(160.0))
+                            .sidebar_width(px(196.0))
+                            .sidebar_size_range(px(180.0)..px(240.0))
                             .with_group_variant(GroupBoxVariant::Fill)
                             .pages(pages),
                     ),
@@ -857,6 +924,8 @@ impl MainWindow {
             .debug_selector(|| "record-clipboard-hotkey".into())
             .disabled(hotkey_update_pending)
             .outline()
+            .font_family(UI_MONO_FONT_FAMILY)
+            .min_w(crate::ui::metrics::ordinary_rem(120.0))
             .label(hotkey_label)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !hotkey_update_pending {
@@ -943,7 +1012,7 @@ impl MainWindow {
         let archive_controls = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap_2()
             .child(
                 Button::new("clipboard-export-archive")
                     .small()
@@ -986,7 +1055,7 @@ impl MainWindow {
         let database_controls = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap_2()
             .child(
                 Button::new("clipboard-database-backup")
                     .small()
@@ -1077,13 +1146,13 @@ impl MainWindow {
             6 => max_text_control,
             7 => max_image_control,
             8 => max_pixels_control,
-            9 => action_button("clipboard-open-global-blacklist", "全局设置")
+            9 => action_button("clipboard-open-global-blacklist", "管理黑名单…")
                 .outline()
                 .disabled(self.network_settings.is_none())
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(application) = this.network_settings.clone() {
                         cx.defer(move |cx| {
-                            application.update(cx, |owner, cx| owner.open_window(cx))
+                            application.update(cx, |owner, cx| owner.open_window_on_page(2, cx))
                         });
                     }
                 }))
@@ -1093,20 +1162,31 @@ impl MainWindow {
             12 => Form::vertical()
                 .small()
                 .child(
-                    Field::new()
-                        .label("存储位置")
-                        .gap_0()
-                        .child(
-                            div()
-                                .id("clipboard-storage-path")
-                                .debug_selector(|| "clipboard-storage-path".into())
-                                .w_full()
-                                .min_w_0()
-                                .text_sm()
-                                .whitespace_normal()
-                                .child(storage_directory),
-                        )
-                        .child(div().mt_2().child(storage_controls)),
+                    Field::new().label("存储位置").child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("clipboard-storage-path")
+                                    .debug_selector(|| "clipboard-storage-path".into())
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(self.theme.border_subtle)
+                                    .font_family(UI_MONO_FONT_FAMILY)
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(storage_directory),
+                            )
+                            .child(div().flex().items_center().gap_2().child(storage_controls)),
+                    ),
                 )
                 .into_any_element(),
             _ => div().into_any_element(),

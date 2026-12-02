@@ -1804,6 +1804,7 @@ impl QuickLaunchApplication {
             | PlatformEvent::FloatingAssistant(_)
             | PlatformEvent::DesktopManagementProgress(_)
             | PlatformEvent::DesktopEnvironmentChanged(_)
+            | PlatformEvent::DesktopShortcutsChanged(_)
             | PlatformEvent::ProcessWindowPickChanged(_)
             | PlatformEvent::TrayActionRequested(_)
             | PlatformEvent::SystemMotionPreferenceChanged(_)

@@ -123,6 +123,7 @@ function Recover-ExactPackageCommitHeadroom(
     return $stoppedAny
 }
 
+$previousReleaseSequence = [Environment]::GetEnvironmentVariable('NXTOOLS_RELEASE_SEQUENCE')
 Push-Location $root
 try {
     if ($IsolatedStaging) {
@@ -134,6 +135,12 @@ try {
         $trustInput = Join-Path $generatedDirectory 'UpdateTrust.g.cs'
         & (Join-Path $PSScriptRoot 'write-update-trust.ps1') -SigningKeyPath $ownedTestKeyPath -OutputPath $trustInput
         [IO.File]::WriteAllText(($destination + '.STAGING-NOT-INSTALLABLE.txt'), 'ISOLATED TEST-KEY STAGING ONLY. Not a production-trusted or installable release. No installer/registration/deployment authorization.')
+    }
+    if ($ReleaseSequence -gt 0) {
+        [Environment]::SetEnvironmentVariable('NXTOOLS_RELEASE_SEQUENCE', $ReleaseSequence.ToString([Globalization.CultureInfo]::InvariantCulture))
+    }
+    else {
+        [Environment]::SetEnvironmentVariable('NXTOOLS_RELEASE_SEQUENCE', $null)
     }
     if ($Configuration -eq 'Release') {
         Initialize-GpuiReleaseEnvironment
@@ -264,6 +271,7 @@ finally {
         }
     }
     finally {
+        [Environment]::SetEnvironmentVariable('NXTOOLS_RELEASE_SEQUENCE', $previousReleaseSequence)
         Pop-Location
     }
 }
@@ -341,7 +349,7 @@ if ($restartIndexerServiceOnFailure -and $packageCompleted) {
 if ($CreateDistributionArchive -and -not $SkipInstaller -and $iscc -and $Configuration -eq 'Release') {
     & python (Join-Path $PSScriptRoot 'package-archive-source.py') `
         --output (Join-Path $root 'artifacts\installer\third_party\archive-worker\archive-worker-source.zip') `
-        --installer (Join-Path $root 'artifacts\installer\NxTools.Next-setup-0.7.6.exe')
+        --installer (Join-Path $root 'artifacts\installer\NxTools.Next-setup-0.7.7.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Complete release distribution failed.' }
 }
 }

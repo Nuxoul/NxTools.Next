@@ -12,6 +12,11 @@ internal static class PlatformEventEnvelopeFactory
                 Event = "desktop_environment_changed",
                 Data = new { environment.CorrelationId }
             }, environment.CorrelationId),
+            DesktopShortcutsChangedEvent shortcuts => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "desktop_shortcuts_changed",
+                Data = new { shortcuts.CorrelationId }
+            }, shortcuts.CorrelationId),
             ProcessWindowPickChangedEvent pick => ProtocolEnvelope.Create("platform_event", new
             {
                 Event = "process_window_pick_changed",

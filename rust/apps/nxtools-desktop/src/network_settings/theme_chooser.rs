@@ -101,19 +101,25 @@ fn preview(preference: ThemePreference, cx: &gpui_kit::App) -> gpui_kit::AnyElem
         .into_any_element()
 }
 
-fn radio(preference: ThemePreference, cx: &gpui_kit::App) -> Radio {
+fn radio(preference: ThemePreference, selected: bool, cx: &gpui_kit::App) -> Radio {
     let name = match preference {
         ThemePreference::Light => "默认浅色 · 石墨",
         ThemePreference::Dark => "默认深色 · 石墨",
         _ => preference.label(),
     };
+    let colors = gpui_kit::component::Theme::global(cx).colors;
     Radio::new(gpui_kit::SharedString::from(preference.label()))
         .accessibility_label(preference.label())
         .w_full()
         .min_w_0()
         .p_2()
         .border_1()
-        .border_color(gpui_kit::component::Theme::global(cx).colors.border)
+        .border_color(if selected {
+            colors.primary
+        } else {
+            colors.border
+        })
+        .when(selected, |card| card.bg(colors.primary.opacity(0.08)))
         .rounded_md()
         .child(
             div()
@@ -130,6 +136,7 @@ fn radio(preference: ThemePreference, cx: &gpui_kit::App) -> Radio {
 impl NetworkSettingsView {
     pub(super) fn render_theme_chooser(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let selected = self.theme_preference;
+        let colors = gpui_kit::component::Theme::global(cx).colors;
         let owner = cx.entity().downgrade();
         let system_owner = owner.clone();
         let mut columns = div().flex().items_start().gap_3().w_full().min_w_0();
@@ -144,7 +151,7 @@ impl NetworkSettingsView {
                 .position(|preference| *preference == selected);
             let radios = choices
                 .iter()
-                .map(|preference| radio(*preference, cx))
+                .map(|preference| radio(*preference, *preference == selected, cx))
                 .collect::<Vec<_>>();
             columns = columns.child(
                 div()
@@ -153,7 +160,12 @@ impl NetworkSettingsView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_sm().child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(self.theme.text_secondary)
+                            .child(title),
+                    )
                     .child(
                         RadioGroup::vertical(group)
                             .w_full()
@@ -176,36 +188,60 @@ impl NetworkSettingsView {
                     ),
             );
         }
+        let system_selected = selected == ThemePreference::System;
         div()
             .debug_selector(|| "global-theme-chooser".into())
             .w_full()
             .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(colors.border)
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_sm().child("主题"))
+            .child(div().text_sm().child("颜色主题"))
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(self.theme.text_secondary)
                     .child("选择预览，应用后统一生效。默认、雾蓝、松石、暖砂为 NxTools 配色。"),
             )
             .child(
-                Radio::new("global-theme-system")
-                    .label("跟随系统")
-                    .checked(selected == ThemePreference::System)
-                    .disabled(self.saving)
-                    .on_change(move |_, _, cx| {
-                        let owner = system_owner.clone();
-                        cx.defer(move |cx| {
-                            let _ = owner.update(cx, |view, cx| {
-                                if !view.saving {
-                                    view.theme_preference = ThemePreference::System;
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }),
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if system_selected {
+                        colors.primary
+                    } else {
+                        colors.border
+                    })
+                    .when(system_selected, |card| {
+                        card.bg(colors.primary.opacity(0.08))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Radio::new("global-theme-system")
+                            .label("跟随系统")
+                            .checked(system_selected)
+                            .disabled(self.saving)
+                            .on_change(move |_, _, cx| {
+                                let owner = system_owner.clone();
+                                cx.defer(move |cx| {
+                                    let _ = owner.update(cx, |view, cx| {
+                                        if !view.saving {
+                                            view.theme_preference = ThemePreference::System;
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }),
+                    ),
             )
             .child(columns)
             .into_any_element()

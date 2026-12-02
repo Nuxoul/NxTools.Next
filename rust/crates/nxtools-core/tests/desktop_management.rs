@@ -524,7 +524,8 @@ fn desktop_management_layout_legacy_defaults_and_invalid_grid_are_explicit() {
         assert!(
             DesktopManagementSettings {
                 enabled: true,
-                baskets: vec![basket]
+                baskets: vec![basket],
+                auto_sync_desktop_shortcuts: true,
             }
             .validate()
             .is_err()

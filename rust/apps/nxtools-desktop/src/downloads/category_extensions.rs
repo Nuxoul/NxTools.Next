@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::{Icon, IconName, Size, tag::Tag};
+use gpui_kit::component::{IconName, Size, tag::Tag};
 
 fn extension_tokens(text: &str) -> Vec<String> {
     let mut values = Vec::new();
@@ -186,11 +186,7 @@ impl DownloadSettingsView {
                     ),
             );
         }
-        let mut body = div().flex_1().min_w_0().flex().flex_col().gap_1().child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(category.name.read(cx).value().clone()),
-        );
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap_2();
         body = body.child(
             div()
                 .debug_selector(|| "download-category-extension-tags".into())
@@ -205,7 +201,7 @@ impl DownloadSettingsView {
                         .debug_selector(|| "download-category-extension-add".into())
                         .label("+ 添加")
                         .outline()
-                        .rounded(px(16.0))
+                        .rounded_full()
                         .with_size(Size::Small)
                         .track_focus(&self.extension_add_focus)
                         .disabled(self.saving)
@@ -299,20 +295,10 @@ impl DownloadSettingsView {
                 .debug_selector(|| "download-settings-category-extensions-field".into())
                 .w_full()
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Icon::new(if category.id == "archives" {
-                        MaterialIcon::FolderZip
-                    } else {
-                        MaterialIcon::Folder
-                    })
-                    .with_size(Size::Medium),
-                )
                 .child(body)
                 .into_any_element(),
         )
+        .col_span(2)
     }
 }
 

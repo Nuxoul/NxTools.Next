@@ -22,6 +22,8 @@ internal sealed class DesktopManagementSession(
     private ActiveMove? active;
     private Task<WindowsCommandResult>? environmentQuery;
     private Task<WindowsCommandResult>? boundsApply;
+    private Task<WindowsCommandResult>? shortcutWork;
+    private Task<WindowsCommandResult>? itemActionWork;
     private readonly Dictionary<long, DesktopMoveIdentity> drawerWindows = new();
     private Task? drawerRetirement;
     private bool stopped;
@@ -39,6 +41,10 @@ internal sealed class DesktopManagementSession(
                 DesktopManagementCommand.Cancel cancel => Task.FromResult(CancelMove(cancel.Identity, started)),
                 DesktopManagementCommand.QueryEnvironment => StartEnvironmentQuery(envelope.CorrelationId ?? envelope.Id),
                 DesktopManagementCommand.ApplyClientBounds bounds => StartBoundsApply(bounds, started),
+                DesktopManagementCommand.InspectShortcuts inspect => StartInspectShortcuts(inspect, envelope.CorrelationId ?? envelope.Id, started),
+                DesktopManagementCommand.SyncDuplicateShortcut sync => StartSyncDuplicateShortcut(sync, started),
+                DesktopManagementCommand.RenameItem rename => StartRenameItem(rename, started),
+                DesktopManagementCommand.DeleteItems delete => StartDeleteItems(delete, started),
                 _ => Task.FromResult(Failure("desktop_management_invalid_request", envelope.CorrelationId ?? envelope.Id, null, started)),
             };
         }
@@ -103,7 +109,9 @@ internal sealed class DesktopManagementSession(
     {
         Stop();
         lock (gate) return new ValueTask(Task.WhenAll(active?.Completion ?? Task.CompletedTask,
-            boundsApply ?? Task.CompletedTask, environmentQuery ?? Task.CompletedTask, drawerRetirement ?? Task.CompletedTask));
+            boundsApply ?? Task.CompletedTask, environmentQuery ?? Task.CompletedTask,
+            shortcutWork ?? Task.CompletedTask, itemActionWork ?? Task.CompletedTask,
+            drawerRetirement ?? Task.CompletedTask));
     }
 
     private async Task<WindowsCommandResult> CompleteMoveAsync(ActiveMove run, Task<DesktopMoveResult> completion)
@@ -162,7 +170,11 @@ internal sealed class DesktopManagementSession(
         {
             Diagnostic("bounds.started", id.OperationId, id, started);
             WindowsCommandResult result;
-            try { result = DesktopClientBoundsService.Apply(command, peerProcessId, () => RegisterDrawer(command)); }
+            try
+            {
+                result = DesktopClientBoundsService.Apply(command, peerProcessId, () => RegisterDrawer(command),
+                    (stage, category) => Diagnostic(stage, id.OperationId, id, started, category));
+            }
             catch (Exception error) { result = new(false, "desktop_management_bounds_failed", NativeErrorCode: error.HResult); }
             Diagnostic(result.Success ? "bounds.completed" : "bounds.failed", id.OperationId, id, started,
                 result.Error, result.NativeErrorCode);
@@ -217,6 +229,87 @@ internal sealed class DesktopManagementSession(
             catch (Exception error) { result = new(false, "desktop_management_environment_failed", NativeErrorCode: error.HResult); }
             Diagnostic(result.Success ? "environment.completed" : "environment.failed", correlation, null, started,
                 result.Error, result.NativeErrorCode);
+            return result;
+        });
+    }
+
+    private Task<WindowsCommandResult> StartInspectShortcuts(
+        DesktopManagementCommand.InspectShortcuts inspect,
+        Guid correlation,
+        long started)
+    {
+        if (shortcutWork is { IsCompleted: false })
+            return Task.FromResult(Failure("desktop_management_shortcut_busy", correlation, null, started, itemCount: inspect.Paths.Length));
+        return shortcutWork = Task.Run(() =>
+        {
+            Diagnostic("shortcuts.inspect.started", correlation, null, started, itemCount: inspect.Paths.Length);
+            WindowsCommandResult result;
+            try { result = DesktopShortcutService.Inspect(inspect.Paths); }
+            catch (Exception error) { result = new(false, "desktop_management_shortcut_inspect_failed", NativeErrorCode: error.HResult); }
+            Diagnostic(result.Success ? "shortcuts.inspect.completed" : "shortcuts.inspect.failed", correlation, null, started,
+                result.Error, result.NativeErrorCode, inspect.Paths.Length);
+            return result;
+        });
+    }
+
+    private Task<WindowsCommandResult> StartSyncDuplicateShortcut(
+        DesktopManagementCommand.SyncDuplicateShortcut sync,
+        long started)
+    {
+        if (shortcutWork is { IsCompleted: false })
+            return Task.FromResult(Failure("desktop_management_shortcut_busy", sync.OperationId, null, started, itemCount: 1));
+        return shortcutWork = Task.Run(() =>
+        {
+            Diagnostic("shortcuts.sync.started", sync.OperationId, null, started, itemCount: 1);
+            WindowsCommandResult result;
+            try { result = DesktopShortcutService.SyncDuplicate(sync); }
+            catch (Exception error) { result = new(false, "desktop_management_shortcut_sync_failed", NativeErrorCode: error.HResult); }
+            Diagnostic(result.Success ? "shortcuts.sync.completed" : "shortcuts.sync.failed", sync.OperationId, null, started,
+                result.Error, result.NativeErrorCode, 1);
+            return result;
+        });
+    }
+
+    private Task<WindowsCommandResult> StartRenameItem(
+        DesktopManagementCommand.RenameItem rename,
+        long started)
+    {
+        if (peerProcessId == 0 || rename.SourceProcessId != peerProcessId)
+            return Task.FromResult(Failure("desktop_management_peer_mismatch", rename.OperationId, null, started, 5, 1));
+        if (validateOwner(rename.SourceWindowHandle, peerProcessId) is var ownerError && ownerError != 0)
+            return Task.FromResult(Failure("desktop_management_invalid_owner", rename.OperationId, null, started, ownerError, 1));
+        if (active is not null || itemActionWork is { IsCompleted: false })
+            return Task.FromResult(Failure("desktop_management_busy", rename.OperationId, null, started, itemCount: 1));
+        return itemActionWork = Task.Run(() =>
+        {
+            Diagnostic("item_rename.started", rename.OperationId, null, started, itemCount: 1);
+            WindowsCommandResult result;
+            try { result = DesktopItemActionService.RenameItem(rename); }
+            catch (Exception error) { result = new(false, "desktop_management_item_rename_failed", NativeErrorCode: error.HResult); }
+            Diagnostic(result.Success ? "item_rename.completed" : "item_rename.failed", rename.OperationId, null, started,
+                result.Error, result.NativeErrorCode, 1);
+            return result;
+        });
+    }
+
+    private Task<WindowsCommandResult> StartDeleteItems(
+        DesktopManagementCommand.DeleteItems delete,
+        long started)
+    {
+        if (peerProcessId == 0 || delete.SourceProcessId != peerProcessId)
+            return Task.FromResult(Failure("desktop_management_peer_mismatch", delete.OperationId, null, started, 5, delete.Paths.Length));
+        if (validateOwner(delete.SourceWindowHandle, peerProcessId) is var ownerError && ownerError != 0)
+            return Task.FromResult(Failure("desktop_management_invalid_owner", delete.OperationId, null, started, ownerError, delete.Paths.Length));
+        if (active is not null || itemActionWork is { IsCompleted: false })
+            return Task.FromResult(Failure("desktop_management_busy", delete.OperationId, null, started, itemCount: delete.Paths.Length));
+        return itemActionWork = Task.Run(() =>
+        {
+            Diagnostic("item_delete.started", delete.OperationId, null, started, itemCount: delete.Paths.Length);
+            WindowsCommandResult result;
+            try { result = DesktopItemActionService.DeleteItems(delete); }
+            catch (Exception error) { result = new(false, "desktop_management_item_delete_failed", NativeErrorCode: error.HResult); }
+            Diagnostic(result.Success ? "item_delete.completed" : "item_delete.failed", delete.OperationId, null, started,
+                result.Error, result.NativeErrorCode, delete.Paths.Length);
             return result;
         });
     }

@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 mod icons;
 mod presentation;
+mod shortcut_sync;
 pub(super) use presentation::{DRAWER_ENTER_DURATION_MS, DRAWER_EXIT_DURATION_MS};
 
 mod operations;
@@ -90,7 +91,13 @@ pub(crate) enum Edit {
         basket: Uuid,
         patch: PreferencePatch,
     },
+    SetAutoSyncShortcuts(bool),
     RecordOrigins(Vec<operations::OriginUpdate>),
+    ItemRenamed {
+        basket: Uuid,
+        old_name: String,
+        new_name: String,
+    },
 }
 #[derive(Default)]
 pub(crate) struct Snapshot {
@@ -119,6 +126,7 @@ pub(crate) struct DesktopManagementApplication {
     environment_receipt: Option<Uuid>,
     shell_receipt: Option<(Uuid, Option<Uuid>)>,
     picker_receipt: Option<Uuid>,
+    item_action_receipt: Option<operations::PendingItemAction>,
     environment_dirty: bool,
     pub(super) directory_selection: Option<(Uuid, Option<PathBuf>)>,
     session: Uuid,
@@ -137,6 +145,7 @@ pub(crate) struct DesktopManagementApplication {
     drawer_bounds_active: Option<Uuid>,
     drawer_bounds_queue: VecDeque<(Uuid, Uuid)>,
     tab_drag: Option<presentation::TabDrag>,
+    shortcut_sync: shortcut_sync::ShortcutSyncState,
 }
 impl DesktopManagementApplication {
     pub(crate) fn new(
@@ -163,6 +172,7 @@ impl DesktopManagementApplication {
             environment_receipt: None,
             shell_receipt: None,
             picker_receipt: None,
+            item_action_receipt: None,
             environment_dirty: false,
             directory_selection: None,
             session: Uuid::new_v4(),
@@ -181,6 +191,7 @@ impl DesktopManagementApplication {
             drawer_bounds_active: None,
             drawer_bounds_queue: VecDeque::new(),
             tab_drag: None,
+            shortcut_sync: shortcut_sync::ShortcutSyncState::default(),
         }
     }
     pub(crate) fn settings(&self) -> &DesktopManagementSettings {
@@ -204,6 +215,7 @@ impl DesktopManagementApplication {
             || self.restore_plan.is_some()
             || self.tab_drag.is_some()
             || self.picker_receipt.is_some()
+            || self.item_action_receipt.is_some()
             || self.drag.as_ref().is_some_and(|drag| !drag.finished)
     }
     pub(crate) fn busy(&self) -> bool {
@@ -244,12 +256,13 @@ impl DesktopManagementApplication {
             return;
         }
         let gesture_order = matches!(&edit, Edit::Order { basket, .. } if self.drag.as_ref().is_some_and(|drag| drag.token == correlation && drag.source == *basket && drag.admitted));
-        let record_origins = matches!(&edit, Edit::RecordOrigins(_));
+        let record_origins = matches!(&edit, Edit::RecordOrigins(_) | Edit::ItemRenamed { .. });
         if self.editing.is_some()
             || self.pending_move.is_some()
             || self.restore_scan.is_some()
             || self.restore_plan.is_some()
             || self.picker_receipt.is_some()
+            || self.item_action_receipt.is_some()
             || self.tab_drag.is_some()
             || self
                 .drag
@@ -628,6 +641,7 @@ impl DesktopManagementApplication {
                 self.environment_receipt = None;
                 self.environment = None;
                 self.shell_receipt = None;
+                self.item_action_receipt = None;
                 self.pending_move = None;
                 self.move_restore = None;
                 self.restore_plan = None;
@@ -639,6 +653,7 @@ impl DesktopManagementApplication {
                 }
                 self.drag = None;
                 self.progress = None;
+                self.shortcut_sync.reset_connection();
                 tracing::warn!(
                     event = "desktop_management.native.disconnected",
                     "desktop native operations retired without replay"
@@ -654,10 +669,13 @@ impl DesktopManagementApplication {
             } => {
                 if self.drawer_result(correlation_id, &result, cx)
                     || self.icon_result(correlation_id, &result, cx)
+                    || self.handle_shortcut_sync_result(correlation_id, &result, cx)
                 {
                     return;
                 }
-                if self.move_result(correlation_id, &result, cx) {
+                if self.move_result(correlation_id, &result, cx)
+                    || self.item_action_result(correlation_id, &result, cx)
+                {
                     return;
                 }
                 if self.finish_drag(correlation_id, cx) {
@@ -699,6 +717,7 @@ impl DesktopManagementApplication {
                         self.environment = Some(environment);
                         self.error = None;
                         self.sync_drawers(cx);
+                        self.maybe_run_startup_shortcut_sync(cx);
                     } else {
                         self.fail("无法读取实际桌面目录与屏幕信息。", cx);
                     }
@@ -712,6 +731,9 @@ impl DesktopManagementApplication {
                 {
                     let (_, collapse_basket) = self.shell_receipt.take().expect("shell receipt");
                     if !result.success {
+                        if result.native_error_code == Some(1223) {
+                            return;
+                        }
                         self.fail("Windows 未能打开该项目，请检查文件是否仍存在。", cx);
                     } else if let Some(basket) = collapse_basket {
                         let should_collapse = self
@@ -729,6 +751,9 @@ impl DesktopManagementApplication {
             }
             PlatformNotification::Event(PlatformEvent::DesktopEnvironmentChanged(_)) => {
                 self.query_environment(cx)
+            }
+            PlatformNotification::Event(PlatformEvent::DesktopShortcutsChanged(_)) => {
+                self.trigger_shortcut_sync(false, cx);
             }
             PlatformNotification::Event(PlatformEvent::GlobalPointerPressed(pointer)) => {
                 self.handle_global_pointer_pressed(&pointer, cx);
@@ -879,6 +904,9 @@ fn commit_edit(
         Edit::Preferences { basket, patch } => {
             apply_preference_patch(&mut desired, basket, &patch)?;
         }
+        Edit::SetAutoSyncShortcuts(enabled) => {
+            desired.auto_sync_desktop_shortcuts = enabled;
+        }
         Edit::RecordOrigins(updates) => {
             for update in updates {
                 let Some(item) = desired
@@ -916,6 +944,34 @@ fn commit_edit(
                     {
                         item.item_origins.insert(name, origin);
                     }
+                }
+            }
+        }
+        Edit::ItemRenamed {
+            basket,
+            old_name,
+            new_name,
+        } => {
+            if let Some(item) = desired.baskets.iter_mut().find(|item| item.id == basket) {
+                for entry in &mut item.order {
+                    if entry.eq_ignore_ascii_case(&old_name) {
+                        *entry = new_name.clone();
+                    }
+                }
+                let matching: Vec<_> = item
+                    .item_origins
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case(&old_name))
+                    .cloned()
+                    .collect();
+                let mut preserved = None;
+                for key in matching {
+                    if let Some(origin) = item.item_origins.remove(&key) {
+                        preserved = Some(origin);
+                    }
+                }
+                if let Some(origin) = preserved {
+                    item.item_origins.insert(new_name, origin);
                 }
             }
         }

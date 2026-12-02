@@ -83,30 +83,23 @@ impl BindingForm {
             TextBinding::Context { field } => Source::Context(*field),
             TextBinding::StepOutput { step_id, output } => Source::Output(*step_id, *output),
         };
-        let mut sources = vec![Source::Input, Source::Literal];
-        let input_label = if matches!(
+        let has_primary_input = !matches!(
             role,
             WorkflowRole::ClipboardCommitted
                 | WorkflowRole::DownloadAction
                 | WorkflowRole::DownloadCreated
                 | WorkflowRole::DownloadCompleted
                 | WorkflowRole::DownloadFailed
-        ) {
-            "主文本（此入口为空；请选择命名字段）"
-        } else {
-            "功能输入 · 主文本（兼容）"
-        };
-        let mut labels = vec![input_label.into(), "固定文本".into()];
-        for (id, label) in earlier {
-            sources.push(Source::Step(*id));
-            labels.push(label.clone().into());
-        }
-        for variable in variables
-            .iter()
-            .filter(|variable| variable.default.value_type() == WorkflowValueType::Text)
-        {
-            sources.push(Source::Variable(variable.id));
-            labels.push(format!("变量 · {}", variable.name).into());
+        );
+        let mut sources = vec![Source::Literal];
+        let mut labels: Vec<gpui_kit::SharedString> = vec!["固定文本（直接输入）".into()];
+        if has_primary_input || current == Source::Input {
+            sources.push(Source::Input);
+            labels.push(if has_primary_input {
+                "入口主文本".into()
+            } else {
+                "入口主文本（当前入口为空）".into()
+            });
         }
         for schema in context_schema(role)
             .into_iter()
@@ -122,13 +115,32 @@ impl BindingForm {
                 .into(),
             );
         }
+        for variable in variables
+            .iter()
+            .filter(|variable| variable.default.value_type() == WorkflowValueType::Text)
+        {
+            sources.push(Source::Variable(variable.id));
+            labels.push(format!("变量 · {}", variable.name).into());
+        }
+        for (id, label) in earlier {
+            sources.push(Source::Step(*id));
+            labels.push(label.clone().into());
+        }
         for step in steps.iter().filter(|s| s.enabled) {
+            let listed_as_step = earlier.iter().any(|(id, _)| *id == step.id);
             for schema in step
                 .action
                 .output_schema()
                 .into_iter()
                 .filter(|s| s.value_type == WorkflowValueType::Text)
             {
+                // Avoid duplicating the same upstream step as both "第 N 步" and "步骤「X」· 内容".
+                if listed_as_step
+                    && schema.output == WorkflowOutput::Content
+                    && current != Source::Output(step.id, schema.output)
+                {
+                    continue;
+                }
                 sources.push(Source::Output(step.id, schema.output));
                 labels.push(
                     format!(
@@ -142,7 +154,7 @@ impl BindingForm {
             }
         }
         sources.push(Source::NewVariable);
-        labels.push("新建文本变量并绑定…".into());
+        labels.push("＋ 新建文本变量并绑定…".into());
         if !sources.contains(&current) {
             sources.push(current);
             labels.push("原引用不可用（请选择来源）".into());
@@ -216,8 +228,42 @@ impl BindingForm {
     }
 
     pub(super) fn add_fields(&self, form: Form, label: &'static str, cx: &App) -> Form {
-        let form = form.child(Field::new().label(label).child(Select::new(&self.select)));
-        if self.source(cx) == Source::NewVariable {
+        let source = self.source(cx);
+        let select_state = self.select.clone();
+        let selector_row = if source == Source::Literal {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Select::new(&self.select))
+                .child(Textarea::new(&self.literal).h(px(72.)))
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1().min_w_0().child(Select::new(&self.select)))
+                .child(
+                    gpui_kit::component::button::Button::new(format!(
+                        "workflow-binding-to-literal-{}",
+                        self.new_id
+                    ))
+                    .label("手动")
+                    .tooltip("切换为直接输入固定文本")
+                    .ghost()
+                    .with_size(gpui_kit::component::Size::Small)
+                    .on_click(move |_, window, cx| {
+                        select_state.update(cx, |state, cx| {
+                            state.set_selected_index(Some(IndexPath::default().row(0)), window, cx);
+                        });
+                        window.refresh();
+                    }),
+                )
+        };
+        let form = form.child(Field::new().label(label).child(selector_row));
+        if source == Source::NewVariable {
             form.child(
                 Field::new()
                     .label("新变量名称")
@@ -227,12 +273,6 @@ impl BindingForm {
                 Field::new()
                     .label("默认文本")
                     .child(Textarea::new(&self.literal).h(px(64.))),
-            )
-        } else if self.source(cx) == Source::Literal {
-            form.child(
-                Field::new()
-                    .label("固定文本")
-                    .child(Textarea::new(&self.literal).h(px(84.))),
             )
         } else {
             form
@@ -267,6 +307,7 @@ pub(super) struct Parameters {
     outputs: OutputFields,
     host: super::host_parameters::HostFields,
     failure: Choices,
+    advanced_open: Rc<Cell<bool>>,
 }
 
 pub(super) struct InlineStep {
@@ -339,6 +380,9 @@ impl Parameters {
             },
             _ => Extra::None,
         };
+        let advanced_open = !step.comment.trim().is_empty()
+            || step.failure_policy == FailurePolicy::Continue
+            || (!step.name.is_empty() && step.name != step.action.kind().label());
         Self {
             name: input(step.name.clone(), window, cx),
             comment: textarea(step.comment.clone(), window, cx),
@@ -368,6 +412,7 @@ impl Parameters {
                 window,
                 cx,
             ),
+            advanced_open: Rc::new(Cell::new(advanced_open)),
             step,
             binding,
             extra,
@@ -380,6 +425,7 @@ impl Parameters {
             .is_some_and(|b| b.has_pending_new_variable(cx))
             || self.expansion.has_pending_new_variable(cx)
             || self.host.has_pending_new_variable(cx)
+            || self.outputs.has_pending_new_variable(cx)
     }
 
     fn observe(&self, cx: &mut Context<WorkflowEditor>) -> Vec<Subscription> {
@@ -419,55 +465,24 @@ impl Parameters {
             .collect::<Vec<_>>();
         variables.extend(self.host.created(cx));
         variables.extend(self.expansion.created(cx));
+        variables.extend(self.outputs.created(cx));
         variables
     }
 
     pub(super) fn form(&self, cx: &App) -> Form {
-        self.form_with_toggle(None, cx)
+        self.form_with_toggle(None, false, cx)
     }
 
     pub(super) fn form_for_inline(&self, editor: WeakEntity<WorkflowEditor>, cx: &App) -> Form {
-        self.form_with_toggle(Some(editor), cx)
+        self.form_with_toggle(Some(editor), true, cx)
     }
 
-    fn form_with_toggle(&self, editor: Option<WeakEntity<WorkflowEditor>>, cx: &App) -> Form {
-        let common = Form::new().child(
-            Field::new()
-                .label("失败策略")
-                .description("取消和停止总是中止；继续不会抹掉失败与实际回执。")
-                .child(Select::new(&self.failure).disabled(self.step.action.kind().is_control())),
-        );
-        let disabled = self.disabled.clone();
-        let common = common
-            .child(Field::new().label("步骤名称").child(Input::new(&self.name)))
-            .child(
-                Field::new()
-                    .label("备注")
-                    .child(Textarea::new(&self.comment).h(px(66.))),
-            )
-            .child(
-                Field::new().child(
-                    Checkbox::new("workflow-step-disabled")
-                        .label("停用此步骤")
-                        .checked(disabled.get())
-                        .on_change(move |checked, window, cx| {
-                            disabled.set(*checked);
-                            if let Some(editor) = editor.clone() {
-                                window.defer(cx, move |_, cx| {
-                                    let _ = editor.update(cx, |editor, cx| {
-                                        editor.schedule_inline_step_apply(cx)
-                                    });
-                                });
-                            }
-                            window.refresh();
-                        }),
-                ),
-            )
-            .child(
-                Field::new()
-                    .label("完成后等待（毫秒）")
-                    .child(Input::new(&self.post_delay)),
-            );
+    fn form_with_toggle(
+        &self,
+        editor: Option<WeakEntity<WorkflowEditor>>,
+        include_footer_controls: bool,
+        cx: &App,
+    ) -> Form {
         let mut form = Form::new();
         match &self.extra {
             Extra::None => {}
@@ -511,9 +526,74 @@ impl Parameters {
         }
         form = self.expansion.fields(form, &self.step.action, cx);
         form = self.host.fields(form, cx);
-        self.outputs
-            .fields(form)
-            .child(Field::new().label("通用设置").child(common))
+        form = self.outputs.fields(form, self.step.id, editor.clone(), cx);
+
+        let advanced_flag = self.advanced_open.clone();
+        let advanced_shown = advanced_flag.get();
+        let mut advanced_section = div().w_full().flex().flex_col().gap_2().child(
+            gpui_kit::component::button::Button::new(format!(
+                "workflow-step-advanced-toggle-{}",
+                self.step.id
+            ))
+            .label(if advanced_shown {
+                "▾ 收起高级与备注（名称 / 备注 / 失败策略）"
+            } else {
+                "▸ 高级与备注（名称 / 备注 / 失败策略）"
+            })
+            .ghost()
+            .with_size(gpui_kit::component::Size::Small)
+            .on_click(move |_, window, _| {
+                advanced_flag.set(!advanced_flag.get());
+                window.refresh();
+            }),
+        );
+        if advanced_shown {
+            let mut common = Form::new()
+                .child(Field::new().label("步骤名称").child(Input::new(&self.name)))
+                .child(
+                    Field::new()
+                        .label("步骤备注（显示在画布摘要中）")
+                        .child(Textarea::new(&self.comment).h(px(58.))),
+                )
+                .child(
+                    Field::new()
+                        .label("失败策略")
+                        .description("取消和停止总是中止；继续不会抹掉失败与实际回执。")
+                        .child(
+                            Select::new(&self.failure)
+                                .disabled(self.step.action.kind().is_control()),
+                        ),
+                );
+            if include_footer_controls {
+                let disabled = self.disabled.clone();
+                common = common
+                    .child(
+                        Field::new().child(
+                            Checkbox::new("workflow-step-disabled")
+                                .label("停用此步骤")
+                                .checked(disabled.get())
+                                .on_change(move |checked, window, cx| {
+                                    disabled.set(*checked);
+                                    if let Some(editor) = editor.clone() {
+                                        window.defer(cx, move |_, cx| {
+                                            let _ = editor.update(cx, |editor, cx| {
+                                                editor.schedule_inline_step_apply(cx)
+                                            });
+                                        });
+                                    }
+                                    window.refresh();
+                                }),
+                        ),
+                    )
+                    .child(
+                        Field::new()
+                            .label("运行后延迟（毫秒）")
+                            .child(Input::new(&self.post_delay)),
+                    );
+            }
+            advanced_section = advanced_section.child(common);
+        }
+        form.child(Field::new().child(advanced_section))
     }
 
     #[cfg(test)]
@@ -874,35 +954,70 @@ impl WorkflowEditor {
                 let error_ok = error.clone();
                 let view_ok = view.clone();
                 let result_error = error.borrow().clone();
+                let disabled_flag = params.disabled.clone();
+                let post_delay = params.post_delay.clone();
                 dialog
                     .title(title.clone())
+                    .w(px(720.))
+                    .bg(crate::theme::overlay_background(cx))
                     .child(scroll_body("workflow-parameter-body", window).child(params.form(cx)))
                     .footer(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
+                            .gap_2()
                             .flex_shrink_0()
                             .children(result_error.map(|error| {
                                 Alert::error("workflow-parameter-error", error).small()
                             }))
-                            .child(actions(
-                                "workflow-parameter-save",
-                                "保存步骤",
-                                "workflow-parameter-cancel",
-                                "取消",
-                            )),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                Checkbox::new("workflow-step-disabled")
+                                                    .label("停用此步骤")
+                                                    .checked(disabled_flag.get())
+                                                    .on_change(move |checked, window, _| {
+                                                        disabled_flag.set(*checked);
+                                                        window.refresh();
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(div().text_xs().child("延迟(ms)"))
+                                                    .child(div().w(px(76.)).child(
+                                                        Input::new(&post_delay).with_size(
+                                                            gpui_kit::component::Size::Small,
+                                                        ),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(actions(
+                                        "workflow-parameter-save",
+                                        "保存步骤",
+                                        "workflow-parameter-cancel",
+                                        "取消",
+                                    )),
+                            ),
                     )
                     .on_ok(move |_, window, cx| {
                         let result = params_ok.finish(cx).and_then(|step| {
                             view_ok
                                 .update(cx, |editor, cx| {
-                                    let mut variables = params_ok
-                                        .binding
-                                        .iter()
-                                        .filter_map(|b| b.created(cx))
-                                        .collect::<Vec<_>>();
-                                    variables.extend(params_ok.host.created(cx));
-                                    variables.extend(params_ok.expansion.created(cx));
+                                    let variables = params_ok.created_variables(cx);
                                     editor.commit_parameters_with_variables(
                                         existing, index, step, variables, cx,
                                     )

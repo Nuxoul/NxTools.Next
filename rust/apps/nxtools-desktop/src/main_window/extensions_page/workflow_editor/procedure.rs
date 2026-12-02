@@ -1,5 +1,6 @@
+use crate::icons::MaterialIcon;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Size, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::Input,
     list::ListItem,
@@ -97,6 +98,9 @@ enum Command {
     Paste(Option<usize>),
     Duplicate,
     Delay(Option<usize>),
+    AddElse,
+    WrapIf,
+    WrapRepeat,
     Test,
     Toggle,
     Delete,
@@ -104,6 +108,7 @@ enum Command {
     Redo,
     SelectAll,
     Move(bool),
+    Save,
 }
 
 pub(super) struct ProcedureMenu {
@@ -115,6 +120,7 @@ pub(super) struct ProcedureMenu {
 impl WorkflowEditor {
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
         let can_add = !self.locked() && self.definition().steps.len() < MAX_STEPS;
         let matched: Vec<_> = Kind::ALL
             .into_iter()
@@ -123,12 +129,16 @@ impl WorkflowEditor {
                     .action
                     .available_for(self.role())
             })
+            .filter(|kind| searching || kind.show_in_palette())
             .filter(|kind| {
-                self.palette_category
-                    .is_none_or(|category| kind.category() == category)
+                // Searching always scans all categories (matching Quicker ActionToolbox).
+                searching
+                    || self
+                        .palette_category
+                        .is_none_or(|category| kind.category() == category)
             })
             .filter(|kind| {
-                query.is_empty()
+                !searching
                     || [kind.label(), kind.category(), kind.as_str(), kind.help()]
                         .into_iter()
                         .any(|value| value.to_lowercase().contains(&query))
@@ -145,7 +155,8 @@ impl WorkflowEditor {
             ("all", None, "全部"),
             ("text", Some("文本处理"), "文本"),
             ("clipboard", Some("剪贴板"), "剪贴板"),
-            ("flow", Some("流程"), "流程"),
+            ("system", Some("系统与宿主"), "系统"),
+            ("flow", Some("流程与变量"), "流程"),
         ] {
             let title = category.unwrap_or("全部组件");
             categories = categories.child(
@@ -158,14 +169,17 @@ impl WorkflowEditor {
                     .compact()
                     .with_size(Size::XSmall)
                     .flex_1()
-                    .selected(self.palette_category == category)
+                    .selected(!searching && self.palette_category == category)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.palette_category = category;
                         cx.notify();
                     })),
             );
         }
-        let muted = cx.theme().muted_foreground;
+        let (muted, primary) = {
+            let theme = cx.theme();
+            (theme.muted_foreground, theme.primary)
+        };
         let mut list = div()
             .id("workflow-palette-list")
             .debug_selector(|| "workflow-palette-list".into())
@@ -183,10 +197,12 @@ impl WorkflowEditor {
                 this.insert_kind_inline(kind, index, cx);
             });
             let name = kind.label();
+            let help = kind.help();
+            let icon = kind.icon();
             let focus = self.focus.clone();
             let row = ListItem::new(kind.as_str())
                 .flex_shrink_0()
-                .h(px(32.))
+                .h(px(30.))
                 .min_w_0()
                 .px_2()
                 .rounded(px(6.))
@@ -202,13 +218,20 @@ impl WorkflowEditor {
                         .w_full()
                         .min_w_0()
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(muted.opacity(0.55))
-                                .child("⋮⋮"),
+                            Icon::new(icon)
+                                .size(px(14.))
+                                .text_color(primary.opacity(0.85))
+                                .flex_shrink_0(),
                         )
-                        .child(div().flex_1().min_w_0().truncate().text_sm().child(name)),
+                        .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                        .child(
+                            Button::new(format!("workflow-palette-help-{}", kind.as_str()))
+                                .icon(Icon::new(MaterialIcon::Info).size(px(12.)))
+                                .tooltip(help)
+                                .ghost()
+                                .compact()
+                                .with_size(Size::XSmall),
+                        ),
                 )
                 .on_click(click)
                 .when(can_add, |row| {
@@ -246,7 +269,7 @@ impl WorkflowEditor {
                     .items_center()
                     .justify_between()
                     .px_1()
-                    .child(div().text_sm().font_semibold().child("组件库"))
+                    .child(div().text_sm().font_semibold().child("动作组件库"))
                     .child(
                         div()
                             .text_xs()
@@ -257,6 +280,7 @@ impl WorkflowEditor {
             .child(
                 Input::new(&self.search)
                     .with_size(Size::Small)
+                    .cleanable(true)
                     .aria_label("搜索组件"),
             )
             .child(categories)
@@ -267,7 +291,7 @@ impl WorkflowEditor {
                     .px_1()
                     .text_xs()
                     .text_color(muted)
-                    .child("拖入画布排序 · 单击直接添加"),
+                    .child("单击添加 · 拖入排序 · 双击步骤宽窗编辑"),
             )
     }
 
@@ -463,11 +487,73 @@ impl WorkflowEditor {
             )
     }
 
+    fn matching_block_end(&self, start: usize) -> Option<usize> {
+        let steps = &self.definition().steps;
+        let open_kind = steps.get(start)?.action.kind();
+        let is_if = matches!(open_kind, Kind::If | Kind::IfVariable | Kind::IfValue);
+        let is_repeat = open_kind == Kind::Repeat;
+        if !is_if && !is_repeat {
+            return None;
+        }
+        let mut depth = 0_usize;
+        for (idx, step) in steps.iter().enumerate().skip(start + 1) {
+            let k = step.action.kind();
+            if is_if {
+                if matches!(k, Kind::If | Kind::IfVariable | Kind::IfValue) {
+                    depth += 1;
+                } else if k == Kind::EndIf {
+                    if depth == 0 {
+                        return Some(idx);
+                    }
+                    depth -= 1;
+                }
+            } else if k == Kind::Repeat {
+                depth += 1;
+            } else if k == Kind::EndRepeat {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+        }
+        None
+    }
+
+    fn if_block_has_else(&self, start: usize) -> bool {
+        let steps = &self.definition().steps;
+        let Some(end) = self.matching_block_end(start) else {
+            return false;
+        };
+        let mut depth = 0_usize;
+        for step in &steps[(start + 1)..end] {
+            let k = step.action.kind();
+            if matches!(k, Kind::If | Kind::IfVariable | Kind::IfValue) {
+                depth += 1;
+            } else if k == Kind::EndIf {
+                depth = depth.saturating_sub(1);
+            } else if k == Kind::Else && depth == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn render_procedure(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.locked();
-        let count = self.definition().steps.len();
+        let steps = &self.definition().steps;
+        let count = steps.len();
         let focus = self.focus.clone();
-        let (line, muted, border, info, warning, secondary, list_active, list_hover) = {
+        let step_filter = self.step_filter.read(cx).value().trim().to_lowercase();
+        let filtering = !step_filter.is_empty();
+        let highlighted_var = self.highlighted_variable;
+        let highlighted_var_name = highlighted_var.and_then(|var_id| {
+            self.definition()
+                .variables
+                .iter()
+                .find(|v| v.id == var_id)
+                .map(|v| v.name.clone())
+        });
+        let (line, muted, border, info, warning, success, secondary, list_active, list_hover) = {
             let theme = cx.theme();
             (
                 theme.primary,
@@ -475,6 +561,7 @@ impl WorkflowEditor {
                 theme.border,
                 theme.info,
                 theme.warning,
+                theme.success,
                 theme.secondary,
                 theme.list_active,
                 theme.list_hover,
@@ -493,12 +580,29 @@ impl WorkflowEditor {
             .track_scroll(&self.scroll);
         let mut depth = 0_usize;
         let mut block_tones: Vec<ChipTone> = Vec::new();
-        for (index, step) in self.definition().steps.iter().enumerate() {
+        let mut skip_until_inclusive: Option<usize> = None;
+        for (index, step) in steps.iter().enumerate() {
+            if skip_until_inclusive.is_some_and(|end| index <= end) {
+                continue;
+            }
             let id = step.id;
             let name = display_name(step).to_string();
             let kind = step.action.kind();
             let is_closer = matches!(kind, Kind::EndIf | Kind::EndRepeat);
             let is_branch = matches!(kind, Kind::Else);
+            let is_opener = matches!(
+                kind,
+                Kind::If | Kind::IfVariable | Kind::IfValue | Kind::Repeat
+            );
+            let block_end = is_opener.then(|| self.matching_block_end(index)).flatten();
+            let block_collapsed = block_end.is_some() && self.collapsed_blocks.contains(&id);
+            let collapsed_inner_count = block_end
+                .filter(|_| block_collapsed)
+                .map(|end| end.saturating_sub(index + 1))
+                .unwrap_or(0);
+            if block_collapsed {
+                skip_until_inclusive = block_end;
+            }
             let closing_tone = if is_closer { block_tones.pop() } else { None };
             if is_closer || is_branch {
                 depth = depth.saturating_sub(1);
@@ -515,14 +619,16 @@ impl WorkflowEditor {
             } else {
                 block_tones.last().copied()
             };
-            if matches!(kind, Kind::If | Kind::IfVariable | Kind::IfValue) {
-                depth += 1;
-                block_tones.push(ChipTone::Entry);
-            } else if matches!(kind, Kind::Repeat) {
-                depth += 1;
-                block_tones.push(ChipTone::Variable);
-            } else if is_branch {
-                depth += 1;
+            if !block_collapsed {
+                if matches!(kind, Kind::If | Kind::IfVariable | Kind::IfValue) {
+                    depth += 1;
+                    block_tones.push(ChipTone::Entry);
+                } else if matches!(kind, Kind::Repeat) {
+                    depth += 1;
+                    block_tones.push(ChipTone::Variable);
+                } else if is_branch {
+                    depth += 1;
+                }
             }
             let selected = self.draft.selection().contains(&id);
             let state = self
@@ -534,17 +640,52 @@ impl WorkflowEditor {
                 .map(step_state_label);
             let input_chip = self.step_input_badge(step);
             let output_chip = self.step_output_badge(step);
+            let summary = super::catalog::step_summary(step, self.definition(), self.role());
             let delay_chip = (step.post_delay_ms > 0).then(|| format!("+{}ms", step.post_delay_ms));
+            let (var_reads, var_writes) = highlighted_var
+                .map(|var_id| Self::step_uses_variable(step, var_id))
+                .unwrap_or((false, false));
+            let filter_hit = filtering
+                && (name.to_lowercase().contains(&step_filter)
+                    || step.comment.to_lowercase().contains(&step_filter)
+                    || summary
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&step_filter))
+                    || input_chip
+                        .as_ref()
+                        .is_some_and(|(_, s)| s.to_lowercase().contains(&step_filter))
+                    || output_chip
+                        .as_ref()
+                        .is_some_and(|(s, _)| s.to_lowercase().contains(&step_filter)));
+            let dimmed = (filtering && !filter_hit)
+                || (highlighted_var.is_some() && !var_reads && !var_writes);
             let drag_focus = focus.clone();
             let drag_label = if selected && self.draft.selection().len() > 1 {
                 format!("{} 个选中的步骤", self.draft.selection().len())
             } else {
                 name.clone()
             };
-            let rail_color = match rail_tone {
-                Some(ChipTone::Entry) => info.opacity(0.45),
-                Some(ChipTone::Variable) => warning.opacity(0.45),
-                _ => border,
+            let rail_color = if var_writes {
+                success
+            } else if var_reads {
+                info
+            } else {
+                match rail_tone {
+                    Some(ChipTone::Entry) => info.opacity(0.45),
+                    Some(ChipTone::Variable) => warning.opacity(0.45),
+                    _ => border,
+                }
+            };
+            let row_border = if selected || filter_hit {
+                line
+            } else if var_writes {
+                success.opacity(0.7)
+            } else if var_reads {
+                info.opacity(0.7)
+            } else if is_closer {
+                border.opacity(0.45)
+            } else {
+                border.opacity(0.8)
             };
             let card = div()
                 .flex_shrink_0()
@@ -557,48 +698,54 @@ impl WorkflowEditor {
                         .debug_selector(move || format!("workflow-step-{index}"))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
                         .rounded(px(7.))
                         .border_1()
+                        .border_color(row_border)
                         .when(is_closer, |card| {
-                            card.h(px(28.))
-                                .px_2()
-                                .border_color(if selected { line } else { border.opacity(0.55) })
-                                .bg(if selected {
-                                    list_active
-                                } else {
-                                    secondary.opacity(0.18)
-                                })
+                            card.h(px(26.)).px_2().bg(if selected {
+                                list_active
+                            } else {
+                                secondary.opacity(0.14)
+                            })
                         })
                         .when(!is_closer, |card| {
-                            card.min_h(px(38.))
-                                .px_2()
-                                .py(px(5.))
-                                .border_color(if selected { line } else { border.opacity(0.8) })
-                                .bg(if selected {
-                                    list_active
-                                } else {
-                                    secondary.opacity(0.32)
-                                })
+                            card.min_h(px(36.)).px_2().py(px(4.)).bg(if selected {
+                                list_active
+                            } else if filter_hit {
+                                line.opacity(0.10)
+                            } else {
+                                secondary.opacity(0.30)
+                            })
                         })
-                        .when(rail_tone.is_some() && !selected, |card| {
-                            card.border_l_2().border_color(rail_color)
+                        .when(
+                            (rail_tone.is_some() || var_reads || var_writes) && !selected,
+                            |card| card.border_l_2().border_color(rail_color),
+                        )
+                        .when(!step.enabled || dimmed, |card| {
+                            card.opacity(if !step.enabled { 0.52 } else { 0.42 })
                         })
-                        .when(!step.enabled, |card| card.opacity(0.58))
                         .cursor_pointer()
                         .hover(move |style| style.bg(list_hover))
                         .on_click(cx.listener(
                             move |this, event: &gpui_kit::ClickEvent, window, cx| {
                                 this.focus.focus(window, cx);
+                                if event.modifiers().alt && !is_closer && !this.locked() {
+                                    this.select_only(id);
+                                    this.command(Command::Toggle, window, cx);
+                                    return;
+                                }
                                 if event.click_count() == 2
                                     && !event.modifiers().control
                                     && !event.modifiers().shift
                                 {
                                     this.select_only(id);
-                                    this.open_edit(id, window, cx);
+                                    if !is_closer {
+                                        this.open_edit(id, window, cx);
+                                    }
                                 } else {
                                     this.select_row(id, event.modifiers());
                                     if this.draft.selection().len() == 1 {
@@ -628,18 +775,49 @@ impl WorkflowEditor {
                                 cx.new(|_| DragLabel(drag_label.clone()))
                             })
                         })
+                        .when(block_end.is_some(), |row| {
+                            row.child(
+                                Button::new(format!("workflow-block-fold-{id}"))
+                                    .debug_selector(move || format!("workflow-fold-{index}"))
+                                    .icon(
+                                        Icon::new(if block_collapsed {
+                                            MaterialIcon::ChevronRight
+                                        } else {
+                                            MaterialIcon::ExpandMore
+                                        })
+                                        .size(px(13.)),
+                                    )
+                                    .tooltip(if block_collapsed {
+                                        "展开块内步骤"
+                                    } else {
+                                        "折叠块内步骤"
+                                    })
+                                    .ghost()
+                                    .compact()
+                                    .with_size(Size::XSmall)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.collapsed_blocks.remove(&id) {
+                                            this.collapsed_blocks.insert(id);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .when(!is_closer, |row| {
                             row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(muted.opacity(0.5))
-                                    .child("⋮⋮"),
+                                Icon::new(kind.icon())
+                                    .size(px(13.))
+                                    .text_color(line.opacity(0.8))
+                                    .flex_shrink_0(),
                             )
                         })
                         .child(
                             div()
-                                .w(px(22.))
+                                .w(px(20.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(muted)
@@ -648,17 +826,46 @@ impl WorkflowEditor {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .max_w(px(180.))
+                                .max_w(px(150.))
                                 .truncate()
                                 .when(is_closer, |el| el.text_xs().text_color(muted))
                                 .when(!is_closer, |el| el.text_sm().font_semibold())
-                                .child(name),
+                                .child(if is_closer {
+                                    match kind {
+                                        Kind::EndIf => "结束（如果）".to_owned(),
+                                        Kind::EndRepeat => "结束（重复）".to_owned(),
+                                        _ => name,
+                                    }
+                                } else {
+                                    name
+                                }),
                         )
+                        .when(block_collapsed && collapsed_inner_count > 0, |row| {
+                            row.child(render_chip(
+                                ChipTone::Neutral,
+                                format!("已折叠 {collapsed_inner_count} 步"),
+                                cx,
+                            ))
+                        })
+                        .when(!is_closer, |row| {
+                            row.when_some(summary, |row, text| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_1()
+                                        .min_w_0()
+                                        .max_w(px(210.))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(text),
+                                )
+                            })
+                        })
                         .when_some(input_chip, |row, (tone, label)| {
                             row.child(render_chip(tone, label, cx))
                         })
                         .when_some(output_chip, |row, (label, extra)| {
-                            row.child(div().flex_shrink_0().text_xs().text_color(muted).child("→"))
+                            row.child(div().flex_shrink_0().text_xs().text_color(muted).child("⇒"))
                                 .child(render_chip(ChipTone::Variable, label, cx))
                                 .when(extra > 0, |row| {
                                     row.child(render_chip(
@@ -667,6 +874,12 @@ impl WorkflowEditor {
                                         cx,
                                     ))
                                 })
+                        })
+                        .when(var_writes, |row| {
+                            row.child(render_chip(ChipTone::Output, "写入", cx))
+                        })
+                        .when(var_reads, |row| {
+                            row.child(render_chip(ChipTone::Entry, "读取", cx))
                         })
                         .when_some(delay_chip, |row, delay| {
                             row.child(render_chip(ChipTone::Neutral, delay, cx))
@@ -683,13 +896,94 @@ impl WorkflowEditor {
                                         .child(state),
                                 )
                             },
-                        ),
+                        )
+                        .when(!is_closer && !locked, |row| {
+                            row.child(
+                                Button::new(format!("workflow-step-quick-edit-{id}"))
+                                    .icon(Icon::new(MaterialIcon::Edit).size(px(12.)))
+                                    .tooltip("宽窗编辑步骤（双击）")
+                                    .accessibility_label("编辑步骤")
+                                    .ghost()
+                                    .compact()
+                                    .with_size(Size::XSmall)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.select_only(id);
+                                        this.open_edit(id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("workflow-step-quick-delete-{id}"))
+                                    .icon(Icon::new(MaterialIcon::Delete).size(px(12.)))
+                                    .tooltip("删除步骤")
+                                    .accessibility_label("删除步骤")
+                                    .ghost()
+                                    .compact()
+                                    .with_size(Size::XSmall)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.select_only(id);
+                                        this.command(Command::Delete, window, cx);
+                                    })),
+                            )
+                        }),
                 );
             rows = rows
                 .child(self.drop_target(index, false, line, cx))
                 .child(card);
         }
         rows = rows.child(self.drop_target(count, true, line, cx));
+        let filter_bar = div()
+            .id("workflow-step-filter-bar")
+            .debug_selector(|| "workflow-step-filter-bar".into())
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(border.opacity(0.6))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div().w(px(210.)).child(
+                    Input::new(&self.step_filter)
+                        .with_size(Size::XSmall)
+                        .cleanable(true)
+                        .aria_label("筛选步骤"),
+                ),
+            )
+            .when_some(highlighted_var_name, |bar, var_name| {
+                bar.child(render_chip(
+                    ChipTone::Variable,
+                    format!("高亮变量：{var_name}"),
+                    cx,
+                ))
+                .child(
+                    Button::new("workflow-clear-var-highlight")
+                        .label("清除高亮")
+                        .ghost()
+                        .compact()
+                        .with_size(Size::XSmall)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.highlighted_variable = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("双击宽窗编辑 · Alt+点击启停 · 右键放入条件/循环"),
+            );
         div()
             .id("workflow-procedure")
             .debug_selector(|| "workflow-procedure".into())
@@ -702,6 +996,7 @@ impl WorkflowEditor {
             .min_w_0()
             .min_h_0()
             .child(self.render_source_banner(cx))
+            .child(filter_bar)
             .child(rows)
             .child(self.render_result_banner(cx))
     }
@@ -1023,11 +1318,22 @@ impl WorkflowEditor {
         }
     }
 
-    fn open_edit(&mut self, id: Uuid, _: &mut Window, cx: &mut Context<Self>) {
-        if self.definition().steps.iter().any(|step| step.id == id) {
+    pub(super) fn open_edit(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, kind)) = self
+            .definition()
+            .steps
+            .iter()
+            .enumerate()
+            .find(|(_, step)| step.id == id)
+            .map(|(index, step)| (index, step.action.kind()))
+        {
             self.select_only(id);
             self.inspector_mode = InspectorMode::Step(id);
-            cx.notify();
+            if !matches!(kind, Kind::EndIf | Kind::EndRepeat) {
+                self.open_parameters(Some(id), kind, index, window, cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -1073,6 +1379,9 @@ impl WorkflowEditor {
         let command = match (key.key.as_str(), modifiers.control, modifiers.shift) {
             ("enter" | "f2", false, false) => Command::Edit,
             ("delete", false, false) => Command::Delete,
+            ("s", true, false) => Command::Save,
+            ("i", true, false) => Command::WrapIf,
+            ("r", true, false) => Command::WrapRepeat,
             ("c", true, false) => Command::Copy,
             ("x", true, false) => Command::Cut,
             ("v", true, false) => Command::Paste(None),
@@ -1129,6 +1438,20 @@ impl WorkflowEditor {
         let first = selected
             .first()
             .and_then(|id| self.definition().steps.iter().find(|step| step.id == *id));
+        let can_add_else = one
+            && !locked
+            && count < MAX_STEPS
+            && selected
+                .first()
+                .and_then(|id| self.definition().steps.iter().position(|s| s.id == *id))
+                .is_some_and(|idx| {
+                    matches!(
+                        self.definition().steps[idx].action.kind(),
+                        Kind::If | Kind::IfVariable | Kind::IfValue
+                    ) && self.matching_block_end(idx).is_some()
+                        && !self.if_block_has_else(idx)
+                });
+        let can_wrap = some && !locked && count + 2 <= MAX_STEPS;
         let any_enabled = self
             .definition()
             .steps
@@ -1139,14 +1462,21 @@ impl WorkflowEditor {
         focus.focus(window, cx);
         let popup = PopupMenu::build(window, cx, |mut menu, _, _| {
             menu = menu.action_context(focus);
-            for (label, cmd, enabled) in [
-                ("编辑操作", Command::Edit, one && !locked),
+            let mut items: Vec<(&'static str, Command, bool)> = vec![
+                ("编辑步骤（宽窗）", Command::Edit, one && !locked),
                 ("操作帮助", Command::Help, one),
                 (
-                    "测试此步骤",
+                    "单步测试",
                     Command::Test,
                     one && !locked && first.is_some_and(|step| step.enabled),
                 ),
+            ];
+            if can_add_else {
+                items.push(("增加「否则」分支", Command::AddElse, true));
+            }
+            items.extend([
+                ("放入「如果」块 (Ctrl+I)", Command::WrapIf, can_wrap),
+                ("放入「重复」块 (Ctrl+R)", Command::WrapRepeat, can_wrap),
                 ("复制", Command::Copy, some),
                 ("剪切", Command::Cut, some && !locked),
                 (
@@ -1165,12 +1495,17 @@ impl WorkflowEditor {
                     !locked && count < MAX_STEPS,
                 ),
                 (
-                    if any_enabled { "停用" } else { "启用" },
+                    if any_enabled {
+                        "停用 (Alt+点击)"
+                    } else {
+                        "启用 (Alt+点击)"
+                    },
                     Command::Toggle,
                     some && !locked,
                 ),
                 ("删除", Command::Delete, some && !locked),
-            ] {
+            ]);
+            for (label, cmd, enabled) in items {
                 let view = view.clone();
                 menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
                     move |_, window, cx| {
@@ -1256,6 +1591,30 @@ impl WorkflowEditor {
                     self.open_test(Some(id), window, cx);
                 }
             }
+            Command::Save => {
+                self.save(cx);
+            }
+            Command::AddElse => {
+                if let Some(idx) =
+                    single.and_then(|id| self.definition().steps.iter().position(|s| s.id == id))
+                    && let Some(end) = self.matching_block_end(idx)
+                    && !self.if_block_has_else(idx)
+                    && self.definition().steps.len() < MAX_STEPS
+                {
+                    let else_step = Kind::Else.fresh_for(self.role());
+                    let else_id = else_step.id;
+                    if self.draft.insert(end, else_step).is_ok() {
+                        self.select_only(else_id);
+                        self.changed(cx);
+                    }
+                }
+            }
+            Command::WrapIf => {
+                self.wrap_selection_in_block(Kind::If, Kind::EndIf, cx);
+            }
+            Command::WrapRepeat => {
+                self.wrap_selection_in_block(Kind::Repeat, Kind::EndRepeat, cx);
+            }
             Command::Delay(index) => self.insert_kind_inline(
                 Kind::Delay,
                 index.unwrap_or_else(|| self.draft.insertion_after_selection()),
@@ -1320,6 +1679,36 @@ impl WorkflowEditor {
                     self.scroll_selection();
                 }
             }
+        }
+    }
+
+    fn wrap_selection_in_block(
+        &mut self,
+        open_kind: Kind,
+        close_kind: Kind,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.draft.selection();
+        if selected.is_empty() || self.definition().steps.len() + 2 > MAX_STEPS {
+            return;
+        }
+        let steps = &self.definition().steps;
+        let first_idx = steps.iter().position(|s| selected.contains(&s.id));
+        let last_idx = steps.iter().rposition(|s| selected.contains(&s.id));
+        let (Some(first_idx), Some(last_idx)) = (first_idx, last_idx) else {
+            return;
+        };
+        let open = open_kind.fresh_for(self.role());
+        let open_id = open.id;
+        let close = close_kind.fresh_for(self.role());
+        if self.draft.insert(last_idx + 1, close).is_ok()
+            && self.draft.insert(first_idx, open).is_ok()
+        {
+            self.select_only(open_id);
+            self.inspector_mode = InspectorMode::Step(open_id);
+            self.inline_step = None;
+            self.changed(cx);
+            self.scroll_selection();
         }
     }
 
