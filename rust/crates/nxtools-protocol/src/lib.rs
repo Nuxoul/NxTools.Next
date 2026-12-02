@@ -9,6 +9,7 @@ pub mod archive_recovery;
 pub mod archive_shell_integration;
 pub mod archive_space;
 pub mod archive_virtual_drag;
+pub mod blue_light_filter;
 pub mod desktop_archive_intent;
 pub mod desktop_management;
 pub mod desktop_markdown_intent;
@@ -140,6 +141,7 @@ pub enum PlatformEvent {
     DesktopEnvironmentChanged(desktop_management::DesktopEnvironmentChanged),
     DesktopShortcutsChanged(desktop_management::DesktopShortcutsChanged),
     MouseGesture(mouse_gestures::MouseGestureEvent),
+    BlueLightFilter(blue_light_filter::BlueLightFilterEvent),
     ProcessWindowPickChanged(process_window_pick::ProcessWindowPickChanged),
     TrayActionRequested(TrayActionRequest),
     SystemMotionPreferenceChanged(SystemMotionPreferenceChanged),
@@ -507,6 +509,7 @@ pub enum PlatformCommand {
     DesktopManagement(desktop_management::DesktopManagementCommand),
     MoveDesktopTab(desktop_management::tab_move::DesktopTabMoveCommand),
     MouseGestures(mouse_gestures::MouseGestureCommand),
+    BlueLightFilter(blue_light_filter::BlueLightFilterCommand),
     ArchiveRead(archive_read::ArchiveReadCommand),
     ArchiveEntry(archive_browser::ArchiveEntryCommand),
     ArchiveVirtualDrag(Box<archive_virtual_drag::ArchiveVirtualDragCommand>),

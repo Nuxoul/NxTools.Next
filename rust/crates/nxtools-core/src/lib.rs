@@ -9,6 +9,19 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 pub mod archive;
+pub mod blue_light_filter;
+pub use blue_light_filter::{
+    ALLOWED_TRANSITION_MINUTES as BLUE_LIGHT_ALLOWED_TRANSITION_MINUTES, BlueLightFilterMode,
+    BlueLightFilterSettings, COLOR_TEMPERATURE_PRESETS, ColorTemperaturePreset,
+    DEFAULT_DAY_KELVIN as BLUE_LIGHT_DEFAULT_DAY_KELVIN,
+    DEFAULT_MANUAL_KELVIN as BLUE_LIGHT_DEFAULT_MANUAL_KELVIN,
+    DEFAULT_NIGHT_END_MINUTES as BLUE_LIGHT_DEFAULT_NIGHT_END_MINUTES,
+    DEFAULT_NIGHT_KELVIN as BLUE_LIGHT_DEFAULT_NIGHT_KELVIN,
+    DEFAULT_NIGHT_START_MINUTES as BLUE_LIGHT_DEFAULT_NIGHT_START_MINUTES,
+    DEFAULT_TRANSITION_MINUTES as BLUE_LIGHT_DEFAULT_TRANSITION_MINUTES,
+    MAX_KELVIN as BLUE_LIGHT_MAX_KELVIN, MIN_KELVIN as BLUE_LIGHT_MIN_KELVIN,
+    STEP_KELVIN as BLUE_LIGHT_STEP_KELVIN, kelvin_to_rgb_multipliers,
+};
 pub mod desktop_management;
 pub use desktop_management::{
     DesktopBasket, DesktopBasketLayout, DesktopEdge, DesktopManagementSettings, DesktopTileSize,
@@ -240,6 +253,8 @@ pub struct AppConfig {
     pub desktop_management: DesktopManagementSettings,
     #[serde(default)]
     pub mouse_gestures: MouseGesturesSettings,
+    #[serde(default)]
+    pub blue_light_filter: BlueLightFilterSettings,
     #[serde(default = "legacy_process_blacklist")]
     pub process_blacklist: ProcessBlacklistSettings,
     #[serde(default)]
@@ -267,6 +282,7 @@ impl Default for AppConfig {
             floating_assistant: FloatingAssistantSettings::default(),
             desktop_management: DesktopManagementSettings::default(),
             mouse_gestures: MouseGesturesSettings::default(),
+            blue_light_filter: BlueLightFilterSettings::default(),
             process_blacklist: ProcessBlacklistSettings::default(),
             download: DownloadSettings::default(),
             archive: ArchiveSettings::default(),
@@ -1671,6 +1687,10 @@ impl AppConfig {
             .mouse_gestures
             .validate()
             .map_err(anyhow::Error::msg)?;
+        config
+            .blue_light_filter
+            .validate()
+            .map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 
@@ -1701,6 +1721,7 @@ impl AppConfig {
         self.floating_assistant.normalize();
         self.desktop_management.normalize();
         self.mouse_gestures.normalize();
+        self.blue_light_filter.normalize();
         self.markdown_reader.font_size = self.markdown_reader.font_size.clamp(
             MarkdownReaderSettings::MIN_FONT_SIZE,
             MarkdownReaderSettings::MAX_FONT_SIZE,
@@ -1753,6 +1774,9 @@ impl AppConfig {
             .validate()
             .map_err(anyhow::Error::msg)?;
         self.mouse_gestures.validate().map_err(anyhow::Error::msg)?;
+        self.blue_light_filter
+            .validate()
+            .map_err(anyhow::Error::msg)?;
         let json = serde_json::to_string_pretty(self)?;
         let file_name = path
             .file_name()
@@ -1864,6 +1888,16 @@ impl AppConfig {
         settings.normalize();
         settings.validate().map_err(anyhow::Error::msg)?;
         Self::update_section(path, |config| config.mouse_gestures = settings)
+    }
+
+    /// Validates and commits only the blue-light filter section under the original config lock.
+    pub fn update_blue_light_filter_settings(
+        path: &Path,
+        mut settings: BlueLightFilterSettings,
+    ) -> Result<Self> {
+        settings.normalize();
+        settings.validate().map_err(anyhow::Error::msg)?;
+        Self::update_section(path, |config| config.blue_light_filter = settings)
     }
 
     /// Commits only the floating assistant section against the latest on-disk config.

@@ -12,6 +12,7 @@ using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Windows;
 using NxTools.PlatformHost.Windows.DesktopManagement;
 using NxTools.PlatformHost.Windows.MouseGestures;
+using NxTools.PlatformHost.Windows.BlueLightFilter;
 
 namespace NxTools.PlatformHost.Protocol;
 
@@ -31,6 +32,7 @@ internal sealed class PlatformPipeClient(
     private DesktopManagementSession? desktopManagementSession;
     private DesktopTabMoveCoordinator? desktopTabMoves;
     private MouseGestureSession? mouseGestureSession;
+    private BlueLightFilterSession? blueLightFilterSession;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -239,6 +241,9 @@ internal sealed class PlatformPipeClient(
             desktopProcessId,
             envelope => !session.IsCancellationRequested && outgoing.Writer.TryWrite(envelope),
             log);
+        await using var blueLightFilter = new BlueLightFilterSession(
+            envelope => !session.IsCancellationRequested && outgoing.Writer.TryWrite(envelope),
+            log);
         await using var archiveVirtualDrag = new NxTools.PlatformHost.Windows.Archive.ArchiveVirtualDragSession(archiveEntry,log);
         // One original drag session callback, no queue/extractor manager. Running snapshots are
         // expendable; terminal delivery uses a bounded forwarder, never blocks the OLE apartment.
@@ -286,6 +291,7 @@ internal sealed class PlatformPipeClient(
         desktopManagementSession = desktopManagement;
         desktopTabMoves = tabMoves;
         mouseGestureSession = mouseGestures;
+        blueLightFilterSession = blueLightFilter;
         var readTask = ReadLoopAsync(
             reader,
             outgoing.Writer,
@@ -299,6 +305,7 @@ internal sealed class PlatformPipeClient(
         desktopManagement.Stop();
         tabMoves.Stop();
         mouseGestures.Stop();
+        blueLightFilter.Stop();
         await session.CancelAsync();
         platformAdapter.BindDesktopInputPeer(0);
         archiveRead.Stop();
@@ -331,6 +338,7 @@ internal sealed class PlatformPipeClient(
             desktopManagementSession = null;
             desktopTabMoves = null;
             mouseGestureSession = null;
+            blueLightFilterSession = null;
             platformAdapter.BindMaterialPeer(0);
         }
     }
@@ -402,6 +410,17 @@ internal sealed class PlatformPipeClient(
                     await commandDispatcher.DispatchAsync(MouseGestureContract.Command, async token =>
                     {
                         var response = await mouseGestures.DispatchAsync(envelope, token);
+                        if (!token.IsCancellationRequested)
+                            await outgoing.WriteAsync(CreateCommandResultEnvelope(envelope, response), token);
+                    }, cancellationToken);
+                    continue;
+                }
+
+                if (commandName == BlueLightFilterContract.Command && blueLightFilterSession is { } blueLight)
+                {
+                    await commandDispatcher.DispatchAsync(BlueLightFilterContract.Command, async token =>
+                    {
+                        var response = await blueLight.DispatchAsync(envelope, token);
                         if (!token.IsCancellationRequested)
                             await outgoing.WriteAsync(CreateCommandResultEnvelope(envelope, response), token);
                     }, cancellationToken);

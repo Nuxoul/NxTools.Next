@@ -20,6 +20,10 @@ internal static class Program
     {
         var tests = new (string Name, Func<Task> Run)[]
         {
+            ("blue light filter fixture strict wire and color temperature math", BlueLightFilterTests.StrictWireAndColorTemperatureMath),
+            ("blue light filter fixture smooth transition and backend fallback with restore", BlueLightFilterTests.SmoothTransitionAndBackendFallbackWithRestore),
+            ("blue light filter fixture fullscreen auto pause suppresses and restores", BlueLightFilterTests.FullscreenAutoPauseSuppressesAndRestoresCleanly),
+            ("blue light filter fixture coordinator STA worker restores on stop", BlueLightFilterTests.CoordinatorWorkerThreadRestoresOnStopAndSkipsStartupWhenInactive),
             ("mouse gesture fixture short right-click preserves menu and jitter ignored", MouseGestureTests.ShortRightClickPreservesMenuAndSmallJitterNeverTriggers),
             ("mouse gesture fixture multi-segment polyline commits once at 144 DPI", MouseGestureTests.MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling),
             ("mouse gesture fixture exclusions fullscreen and recording pass through", MouseGestureTests.ExclusionsFullscreenAndRecordingPassThroughWithoutSwallowing),

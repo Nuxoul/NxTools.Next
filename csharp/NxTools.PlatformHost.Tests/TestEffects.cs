@@ -5,6 +5,11 @@ internal static class TestEffects
 {
     private static readonly HashSet<string> Fixtures = new(StringComparer.Ordinal)
     {
+        // Pure deterministic wire/math/state machine + fake IDisplayColorBackend on self-owned hidden worker; never touches real display.
+        "BlueLightFilterTests.StrictWireAndColorTemperatureMath",
+        "BlueLightFilterTests.SmoothTransitionAndBackendFallbackWithRestore",
+        "BlueLightFilterTests.FullscreenAutoPauseSuppressesAndRestoresCleanly",
+        "BlueLightFilterTests.CoordinatorWorkerThreadRestoresOnStopAndSkipsStartupWhenInactive",
         // Pure deterministic state machine, wire parsing and virtual-key mapping only; no hooks, input or live windows.
         "MouseGestureTests.ShortRightClickPreservesMenuAndSmallJitterNeverTriggers",
         "MouseGestureTests.MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling",
