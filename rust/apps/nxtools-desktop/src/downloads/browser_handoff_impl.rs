@@ -82,7 +82,8 @@ impl DownloadApplication {
         let opened_view_slot = Rc::clone(&view_slot);
         let native_slot = Rc::new(RefCell::new(0_i64));
         let opened_native_slot = Rc::clone(&native_slot);
-        let mut options = new_download_window_options(WindowBounds::centered(window_size, cx));
+        let mut options =
+            new_download_window_options(WindowBounds::centered(None, window_size, cx));
         options.show = false;
         options.focus = false;
         options.display_id = display_id;
@@ -932,7 +933,7 @@ impl DownloadApplication {
         #[cfg(test)]
         let opened_view_slot = Rc::clone(&view_slot);
         let window_size = initial_new_download_window_size(initial_source.as_ref());
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let mut options = new_download_window_options(window_bounds);
         options.show = false;
         options.focus = false;
@@ -1032,7 +1033,7 @@ impl DownloadApplication {
         let application = cx.entity();
         let queue = self.default_queue().cloned();
         let window_size = size(px(430.0), px(326.0));
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),

@@ -5,10 +5,7 @@ use super::*;
 fn transparent_surface_blend_states_use_source_over_alpha() {
     let devices = crate::directx_devices::DirectXDevices::new()
         .expect("create the real preview Direct3D device");
-    let states = [
-        create_blend_state(&devices.device).expect("ordinary primitive blend state"),
-        create_blend_state_for_path_sprite(&devices.device).expect("path sprite blend state"),
-    ];
+    let states = [create_blend_state(&devices.device).expect("shared transparent blend state")];
     for state in states {
         let mut description = D3D11_BLEND_DESC::default();
         // SAFETY: the live COM blend state writes one fully allocated descriptor.

@@ -34,7 +34,7 @@ pub(crate) fn open_confirmation(cx: &mut App) -> anyhow::Result<()> {
         };
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::centered(window_size, cx)),
+                window_bounds: Some(WindowBounds::centered(None, window_size, cx)),
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
                 window_min_size: Some(window_size),
@@ -88,7 +88,7 @@ fn open_fixture(
     label: &'static str,
     cx: &mut App,
 ) -> anyhow::Result<()> {
-    let bounds = WindowBounds::centered(new_download_window_size(confirmed), cx);
+    let bounds = WindowBounds::centered(None, new_download_window_size(confirmed), cx);
     let mut options = new_download_window_options(bounds);
     options.show = !hidden;
     options.focus = !hidden;

@@ -817,7 +817,7 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
     } else {
         window_size
     };
-    let window_bounds = WindowBounds::centered(window_size, cx);
+    let window_bounds = WindowBounds::centered(None, window_size, cx);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(window_bounds),

@@ -149,6 +149,15 @@ fn markdown_reader_paints_syntax_colors_in_all_modes_for_both_themes(_: &mut Tes
             })
             .expect("switch reader mode");
             cx.run_until_parked();
+            // First draw mounts the mode's EditorState and triggers its initial highlight pass;
+            // if the synchronous injection query exceeds budget in debug builds, advancing the
+            // test clock settles the debounced background parse before capturing the final frame.
+            cx.update_window(window.into(), |_, native, cx| {
+                native.draw(cx).clear(cx);
+            })
+            .expect("mount mode view and schedule syntax highlighting");
+            cx.advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
             let (fences, scale) = cx
                 .update_window(window.into(), |root, native, cx| {
                     native.draw(cx).clear(cx);

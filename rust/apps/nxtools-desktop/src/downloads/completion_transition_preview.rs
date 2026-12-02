@@ -100,7 +100,7 @@ pub(crate) fn open(cx: &mut App) -> anyhow::Result<()> {
     );
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::centered(window_size, cx)),
+            window_bounds: Some(WindowBounds::centered(None, window_size, cx)),
             titlebar: None,
             focus: true,
             show: true,

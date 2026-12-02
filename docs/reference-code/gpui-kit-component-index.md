@@ -1,7 +1,7 @@
-# GPUI Kit component index: current0.10.0 route and historical0.7.1 map
+# GPUI Kit component index: current 0.12.0 route and historical 0.7.1 map
 
-## Current product0.10.0
-Read [current release/API/patch delta](gpui-kit-0100.md) FIRST. User explicitly authorized exact Kit0.10.0/defaultpre0.3.12; prior pins below are historical. Toolbar parent ghost+compact rules and existing layout/lifecycle owners remain. Historical table/page hashes below are not a new79-page audit and do not certify current API/interaction acceptance. Active vendor paths and provenance are in the current release index; inspect exact0.10.0 source for new work.
+## Current product 0.12.0
+Read [current release/API/patch delta](gpui-kit-0120.md) FIRST. User explicitly authorized exact Kit 0.12.0 / default pre 0.3.15; prior pins below are historical. Toolbar parent ghost+compact rules and existing layout/lifecycle owners remain. Historical table/page hashes below are not a new 79-page audit and do not certify current API/interaction acceptance. Active vendor paths and provenance are in the current release index; inspect exact 0.12.0 source for new work.
 
 ## Historical component re-audit (2026-10-15)
 FIRST read the short mandatory [component selection rules](../../.trellis/spec/shared/ui-component-selection.md), then the [79-entry historical table](gpui-kit-component-table.md) or [offline searchable viewer](gpui-kit-components.html). The 2026-10-15 audit found website 0.7.3 and 79 Component pages; all 79 were fetched/read, with Diff then unavailable in product-locked 0.7.1 (no module/export). The 78-entry table below remains the detailed **historical locked 0.7.1 source map**, not a fresh 0.8.0 inventory. Base 47/Shell 15 were not refreshed in that audit. [Machine-readable provenance](gpui-kit-component-catalog.json) retains its page/source digests and version distinction.

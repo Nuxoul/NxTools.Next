@@ -17,7 +17,7 @@ pub(crate) fn download_settings_window_options(cx: &App) -> WindowOptions {
         px(DOWNLOAD_SETTINGS_WINDOW_HEIGHT),
     );
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(window_size, cx)),
+        window_bounds: Some(WindowBounds::centered(None, window_size, cx)),
         titlebar: None,
         focus: true,
         show: true,

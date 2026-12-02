@@ -81,7 +81,7 @@ pub(crate) fn open(
             WindowOptions {
                 show: !material_pending,
                 focus: !material_pending,
-                window_bounds: Some(WindowBounds::centered(size(px(680.), px(600.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(600.)), cx)),
                 window_min_size: Some(size(px(480.), px(360.))),
                 app_id: Some("NxTools.RawNumberedJoin".into()),
                 ..crate::ui::components::titlebar::caption_window_options()

@@ -1,7 +1,8 @@
 //! Pure wall-clock schedule evaluation and smooth transition ramp math
 //! for the blue-light filter.
 
-use chrono::{Local, NaiveTime, Timelike as _};
+use chrono::{Local, Timelike as _};
+use jiff::civil::Time as CivilTime;
 use nxtools_core::{
     BLUE_LIGHT_MAX_KELVIN, BLUE_LIGHT_MIN_KELVIN, BlueLightFilterMode, BlueLightFilterSettings,
 };
@@ -44,14 +45,15 @@ pub(crate) fn local_minutes_of_day() -> f32 {
     now.hour() as f32 * 60.0 + now.minute() as f32 + now.second() as f32 / 60.0
 }
 
-pub(crate) fn minutes_to_naive_time(minutes: u16) -> NaiveTime {
+pub(crate) fn minutes_to_naive_time(minutes: u16) -> CivilTime {
     let clamped = minutes % 1440;
-    NaiveTime::from_hms_opt(u32::from(clamped / 60), u32::from(clamped % 60), 0)
-        .unwrap_or(NaiveTime::MIN)
+    CivilTime::new((clamped / 60) as i8, (clamped % 60) as i8, 0, 0).unwrap_or(CivilTime::MIN)
 }
 
-pub(crate) fn naive_time_to_minutes(time: NaiveTime) -> u16 {
-    (time.hour() as u16 * 60 + time.minute() as u16).min(1439)
+pub(crate) fn naive_time_to_minutes(time: CivilTime) -> u16 {
+    let hour = u16::from(time.hour().max(0) as u8);
+    let minute = u16::from(time.minute().max(0) as u8);
+    (hour * 60 + minute).min(1439)
 }
 
 /// Evaluates the target color temperature at `now_minutes` (`0.0..1440.0`) on the local day circle.

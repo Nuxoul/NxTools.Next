@@ -28,6 +28,7 @@ pub(crate) fn open(cx: &mut App) -> anyhow::Result<()> {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(
+                None,
                 size(
                     px(GLOBAL_SETTINGS_WINDOW_WIDTH),
                     px(GLOBAL_SETTINGS_WINDOW_HEIGHT),

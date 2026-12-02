@@ -36,7 +36,7 @@ fn current(package_id: &str, handler_id: &str, cx: &App) -> Option<(AnyWindowHan
 
 pub(super) fn options(prepare_material: bool, cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
         window_min_size: Some(size(px(1040.), px(640.))),
         is_resizable: true,
         is_minimizable: true,

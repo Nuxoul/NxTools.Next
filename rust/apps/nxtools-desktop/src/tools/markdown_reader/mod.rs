@@ -95,7 +95,7 @@ fn show_window(
         return Some(current);
     }
     let started = Instant::now();
-    let bounds = WindowBounds::centered(size(px(1020.), px(720.)), cx);
+    let bounds = WindowBounds::centered(None, size(px(1020.), px(720.)), cx);
     tracing::info!(event = "markdown.reader.started", correlation_id = %correlation);
     let material_platform = platform.clone();
     let material_pending = material_platform.is_some();

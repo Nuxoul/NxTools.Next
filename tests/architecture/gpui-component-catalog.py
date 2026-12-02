@@ -101,14 +101,14 @@ def check(root: Path = ROOT) -> tuple[list[str], int]:
     for token in ("prepare_for_toolbar", "ghost().compact()", "Toolbar.content", "Other Tools", "DataTable", "not yet implemented"):
         if token not in texts["rules"]:
             failures.append(f"missing executable selection caution: {token}")
-    if 'gpui-kit = "=0.10.0"' not in (root / "Cargo.toml").read_text("utf-8-sig"):
-        failures.append("current product must pin reviewed0.10.0")
-    current_release = docs / "gpui-kit-0100.md"
-    if not current_release.is_file() or not all(token in current_release.read_text("utf-8") for token in ("0.10.0", "0.3.12", "editor_host", "WM_MOUSEACTIVATE", "notification", "historical")):
+    if 'gpui-kit = "=0.12.0"' not in (root / "Cargo.toml").read_text("utf-8-sig"):
+        failures.append("current product must pin reviewed 0.12.0")
+    current_release = docs / "gpui-kit-0120.md"
+    if not current_release.is_file() or not all(token in current_release.read_text("utf-8") for token in ("0.12.0", "0.3.15", "editor_host", "WM_MOUSEACTIVATE", "notification", "historical")):
         failures.append("missing current release/source/patch review")
     for key in ("agents", "spec_index", "desktop_index", "table", "viewer", "rules", "index"):
-        if "gpui-kit-0100.md" not in texts[key]:
-            failures.append(f"{key} does not route current0.10.0 before historical catalog")
+        if "gpui-kit-0120.md" not in texts[key]:
+            failures.append(f"{key} does not route current 0.12.0 before historical catalog")
     return failures, len(entries)
 
 
@@ -118,5 +118,5 @@ if __name__ == "__main__":
         print(f"FAIL {error}")
     if errors:
         raise SystemExit(1)
-    print(f"PASS GPUI catalog: {count} historical pages/rows;78 historical0.7.1 entries; current0.10.0 release authority and selection cautions")
+    print(f"PASS GPUI catalog: {count} historical pages/rows; 78 historical 0.7.1 entries; current 0.12.0 release authority and selection cautions")
     print("Scope: local documentation consistency only; not live website, Rust API compilation, product visuals/interaction or native acceptance.")

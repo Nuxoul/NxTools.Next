@@ -2515,7 +2515,10 @@ fn queue05_timefield_keeps_a_valid_time_instead_of_raw_invalid_draft(cx: &mut Te
         before,
         "actual digit edit, not an inert fixture"
     );
-    let formatted = surface.read(|cx| state.read(cx).time().format("%H:%M").to_string());
+    let formatted = surface.read(|cx| {
+        let t = state.read(cx).time();
+        format!("{:02}:{:02}", t.hour(), t.minute())
+    });
     assert_ne!(
         formatted, "99:00",
         "released segmented editor cannot retain raw invalid hour for original Apply error"
@@ -2673,23 +2676,15 @@ fn feedback_timefield_apply_preserves_cross_midnight_and_validation(cx: &mut Tes
     }
     assert_eq!(
         view.read_with(surface, |v, cx| v.start_time.read(cx).time()),
-        NaiveTime::from_hms_opt(23, 40, 0).expect("edited time")
+        jiff::civil::time(23, 40, 0, 0)
     );
     surface.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.start_time.update(cx, |state, cx| {
-                state.set_time(
-                    NaiveTime::from_hms_opt(23, 40, 0).expect("validstart"),
-                    window,
-                    cx,
-                )
+                state.set_time(jiff::civil::time(23, 40, 0, 0), window, cx)
             });
             view.stop_time.update(cx, |state, cx| {
-                state.set_time(
-                    NaiveTime::from_hms_opt(1, 15, 0).expect("validstop"),
-                    window,
-                    cx,
-                )
+                state.set_time(jiff::civil::time(1, 15, 0, 0), window, cx)
             });
             view.days.clear();
             view.save(window, cx);

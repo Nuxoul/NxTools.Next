@@ -1,0 +1,41 @@
+{
+  "name": "gpui-pre-windows",
+  "version": "0.3.15",
+  "archive_sha256": "b0613af77cece0b3ed9086a77a4f799010ff9f0ce2be32766e5eea738a7c1858",
+  "source": "https://static.crates.io/crates/gpui-pre-windows/gpui-pre-windows-0.3.15.crate",
+  "modified_files": [
+    "src/directx_renderer.rs",
+    "src/events.rs",
+    "src/shaders.hlsl",
+    "src/window.rs"
+  ],
+  "files": {
+    "build.rs": "c8090d2e5d9820f647da839ddaf69ccecf76d5401a5585861737899224630ece",
+    "Cargo.lock": "c4fba1a10e1072dc6880d9f5693688dde72f2d7f5349336da54236dcde1870a2",
+    "Cargo.toml": "6746416d7423e11a9e1c7829bd7ac589cfd057b0c03689b62e0f13f9dbbb9dcc",
+    "Cargo.toml.orig": "5f1c37336380384982e996487ac5421d78ff7e1a077fc9a552eafa49987dc172",
+    "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
+    "src/alpha_correction.hlsl": "d37b106f1266b40a0e17478455dfaac1205214f597e23fbd0a26455c49806bf4",
+    "src/clipboard.rs": "d641394e1af30b17694b1b24b4bfb917929b7b502e470f1d077181bcaea5d9a4",
+    "src/destination_list.rs": "2f9bfdb5e7fdfdb2f72e4e150683677538b38dc4087390e916df765fab46a6e4",
+    "src/dialog.rs": "94f35e514b4f42ef96aa0a66934193a33534bd1536cc526e2be3547c745adb41",
+    "src/direct_manipulation.rs": "df30e9866c51ed03643fbe9c422837298e8fd5741b2f1b005f575505ae4e4acd",
+    "src/direct_write.rs": "1b9e8295698c5a8168c41b75b043ec8211fb84400bd83dfdedf324138c381041",
+    "src/directx_atlas.rs": "eff897707e3b8b4e549cd247725a6cee9c14b6a8188e32d32ad6360d693ce455",
+    "src/directx_devices.rs": "83372170f6225db45033473d118fc43708942ec9687467de09e2b5215c835cf1",
+    "src/directx_renderer.rs": "1052bacfcd49c98c655d253a9f021956d73ee732fad74a72880c4ff5100936ed",
+    "src/dispatcher.rs": "a24daa0105ceadc2a4d50f0d1afab5a4af441a6a1254412d9811a04095f8cdd4",
+    "src/display.rs": "466c0c2a4e3e9b001f26681f9f992d7dcc4a930954749942b980f228c5c0b83f",
+    "src/events.rs": "a146e9dbbe43755561621ce85154a3b6fc601597051ed6925e5f18cdefc230dc",
+    "src/gpui_windows.rs": "75343c98433a942fa1f4a700592e11361edb9a236a5523fd9a6327523b0c9b6a",
+    "src/keyboard.rs": "4e373ce1a3f23b6527b1abb3051b59c96d5cc2b0f777d4d4097dd27dd1673516",
+    "src/platform.rs": "fcea7f36cb8d06687677816a4a50980fd80bbe91dc7799015a217c065b98d30d",
+    "src/shaders.hlsl": "fbfce2de66d9f28316e0ee91ea4d7af73055540d242804bab613ef2daa8d1588",
+    "src/system_notifications.rs": "d0159dbf6fd10622a5b106806ea2f57b3fe983eb6e2fc8635ab38bdf6529879d",
+    "src/system_settings.rs": "a9d22571c2405f610d44b85d86fbcf0356f7cc6aeeffad269a534b42eeffbdd9",
+    "src/util.rs": "d3d0c53aa2543b061492ea4ba8d068032d14f7d5a8ecd87676afddea156e68e6",
+    "src/vsync.rs": "01dd8a23fdf57877b34ca674e7d17b2a98bf2e578d2250b9c04efd23f3163cde",
+    "src/window.rs": "f8e96dbdc1b57d174eb75b08bd56d7a424e6a7a687599ba568d082eb68e1ccf7",
+    "src/wrapper.rs": "a17bfb94697904d650a0db4007880262256d06bf96cb00af387e73fde7536c8b"
+  }
+}

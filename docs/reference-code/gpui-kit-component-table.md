@@ -1,7 +1,7 @@
-# GPUI Kit component table: current0.10.0 authority and historical catalog
+# GPUI Kit component table: current 0.12.0 authority and historical catalog
 
 ## Current product release
-User-authorized current dependency is exact Kit0.10.0/defaultpre0.3.12. FIRST read [current release/API delta](gpui-kit-0100.md), then the historical catalog below and exact current published source. Existing Toolbar ghost+compact, official variants, requested tiles and lifecycle rules stay. The 79-page/78-source audit below is historical, not a new 0.10.0 API or visual audit.
+User-authorized current dependency is exact Kit 0.12.0 / default pre 0.3.15. FIRST read [current release/API delta](gpui-kit-0120.md), then the historical catalog below and exact current published source. Existing Toolbar ghost+compact, official variants, requested tiles and lifecycle rules stay. The 79-page/78-source audit below is historical, not a new 0.12.0 API or visual audit.
 
 ## Historical catalog audit (2026-10-15)
 

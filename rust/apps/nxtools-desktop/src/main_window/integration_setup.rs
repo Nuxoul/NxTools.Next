@@ -681,7 +681,7 @@ impl Render for IntegrationSetupView {
 fn integration_setup_window_options(prepare_material: bool, cx: &gpui_kit::App) -> WindowOptions {
     let window_size = size(px(INTEGRATION_SETUP_WIDTH), px(INTEGRATION_SETUP_HEIGHT));
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(window_size, cx)),
+        window_bounds: Some(WindowBounds::centered(None, window_size, cx)),
         focus: !prepare_material,
         show: !prepare_material,
         kind: WindowKind::Normal,

@@ -24,7 +24,7 @@ void under_border_test(uint3 id : SV_DispatchThreadID) {
     fixture_quad.corner_radii.bottom_right = 8 * scale;
     QuadFragmentInput input = (QuadFragmentInput)0;
     input.position = float4(pixel % 16 + 0.5, pixel / 16 + 0.5, 0, 1);
-    input.background_solid = float4(0.18, 0.42, 0.7, fill_alpha);
+    input.background.color0 = float4(0.18, 0.42, 0.7, fill_alpha);
     input.border_color = float4(0.8, 0.3, 0.12, border_alpha);
     uint index = (scenario * 256 + pixel) * 2;
     if (border_alpha == 0) {
@@ -37,6 +37,6 @@ void under_border_test(uint3 id : SV_DispatchThreadID) {
     fixture_quad.border_widths.right = width;
     fixture_quad.border_widths.bottom = width;
     fixture_quad.border_style = 0;
-    input.background_solid = float4(input.border_color.rgb, 0);
+    input.background.color0 = float4(input.border_color.rgb, 0);
     fixture_output[index + 1] = border_alpha > 0 ? quad_fragment(input) : float4(0, 0, 0, 0);
 }

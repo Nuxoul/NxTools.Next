@@ -51,8 +51,8 @@ impl DownloadScheduleView {
                 .hour_cycle(HourCycle::H23)
         });
         for (state, minute) in [(&start_time, start_minute), (&stop_time, stop_minute)] {
-            let time = NaiveTime::from_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)
-                .unwrap_or(NaiveTime::MIN);
+            let time = jiff::civil::Time::new((minute / 60) as i8, (minute % 60) as i8, 0, 0)
+                .unwrap_or(jiff::civil::Time::MIN);
             state.update(cx, |state, cx| state.set_time(time, window, cx));
         }
         let days = daily.as_ref().map_or_else(
@@ -127,12 +127,14 @@ impl DownloadScheduleView {
         if self.saving {
             return;
         }
+        let start = self.start_time.read(cx).time();
+        let stop = self.stop_time.read(cx).time();
         let schedule = match build_download_schedule(
             self.enabled_start,
             self.enabled_stop,
             &self.days,
-            &self.start_time.read(cx).time().format("%H:%M").to_string(),
-            &self.stop_time.read(cx).time().format("%H:%M").to_string(),
+            &format!("{:02}:{:02}", start.hour(), start.minute()),
+            &format!("{:02}:{:02}", stop.hour(), stop.minute()),
         ) {
             Ok(schedule) => schedule,
             Err(error) => {

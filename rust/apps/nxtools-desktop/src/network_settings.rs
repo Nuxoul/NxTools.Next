@@ -280,7 +280,7 @@ impl NetworkSettingsApplication {
             px(GLOBAL_SETTINGS_WINDOW_WIDTH),
             px(GLOBAL_SETTINGS_WINDOW_HEIGHT),
         );
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),

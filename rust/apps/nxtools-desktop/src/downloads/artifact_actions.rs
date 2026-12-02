@@ -531,7 +531,7 @@ impl DownloadApplication {
         let application = cx.entity();
         let is_batch = batch.is_some();
         let window_size = size(px(380.0), px(178.0));
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),

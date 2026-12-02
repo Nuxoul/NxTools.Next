@@ -424,7 +424,7 @@ impl DownloadApplication {
             .map_or(Default::default(), |task| task.task.completion_intention());
         let effective_global_speed_limit = self.engine.effective_global_speed_limit();
         let window_size = download_task_window_size(phase);
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let window_generation = uuid::Uuid::new_v4();
         let native_slot = Rc::new(RefCell::new(0_i64));
         let opened_native_slot = Rc::clone(&native_slot);

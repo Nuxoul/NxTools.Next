@@ -405,7 +405,7 @@ impl DownloadApplication {
         let view_slot = Rc::new(RefCell::new(None));
         let opened_view_slot = Rc::clone(&view_slot);
         let window_size = size(px(450.0), px(200.0));
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),

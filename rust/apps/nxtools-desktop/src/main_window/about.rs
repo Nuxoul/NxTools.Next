@@ -71,7 +71,7 @@ fn about_window_options(cx: &gpui_kit::App) -> WindowOptions {
     titlebar.title = Some("关于 NxTools".into());
     WindowOptions {
         titlebar: Some(titlebar),
-        window_bounds: Some(WindowBounds::centered(dimensions, cx)),
+        window_bounds: Some(WindowBounds::centered(None, dimensions, cx)),
         window_min_size: Some(dimensions),
         kind: WindowKind::Normal,
         is_resizable: false,

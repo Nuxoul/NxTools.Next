@@ -2009,7 +2009,8 @@ fn browser_download_window_starts_at_compact_probe_height() {
 #[gpui_kit::test]
 fn browser_probe_window_options_allow_the_compact_native_minimum(cx: &mut TestAppContext) {
     let compact = new_download_window_size(false);
-    let options = cx.update(|cx| new_download_window_options(WindowBounds::centered(compact, cx)));
+    let options =
+        cx.update(|cx| new_download_window_options(WindowBounds::centered(None, compact, cx)));
     let initial = options
         .window_bounds
         .expect("initial native window bounds")

@@ -2441,7 +2441,7 @@ impl DownloadApplication {
         let native_slot = Rc::new(RefCell::new(0_i64));
         let opened_native_slot = Rc::clone(&native_slot);
         let window_size = size(px(placement.width as f32), px(placement.height as f32));
-        let window_bounds = WindowBounds::centered(window_size, cx);
+        let window_bounds = WindowBounds::centered(None, window_size, cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),

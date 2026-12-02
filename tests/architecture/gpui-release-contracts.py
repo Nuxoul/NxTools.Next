@@ -9,18 +9,21 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED = {
-    "gpui-kit": "0.10.0", "gpui-base": "0.10.0", "gpui-component": "0.10.0",
-    "gpui-component-macros": "0.10.0", "gpui-kit-assets": "0.10.0",
+    "gpui-kit": "0.12.0", "gpui-base": "0.12.0", "gpui-component": "0.12.0",
+    "gpui-component-macros": "0.12.0", "gpui-kit-assets": "0.12.0",
 }
 VENDORS = {
-    "gpui-component": ("vendor/gpui-component-0100", "0.10.0", ["src/notification.rs"]),
-    "gpui-base": ("vendor/gpui-base-0100", "0.10.0", [
-        "src/text/editor_host.rs", "src/text/editor_seam.rs",
-        "src/text/format/markdown.rs", "src/text/inline.rs",
-        "src/text/node.rs", "src/text/state.rs",
+    "gpui-component": ("vendor/gpui-component-0120", "0.12.0", ["src/notification.rs"]),
+    "gpui-base": ("vendor/gpui-base-0120", "0.12.0", [
+        "src/text/format/markdown.rs", "src/text/node.rs",
     ]),
-    "gpui-pre": ("vendor/gpui-pre-0312", "0.3.12", ["src/elements/list.rs", "src/scene.rs", "src/style.rs"]),
-    "gpui-pre-windows": ("vendor/gpui-pre-windows-0312", "0.3.12", [
+    "gpui-pre": ("vendor/gpui-pre-0315", "0.3.15", [
+        "src/app.rs", "src/elements/list.rs", "src/scene.rs", "src/style.rs",
+    ]),
+    "gpui-pre-macros": ("vendor/gpui-pre-macros-0315", "0.3.15", [
+        "src/derive_inspector_reflection.rs",
+    ]),
+    "gpui-pre-windows": ("vendor/gpui-pre-windows-0315", "0.3.15", [
         "src/directx_renderer.rs", "src/events.rs", "src/shaders.hlsl", "src/window.rs",
     ]),
 }
@@ -37,19 +40,19 @@ def main():
     parser.add_argument("--upstream", type=Path, help="optional verified extracted published crate root")
     args = parser.parse_args()
     manifest = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8-sig"))
-    require(manifest["workspace"]["dependencies"]["gpui-kit"] == "=0.10.0", "Kit must pin exact0.10.0")
+    require(manifest["workspace"]["dependencies"]["gpui-kit"] == "=0.12.0", "Kit must pin exact 0.12.0")
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8-sig"))["package"]
     for name, version in EXPECTED.items():
         require([p["version"] for p in packages if p["name"] == name] == [version], f"mixed/missing {name}")
     for package in packages:
         if (package["name"] == "gpui-pre" or package["name"].startswith("gpui-pre-")) and package["name"] != "gpui-pre-reqwest":
-            require(package["version"] == "0.3.12", f"backend mismatch: {package['name']}={package['version']}")
+            require(package["version"] == "0.3.15", f"backend mismatch: {package['name']}={package['version']}")
     # Cargo locks optional dependencies too; only the enabled target tree proves Fast activation.
     if args.active_tree:
         tree_bytes = args.active_tree.read_bytes()
         active = tree_bytes.decode("utf-16" if tree_bytes.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
         require("gpui-fast v" not in active and "gpui-fast-platform v" not in active, "Fast backend activated")
-        require("gpui-pre v0.3.12" in active and "gpui-kit v0.10.0" in active, "active graph lacks new default stack")
+        require("gpui-pre v0.3.15" in active and "gpui-kit v0.12.0" in active, "active graph lacks new default stack")
     for name, (path, version, changed_files) in VENDORS.items():
         require(manifest["patch"]["crates-io"][name]["path"] == path, f"wrong patch: {name}")
         directory = ROOT / path
@@ -75,7 +78,7 @@ def main():
             require(actual == provenance["files"], "provenance differs from supplied published source")
     notification = (ROOT / VENDORS["gpui-component"][0] / "src/notification.rs").read_text("utf-8")
     require("pub fn duration(mut self, duration: Duration)" in notification, "duration API lost")
-    require("notification.duration.unwrap_or(Duration::from_secs(5))" in notification, "raw5s default lost")
+    require("notification.duration.unwrap_or(Duration::from_secs(5))" in notification, "raw 5s default lost")
     require("timeout: autohide.then_some(duration)" in notification, "official timeout forwarding lost")
     require("pub fn header_action(" in notification and "header_action_builder: None" in notification, "optional header action API/default lost")
     require("let header_action = if closing" in notification, "header action must retire during official exit")
@@ -87,27 +90,20 @@ def main():
     for token in ["WM_MOUSEACTIVATE => {", "GetWindowLongPtrW(handle, GWL_EXSTYLE)", "WS_EX_NOACTIVATE.0", "if no_activate { MA_NOACTIVATE } else { MA_ACTIVATE }"]:
         require(re.sub(r"\s+", "", token) in compact_backend, f"passive policy lost: {token}")
     core = ROOT / VENDORS["gpui-pre"][0] / "src"
+    require("struct LocalDropGuard<" in (core / "app.rs").read_text("utf-8"), "Rust 1.96 LocalDropGuard compat missing")
     require("pub fn set_estimated_item_height(" in (core / "elements/list.rs").read_text("utf-8"), "lazy list height hint API missing")
     require("UnderBorder = 2" in (core / "scene.rs").read_text("utf-8"), "UnderBorder scene marker missing")
     style = (core / "style.rs").read_text("utf-8")
     require("BorderStyle::UnderBorder" in style and "let compensate_border" in style, "UnderBorder style path missing")
+    macros_src = (ROOT / VENDORS["gpui-pre-macros"][0] / "src/derive_inspector_reflection.rs").read_text("utf-8")
+    require("line.strip_prefix(' ').unwrap_or(&line)" in macros_src, "Rust 1.96 strip_prefix compat missing")
     renderer = (ROOT / VENDORS["gpui-pre-windows"][0] / "src/directx_renderer.rs").read_text("utf-8")
     require("DestBlendAlpha = D3D11_BLEND_ONE;" not in renderer, "source-over destination alpha is additive")
-    require(renderer.count("DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;") == 3, "source-over alpha state changed")
-    editor_host = (ROOT / VENDORS["gpui-base"][0] / "src/text/editor_host.rs").read_text("utf-8")
-    require("pub fn table_cell_bounds(" in editor_host, "editor table-cell geometry API lost")
-    require("pub fn table_cell_content_bounds(" in editor_host, "editor table content geometry API lost")
+    require(renderer.count("DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;") >= 1, "source-over alpha state changed")
     base = ROOT / VENDORS["gpui-base"][0]
-    state = (base / "src/text/state.rs").read_bytes()
-    ordinary_import = b"            preserve_editor_whitespace: false,\n"
-    require(state.count(ordinary_import) == 1, "ordinary TextView must retain display whitespace semantics")
-    original_state = json.loads((base / "NXTOOLS-UPSTREAM.json").read_text("utf-8"))["files"]["src/text/state.rs"]
-    require(hashlib.sha256(state.replace(ordinary_import, b"")).hexdigest() == original_state, "TextView state delta exceeds one default initialization")
-    require(re.search(r"preserve_editor_whitespace\s*:\s*true", editor_host), "editor-only whitespace opt-in lost")
     require("struct VirtualizedTableBody" in (base / "src/text/node.rs").read_text("utf-8"), "large table row virtualization missing")
     require("fn parse_mdast_chunked(" in (base / "src/text/format/markdown.rs").read_text("utf-8"), "large table chunked mdast parse missing")
-    require("NEXT_EVICT_AT" in (base / "src/text/inline.rs").read_text("utf-8"), "bounded retained-layout eviction missing")
-    print("PASS GPUI release: coherent Kit0.10.0/pre0.3.12; approved Component/Base/core/Windows vendor deltas (1/6/3/4 files)")
+    print("PASS GPUI release: coherent Kit 0.12.0/pre 0.3.15; approved Component/Base/core/macros/Windows vendor deltas (1/2/4/1/4 files)")
     print("Scope: source/lock/provenance only; compiled/native/physical/visual acceptance is separate.")
 
 

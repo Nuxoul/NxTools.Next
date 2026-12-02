@@ -18,6 +18,7 @@ gpui-kit = { workspace = true, features = [
 gpui-kit-markdown-editor.workspace = true
 image = { workspace = true, features = ["gif", "jpeg", "bmp", "webp"] }
 imagesize.workspace = true
+jiff.workspace = true
 markdown.workspace = true
 reqwest.workspace = true
 flate2 = { version = "=1.1.9", default-features = false, features = ["zlib-rs"] }
