@@ -39,7 +39,13 @@ const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_NOREDIRECTIONBITMAP: usize = 0x0020_0000;
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 const DWMWA_CLOAKED: u32 = 14;
+const SPI_GETANIMATION: u32 = 0x0048;
+/// Private timer ID on the body HWND used to reveal the companion shadow once Windows 10's
+/// DWM minimize-to-restore zoom animation has finished.
+const RESTORE_SHADOW_TIMER_ID: usize = 0x4E58_5253;
+const RESTORE_SHADOW_DELAY: std::time::Duration = std::time::Duration::from_millis(260);
 /// Longer than two 60 Hz frames between move steps: the window thread stalled.
 const SLOW_GAP_MS: f64 = 33.0;
 
@@ -69,6 +75,11 @@ struct Shape {
     shadow_rendered: Option<(i32, i32, bool, i32, bool)>,
     /// Where the shadow was last placed; `None` while hidden.
     shadow_placed: Option<(i32, i32)>,
+    /// True while the body was last observed minimized (`IsIconic != 0`).
+    was_iconic: bool,
+    /// Deadline until which the shadow stays hidden so DWM's minimize-to-restore zoom animation
+    /// finishes before the unowned layered shadow window appears at full restored size.
+    restore_shadow_after: Option<std::time::Instant>,
     drag: Option<Drag>,
 }
 
@@ -87,6 +98,14 @@ struct Drag {
 
 thread_local! {
     static SHAPES: RefCell<HashMap<isize, Shape>> = RefCell::new(HashMap::new());
+    #[cfg(test)]
+    static TEST_FORCE_RESTORE_ANIMATION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[repr(C)]
+struct AnimationInfo {
+    size: u32,
+    min_animate: i32,
 }
 
 #[repr(C)]
@@ -115,6 +134,9 @@ unsafe extern "system" {
     fn IsZoomed(hwnd: *mut c_void) -> i32;
     fn IsIconic(hwnd: *mut c_void) -> i32;
     fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    fn SetTimer(hwnd: *mut c_void, id: usize, elapse_ms: u32, proc: *const c_void) -> usize;
+    fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
+    fn SystemParametersInfoW(action: u32, param: u32, pv_param: *mut c_void, win_ini: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -330,20 +352,71 @@ fn cloaked(hwnd: *mut c_void) -> bool {
     result == 0 && value != 0
 }
 
-/// Keeps the shadow framing the body: re-rendered when size, palette or DPI change, moved
-/// otherwise, hidden while the body is maximized, minimized, hidden or still cloaked for its
-/// first frame. The cloak is a cross-process DWM query, so it is asked only before the shadow
-/// is first placed; a placed shadow follows moves with window-local calls only.
-fn sync_shadow(hwnd: *mut c_void) {
-    let Some((wanted, gpu_clip, shadow, rendered, placed)) = with_shape(hwnd, |shape| {
-        (
-            shape.wanted,
-            shape.gpu_clip,
-            shape.shadow,
-            shape.shadow_rendered,
-            shape.shadow_placed,
+fn transitions_disabled(hwnd: *mut c_void) -> bool {
+    let mut value = 0u32;
+    // SAFETY: DWMWA_TRANSITIONS_FORCEDISABLED writes one BOOL/DWORD into the frame-owned value.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&mut value as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
         )
-    }) else {
+    };
+    result == 0 && value != 0
+}
+
+fn minimize_animation_enabled() -> bool {
+    let mut info = AnimationInfo {
+        size: std::mem::size_of::<AnimationInfo>() as u32,
+        min_animate: 0,
+    };
+    // SAFETY: `info` is frame-owned with exact `cbSize`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            info.size,
+            (&mut info as *mut AnimationInfo).cast(),
+            0,
+        ) != 0
+    };
+    ok && info.min_animate != 0
+}
+
+fn should_defer_restore_shadow(hwnd: *mut c_void) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_FORCE_RESTORE_ANIMATION.with(|flag| flag.get()) {
+        return forced;
+    }
+    minimize_animation_enabled() && !transitions_disabled(hwnd)
+}
+
+fn cancel_restore_shadow_delay(hwnd: *mut c_void) {
+    if with_shape(hwnd, |shape| shape.restore_shadow_after.take().is_some()).unwrap_or(false) {
+        // SAFETY: cancels our private timer on this live window.
+        unsafe { KillTimer(hwnd, RESTORE_SHADOW_TIMER_ID) };
+    }
+}
+
+/// Keeps the shadow framing the body: re-rendered when size, palette or DPI change, moved
+/// otherwise, hidden while the body is maximized, minimized, hidden, still cloaked for its
+/// first frame, or finishing a DWM minimize-to-restore zoom animation. The cloak is a
+/// cross-process DWM query, so it is asked only before the shadow is first placed; a placed
+/// shadow follows moves with window-local calls only.
+fn sync_shadow(hwnd: *mut c_void) {
+    let Some((wanted, gpu_clip, shadow, rendered, placed, was_iconic, restore_after)) =
+        with_shape(hwnd, |shape| {
+            (
+                shape.wanted,
+                shape.gpu_clip,
+                shape.shadow,
+                shape.shadow_rendered,
+                shape.shadow_placed,
+                shape.was_iconic,
+                shape.restore_shadow_after,
+            )
+        })
+    else {
         return;
     };
     if shadow == 0 {
@@ -351,9 +424,58 @@ fn sync_shadow(hwnd: *mut c_void) {
     }
     let shadow = shadow as *mut c_void;
     // SAFETY: `hwnd` is a live window of this thread.
-    let presented =
-        unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 }
-            && (placed.is_some() || !cloaked(hwnd));
+    let (zoomed, iconic, visible) =
+        unsafe { (IsZoomed(hwnd) != 0, IsIconic(hwnd) != 0, IsWindowVisible(hwnd) != 0) };
+    if iconic {
+        with_shape(hwnd, |shape| shape.was_iconic = true);
+        cancel_restore_shadow_delay(hwnd);
+        if placed.is_some() || shadow::is_visible(shadow) {
+            shadow::hide(shadow);
+            with_shape(hwnd, |shape| shape.shadow_placed = None);
+        }
+        return;
+    }
+    if was_iconic {
+        with_shape(hwnd, |shape| shape.was_iconic = false);
+        if wanted.round && !zoomed && visible && should_defer_restore_shadow(hwnd) {
+            let deadline = std::time::Instant::now() + RESTORE_SHADOW_DELAY;
+            with_shape(hwnd, |shape| shape.restore_shadow_after = Some(deadline));
+            // SAFETY: installs a private one-shot timer on this live window; cancelled in
+            // WM_TIMER / minimize / hide / drag / release.
+            unsafe {
+                SetTimer(
+                    hwnd,
+                    RESTORE_SHADOW_TIMER_ID,
+                    RESTORE_SHADOW_DELAY.as_millis() as u32,
+                    std::ptr::null(),
+                );
+            }
+            if placed.is_some() || shadow::is_visible(shadow) {
+                shadow::hide(shadow);
+                with_shape(hwnd, |shape| shape.shadow_placed = None);
+            }
+            return;
+        }
+    }
+    if let Some(deadline) = restore_after {
+        if !wanted.round || zoomed || !visible {
+            cancel_restore_shadow_delay(hwnd);
+            if placed.is_some() || shadow::is_visible(shadow) {
+                shadow::hide(shadow);
+                with_shape(hwnd, |shape| shape.shadow_placed = None);
+            }
+            return;
+        }
+        if std::time::Instant::now() < deadline {
+            if placed.is_some() || shadow::is_visible(shadow) {
+                shadow::hide(shadow);
+                with_shape(hwnd, |shape| shape.shadow_placed = None);
+            }
+            return;
+        }
+        cancel_restore_shadow_delay(hwnd);
+    }
+    let presented = !zoomed && visible && (placed.is_some() || !cloaked(hwnd));
     if !wanted.round || !presented {
         if placed.is_some() || shadow::is_visible(shadow) {
             shadow::hide(shadow);
@@ -472,10 +594,14 @@ fn release(hwnd: *mut c_void) {
     let shape = SHAPES.with(|shapes| shapes.borrow_mut().remove(&(hwnd as isize)));
     // SAFETY: removes our own HWND property on the window being destroyed.
     unsafe { RemovePropW(hwnd, corner_radius_prop()) };
-    if let Some(shape) = shape
-        && shape.shadow != 0
-    {
-        shadow::destroy(shape.shadow as *mut c_void);
+    if let Some(shape) = shape {
+        if shape.restore_shadow_after.is_some() {
+            // SAFETY: cancels our private timer on the window being destroyed.
+            unsafe { KillTimer(hwnd, RESTORE_SHADOW_TIMER_ID) };
+        }
+        if shape.shadow != 0 {
+            shadow::destroy(shape.shadow as *mut c_void);
+        }
     }
     host::release(hwnd);
     // SAFETY: removes this module's subclass from the window being destroyed.
@@ -560,6 +686,12 @@ unsafe extern "system" fn shape_proc(
         apply(hwnd);
         return 0;
     }
+    if msg == WM_TIMER && wparam == RESTORE_SHADOW_TIMER_ID {
+        // SAFETY: cancels our private one-shot timer on this live window.
+        unsafe { KillTimer(hwnd, RESTORE_SHADOW_TIMER_ID) };
+        sync_shadow(hwnd);
+        return 0;
+    }
     let dragging =
         msg == WM_TIMER && with_shape(hwnd, |shape| shape.drag.is_some()).unwrap_or(false);
     let started = dragging.then(std::time::Instant::now);
@@ -592,7 +724,11 @@ unsafe extern "system" fn shape_proc(
                 sync_shadow(hwnd);
             }
         }
-        WM_ENTERSIZEMOVE => drag_started(hwnd),
+        WM_ENTERSIZEMOVE => {
+            cancel_restore_shadow_delay(hwnd);
+            sync_shadow(hwnd);
+            drag_started(hwnd);
+        }
         WM_EXITSIZEMOVE => drag_finished(hwnd),
         WM_NCDESTROY => release(hwnd),
         _ => {}

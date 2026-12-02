@@ -355,6 +355,17 @@ fn companion_shadow_never_splits_topmost_or_stays_above_foreground_window() {
         assert!(!is_visible(shadow), "shadow must hide when body minimizes");
         ShowWindow(body.0, SW_RESTORE);
         pump_messages();
+        if should_defer_restore_shadow(body.0) {
+            assert!(
+                !is_visible(shadow),
+                "shadow must stay hidden while DWM minimize-to-restore zoom animation plays"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
+            while !is_visible(shadow) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                pump_messages();
+            }
+        }
         assert!(is_visible(shadow), "shadow must restore with body");
         assert_eq!(GetWindow(body.0, GW_HWNDNEXT), shadow);
 
@@ -468,6 +479,92 @@ fn multiple_shaped_windows_and_owned_popups_keep_shadows_paired_behind_their_bod
         assert_eq!(
             z_order_of(&tracked),
             vec!["second", "second_shadow", "first", "first_shadow", "other"]
+        );
+    }
+}
+
+#[test]
+fn restore_from_minimized_waits_for_dwm_animation_and_cancels_if_reminimized() {
+    struct ForceRestoreAnimationGuard;
+    impl Drop for ForceRestoreAnimationGuard {
+        fn drop(&mut self) {
+            TEST_FORCE_RESTORE_ANIMATION.with(|flag| flag.set(None));
+        }
+    }
+    TEST_FORCE_RESTORE_ANIMATION.with(|flag| flag.set(Some(true)));
+    let _guard = ForceRestoreAnimationGuard;
+
+    let body = WindowGuard(create_test_window(
+        WS_EX_NOREDIRECTIONBITMAP as u32,
+        140,
+        140,
+        420,
+        260,
+    ));
+
+    // SAFETY: real Win32 minimize/restore animation lifecycle on an owned test window.
+    unsafe {
+        sync(
+            body.0 as i64,
+            Wanted {
+                round: true,
+                acrylic: None,
+                dark: true,
+            },
+        );
+        pump_messages();
+        let shadow = shadow_for(body.0);
+
+        ShowWindow(body.0, SW_SHOW);
+        pump_messages();
+        assert!(is_visible(shadow), "initial show places shadow immediately");
+
+        // Minimize hides shadow; restoring immediately keeps shadow hidden during DWM zoom.
+        ShowWindow(body.0, SW_MINIMIZE);
+        pump_messages();
+        assert!(!is_visible(shadow));
+
+        ShowWindow(body.0, SW_RESTORE);
+        pump_messages();
+        assert!(
+            !is_visible(shadow),
+            "shadow must not appear before restore zoom animation finishes"
+        );
+
+        // Re-minimizing during the restore window cancels the pending shadow reveal.
+        ShowWindow(body.0, SW_MINIMIZE);
+        pump_messages();
+        std::thread::sleep(RESTORE_SHADOW_DELAY + std::time::Duration::from_millis(60));
+        pump_messages();
+        assert!(
+            !is_visible(shadow),
+            "stale restore timer must not reveal shadow after window re-minimized"
+        );
+
+        // Restoring again waits for the animation duration, then shows shadow aligned behind body.
+        ShowWindow(body.0, SW_RESTORE);
+        pump_messages();
+        assert!(!is_visible(shadow));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !is_visible(shadow) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            pump_messages();
+        }
+        assert!(
+            is_visible(shadow),
+            "shadow must appear once restore zoom animation completes"
+        );
+        assert_eq!(GetWindow(body.0, GW_HWNDNEXT), shadow);
+
+        // Plain hide -> show (not minimized) still restores shadow immediately without delay.
+        ShowWindow(body.0, SW_HIDE);
+        pump_messages();
+        assert!(!is_visible(shadow));
+        ShowWindow(body.0, SW_SHOWNOACTIVATE);
+        pump_messages();
+        assert!(
+            is_visible(shadow),
+            "non-minimized hide -> show must not wait for minimize restore animation"
         );
     }
 }

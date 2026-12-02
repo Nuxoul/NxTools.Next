@@ -14,6 +14,7 @@ internal sealed class ArchiveDropLocator : IDisposable
     private readonly string staging;
     private readonly string wrapper;
     private readonly bool direct;
+    private readonly string[] ignoredRoots;
     private readonly object gate = new();
     private readonly List<string> hits = [];
     private readonly List<FileSystemWatcher> watchers = [];
@@ -23,20 +24,46 @@ internal sealed class ArchiveDropLocator : IDisposable
     internal string MarkerPath => direct ? Path.Combine(staging, marker) : Path.Combine(Folder, marker);
     internal string MarkerName => marker;
 
-    private ArchiveDropLocator(string staging, string wrapper, string marker, bool direct)
-    { this.staging = staging; this.wrapper = wrapper; this.marker = marker; this.direct = direct; }
+    private ArchiveDropLocator(string staging, string wrapper, string marker, bool direct, string[] ignoredRoots)
+    { this.staging = staging; this.wrapper = wrapper; this.marker = marker; this.direct = direct; this.ignoredRoots = ignoredRoots; }
+
+    // Keep default staging outside %TEMP% so receivers like RustyFiles that hard-link %TEMP%
+    // drops into an intermediate holding folder copy the marker straight into the real target.
+    internal static string DefaultStagingRoot()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return string.IsNullOrEmpty(localAppData)
+            ? Path.Combine(Path.GetTempPath(), "NxTools")
+            : Path.Combine(localAppData, "NxTools", "NxTools.Next", "drop-staging");
+    }
+
+    internal static IReadOnlyList<string> DefaultIgnoredHoldingRoots()
+    {
+        var temp = Path.GetFullPath(Path.GetTempPath());
+        return
+        [
+            Path.Combine(temp, "rustyfiles-drop"),
+            Path.Combine(temp, "rustyfiles-drops"),
+        ];
+    }
 
     // Creates the owned staging folder first, then starts watching, so our own creation is never a hit.
-    internal static ArchiveDropLocator Create(Guid operation, string wrapper, string? tempRoot = null, IEnumerable<string>? roots = null) =>
-        CreateCore(operation, wrapper, false, tempRoot, roots);
+    internal static ArchiveDropLocator Create(Guid operation, string wrapper, string? tempRoot = null, IEnumerable<string>? roots = null, IEnumerable<string>? ignoredRoots = null) =>
+        CreateCore(operation, wrapper, false, tempRoot, roots, ignoredRoots);
 
-    internal static ArchiveDropLocator CreateDirect(Guid operation, string markerName, string? tempRoot = null, IEnumerable<string>? roots = null) =>
-        CreateCore(operation, markerName, true, tempRoot, roots);
+    internal static ArchiveDropLocator CreateDirect(Guid operation, string markerName, string? tempRoot = null, IEnumerable<string>? roots = null, IEnumerable<string>? ignoredRoots = null) =>
+        CreateCore(operation, markerName, true, tempRoot, roots, ignoredRoots);
 
-    private static ArchiveDropLocator CreateCore(Guid operation, string wrapper, bool direct, string? tempRoot, IEnumerable<string>? roots)
+    private static ArchiveDropLocator CreateCore(Guid operation, string wrapper, bool direct, string? tempRoot, IEnumerable<string>? roots, IEnumerable<string>? ignoredRoots)
     {
-        var staging = Path.Combine(tempRoot ?? Path.GetTempPath(), "NxTools", "drop-" + operation.ToString("N"));
-        var locator = new ArchiveDropLocator(Path.GetFullPath(staging), wrapper, MarkerPrefix + operation.ToString("N"), direct);
+        var stagingBase = tempRoot is null ? DefaultStagingRoot() : Path.Combine(tempRoot, "NxTools");
+        var staging = Path.Combine(stagingBase, "drop-" + operation.ToString("N"));
+        var normalizedIgnored = (ignoredRoots ?? DefaultIgnoredHoldingRoots())
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var locator = new ArchiveDropLocator(Path.GetFullPath(staging), wrapper, MarkerPrefix + operation.ToString("N"), direct, normalizedIgnored);
         try {
             Directory.CreateDirectory(locator.Folder);
             var markerPath = locator.MarkerPath;
@@ -71,8 +98,16 @@ internal sealed class ArchiveDropLocator : IDisposable
 
     private void Hit(string path)
     {
-        if (Inside(path, staging)) return;
+        if (IsIgnoredPath(path)) return;
         lock (gate) hits.Add(path);
+    }
+
+    private bool IsIgnoredPath(string path)
+    {
+        if (Inside(path, staging)) return true;
+        foreach (var ignored in ignoredRoots)
+            if (Inside(path, ignored)) return true;
+        return false;
     }
 
     private static bool Inside(string path, string root)
@@ -137,7 +172,7 @@ internal sealed class ArchiveDropLocator : IDisposable
         try {
             if (Path.GetFileName(markerPath) != marker || !File.Exists(markerPath)) return null;
             var folder = Path.GetDirectoryName(Path.GetFullPath(markerPath));
-            if (folder is null || Inside(folder, staging) || !Directory.Exists(folder)) return null;
+            if (folder is null || IsIgnoredPath(folder) || !Directory.Exists(folder)) return null;
             var attributes = File.GetAttributes(folder);
             return (attributes & FileAttributes.ReparsePoint) != 0 ? null : folder;
         } catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {
@@ -148,7 +183,7 @@ internal sealed class ArchiveDropLocator : IDisposable
     private string? Probe(string parent)
     {
         try {
-            if (!Directory.Exists(parent) || Inside(parent, staging)) return null;
+            if (!Directory.Exists(parent) || IsIgnoredPath(parent)) return null;
             if (direct) return Accept(Path.Combine(parent, marker));
             foreach (var candidate in Directory.EnumerateDirectories(parent, wrapper + "*"))
                 if (Accept(Path.Combine(candidate, marker)) is {} folder) return folder;

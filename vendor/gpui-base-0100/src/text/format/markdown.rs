@@ -19,13 +19,474 @@ use crate::text::{
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
     let options = cx.markdown_extensions.parse_options();
-    let mut root =
-        markdown::to_mdast(source, &options).map_err(|e| SharedString::from(e.to_string()))?;
+    let mut root = parse_mdast(source, &options)?;
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
     flatten_unclaimed_math(&mut root, source, &prose, cx);
     Ok(ast_to_document(source, root, cx))
+}
+
+const LARGE_TABLE_CHUNK_MIN_ROWS: usize = 128;
+const LARGE_TABLE_CHUNK_ROWS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct SourceLine {
+    start: usize,
+    end: usize,
+    line_no: usize,
+}
+
+struct LargeTableSpan {
+    header_line_idx: usize,
+    delim_line_idx: usize,
+    first_body_idx: usize,
+    end_body_idx: usize,
+}
+
+/// Parses Markdown to mdast, chunking very large top-level GFM tables into small row batches
+/// so `markdown-rs` v1.0's `EditMap::add_impl` linear scan stays O(N) instead of O(cells^2).
+/// Preserves exact byte/line positions and falls back to a single `markdown::to_mdast` call
+/// whenever the document has no large top-level tables or has an unexpected chunk shape.
+fn parse_mdast(source: &str, options: &ParseOptions) -> Result<Node, SharedString> {
+    if !options.constructs.gfm_table || source.len() < 4096 {
+        return markdown::to_mdast(source, options).map_err(|e| SharedString::from(e.to_string()));
+    }
+    let lines = scan_source_lines(source);
+    let tables = find_large_gfm_tables(source, &lines);
+    if tables.is_empty() {
+        return markdown::to_mdast(source, options).map_err(|e| SharedString::from(e.to_string()));
+    }
+    if let Some(root) = parse_mdast_chunked(source, options, &lines, &tables) {
+        return Ok(root);
+    }
+    markdown::to_mdast(source, options).map_err(|e| SharedString::from(e.to_string()))
+}
+
+fn scan_source_lines(source: &str) -> Vec<SourceLine> {
+    let mut lines = Vec::new();
+    let bytes = source.as_bytes();
+    let mut pos = 0;
+    let mut line_no = 1;
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let mut end = pos;
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(SourceLine {
+            start,
+            end,
+            line_no,
+        });
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+        line_no += 1;
+    }
+    lines
+}
+
+fn leading_spaces(line: &str) -> (usize, &str) {
+    let bytes = line.as_bytes();
+    let mut count = 0;
+    while count < bytes.len() && bytes[count] == b' ' {
+        count += 1;
+    }
+    (count, &line[count..])
+}
+
+fn fence_opener(line: &str) -> Option<(u8, usize)> {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = rest.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == b'`' && rest[count..].as_bytes().contains(&b'`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_fence_closer(line: &str, ch: u8, min_len: usize) -> bool {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return false;
+    }
+    let count = rest.bytes().take_while(|&b| b == ch).count();
+    count >= min_len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn count_table_cells(line: &str) -> usize {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let bytes = trimmed.as_bytes();
+    let start = usize::from(bytes[0] == b'|');
+    let mut end = bytes.len();
+    if end > start && bytes[end - 1] == b'|' {
+        let mut backslashes = 0;
+        let mut k = end - 1;
+        while k > start && bytes[k - 1] == b'\\' {
+            backslashes += 1;
+            k -= 1;
+        }
+        if backslashes % 2 == 0 {
+            end -= 1;
+        }
+    }
+    if start >= end {
+        return 0;
+    }
+    let mut cells = 1;
+    let mut i = start;
+    while i < end {
+        if bytes[i] == b'\\' && i + 1 < end {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            cells += 1;
+        }
+        i += 1;
+    }
+    cells
+}
+
+fn is_table_delimiter_row(line: &str) -> Option<usize> {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let trimmed = rest.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+    {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut count = 0;
+    for part in inner.split('|') {
+        let cell = part.trim();
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        if cell.is_empty() || !cell.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
+
+fn is_blank(source: &str, line: SourceLine) -> bool {
+    source[line.start..line.end]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+}
+
+fn is_table_body_row(line: &str) -> bool {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 || rest.is_empty() || !rest.contains('|') {
+        return false;
+    }
+    let first = rest.as_bytes()[0];
+    if matches!(first, b'#' | b'>' | b'`' | b'~') {
+        return false;
+    }
+    if matches!(first, b'-' | b'*' | b'+')
+        && rest
+            .as_bytes()
+            .get(1)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        return false;
+    }
+    true
+}
+
+fn find_large_gfm_tables(source: &str, lines: &[SourceLine]) -> Vec<LargeTableSpan> {
+    let mut out = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let text = &source[lines[i].start..lines[i].end];
+        if let Some((ch, min_len)) = fence {
+            if is_fence_closer(text, ch, min_len) {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(open) = fence_opener(text) {
+            fence = Some(open);
+            i += 1;
+            continue;
+        }
+        let preceded_by_blank = i == 0 || is_blank(source, lines[i - 1]);
+        if preceded_by_blank
+            && i + 2 < lines.len()
+            && is_table_body_row(text)
+            && let Some(delim_cols) =
+                is_table_delimiter_row(&source[lines[i + 1].start..lines[i + 1].end])
+            && count_table_cells(text) == delim_cols
+        {
+            let first_body = i + 2;
+            let mut end_body = first_body;
+            while end_body < lines.len()
+                && !is_blank(source, lines[end_body])
+                && is_table_body_row(&source[lines[end_body].start..lines[end_body].end])
+            {
+                end_body += 1;
+            }
+            let body_count = end_body - first_body;
+            let cleanly_terminated = end_body == lines.len()
+                || is_blank(source, lines[end_body])
+                || leading_spaces(&source[lines[end_body].start..lines[end_body].end])
+                    .1
+                    .starts_with('#');
+            if body_count >= LARGE_TABLE_CHUNK_MIN_ROWS && cleanly_terminated {
+                out.push(LargeTableSpan {
+                    header_line_idx: i,
+                    delim_line_idx: i + 1,
+                    first_body_idx: first_body,
+                    end_body_idx: end_body,
+                });
+                i = end_body;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn has_reference_definitions(source: &str, lines: &[SourceLine], tables: &[LargeTableSpan]) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut table_ix = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(table) = tables.get(table_ix)
+            && i == table.header_line_idx
+        {
+            i = table.end_body_idx;
+            table_ix += 1;
+            continue;
+        }
+        let text = &source[lines[i].start..lines[i].end];
+        if let Some((ch, min_len)) = fence {
+            if is_fence_closer(text, ch, min_len) {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(open) = fence_opener(text) {
+            fence = Some(open);
+            i += 1;
+            continue;
+        }
+        let (spaces, rest) = leading_spaces(text);
+        if spaces <= 3 && rest.starts_with('[') && rest.contains("]:") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn shift_table_chunk_positions(
+    node: &mut Node,
+    prefix_bytes: usize,
+    target_start_byte: usize,
+    prefix_lines: usize,
+    target_start_line: usize,
+) {
+    if let Some(position) = node.position_mut() {
+        for point in [&mut position.start, &mut position.end] {
+            point.offset = point.offset.saturating_sub(prefix_bytes) + target_start_byte;
+            point.line = point.line.saturating_sub(prefix_lines) + target_start_line;
+        }
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            shift_table_chunk_positions(
+                child,
+                prefix_bytes,
+                target_start_byte,
+                prefix_lines,
+                target_start_line,
+            );
+        }
+    }
+}
+
+fn parse_mdast_chunked(
+    source: &str,
+    options: &ParseOptions,
+    lines: &[SourceLine],
+    tables: &[LargeTableSpan],
+) -> Option<Node> {
+    if has_reference_definitions(source, lines, tables) {
+        return None;
+    }
+    let mut root_children = Vec::new();
+    let mut cursor_line = 0;
+
+    for table in tables {
+        if cursor_line < table.header_line_idx {
+            let slice_start = lines[cursor_line].start;
+            let slice_end = lines[table.header_line_idx - 1].end;
+            if slice_start < slice_end {
+                let Ok(Node::Root(mut part)) =
+                    markdown::to_mdast(&source[slice_start..slice_end], options)
+                else {
+                    return None;
+                };
+                let origin = Point {
+                    line: lines[cursor_line].line_no,
+                    column: 1,
+                    offset: slice_start,
+                };
+                for child in &mut part.children {
+                    shift_positions(child, &origin);
+                }
+                root_children.extend(part.children);
+            }
+        }
+
+        let table_start = lines[table.header_line_idx].start;
+        let delim_end = lines[table.delim_line_idx].end;
+        let header_and_delim = &source[table_start..delim_end];
+
+        let first_chunk_end = (table.first_body_idx + LARGE_TABLE_CHUNK_ROWS).min(table.end_body_idx);
+        let first_slice_end = lines[first_chunk_end - 1].end;
+        let Ok(Node::Root(mut first_root)) =
+            markdown::to_mdast(&source[table_start..first_slice_end], options)
+        else {
+            return None;
+        };
+        if first_root.children.len() != 1 {
+            return None;
+        }
+        let mut merged_table = first_root.children.pop()?;
+        let table_origin = Point {
+            line: lines[table.header_line_idx].line_no,
+            column: 1,
+            offset: table_start,
+        };
+        shift_positions(&mut merged_table, &table_origin);
+        let Node::Table(ref mut merged) = merged_table else {
+            return None;
+        };
+
+        let mut chunk_start_idx = first_chunk_end;
+        let mut chunk_buf = String::new();
+        while chunk_start_idx < table.end_body_idx {
+            let chunk_end_idx = (chunk_start_idx + LARGE_TABLE_CHUNK_ROWS).min(table.end_body_idx);
+            let chunk_start_byte = lines[chunk_start_idx].start;
+            let chunk_end_byte = lines[chunk_end_idx - 1].end;
+            let chunk_start_line = lines[chunk_start_idx].line_no;
+
+            chunk_buf.clear();
+            chunk_buf.reserve(header_and_delim.len() + 1 + (chunk_end_byte - chunk_start_byte));
+            chunk_buf.push_str(header_and_delim);
+            chunk_buf.push('\n');
+            let prefix_bytes = chunk_buf.len();
+            chunk_buf.push_str(&source[chunk_start_byte..chunk_end_byte]);
+
+            let Ok(Node::Root(mut chunk_root)) = markdown::to_mdast(&chunk_buf, options) else {
+                return None;
+            };
+            if chunk_root.children.len() != 1 {
+                return None;
+            }
+            let Node::Table(mut chunk_table) = chunk_root.children.pop()? else {
+                return None;
+            };
+            if chunk_table.children.len() <= 1 {
+                return None;
+            }
+            for mut row in chunk_table.children.drain(1..) {
+                shift_table_chunk_positions(
+                    &mut row,
+                    prefix_bytes,
+                    chunk_start_byte,
+                    3,
+                    chunk_start_line,
+                );
+                merged.children.push(row);
+            }
+            chunk_start_idx = chunk_end_idx;
+        }
+
+        if let Some(last_end) = merged
+            .children
+            .last()
+            .and_then(|row| row.position())
+            .map(|pos| pos.end.clone())
+            && let Some(table_pos) = merged.position.as_mut()
+        {
+            table_pos.end = last_end;
+        }
+        root_children.push(merged_table);
+        cursor_line = table.end_body_idx;
+    }
+
+    if cursor_line < lines.len() {
+        let slice_start = lines[cursor_line].start;
+        let slice_end = source.len();
+        if slice_start < slice_end {
+            let Ok(Node::Root(mut tail)) =
+                markdown::to_mdast(&source[slice_start..slice_end], options)
+            else {
+                return None;
+            };
+            let origin = Point {
+                line: lines[cursor_line].line_no,
+                column: 1,
+                offset: slice_start,
+            };
+            for child in &mut tail.children {
+                shift_positions(child, &origin);
+            }
+            root_children.extend(tail.children);
+        }
+    }
+
+    let last_line = lines.last()?;
+    let last_col = source[last_line.start..last_line.end].chars().count() + 1;
+    let position = Some(markdown::unist::Position {
+        start: Point {
+            line: 1,
+            column: 1,
+            offset: 0,
+        },
+        end: Point {
+            line: last_line.line_no,
+            column: last_col,
+            offset: source.len(),
+        },
+    });
+    Some(Node::Root(mdast::Root {
+        children: root_children,
+        position,
+    }))
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar

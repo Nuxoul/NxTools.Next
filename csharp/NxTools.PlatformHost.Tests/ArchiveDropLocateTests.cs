@@ -190,6 +190,86 @@ internal static class ArchiveDropLocateTests
         } finally { Directory.Delete(root, true); }
     }
 
+    internal static async Task DefaultStagingAvoidsTempAndBitmaskTymedReturnsFormatEtc()
+    {
+        var tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        using (var locator = ArchiveDropLocator.CreateDirect(Guid.NewGuid(), "selected-files", roots: []))
+        {
+            var staging = Path.GetFullPath(locator.Staging);
+            Check(!staging.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase),
+                "default drop-locate staging must stay outside %TEMP% so receivers like RustyFiles do not intercept it: " + staging);
+
+            var data = NativeFileDragService.CreateFileDropDataObject([locator.MarkerPath]);
+            var unknownBitmask = new FORMATETC
+            {
+                cfFormat = unchecked((short)0xC123),
+                dwAspect = DVASPECT.DVASPECT_CONTENT,
+                lindex = -1,
+                tymed = TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM
+            };
+            try
+            {
+                data.GetData(ref unknownBitmask, out _);
+                throw new InvalidOperationException("unsupported clipboard format succeeded");
+            }
+            catch (COMException failure)
+            {
+                Check(failure.HResult == unchecked((int)0x80040064),
+                    $"expected DV_E_FORMATETC (0x80040064) for bitmask TYMED with HGLOBAL, got 0x{failure.HResult:X8}");
+            }
+        }
+
+        var defaultIgnored = ArchiveDropLocator.DefaultIgnoredHoldingRoots();
+        Check(defaultIgnored.Any(path => path.EndsWith("rustyfiles-drop", StringComparison.OrdinalIgnoreCase)),
+            "default ignored roots must include rustyfiles-drop");
+        Check(defaultIgnored.Any(path => path.EndsWith("rustyfiles-drops", StringComparison.OrdinalIgnoreCase)),
+            "default ignored roots must include rustyfiles-drops");
+
+        // Simulate a receiver that first stages into an ignored holding folder during Drop, then copies
+        // asynchronously to the actual destination folder: the locator must ignore the holding folder
+        // and wait for the real destination.
+        var root = Root();
+        try
+        {
+            await using var entries = ArchiveEntrySession.ForOwnedTestPackage(root);
+            var watched = Directory.CreateDirectory(Path.Combine(root, "watched")).FullName;
+            var holdingRoot = Directory.CreateDirectory(Path.Combine(watched, "rustyfiles-drop")).FullName;
+            var realDestination = Directory.CreateDirectory(Path.Combine(watched, "RealTarget")).FullName;
+            Task? asyncCopy = null;
+            await using var drag = new ArchiveVirtualDragSession(
+                entries,
+                validSource: (_, _) => true,
+                prepare: _ => null,
+                pressed: () => true,
+                loop: (data, _) =>
+                {
+                    var holdingRun = Directory.CreateDirectory(Path.Combine(holdingRoot, "26212-1-0")).FullName;
+                    var result = CopyMarkerReceiver(data, holdingRun);
+                    var heldMarker = Directory.GetFiles(holdingRun).Single();
+                    asyncCopy = Task.Run(async () =>
+                    {
+                        await Task.Delay(80);
+                        File.Copy(heldMarker, Path.Combine(realDestination, Path.GetFileName(heldMarker)));
+                    });
+                    return result;
+                },
+                escape: () => false)
+            {
+                CreateLocator = (operation, wrapper, direct) => direct
+                    ? ArchiveDropLocator.CreateDirect(operation, wrapper, Path.Combine(root, "temp"), [watched], [holdingRoot])
+                    : ArchiveDropLocator.Create(operation, wrapper, Path.Combine(root, "temp"), [watched], [holdingRoot]),
+                LocateProbeFolders = () => [],
+                LocateWindow = TimeSpan.FromSeconds(10),
+                UnconfirmedLocateWindow = TimeSpan.FromMilliseconds(300)
+            };
+            var outcome = await drag.Dispatch(Wire(LocateFile("selected-files")), 1).WaitAsync(TimeSpan.FromSeconds(20));
+            if (asyncCopy is not null) await asyncCopy;
+            Check(Destination(outcome) == realDestination, "receiver holding folder must be ignored in favor of real target: " + outcome.Error + " " + outcome.Data);
+            AssertClean(root, realDestination);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern uint DragQueryFileW(IntPtr drop, uint index, StringBuilder? file, uint count);
     [DllImport("ole32.dll")]

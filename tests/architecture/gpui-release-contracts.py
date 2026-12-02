@@ -16,7 +16,8 @@ VENDORS = {
     "gpui-component": ("vendor/gpui-component-0100", "0.10.0", ["src/notification.rs"]),
     "gpui-base": ("vendor/gpui-base-0100", "0.10.0", [
         "src/text/editor_host.rs", "src/text/editor_seam.rs",
-        "src/text/format/markdown.rs", "src/text/node.rs", "src/text/state.rs",
+        "src/text/format/markdown.rs", "src/text/inline.rs",
+        "src/text/node.rs", "src/text/state.rs",
     ]),
     "gpui-pre": ("vendor/gpui-pre-0312", "0.3.12", ["src/elements/list.rs", "src/scene.rs", "src/style.rs"]),
     "gpui-pre-windows": ("vendor/gpui-pre-windows-0312", "0.3.12", [
@@ -103,7 +104,10 @@ def main():
     original_state = json.loads((base / "NXTOOLS-UPSTREAM.json").read_text("utf-8"))["files"]["src/text/state.rs"]
     require(hashlib.sha256(state.replace(ordinary_import, b"")).hexdigest() == original_state, "TextView state delta exceeds one default initialization")
     require(re.search(r"preserve_editor_whitespace\s*:\s*true", editor_host), "editor-only whitespace opt-in lost")
-    print("PASS GPUI release: coherent Kit0.10.0/pre0.3.12; approved Component/Base/core/Windows vendor deltas (1/5/3/4 files)")
+    require("struct VirtualizedTableBody" in (base / "src/text/node.rs").read_text("utf-8"), "large table row virtualization missing")
+    require("fn parse_mdast_chunked(" in (base / "src/text/format/markdown.rs").read_text("utf-8"), "large table chunked mdast parse missing")
+    require("NEXT_EVICT_AT" in (base / "src/text/inline.rs").read_text("utf-8"), "bounded retained-layout eviction missing")
+    print("PASS GPUI release: coherent Kit0.10.0/pre0.3.12; approved Component/Base/core/Windows vendor deltas (1/6/3/4 files)")
     print("Scope: source/lock/provenance only; compiled/native/physical/visual acceptance is separate.")
 
 

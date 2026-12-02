@@ -235,7 +235,11 @@ pub(super) fn project(path: &Path, text: &str) -> (Vec<Heading>, HashMap<String,
     let mut images = HashMap::new();
     let mut used = std::collections::HashSet::new();
     let mut counters = HashMap::<String, usize>::new();
-    let Ok(root) = markdown::to_mdast(text, &ParseOptions::gfm()) else {
+    let mut options = ParseOptions::gfm();
+    // Headings and local images do not require GFM table resolution; skipping `gfm_table`
+    // avoids `markdown-rs` v1.0 `EditMap::add_impl` O(cells^2) blowup on multi-thousand-row tables.
+    options.constructs.gfm_table = false;
+    let Ok(root) = markdown::to_mdast(text, &options) else {
         return (headings, images);
     };
     let mut nodes = vec![&root];

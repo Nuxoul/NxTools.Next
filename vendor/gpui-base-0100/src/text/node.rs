@@ -2206,6 +2206,7 @@ pub struct Table {
     /// frames; see [`Table::cached_table_data`].
     pub(crate) table_data_cache: TableDataCache,
     pub(crate) column_widths_cache: TableColumnWidthsCache,
+    pub(crate) virtual_cache: TableVirtualCache,
 }
 
 /// Derived state, invisible to `Debug` and equality.
@@ -2258,6 +2259,426 @@ impl PartialEq for TableColumnWidthsCache {
 impl std::fmt::Debug for TableColumnWidthsCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TableColumnWidthsCache")
+    }
+}
+
+/// Virtualization state cached once per large parsed table so scroll frames
+/// mount only visible rows without cloning all rows on every render.
+#[derive(Default)]
+pub(crate) struct TableVirtualCache(Mutex<Option<Arc<TableVirtualState>>>);
+
+impl Clone for TableVirtualCache {
+    fn clone(&self) -> Self {
+        let cached = self.0.lock().ok().and_then(|cache| cache.clone());
+        Self(Mutex::new(cached))
+    }
+}
+
+impl PartialEq for TableVirtualCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TableVirtualCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableVirtualCache")
+    }
+}
+
+const LARGE_TABLE_VIRTUALIZE_MIN_ROWS: usize = 64;
+const LARGE_TABLE_COLUMN_SAMPLE_HEAD: usize = 16;
+const LARGE_TABLE_COLUMN_SAMPLE_TOP_K: usize = 16;
+const LARGE_TABLE_OVERSCAN_PX: f32 = 320.0;
+
+struct TableRowHeights {
+    width_bits: u32,
+    text_size_bits: u32,
+    rem_size_bits: u32,
+    line_height_bits: u32,
+    heights: Vec<f32>,
+    measured: Vec<bool>,
+    prefix: Vec<f32>,
+}
+
+impl TableRowHeights {
+    fn matches(&self, width: f32, text_size: Pixels, rem_size: Pixels, line_height: f32) -> bool {
+        self.width_bits == width.to_bits()
+            && self.text_size_bits == f32::from(text_size).to_bits()
+            && self.rem_size_bits == f32::from(rem_size).to_bits()
+            && self.line_height_bits == line_height.to_bits()
+    }
+
+    fn estimate(
+        rows: &[TableRow],
+        columns: &[TableColumn],
+        width: f32,
+        text_size: Pixels,
+        rem_size: Pixels,
+        line_height: f32,
+    ) -> Self {
+        let col_widths = estimate_column_content_widths(columns, width);
+        let text_px = f32::from(text_size).max(8.0);
+        let mut heights = Vec::with_capacity(rows.len());
+        let mut prefix = Vec::with_capacity(rows.len() + 1);
+        prefix.push(0.0);
+        let mut acc = 0.0_f32;
+        for row in rows {
+            let mut max_lines = 1usize;
+            for (ix, cell) in row.children.iter().enumerate() {
+                let content_w = col_widths.get(ix).copied().unwrap_or(160.0);
+                let text = cell.children.text();
+                let mut lines = 0usize;
+                for segment in text.split('\n') {
+                    let est_w = estimate_line_px(segment.trim(), text_px);
+                    lines += (est_w / content_w).ceil().max(1.0) as usize;
+                }
+                max_lines = max_lines.max(lines.max(1));
+            }
+            let h = (max_lines as f32) * line_height + 15.0;
+            heights.push(h);
+            acc += h;
+            prefix.push(acc);
+        }
+        Self {
+            width_bits: width.to_bits(),
+            text_size_bits: f32::from(text_size).to_bits(),
+            rem_size_bits: f32::from(rem_size).to_bits(),
+            line_height_bits: line_height.to_bits(),
+            measured: vec![false; rows.len()],
+            heights,
+            prefix,
+        }
+    }
+
+    fn total_height(&self) -> f32 {
+        self.prefix.last().copied().unwrap_or(0.0)
+    }
+
+    fn rebuild_prefix_from(&mut self, start: usize) {
+        let mut acc = self.prefix[start];
+        for ix in start..self.heights.len() {
+            acc += self.heights[ix];
+            self.prefix[ix + 1] = acc;
+        }
+    }
+}
+
+fn estimate_column_content_widths(columns: &[TableColumn], track_width: f32) -> Vec<f32> {
+    if columns.is_empty() {
+        return Vec::new();
+    }
+    let total_max: f32 = columns.iter().map(|c| c.max + c.divider).sum::<f32>().max(1.0);
+    let total_min: f32 = columns.iter().map(|c| c.min + c.divider).sum::<f32>().max(1.0);
+    columns
+        .iter()
+        .map(|col| {
+            let box_w = if track_width >= total_max {
+                col.max
+            } else if track_width <= total_min {
+                col.min
+            } else {
+                let ratio = (track_width - total_min) / (total_max - total_min).max(1.0);
+                col.min + (col.max - col.min) * ratio
+            };
+            (box_w - CELL_PAD_PX).max(40.0)
+        })
+        .collect()
+}
+
+fn estimate_line_px(line: &str, text_px: f32) -> f32 {
+    let mut px_total = 0.0_f32;
+    for ch in line.chars() {
+        px_total += if ch.is_ascii() {
+            text_px * 0.56
+        } else {
+            text_px
+        };
+    }
+    px_total
+}
+
+fn estimate_cell_display_units(text: &str) -> usize {
+    text.split('\n')
+        .map(|line| {
+            line.trim()
+                .chars()
+                .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) struct TableVirtualState {
+    rows: Vec<TableRow>,
+    column_aligns: Vec<ColumnumnAlign>,
+    span: Option<Span>,
+    cell_offsets: Vec<usize>,
+    heights: Mutex<Option<TableRowHeights>>,
+}
+
+impl TableVirtualState {
+    fn from_table(table: &Table) -> Self {
+        let mut cell_offsets = Vec::with_capacity(table.children.len());
+        let mut ordinal = 0usize;
+        for row in &table.children {
+            cell_offsets.push(ordinal);
+            ordinal += row.children.len();
+        }
+        Self {
+            rows: table.children.clone(),
+            column_aligns: table.column_aligns.clone(),
+            span: table.span,
+            cell_offsets,
+            heights: Mutex::new(None),
+        }
+    }
+
+    fn total_height(
+        &self,
+        columns: &[TableColumn],
+        fallback_width: f32,
+        text_size: Pixels,
+        rem_size: Pixels,
+        line_height: f32,
+    ) -> f32 {
+        let Ok(mut guard) = self.heights.lock() else {
+            return (self.rows.len() as f32) * (line_height + 15.0);
+        };
+        if let Some(existing) = guard.as_ref()
+            && existing.text_size_bits == f32::from(text_size).to_bits()
+            && existing.rem_size_bits == f32::from(rem_size).to_bits()
+            && existing.line_height_bits == line_height.to_bits()
+        {
+            return existing.total_height();
+        }
+        let estimated = TableRowHeights::estimate(
+            &self.rows,
+            columns,
+            fallback_width,
+            text_size,
+            rem_size,
+            line_height,
+        );
+        let total = estimated.total_height();
+        *guard = Some(estimated);
+        total
+    }
+}
+
+impl Table {
+    fn virtual_state(&self) -> Arc<TableVirtualState> {
+        if let Ok(guard) = self.virtual_cache.0.lock()
+            && let Some(state) = guard.as_ref()
+        {
+            return state.clone();
+        }
+        let built = Arc::new(TableVirtualState::from_table(self));
+        if let Ok(mut guard) = self.virtual_cache.0.lock() {
+            *guard = Some(built.clone());
+        }
+        built
+    }
+}
+
+struct VirtualizedTableBody {
+    id: ElementId,
+    state: Arc<TableVirtualState>,
+    columns: Vec<TableColumn>,
+    node_cx: NodeContext,
+    text_size: Pixels,
+    radii: [Option<Pixels>; 4],
+    min_total_w: f32,
+}
+
+impl IntoElement for VirtualizedTableBody {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for VirtualizedTableBody {
+    type RequestLayoutState = ();
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let line_height = f32::from(window.line_height()).max(f32::from(self.text_size) * 1.35);
+        let total_height = self.state.total_height(
+            &self.columns,
+            self.min_total_w.max(600.0),
+            self.text_size,
+            window.rem_size(),
+            line_height,
+        );
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::Length::Definite(relative(1.).into());
+        style.size.height = gpui::Length::Definite(px(total_height).into());
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let track_w = f32::from(bounds.size.width);
+        let row_count = self.state.rows.len();
+        if track_w <= 0.0 || row_count == 0 {
+            return Vec::new();
+        }
+        let rem_size = window.rem_size();
+        let line_height = f32::from(window.line_height()).max(f32::from(self.text_size) * 1.35);
+        let mask = window.content_mask().bounds;
+        let overscan = px(LARGE_TABLE_OVERSCAN_PX);
+        let visible_top = (mask.top() - bounds.top() - overscan).max(px(0.));
+        let visible_bottom = (mask.bottom() - bounds.top() + overscan).min(bounds.size.height);
+
+        let (start_row, end_row, start_y, old_total, width_reset_changed) = {
+            let Ok(mut guard) = self.state.heights.lock() else {
+                return Vec::new();
+            };
+            let prev_total = guard.as_ref().map(|h| h.total_height());
+            let needs_rebuild = guard
+                .as_ref()
+                .is_none_or(|h| !h.matches(track_w, self.text_size, rem_size, line_height));
+            if needs_rebuild {
+                *guard = Some(TableRowHeights::estimate(
+                    &self.state.rows,
+                    &self.columns,
+                    track_w,
+                    self.text_size,
+                    rem_size,
+                    line_height,
+                ));
+            }
+            let Some(heights) = guard.as_ref() else {
+                return Vec::new();
+            };
+            let current_total = heights.total_height();
+            let width_reset_changed = prev_total
+                .is_some_and(|prev| (prev - current_total).abs() > 0.5)
+                || (f32::from(bounds.size.height) - current_total).abs() > 0.5;
+            if visible_bottom <= visible_top {
+                (0, 0, 0.0_f32, current_total, width_reset_changed)
+            } else {
+                let top_f = f32::from(visible_top);
+                let bot_f = f32::from(visible_bottom);
+                let start = heights
+                    .prefix
+                    .partition_point(|&y| y <= top_f)
+                    .saturating_sub(1)
+                    .min(row_count.saturating_sub(1));
+                let end = heights
+                    .prefix
+                    .partition_point(|&y| y < bot_f)
+                    .max((start + 1).min(row_count))
+                    .min(row_count);
+                (
+                    start,
+                    end,
+                    heights.prefix[start],
+                    current_total,
+                    width_reset_changed,
+                )
+            }
+        };
+
+        if start_row >= end_row {
+            if width_reset_changed {
+                window.defer(cx, |window, _| window.refresh());
+            }
+            return Vec::new();
+        }
+
+        let mut painted_rows = Vec::with_capacity(end_row - start_row);
+        let mut measured_heights = Vec::with_capacity(end_row - start_row);
+        let mut y_cursor = px(start_y);
+        let available = gpui::size(
+            gpui::AvailableSpace::Definite(bounds.size.width),
+            gpui::AvailableSpace::MinContent,
+        );
+        for row_ix in start_row..end_row {
+            let mut row_el = BlockNode::render_table_row_parts(
+                &self.state.rows[row_ix],
+                row_ix,
+                row_count,
+                self.state.cell_offsets[row_ix],
+                &self.state.column_aligns,
+                self.state.span,
+                &self.columns,
+                &self.node_cx,
+                self.radii,
+                window,
+                cx,
+            );
+            let row_size = row_el.layout_as_root(available, window, cx);
+            row_el.prepaint_at(point(bounds.left(), bounds.top() + y_cursor), window, cx);
+            measured_heights.push((row_ix, f32::from(row_size.height)));
+            y_cursor += row_size.height;
+            painted_rows.push(row_el);
+        }
+
+        let mut total_changed = width_reset_changed;
+        if let Ok(mut guard) = self.state.heights.lock()
+            && let Some(heights) = guard.as_mut()
+            && heights.matches(track_w, self.text_size, rem_size, line_height)
+        {
+            let mut first_changed: Option<usize> = None;
+            for (row_ix, actual_h) in measured_heights {
+                let delta = (heights.heights[row_ix] - actual_h).abs();
+                heights.measured[row_ix] = true;
+                if delta > 0.5 {
+                    heights.heights[row_ix] = actual_h;
+                    first_changed = Some(first_changed.map_or(row_ix, |prev| prev.min(row_ix)));
+                }
+            }
+            if let Some(start) = first_changed {
+                heights.rebuild_prefix_from(start);
+                if (heights.total_height() - old_total).abs() > 0.5 {
+                    total_changed = true;
+                }
+            }
+        }
+        if total_changed {
+            window.defer(cx, |window, _| window.refresh());
+        }
+        painted_rows
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for row in prepaint {
+            row.paint(window, cx);
+        }
     }
 }
 
@@ -3745,8 +4166,10 @@ fn measure_table_columns(
     col_w
 }
 
-// The first measurement still visits all ordinary cells. This cache avoids
-// repeating that work; it is not a budget for the initial table layout.
+// The first measurement visits all cells for ordinary tables, and uses
+// display-width pre-screening + top-K exact shaping for very large tables so
+// multi-thousand-row tables do not stall the UI thread with tens of thousands
+// of synchronous `layout_line` calls.
 fn measure_table_text_columns(
     table: &Table,
     col_count: usize,
@@ -3757,7 +4180,68 @@ fn measure_table_text_columns(
 ) -> (Vec<f32>, Vec<(usize, usize)>) {
     let mut col_w = vec![CELL_MIN_PX; col_count];
     let mut custom_cells = Vec::new();
+    if table.children.len() <= LARGE_TABLE_VIRTUALIZE_MIN_ROWS {
+        for (row_ix, row) in table.children.iter().enumerate() {
+            let text_style = text_styles.row(row_ix);
+            let font_size = text_style.font_size.to_pixels(window.rem_size());
+            for (ix, cell) in row.children.iter().enumerate() {
+                let Some(slot) = col_w.get_mut(ix) else {
+                    continue;
+                };
+                if cell
+                    .children
+                    .children
+                    .iter()
+                    .any(|node| node.custom.is_some() || node.image.is_some())
+                {
+                    custom_cells.push((row_ix, ix));
+                    continue;
+                }
+                let measured = measure_table_cell_width(
+                    cell, ix, col_count, text_style, font_size, node_cx, window, cx,
+                );
+                *slot = slot.max(measured);
+            }
+        }
+        return (col_w, custom_cells);
+    }
+
+    let mut top_candidates: Vec<Vec<(usize, usize)>> = (0..col_count)
+        .map(|_| Vec::with_capacity(LARGE_TABLE_COLUMN_SAMPLE_TOP_K + 1))
+        .collect();
     for (row_ix, row) in table.children.iter().enumerate() {
+        for (ix, cell) in row.children.iter().enumerate() {
+            if ix >= col_count {
+                continue;
+            }
+            if cell
+                .children
+                .children
+                .iter()
+                .any(|node| node.custom.is_some() || node.image.is_some())
+            {
+                custom_cells.push((row_ix, ix));
+                continue;
+            }
+            if row_ix < LARGE_TABLE_COLUMN_SAMPLE_HEAD {
+                continue;
+            }
+            let units = estimate_cell_display_units(&cell.children.text());
+            let bucket = &mut top_candidates[ix];
+            if bucket.len() < LARGE_TABLE_COLUMN_SAMPLE_TOP_K {
+                bucket.push((units, row_ix));
+            } else if let Some((min_pos, &(min_units, _))) =
+                bucket.iter().enumerate().min_by_key(|&(_, &(u, _))| u)
+                && units > min_units
+            {
+                bucket[min_pos] = (units, row_ix);
+            }
+        }
+    }
+
+    let head_rows = LARGE_TABLE_COLUMN_SAMPLE_HEAD.min(table.children.len());
+    for row_ix in 0..head_rows {
+        let row = &table.children[row_ix];
         let text_style = text_styles.row(row_ix);
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         for (ix, cell) in row.children.iter().enumerate() {
@@ -3770,65 +4254,97 @@ fn measure_table_text_columns(
                 .iter()
                 .any(|node| node.custom.is_some() || node.image.is_some())
             {
-                custom_cells.push((row_ix, ix));
                 continue;
             }
-            let text = cell.children.text();
-            let highlights = cell.children.inline_highlights(node_cx, cx);
-            let mut w = 0.0_f32;
-            let mut line_start = 0;
-            for line in text.split('\n') {
-                let start = line_start + (line.len() - line.trim_start().len());
-                let line_end = line_start + line.len();
-                line_start = line_end + 1;
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let end = start + line.len();
-                let line_highlights = highlights
-                    .iter()
-                    .filter_map(|(range, highlight)| {
-                        let clipped = range.start.max(start)..range.end.min(end);
-                        (clipped.start < clipped.end).then(|| {
-                            (
-                                clipped.start - start..clipped.end - start,
-                                highlight.clone(),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut line_w = gpui::Pixels::ZERO;
-                for (range, scale) in
-                    text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
-                {
-                    let highlights = slice_ranges(
-                        &line_highlights,
-                        range.start,
-                        range.end,
-                        |range, highlight| (range, highlight.clone()),
-                    );
-                    let insets = code_insets(&highlights, font_size * scale, window.rem_size());
-                    line_w += insets.left + insets.right;
-                    let runs = text_runs(range.len(), text_style, &highlights);
-                    line_w += window
-                        .text_system()
-                        .layout_line(&line[range], font_size * scale, &runs, None)
-                        .width;
-                }
-                w = w.max(f32::from(line_w));
-            }
-            // Border-box widths, so the padding and border the cell draws
-            // must leave the measured text its full width.
-            let border = if ix + 1 < col_count {
-                CELL_BORDER_PX
-            } else {
-                0.
+            let measured = measure_table_cell_width(
+                cell, ix, col_count, text_style, font_size, node_cx, window, cx,
+            );
+            *slot = slot.max(measured);
+        }
+    }
+    for (ix, candidates) in top_candidates.iter().enumerate() {
+        let Some(slot) = col_w.get_mut(ix) else {
+            continue;
+        };
+        for &(_, row_ix) in candidates {
+            let Some(cell) = table.children[row_ix].children.get(ix) else {
+                continue;
             };
-            *slot = slot.max(w + CELL_PAD_PX + border);
+            let text_style = text_styles.row(row_ix);
+            let font_size = text_style.font_size.to_pixels(window.rem_size());
+            let measured = measure_table_cell_width(
+                cell, ix, col_count, text_style, font_size, node_cx, window, cx,
+            );
+            *slot = slot.max(measured);
         }
     }
     (col_w, custom_cells)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_table_cell_width(
+    cell: &TableCell,
+    ix: usize,
+    col_count: usize,
+    text_style: &gpui::TextStyle,
+    font_size: Pixels,
+    node_cx: &NodeContext,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let text = cell.children.text();
+    let highlights = cell.children.inline_highlights(node_cx, cx);
+    let mut w = 0.0_f32;
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let start = line_start + (line.len() - line.trim_start().len());
+        let line_end = line_start + line.len();
+        line_start = line_end + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let end = start + line.len();
+        let line_highlights = highlights
+            .iter()
+            .filter_map(|(range, highlight)| {
+                let clipped = range.start.max(start)..range.end.min(end);
+                (clipped.start < clipped.end).then(|| {
+                    (
+                        clipped.start - start..clipped.end - start,
+                        highlight.clone(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut line_w = gpui::Pixels::ZERO;
+        for (range, scale) in
+            text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
+        {
+            let highlights = slice_ranges(
+                &line_highlights,
+                range.start,
+                range.end,
+                |range, highlight| (range, highlight.clone()),
+            );
+            let insets = code_insets(&highlights, font_size * scale, window.rem_size());
+            line_w += insets.left + insets.right;
+            let runs = text_runs(range.len(), text_style, &highlights);
+            line_w += window
+                .text_system()
+                .layout_line(&line[range], font_size * scale, &runs, None)
+                .width;
+        }
+        w = w.max(f32::from(line_w));
+    }
+    // Border-box widths, so the padding and border the cell draws
+    // must leave the measured text its full width.
+    let border = if ix + 1 < col_count {
+        CELL_BORDER_PX
+    } else {
+        0.
+    };
+    w + CELL_PAD_PX + border
 }
 
 impl Paragraph {
@@ -4385,7 +4901,13 @@ impl BlockNode {
             })
             .collect();
 
-        let rows = Self::render_table_rows(table, &columns, node_cx, window, cx);
+        let min_total_w = columns
+            .iter()
+            .map(|column| column.min + column.divider)
+            .sum::<f32>()
+            + TABLE_BORDER_PX;
+        let virtualize = table.children.len() > LARGE_TABLE_VIRTUALIZE_MIN_ROWS
+            && !node_cx.preserve_editor_whitespace;
         let frame = StyleRefinement::default()
             .text_size(text_size)
             .bg(style
@@ -4394,51 +4916,85 @@ impl BlockNode {
             .border_1()
             .border_color(style.border())
             .refine_style(style.table());
-        let body = if scroll {
-            let scroll_handle = window
-                .use_keyed_state(
-                    block_element_id("table-scroll", table.span, options.ix),
-                    cx,
-                    |_, _| ScrollHandle::default(),
+        let body = if virtualize {
+            let radii = Self::table_row_corner_radii(style, window);
+            let virtual_body = VirtualizedTableBody {
+                id: block_element_id("table-body", table.span, options.ix),
+                state: table.virtual_state(),
+                columns,
+                node_cx: node_cx.clone(),
+                text_size,
+                radii,
+                min_total_w,
+            };
+            if scroll {
+                let scroll_handle = window
+                    .use_keyed_state(
+                        block_element_id("table-scroll", table.span, options.ix),
+                        cx,
+                        |_, _| ScrollHandle::default(),
+                    )
+                    .read(cx)
+                    .clone();
+                horizontal_scroll_area(
+                    block_element_id("table", table.span, options.ix),
+                    &scroll_handle,
+                    &frame,
+                    div().min_w_full().w(px(min_total_w)).child(virtual_body),
                 )
-                .read(cx)
-                .clone();
-            let min_total_w = columns
-                .iter()
-                .map(|column| column.min + column.divider)
-                .sum::<f32>()
-                + TABLE_BORDER_PX;
-            // Scroll viewport owns the visible frame, including any
-            // caller-provided radius. Keeping the border here makes the
-            // rounded frame stable while the wider row track moves below it.
-            //
-            // `horizontal_scroll_area` clips with `overflow_hidden` and
-            // delegates the wheel to a sibling `ScrollableMask`, so the
-            // gesture is locked to its starting axis and a horizontal swipe
-            // is consumed before an ancestor scroller (`gpui::list` under
-            // `TextView::scrollable`) can take its vertical component.
-            horizontal_scroll_area(
-                block_element_id("table", table.span, options.ix),
-                &scroll_handle,
-                &frame,
-                // Row track sized to `max(viewport, column floors)`:
-                // `min_w_full` fills the frame while the columns can still
-                // shrink-to-fit (their text wrapping), the definite
-                // `w(min_total_w)` keeps the floors once they are reached,
-                // letting the track exceed the viewport and scroll.
-                div().min_w_full().w(px(min_total_w)).children(rows),
-            )
-            .into_any_element()
-        } else {
-            div()
-                // Scopes the row ids to this table, as the scroll area's id
-                // does, so rows of two tables never share hover state.
-                .id(block_element_id("table", table.span, options.ix))
-                .w_full()
-                .overflow_hidden()
-                .refine_style(&frame)
-                .children(rows)
                 .into_any_element()
+            } else {
+                div()
+                    .id(block_element_id("table", table.span, options.ix))
+                    .w_full()
+                    .overflow_hidden()
+                    .refine_style(&frame)
+                    .child(virtual_body)
+                    .into_any_element()
+            }
+        } else {
+            let rows = Self::render_table_rows(table, &columns, node_cx, window, cx);
+            if scroll {
+                let scroll_handle = window
+                    .use_keyed_state(
+                        block_element_id("table-scroll", table.span, options.ix),
+                        cx,
+                        |_, _| ScrollHandle::default(),
+                    )
+                    .read(cx)
+                    .clone();
+                // Scroll viewport owns the visible frame, including any
+                // caller-provided radius. Keeping the border here makes the
+                // rounded frame stable while the wider row track moves below it.
+                //
+                // `horizontal_scroll_area` clips with `overflow_hidden` and
+                // delegates the wheel to a sibling `ScrollableMask`, so the
+                // gesture is locked to its starting axis and a horizontal swipe
+                // is consumed before an ancestor scroller (`gpui::list` under
+                // `TextView::scrollable`) can take its vertical component.
+                horizontal_scroll_area(
+                    block_element_id("table", table.span, options.ix),
+                    &scroll_handle,
+                    &frame,
+                    // Row track sized to `max(viewport, column floors)`:
+                    // `min_w_full` fills the frame while the columns can still
+                    // shrink-to-fit (their text wrapping), the definite
+                    // `w(min_total_w)` keeps the floors once they are reached,
+                    // letting the track exceed the viewport and scroll.
+                    div().min_w_full().w(px(min_total_w)).children(rows),
+                )
+                .into_any_element()
+            } else {
+                div()
+                    // Scopes the row ids to this table, as the scroll area's id
+                    // does, so rows of two tables never share hover state.
+                    .id(block_element_id("table", table.span, options.ix))
+                    .w_full()
+                    .overflow_hidden()
+                    .refine_style(&frame)
+                    .children(rows)
+                    .into_any_element()
+            }
         };
 
         div()
@@ -4505,6 +5061,44 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<AnyElement> {
+        let style = &node_cx.style;
+        let row_count = table.children.len();
+        let radii = Self::table_row_corner_radii(style, window);
+        let mut rows = Vec::with_capacity(row_count);
+        let mut cell_ordinal = 0;
+        for (row_ix, row) in table.children.iter().enumerate() {
+            rows.push(Self::render_table_row_parts(
+                row,
+                row_ix,
+                row_count,
+                cell_ordinal,
+                &table.column_aligns,
+                table.span,
+                columns,
+                node_cx,
+                radii,
+                window,
+                cx,
+            ));
+            cell_ordinal += row.children.len();
+        }
+        rows
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_row_parts(
+        row: &TableRow,
+        row_ix: usize,
+        row_count: usize,
+        mut cell_ordinal: usize,
+        column_aligns: &[ColumnumnAlign],
+        span: Option<Span>,
+        columns: &[TableColumn],
+        node_cx: &NodeContext,
+        radii: [Option<Pixels>; 4],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         // The slack's share of the frame while any cell is still growing is
         // `SLACK_GROW / (cells * CELL_GROW)`, a negligible fraction of a
         // pixel. The slack factors still add up to `SLACK_GROW`: flex layout
@@ -4530,121 +5124,112 @@ impl BlockNode {
                 .refine_style(&slack_style)
         };
 
-        let row_count = table.children.len();
-        let [top_left, top_right, bottom_left, bottom_right] =
-            Self::table_row_corner_radii(style, window);
-        let mut rows = Vec::with_capacity(row_count);
-        let mut cell_ordinal = 0;
-        for (row_ix, row) in table.children.iter().enumerate() {
-            let mut cells = Vec::with_capacity(col_count * 2);
-            let row_keys: Vec<u64> = row
+        let [top_left, top_right, bottom_left, bottom_right] = radii;
+        let mut cells = Vec::with_capacity(col_count * 2);
+        let row_keys: Vec<u64> = row
+            .children
+            .iter()
+            .filter_map(|cell| cell.children.leaf_key())
+            .collect();
+        for (ix, column) in columns.iter().enumerate() {
+            let is_last_col = ix + 1 == col_count;
+            let align = column_aligns.get(ix).copied().unwrap_or_default();
+            let keys: Vec<u64> = row
                 .children
-                .iter()
-                .filter_map(|cell| cell.children.leaf_key())
+                .get(ix)
+                .and_then(|cell| cell.children.leaf_key())
+                .into_iter()
                 .collect();
-            for (ix, column) in columns.iter().enumerate() {
-                let is_last_col = ix + 1 == col_count;
-                let align = table.column_align(ix);
-                let keys: Vec<u64> = row
-                    .children
-                    .get(ix)
-                    .and_then(|cell| cell.children.leaf_key())
-                    .into_iter()
-                    .collect();
-                let content = row.children.get(ix).map(|cell| {
-                    let fade_key = table
-                        .span
-                        .map(|span| TextLeafKey::table_cell(span.start, cell_ordinal));
-                    cell_ordinal += 1;
-                    cell.children.render(fade_key, node_cx, window, cx)
-                });
+            let content = row.children.get(ix).map(|cell| {
+                let fade_key = span.map(|span| TextLeafKey::table_cell(span.start, cell_ordinal));
+                cell_ordinal += 1;
+                cell.children.render(fade_key, node_cx, window, cx)
+            });
 
-                let grow = SLACK_GROW * column.max / total_w;
-                let (lead, trail) = match align {
-                    ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
-                    ColumnumnAlign::Center => (grow / 2., grow / 2.),
-                    ColumnumnAlign::Right => (grow, 0.),
-                };
-                if lead > 0. {
-                    cells.push(table_geometry(
-                        slack(lead).into_any_element(),
-                        keys.clone(),
-                        false,
-                    ));
-                }
-                let mut cell = div()
-                    .flex_basis(px(0.))
-                    .flex_grow(CELL_GROW)
-                    .min_w(px(column.min))
-                    .max_w(px(column.max))
-                    .overflow_hidden()
-                    // Align the content box, not its text: GPUI
-                    // paints `text_align` with an offset that
-                    // `TextLayout` hit-testing leaves out, so
-                    // aligned text could not be selected where it
-                    // shows.
-                    .when(align == ColumnumnAlign::Center, |this| {
-                        this.flex().flex_col().items_center()
-                    })
-                    .when(align == ColumnumnAlign::Right, |this| {
-                        this.flex().flex_col().items_end()
-                    })
-                    .px_3()
-                    .py(px(7.))
-                    .refine_style(&style.table_cell())
-                    .children(content);
-                let cell_style = cell.style().clone();
-                cells.push(table_content_geometry(
-                    TableCellElement(cell.into_any_element()).into_any_element(),
+            let grow = SLACK_GROW * column.max / total_w;
+            let (lead, trail) = match align {
+                ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
+                ColumnumnAlign::Center => (grow / 2., grow / 2.),
+                ColumnumnAlign::Right => (grow, 0.),
+            };
+            if lead > 0. {
+                cells.push(table_geometry(
+                    slack(lead).into_any_element(),
                     keys.clone(),
-                    cell_style,
+                    false,
                 ));
-                if trail > 0. || !is_last_col {
-                    cells.push(table_geometry(
-                        slack(trail)
-                            .when(!is_last_col, |this| this.border_r_1())
-                            .into_any_element(),
-                        keys,
-                        false,
-                    ));
-                }
             }
-            rows.push(table_geometry(
-                div()
-                    // GPUI keys hover state by element id, so each row needs
-                    // its own for its hover highlight to follow the pointer.
-                    .id(("row", row_ix))
-                    .w_full()
-                    .when(row_ix < row_count - 1, |this| this.border_b_1())
-                    .border_color(style.border())
-                    .flex()
-                    .flex_row()
-                    // The first row is the header, as everywhere else that
-                    // reads a table (`table_data`, `to_markdown`). The
-                    // refinement comes last so it can override the defaults.
-                    .when(row_ix == 0, |this| {
-                        this.bg(style.code_background())
-                            .text_color(style.foreground())
-                            .when_some(top_left, |this, radius| this.rounded_tl(radius))
-                            .when_some(top_right, |this, radius| this.rounded_tr(radius))
-                            .refine_style(&style.table_head())
-                    })
-                    .when(row_ix + 1 == row_count, |this| {
-                        this.when_some(bottom_left, |this, radius| this.rounded_bl(radius))
-                            .when_some(bottom_right, |this, radius| this.rounded_br(radius))
-                    })
-                    // Body rows only: the header keeps its own fill.
-                    .when_some(
-                        style.table_row_hover().filter(|_| row_ix > 0),
-                        |this, color| this.hover(|this| this.bg(color)),
-                    )
-                    .children(cells)
-                    .into_any_element(),
-                row_keys,
-                true,
+            let mut cell = div()
+                .flex_basis(px(0.))
+                .flex_grow(CELL_GROW)
+                .min_w(px(column.min))
+                .max_w(px(column.max))
+                .overflow_hidden()
+                // Align the content box, not its text: GPUI
+                // paints `text_align` with an offset that
+                // `TextLayout` hit-testing leaves out, so
+                // aligned text could not be selected where it
+                // shows.
+                .when(align == ColumnumnAlign::Center, |this| {
+                    this.flex().flex_col().items_center()
+                })
+                .when(align == ColumnumnAlign::Right, |this| {
+                    this.flex().flex_col().items_end()
+                })
+                .px_3()
+                .py(px(7.))
+                .refine_style(&style.table_cell())
+                .children(content);
+            let cell_style = cell.style().clone();
+            cells.push(table_content_geometry(
+                TableCellElement(cell.into_any_element()).into_any_element(),
+                keys.clone(),
+                cell_style,
             ));
+            if trail > 0. || !is_last_col {
+                cells.push(table_geometry(
+                    slack(trail)
+                        .when(!is_last_col, |this| this.border_r_1())
+                        .into_any_element(),
+                    keys,
+                    false,
+                ));
+            }
         }
-        rows
+        table_geometry(
+            div()
+                // GPUI keys hover state by element id, so each row needs
+                // its own for its hover highlight to follow the pointer.
+                .id(("row", row_ix))
+                .w_full()
+                .when(row_ix < row_count - 1, |this| this.border_b_1())
+                .border_color(style.border())
+                .flex()
+                .flex_row()
+                // The first row is the header, as everywhere else that
+                // reads a table (`table_data`, `to_markdown`). The
+                // refinement comes last so it can override the defaults.
+                .when(row_ix == 0, |this| {
+                    this.bg(style.code_background())
+                        .text_color(style.foreground())
+                        .when_some(top_left, |this, radius| this.rounded_tl(radius))
+                        .when_some(top_right, |this, radius| this.rounded_tr(radius))
+                        .refine_style(&style.table_head())
+                })
+                .when(row_ix + 1 == row_count, |this| {
+                    this.when_some(bottom_left, |this, radius| this.rounded_bl(radius))
+                        .when_some(bottom_right, |this, radius| this.rounded_br(radius))
+                })
+                // Body rows only: the header keeps its own fill.
+                .when_some(
+                    style.table_row_hover().filter(|_| row_ix > 0),
+                    |this, color| this.hover(|this| this.bg(color)),
+                )
+                .children(cells)
+                .into_any_element(),
+            row_keys,
+            true,
+        )
     }
 
     pub(crate) fn render_block(
@@ -6000,6 +6585,7 @@ mod tests {
             span: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            virtual_cache: TableVirtualCache::default(),
         };
         let node_cx = NodeContext::default();
 
@@ -6057,6 +6643,7 @@ mod tests {
             span: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            virtual_cache: TableVirtualCache::default(),
         };
         let node_cx = NodeContext::default();
 
@@ -6652,6 +7239,7 @@ mod tests {
             span: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            virtual_cache: TableVirtualCache::default(),
         };
         let block = BlockNode::Table(table);
         assert_eq!(
@@ -6701,6 +7289,7 @@ mod tests {
             span: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            virtual_cache: TableVirtualCache::default(),
         }
     }
 

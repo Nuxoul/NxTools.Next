@@ -789,3 +789,117 @@ fn markdown_reader_large_document_avoids_eager_full_layout_and_resize_stalls(
             .contains("Tail edit")
     }));
 }
+
+#[gpui_kit::test]
+fn markdown_reader_large_table_document_virtualizes_rows_and_scrolls_smoothly(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().expect("create large table markdown fixture directory");
+    let path = directory.path().join("large-table.md");
+    let mut content = String::with_capacity(256 * 1024);
+    content.push_str("# 天赋树测试表\n\n## 一、核心天赋\n\n| 名称 | 类型 | 职业 | 升华 | 效果 | 节点ID |\n| --- | --- | --- | --- | --- | --- |\n");
+    for row in 0..1200 {
+        content.push_str(&format!(
+            "| 天赋节点{row} | 小天赋 | 游侠 | 锐眼 | 攻击速度提高 4%<br>闪避值提高 12% 并附带 `node_{row}` 词缀 | passive_small_node_{row:04} |\n"
+        ));
+    }
+    content.push_str("\n## 二、结尾说明\n\n表格之后的正文段落。\n");
+    std::fs::write(&path, &content).expect("write large table fixture");
+
+    let t_project = Instant::now();
+    let (headings, _) = document::project(&path, &content);
+    let project_ms = t_project.elapsed().as_millis();
+    assert_eq!(headings.len(), 3);
+
+    // Also measure document::project on the real user sample when available on this workstation.
+    let real_sample = std::path::PathBuf::from(r"D:\Temp\poe2-data\PoE2天赋树全表.md");
+    if let Ok(real_text) = std::fs::read_to_string(&real_sample) {
+        let t_real_project = Instant::now();
+        let (real_headings, _) = document::project(&real_sample, &real_text);
+        let real_project_ms = t_real_project.elapsed().as_millis();
+        eprintln!(
+            "[POE2_REAL_SAMPLE] bytes={} headings={} document_project_ms={}",
+            real_text.len(),
+            real_headings.len(),
+            real_project_ms
+        );
+    }
+
+    let (reader, surface) = open_fixture(cx);
+    surface.simulate_resize(size(px(1100.), px(720.)));
+
+    let t_open = Instant::now();
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            reader.open_paths(vec![path.clone()], None, Uuid::new_v4(), window, cx);
+        });
+    });
+    surface.run_until_parked();
+    let open_ms = t_open.elapsed().as_millis();
+
+    let t_draw = Instant::now();
+    surface.refresh().expect("initial draw of large table");
+    surface.run_until_parked();
+    surface.refresh().expect("settled draw of large table");
+    let draw_ms = t_draw.elapsed().as_millis();
+
+    let pane = surface
+        .debug_bounds("markdown-prose-viewport")
+        .expect("preview viewport");
+    let mut scroll_frame_ms = Vec::new();
+    for _ in 0..5 {
+        let t_step = Instant::now();
+        surface.simulate_event(gpui_kit::ScrollEvent {
+            position: pane.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-480.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        surface.refresh().expect("scroll frame");
+        surface.run_until_parked();
+        scroll_frame_ms.push(t_step.elapsed().as_millis());
+    }
+    let max_scroll_ms = scroll_frame_ms.iter().copied().max().unwrap_or(0);
+
+    let t_resize = Instant::now();
+    surface.simulate_resize(size(px(860.), px(720.)));
+    surface.refresh().expect("resize frame");
+    let resize_ms = t_resize.elapsed().as_millis();
+
+    eprintln!(
+        "[LARGE_TABLE_MD_BENCH] rows=1200 bytes={} project_ms={} open_ms={} draw_ms={} scroll_ms={:?} max_scroll_ms={} resize_ms={}",
+        content.len(),
+        project_ms,
+        open_ms,
+        draw_ms,
+        scroll_frame_ms,
+        max_scroll_ms,
+        resize_ms
+    );
+
+    // Must not stall for seconds per frame when scrolling through a 1200-row table.
+    assert!(
+        max_scroll_ms < 250,
+        "scrolling a 1200-row markdown table stalled: max_scroll_ms={max_scroll_ms} ({scroll_frame_ms:?})"
+    );
+    assert!(
+        draw_ms < 1500,
+        "initial draw of a 1200-row markdown table stalled: draw_ms={draw_ms}"
+    );
+    // Chunked GFM table parsing must preserve all rows and inline text end-to-end.
+    assert!(surface.read(|cx| {
+        let rendered = reader
+            .read(cx)
+            .active_tab()
+            .expect("active large table tab")
+            .view
+            .read(cx)
+            .rendered_text();
+        let text = rendered.as_str();
+        text.contains("天赋节点0")
+            && text.contains("天赋节点1199")
+            && text.contains("node_1199")
+            && text.contains("表格之后的正文段落。")
+    }));
+}

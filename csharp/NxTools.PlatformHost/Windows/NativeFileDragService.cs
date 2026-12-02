@@ -710,7 +710,7 @@ internal static class NativeFileDragService
                 return;
             }
             ThrowCom(
-                format.tymed == TYMED.TYMED_HGLOBAL
+                (format.tymed & TYMED.TYMED_HGLOBAL) != 0
                     ? DataViewFormatEtc
                     : DataViewTymed);
         }

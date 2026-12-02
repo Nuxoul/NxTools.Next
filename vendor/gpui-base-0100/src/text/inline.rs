@@ -442,12 +442,18 @@ struct RetainedLayout {
     text: SharedString,
     runs: Vec<TextRun>,
     text_style: TextStyle,
+    used_tick: u64,
+    pending_paint: bool,
 }
 
 thread_local! {
     static RETAINED_LAYOUTS: RefCell<HashMap<usize, RetainedLayout>> = RefCell::new(HashMap::new());
     /// [`DROPPED_STATES`] when this thread's table was last swept.
     static SWEPT_AT_DROPS: Cell<usize> = const { Cell::new(0) };
+    /// Monotonic counter stamped on retained layouts to evict stale off-screen entries.
+    static RETAINED_TICK: Cell<u64> = const { Cell::new(0) };
+    /// Adaptive high-water mark so large single-frame prepaints never re-scan O(N^2).
+    static NEXT_EVICT_AT: Cell<usize> = const { Cell::new(RETAINED_SWEEP_AT) };
 }
 
 /// Dead entries (states that were dropped without a final paint, e.g. a
@@ -534,16 +540,34 @@ fn sweep_retained_layouts() {
         // Read before sweeping: a state dropped during the sweep wakes another
         // cleanup and must not be acknowledged by this pass.
         let dropped = DROPPED_STATES.load(Ordering::Acquire);
-        if dropped != SWEPT_AT_DROPS.get() || layouts.len() >= RETAINED_SWEEP_AT {
+        if dropped != SWEPT_AT_DROPS.get() {
             layouts.retain(|_, retained| retained.state.strong_count() > 0);
             SWEPT_AT_DROPS.set(dropped);
+        }
+        let evict_at = NEXT_EVICT_AT.get();
+        if layouts.len() >= evict_at {
+            let cutoff = RETAINED_TICK
+                .with(|tick| tick.get())
+                .saturating_sub((RETAINED_SWEEP_AT / 2) as u64);
+            layouts.retain(|_, retained| {
+                retained.state.strong_count() > 0
+                    && (retained.pending_paint || retained.used_tick > cutoff)
+            });
+            let next = if layouts.len() >= RETAINED_SWEEP_AT {
+                layouts.len().saturating_mul(2).max(RETAINED_SWEEP_AT)
+            } else {
+                RETAINED_SWEEP_AT
+            };
+            NEXT_EVICT_AT.set(next);
+        } else if layouts.len() < RETAINED_SWEEP_AT && evict_at != RETAINED_SWEEP_AT {
+            NEXT_EVICT_AT.set(RETAINED_SWEEP_AT);
         }
     });
 }
 
 fn retain_layout(
     state: &Arc<Mutex<InlineState>>,
-    retained: RetainedLayout,
+    mut retained: RetainedLayout,
     cleanup: Option<&Sender<()>>,
 ) {
     if let Some(cleanup) = cleanup
@@ -558,6 +582,12 @@ fn retain_layout(
             state.cleanup_senders.push(cleanup.clone());
         }
     }
+    let tick = RETAINED_TICK.with(|counter| {
+        let next = counter.get().wrapping_add(1);
+        counter.set(next);
+        next
+    });
+    retained.used_tick = tick;
     sweep_retained_layouts();
     RETAINED_LAYOUTS.with(|layouts| {
         layouts.borrow_mut().insert(state_key(state), retained);
@@ -709,7 +739,7 @@ impl Inline {
     /// frame (the same document shown twice), this one keeps its own: the
     /// table holds one layout per state, and an element must never be left
     /// to paint without its shaped text.
-    fn retain_styled_text(&mut self, cx: &App) {
+    fn retain_styled_text(&mut self, pending_paint: bool, cx: &App) {
         if self.handed_over || self.retained_key.is_none() || has_retained_layout(&self.state) {
             return;
         }
@@ -724,6 +754,8 @@ impl Inline {
                 text: self.text.clone(),
                 runs,
                 text_style,
+                used_tick: 0,
+                pending_paint,
             },
             cx.try_global::<RetainedLayoutCleanup>()
                 .map(|cleanup| &cleanup.sender),
@@ -1242,7 +1274,7 @@ impl Element for Inline {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.prepaint_link_tooltip(&hitbox, window, cx);
-        self.retain_styled_text(cx);
+        self.retain_styled_text(true, cx);
         hitbox
     }
 
@@ -1561,7 +1593,7 @@ impl Element for Inline {
         }
 
         drop(state);
-        self.retain_styled_text(cx);
+        self.retain_styled_text(false, cx);
     }
 }
 
@@ -2962,6 +2994,8 @@ mod retained_layout_tests {
                 text: text.into(),
                 runs: Vec::new(),
                 text_style: gpui::TextStyle::default(),
+                used_tick: 0,
+                pending_paint: false,
             },
             cleanup,
         );

@@ -1290,7 +1290,9 @@ internal static class Program
             new TestCase("archive resource tool actual small stop convergence", ArchiveResourceToolTests.ActualSmallStopConverges,
                 TestEffect.Fixture, "Reviewed: independent 256KiB ZIP in session scratch, exact test child/helper/runner Job; original native cleanup, no user data"),
             new TestCase("trusted update peer fixture start-pending settles to running", TrustedUpdatePeerTests.StartPendingSameOwnServiceSettlesToRunning,
-                TestEffect.Fixture, "Reviewed: self-owned GUID named pipe and synthetic SCM identity reads only; verifies startup settlement to Running and strict fail-closed rejection without SCM/process access")
+                TestEffect.Fixture, "Reviewed: self-owned GUID named pipe and synthetic SCM identity reads only; verifies startup settlement to Running and strict fail-closed rejection without SCM/process access"),
+            new TestCase("archive Root drop locate avoids temp interception and bitmask tymed", ArchiveDropLocateTests.DefaultStagingAvoidsTempAndBitmaskTymedReturnsFormatEtc,
+                TestEffect.Fixture, "Reviewed: GUID-owned drop-staging folder with empty watch roots and synthetic IDataObject.GetData probe only; no physical OLE drag, Explorer, RustyFiles or system mutation")
         }).ToArray();
     }
 
