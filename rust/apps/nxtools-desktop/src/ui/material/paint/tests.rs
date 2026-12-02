@@ -145,8 +145,8 @@ fn material_paint_is_published_before_presentation_runtime_handoff(cx: &mut Test
             "original presenter still owns preparation"
         );
     });
-    // Dark content layer: the default 50 % slider at 0.9, over the veil.
-    assert!((layers.content.a - 0.45).abs() < 0.0001);
+    // Dark content layer: the default 20 % slider at 0.9, over the veil.
+    assert!((layers.content.a - 0.18).abs() < 0.0001);
     fill(handle, Some(layers.backdrop()), cx);
     cx.update(|cx| facts(cx, 2));
     fill(handle, Some(fallback), cx);

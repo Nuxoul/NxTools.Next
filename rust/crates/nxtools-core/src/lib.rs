@@ -492,7 +492,7 @@ pub struct MaterialTuning {
 }
 
 impl MaterialTuning {
-    pub const MIN_PERCENT: u8 = 50;
+    pub const MIN_PERCENT: u8 = 0;
     pub const MAX_PERCENT: u8 = 100;
 }
 
@@ -505,7 +505,7 @@ impl Default for MaterialTuning {
 }
 
 const fn default_material_content_percent() -> u8 {
-    50
+    20
 }
 fn deserialize_material_percent<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

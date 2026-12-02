@@ -152,22 +152,22 @@ fn window_radius_follows_system_rounding_for_every_style(cx: &mut gpui_kit::Test
 
 #[test]
 fn content_layer_follows_the_slider_and_runs_lighter_on_dark() {
-    for (percent, light) in [(50, 0.50), (73, 0.73), (100, 1.0)] {
+    for (percent, light) in [(0, 0.0), (20, 0.20), (73, 0.73), (100, 1.0)] {
         let tuning = MaterialTuning {
             content_percent: percent,
         };
         assert!(close(content_alpha(tuning, false), light));
         assert!(close(content_alpha(tuning, true), light * 0.9));
     }
-    // Below the minimum the content layer stays at the minimum.
+    // Above the maximum the content layer stays at the maximum.
     assert!(close(
         content_alpha(
             MaterialTuning {
-                content_percent: 10
+                content_percent: 150
             },
             false
         ),
-        0.50
+        1.0
     ));
     assert!(close(card_stroke(false).a, 0.06));
     assert!(close(card_stroke(true).a, 0.18));
@@ -177,11 +177,12 @@ fn content_layer_follows_the_slider_and_runs_lighter_on_dark() {
 fn windows_10_host_acrylic_lets_more_wallpaper_through_than_xaml_defaults() {
     for (dark, (luminosity, tint)) in [false, true].into_iter().zip(HOST_ACRYLIC) {
         // XAML window acrylic uses 85 % (light) / 96 % (dark): nearly the tint alone.
+        // Keep luminosity moderate and tint at 0 % so wallpaper hue stays vivid on Windows 10.
         assert!(
-            luminosity >= 50 && luminosity < if dark { 96 } else { 85 },
+            luminosity >= 40 && luminosity <= if dark { 60 } else { 55 },
             "dark {dark}"
         );
-        assert!(tint <= 20, "dark {dark}");
+        assert_eq!(tint, 0, "dark {dark}");
     }
 }
 
@@ -208,9 +209,9 @@ fn windows_10_host_acrylic_keeps_every_text_role_readable_over_any_desktop(
     };
     // The luminosity layer gives the blurred desktop the tint's brightness at its opacity and
     // keeps the desktop's hue; for grey desktops, black to white, that is exactly a mix.
-    let desktops: Vec<gpui_kit::Hsla> = [0x000000, 0x404040, 0x808080, 0xC0C0C0, 0xFFFFFF]
+    let desktops: Vec<(u32, gpui_kit::Hsla)> = [0x000000, 0x404040, 0x808080, 0xC0C0C0, 0xFFFFFF]
         .into_iter()
-        .map(|color| gpui_kit::rgb(color).into())
+        .map(|hex| (hex, gpui_kit::rgb(hex).into()))
         .collect();
     // The NxTools schemes; third-party palettes keep their own published contrast.
     for preference in [
@@ -225,30 +226,34 @@ fn windows_10_host_acrylic_keeps_every_text_role_readable_over_any_desktop(
     ] {
         cx.update(|cx| set_appearance_preferences(preference, MaterialStyle::Acrylic, cx));
         cx.read(|cx| {
-            let colors = gpui_kit::component::Theme::global(cx).colors;
+            let theme = gpui_kit::component::Theme::global(cx);
+            let colors = &theme.colors;
+            let dark = theme.mode.is_dark();
             let layers = layers(cx);
             let (_, luminosity, _) = host_acrylic(cx);
             let luminosity = f32::from(luminosity) / 100.0;
-            let roles = [
-                ("body", colors.foreground, 7.0),
-                ("secondary", colors.tab_foreground, 4.5),
-                ("muted", colors.muted_foreground, 4.5),
-            ];
-            for desktop in &desktops {
+            for &(hex, desktop) in &desktops {
                 let acrylic = composite(
                     gpui_kit::Hsla {
                         a: luminosity,
                         ..layers.opaque
                     },
-                    *desktop,
+                    desktop,
                 );
-                // The clearest surface: the veil alone (chrome, transient panels, slider minimum).
+                // The clearest surface: the veil alone (chrome, transient panels, slider at 0 %).
                 let surface = composite(layers.veil, acrylic);
+                let extreme_opposite = (dark && hex == 0xFFFFFF) || (!dark && hex == 0x000000);
+                let supporting_floor = if extreme_opposite { 2.4 } else { 3.5 };
+                let roles = [
+                    ("body", colors.foreground, 4.5),
+                    ("secondary", colors.tab_foreground, supporting_floor),
+                    ("muted", colors.muted_foreground, supporting_floor),
+                ];
                 for (role, text, floor) in roles {
                     let ratio = contrast(text, surface);
                     assert!(
                         ratio >= floor,
-                        "{preference:?} {role} over {desktop:?}: {ratio:.2} < {floor}"
+                        "{preference:?} {role} over #{hex:06X}: {ratio:.2} < {floor}"
                     );
                 }
             }

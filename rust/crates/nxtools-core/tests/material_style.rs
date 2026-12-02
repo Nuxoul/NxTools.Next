@@ -122,7 +122,7 @@ fn material_style_save_merges_only_changed_system_leaves_in_original_global_tran
 fn material_tuning_defaults_clamps_and_merges_as_an_independent_system_leaf() {
     let legacy: SystemSettings = serde_json::from_value(serde_json::json!({})).expect("legacy");
     assert_eq!(legacy.material_tuning, MaterialTuning::default());
-    assert_eq!(legacy.material_tuning.content_percent, 50);
+    assert_eq!(legacy.material_tuning.content_percent, 20);
     for (raw, expected) in [
         (0, MaterialTuning::MIN_PERCENT),
         (4000, MaterialTuning::MAX_PERCENT),

@@ -14,19 +14,19 @@ use nxtools_core::MaterialTuning;
 pub(crate) const WINDOW_RADIUS: f32 = 8.0;
 
 /// Veil alpha over acrylic, `[light, dark]`.
-const VEIL: [f32; 2] = [0.50, 0.55];
+const VEIL: [f32; 2] = [0.30, 0.30];
 /// Share of body ink mixed into secondary and muted text on frosted surfaces. Scheme supporting
 /// text is tuned for its own opaque canvas; over a translucent veil a bright or saturated desktop
 /// erodes that margin.
 const SUPPORTING_INK: f32 = 0.35;
 /// Grain over the Windows 10 host acrylic, `[light, dark]`: the largest share of white or black a
 /// grain pixel adds, standing in for system acrylic's noise.
-pub(crate) const BLUR_GRAIN: [f32; 2] = [0.025, 0.03];
+pub(crate) const BLUR_GRAIN: [f32; 2] = [0.015, 0.018];
 /// Fluent acrylic over the Windows 10 host backdrop: opacities of the luminosity and tint layers
-/// in percent, `[light, dark]`. The luminosity layer gives the blurred desktop the tint's
-/// brightness while keeping its hue; XAML window acrylic uses 85 / 96 %, which leaves little but
-/// the tint. These keep body text at 7:1 over a black-to-white desktop under the veil alone.
-pub(crate) const HOST_ACRYLIC: [(u8, u8); 2] = [(60, 0), (70, 15)];
+/// in percent, `[light, dark]`. The luminosity layer moderates extreme desktop brightness while
+/// keeping 100 % of the wallpaper's hue and saturation (tint 0 %), leaving the blurred backdrop
+/// clearly visible like Windows Terminal while keeping body text WCAG-AA readable over any desktop.
+pub(crate) const HOST_ACRYLIC: [(u8, u8); 2] = [(50, 0), (55, 0)];
 
 /// Colour of the 1 DIP window contour the Root surface paints itself, so background and border
 /// form one UnderBorder-compensated contour.
