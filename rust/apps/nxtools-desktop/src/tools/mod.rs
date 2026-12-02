@@ -1,3 +1,4 @@
+pub(crate) mod blue_light_filter;
 pub(crate) mod currency;
 pub(crate) mod desktop_management;
 pub(crate) mod floating_assistant;

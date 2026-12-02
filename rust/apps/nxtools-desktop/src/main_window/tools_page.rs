@@ -18,6 +18,7 @@ use gpui_kit::{
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, size,
 };
 use nxtools_core::LinkPanelPosition;
+mod blue_light_filter_settings;
 mod currency_settings;
 mod desktop_management_settings;
 pub(super) mod floating_assistant_settings;
@@ -60,6 +61,9 @@ fn tool_card_artwork(id: &str) -> Option<Arc<gpui_kit::Image>> {
             Some(cached_png!("../../assets/icons/tools/desktop-management.png"))
         }
         "tool-mouse-gestures" => Some(cached_png!("../../assets/icons/tools/mouse-gestures.png")),
+        "tool-blue-light-filter" => Some(cached_png!(
+            "../../assets/icons/tools/blue-light-filter.png"
+        )),
         "tool-markdown-reader" => {
             Some(cached_png!("../../assets/icons/tools/markdown-reader.png"))
         }
@@ -196,6 +200,7 @@ fn render_tool_card(
         "tool-floating-assistant" => "tool-floating-assistant-status-dot",
         "tool-desktop-management" => "tool-desktop-management-status-dot",
         "tool-mouse-gestures" => "tool-mouse-gestures-status-dot",
+        "tool-blue-light-filter" => "tool-blue-light-filter-status-dot",
         _ => "tool-markdown-reader-status-dot",
     };
     focused_action(id, focus, theme, false, window, cx, on_toggle_card)
@@ -396,7 +401,7 @@ pub(crate) fn render_tools(
     let content_width = (viewport_width - 176.0 - horizontal_padding).max(TOOL_CARD_WIDTH);
     let card_width = TOOL_CARD_WIDTH;
     let card_gap = rem_px * 0.75; // gap_3
-    let card_count = 6_usize;
+    let card_count = 7_usize;
     let columns = (((content_width + card_gap) / (card_width + card_gap)).floor() as usize)
         .clamp(1, card_count);
     let grid_width = columns as f32 * card_width + (columns - 1) as f32 * card_gap;
@@ -441,6 +446,7 @@ pub(crate) fn render_tools(
                             .child(floating_assistant_settings::render_card(this, window, cx))
                             .child(desktop_management_settings::render_card(this, window, cx))
                             .child(mouse_gestures_settings::render_card(this, window, cx))
+                            .child(blue_light_filter_settings::render_card(this, window, cx))
                             .child(markdown_reader_card(this, window, cx)),
                     ),
                 ),
@@ -782,10 +788,13 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
     let platform = this.platform.clone();
     let is_desktop_management = card.id == desktop_management_settings::CARD.id;
     let is_mouse_gestures = card.id == mouse_gestures_settings::CARD.id;
+    let is_blue_light_filter = card.id == blue_light_filter_settings::CARD.id;
     let is_floating_assistant = card.id == floating_assistant_settings::CARD.id;
     let is_markdown_reader = card.id == MARKDOWN_READER_CARD.id;
     let window_size = if is_mouse_gestures {
         size(px(800.0), px(620.0))
+    } else if is_blue_light_filter {
+        size(px(520.0), px(540.0))
     } else if is_desktop_management {
         size(px(560.0), px(460.0))
     } else if is_floating_assistant {
@@ -797,6 +806,8 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
     };
     let min_size = if is_mouse_gestures {
         size(px(640.0), px(460.0))
+    } else if is_blue_light_filter {
+        size(px(460.0), px(420.0))
     } else if is_desktop_management {
         size(px(460.0), px(360.0))
     } else if is_floating_assistant {
@@ -817,6 +828,7 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
             is_movable: true,
             is_resizable: is_desktop_management
                 || is_mouse_gestures
+                || is_blue_light_filter
                 || is_floating_assistant
                 || is_markdown_reader,
             is_minimizable: true,
@@ -842,6 +854,11 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
                 cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
             } else if card.id == mouse_gestures_settings::CARD.id {
                 let body = cx.new(mouse_gestures_settings::MouseGesturesSettingsBody::new);
+                cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
+            } else if card.id == blue_light_filter_settings::CARD.id {
+                let body = cx.new(|cx| {
+                    blue_light_filter_settings::BlueLightFilterSettingsBody::new(window, cx)
+                });
                 cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
             } else if card.id == floating_assistant_settings::CARD.id {
                 let body = cx.new(|cx| {

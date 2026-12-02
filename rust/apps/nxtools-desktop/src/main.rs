@@ -421,6 +421,15 @@ fn run(
             });
             crate::tools::mouse_gestures::register(mouse_gestures.clone(), cx);
             cx.defer(move |cx| mouse_gestures.update(cx, |owner, cx| owner.start(cx)));
+            let blue_light_filter = cx.new(|_| {
+                crate::tools::blue_light_filter::BlueLightFilterApplication::new(
+                    Rc::clone(&platform_bridge),
+                    app_config.clone(),
+                    config_path.clone(),
+                )
+            });
+            crate::tools::blue_light_filter::register(blue_light_filter.clone(), cx);
+            cx.defer(move |cx| blue_light_filter.update(cx, |owner, cx| owner.start(cx)));
             let downloads = cx.new(|cx| {
                 DownloadApplication::new(
                     download_engine,

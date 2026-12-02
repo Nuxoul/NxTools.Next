@@ -3460,7 +3460,8 @@ impl ClipboardApplication {
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
             | PlatformEvent::ElevatedDirectoryHelperRequested(_)
             | PlatformEvent::DesktopShortcutsChanged(_)
-            | PlatformEvent::MouseGesture(_) => {}
+            | PlatformEvent::MouseGesture(_)
+            | PlatformEvent::BlueLightFilter(_) => {}
         }
     }
 

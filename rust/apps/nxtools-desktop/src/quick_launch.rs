@@ -1813,7 +1813,8 @@ impl QuickLaunchApplication {
             | PlatformEvent::ClipboardCaptured(_)
             | PlatformEvent::ClipboardPanelRequested(_)
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
-            | PlatformEvent::MouseGesture(_) => {}
+            | PlatformEvent::MouseGesture(_)
+            | PlatformEvent::BlueLightFilter(_) => {}
         }
     }
 
