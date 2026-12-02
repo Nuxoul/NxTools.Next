@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/shared/ui-component-selection.md", "reason": "Mandatory GPUI Kit 0.10.0 component selection rules before any Desktop UI edits"}
+{"file": "docs/reference-code/gpui-kit-0100.md", "reason": "Locked Kit 0.10.0 / pre 0.3.12 release API and patch boundaries"}
+{"file": ".trellis/spec/nxtools-core/backend/index.md", "reason": "Core settings schema, normalization, validation, and locked section persistence"}
+{"file": ".trellis/spec/nxtools-protocol/backend/index.md", "reason": "Typed versioned PlatformHost wire contracts"}
+{"file": ".trellis/spec/nxtools-desktop/backend/index.md", "reason": "Desktop entity ownership, deferred callbacks, and tool window composition"}
+{"file": ".trellis/spec/platformhost/index.md", "reason": "C# PlatformHost native boundary, STA ownership, diagnostics, and fixture test isolation"}
+{"file": ".trellis/tasks/12-02-blue-light-filter/research/gpui-kit-temperature-slider.md", "reason": "Verified official GPUI Kit v0.10.0 Color temperature slider recipe"}
+{"file": ".trellis/tasks/12-02-blue-light-filter/research/windows-display-color-apis.md", "reason": "Magnification API primary + GDI Gamma fallback, Kelvin->RGB curve, and QuickLaunchSummonGate fullscreen reuse"}

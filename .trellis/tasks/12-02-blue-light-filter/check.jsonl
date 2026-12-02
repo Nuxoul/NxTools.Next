@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/shared/verification.md", "reason": "Workspace Rust/C# verification commands and memory constraints"}
+{"file": ".trellis/spec/shared/ui-component-selection.md", "reason": "Verify official Kit 0.10.0 component usage and zero hand-painted substitutes"}
+{"file": ".trellis/spec/shared/ui-design.md", "reason": "Verify focus, keyboard, disabled/error states, and theme compliance"}
+{"file": ".trellis/spec/platformhost/index.md", "reason": "Verify TestEffects fixture isolation and C# native cleanup guarantees"}
+{"file": ".trellis/tasks/12-02-blue-light-filter/research/gpui-kit-temperature-slider.md", "reason": "Verify exact official Color temperature scale + Slider composition"}

@@ -76,3 +76,6 @@ Blacklist window selection follows [the cross-layer picker contract](../nxtools-
 one bounded native input owner, source/overlay process ownership, hidden passive GPUI presentation,
 fresh clicked HWND and paired release suppression. Native facts never publish blacklist rules;
 only the original settings draft and explicit Apply own policy changes.
+
+Blue-light display color temperature follows [its native display contract](native-contracts.md#scenario-blue-light-display-color-temperature):
+detached `blue_light_filter` command (`blue_light_filter_v1`), one lazy dedicated STA thread with a hidden top-level window for display/power/unlock broadcasts, Magnification primary with GDI Gamma original-ramp fallback, `QuickLaunchSummonGate` fullscreen avoidance, and guaranteed restore on disable/disconnect/exit.
