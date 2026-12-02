@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -8,15 +9,58 @@ namespace NxTools.PlatformHost.Windows;
 // the live own-process service PID; a medium-integrity client need not open a SYSTEM process.
 internal static class TrustedUpdatePeer
 {
+    private const uint ServiceStartPending = 2;
+    private const uint ServiceRunning = 4;
+    private const uint ServiceWin32OwnProcess = 0x10;
+    private static readonly TimeSpan DefaultStartPendingTimeout = TimeSpan.FromSeconds(5);
+    private const int DefaultPollIntervalMs = 20;
+
     internal readonly record struct ServiceIdentity(uint ProcessId, uint State, uint Type);
 
-    internal static void Verify(SafePipeHandle pipe, Func<ServiceIdentity>? readService = null)
+    internal static void Verify(SafePipeHandle pipe, Func<ServiceIdentity>? readService = null,
+        CancellationToken cancellationToken = default, TimeSpan? startPendingTimeout = null,
+        int pollIntervalMs = DefaultPollIntervalMs)
     {
         if (!GetNamedPipeServerProcessId(pipe, out var serverId))
             throw new Win32Exception(Marshal.GetLastWin32Error());
-        var service = (readService ?? ReadServiceIdentity)();
-        if (serverId == 0 || service.ProcessId != serverId || service.State != 4 || service.Type != 0x10)
+        var query = readService ?? ReadServiceIdentity;
+        var timeout = startPendingTimeout ?? DefaultStartPendingTimeout;
+        if (timeout < TimeSpan.Zero) timeout = TimeSpan.Zero;
+        var pollMs = Math.Max(0, pollIntervalMs);
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var service = query();
+            if (serverId != 0 && service.ProcessId == serverId && service.Type == ServiceWin32OwnProcess)
+            {
+                if (service.State == ServiceRunning) return;
+                // OnStart launches the pipe loop before ServiceBase reports SERVICE_RUNNING to SCM;
+                // wait only while SCM already binds this exact own-process PID in SERVICE_START_PENDING.
+                if (service.State == ServiceStartPending)
+                {
+                    var remaining = timeout - Stopwatch.GetElapsedTime(started);
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        var delayMs = (int)Math.Min(pollMs, Math.Ceiling(remaining.TotalMilliseconds));
+                        if (delayMs > 0)
+                        {
+                            if (cancellationToken.CanBeCanceled)
+                            {
+                                if (cancellationToken.WaitHandle.WaitOne(delayMs))
+                                    cancellationToken.ThrowIfCancellationRequested();
+                            }
+                            else
+                            {
+                                Thread.Sleep(delayMs);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             throw new InvalidDataException("Updater pipe is not the approved running own-process service.");
+        }
     }
 
     private static ServiceIdentity ReadServiceIdentity()

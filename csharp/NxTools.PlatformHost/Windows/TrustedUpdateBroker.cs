@@ -74,7 +74,7 @@ internal static class TrustedUpdateBroker
             // Demand startup may first replay a durable prior transaction before it opens the pipe.
             await pipe.ConnectAsync(240_000, deadline.Token);
             stage = "peer_service_validation";
-            TrustedUpdatePeer.Verify(pipe.SafePipeHandle);
+            TrustedUpdatePeer.Verify(pipe.SafePipeHandle, cancellationToken: deadline.Token);
             Trace(log, correlationId, "client_peer_verified", started);
             stage = "request_reply";
             await WriteFrameAsync(pipe, new Request(Path.GetFullPath(packageDirectory), correlationId), deadline.Token);

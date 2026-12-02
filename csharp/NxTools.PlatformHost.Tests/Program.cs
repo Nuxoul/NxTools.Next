@@ -1288,7 +1288,9 @@ internal static class Program
             new TestCase("archive resource tool time dispatch excludes setup", ArchiveResourceToolTests.DispatchExcludesSetup,
                 TestEffect.Fixture, "Reviewed: virtual clock only"),
             new TestCase("archive resource tool actual small stop convergence", ArchiveResourceToolTests.ActualSmallStopConverges,
-                TestEffect.Fixture, "Reviewed: independent 256KiB ZIP in session scratch, exact test child/helper/runner Job; original native cleanup, no user data")
+                TestEffect.Fixture, "Reviewed: independent 256KiB ZIP in session scratch, exact test child/helper/runner Job; original native cleanup, no user data"),
+            new TestCase("trusted update peer fixture start-pending settles to running", TrustedUpdatePeerTests.StartPendingSameOwnServiceSettlesToRunning,
+                TestEffect.Fixture, "Reviewed: self-owned GUID named pipe and synthetic SCM identity reads only; verifies startup settlement to Running and strict fail-closed rejection without SCM/process access")
         }).ToArray();
     }
 

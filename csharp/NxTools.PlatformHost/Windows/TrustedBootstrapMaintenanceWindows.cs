@@ -131,7 +131,7 @@ internal static class TrustedBootstrapMaintenanceWindows
             using var pipe = new NamedPipeClientStream(".", "NxTools.TrustedUpdate.v1", PipeDirection.InOut, PipeOptions.Asynchronous,
                 TokenImpersonationLevel.Impersonation);
             pipe.ConnectAsync(30_000, deadline.Token).GetAwaiter().GetResult();
-            TrustedUpdatePeer.Verify(pipe.SafePipeHandle);
+            TrustedUpdatePeer.Verify(pipe.SafePipeHandle, cancellationToken: deadline.Token);
             var id = Guid.NewGuid();
             TrustedUpdateBroker.WriteFrameAsync(pipe, new { PackageDirectory = "", CorrelationId = id, MaintenanceProbe = true }, deadline.Token).GetAwaiter().GetResult();
             var reply = TrustedUpdateBroker.ReadFrameAsync<System.Text.Json.JsonElement>(pipe, deadline.Token).GetAwaiter().GetResult();
