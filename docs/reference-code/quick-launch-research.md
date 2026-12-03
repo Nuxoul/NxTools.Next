@@ -1555,9 +1555,15 @@ uses a visibility token before `_window.Hide` and restores only the retained eli
 The legacy NxTools tree exposes clipboard/global-hotkey services, not this Quick Launch
 double-Ctrl controller; it is not evidence for a different summon lifecycle.
 
-Migration invariants: keep the current double-tap timing, independent left/right Ctrl,
-other-key cancellation, injected-input filtering and complete-release gesture boundary.
-Only the dedicated hook thread mutates its detectors. EventWindow publishes an immutable
+Migration invariants: keep the current double-tap timing, independent left/right/generic Ctrl
+(`0xA2`, `0xA3`, `0x11`, matching SwiftList `KeyboardUtils.cs:91`), other-key cancellation,
+own-synthetic-input filtering and complete-release gesture boundary. `LowLevelKeyboardMonitor`
+ignores `LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED` events carrying NxTools's own `ExtraInfo`
+markers (`OwnSyntheticKeyboardMarker` `0x4E58_4B42` stamped by paste/file-dialog `SendInput`, and
+`MouseGestureStateMachine.SyntheticClickMarker` `0x4E58_4D47` stamped by mouse-gesture shortcuts)
+while allowing external remote-control / virtual-keyboard injected Ctrl taps (matching SwiftList
+`KeyboardHookService.cs:170`, which only skips `LLKHF_INJECTED` inside Explorer inline-search
+typing). Only the dedicated hook thread mutates its detectors. EventWindow publishes an immutable
 enabled/recording/trigger/reset-generation snapshot; the next callback applies reset.
 The hook only posts to the captured EventWindow HWND; foreground capture, bounded IPC,
 panel placement, cancellation, failure and focus owners remain unchanged. Install/uninstall

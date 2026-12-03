@@ -1316,7 +1316,8 @@ private static extern bool GetClientRect(
                 Keyboard = new KeyboardInputData
                 {
                     VirtualKey = key,
-                    Flags = flags
+                    Flags = flags,
+                    ExtraInfo = LowLevelKeyboardMonitor.OwnSyntheticKeyboardMarker
                 }
             }
         };

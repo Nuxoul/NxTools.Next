@@ -7,6 +7,7 @@ using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
 using System.Runtime.InteropServices;
 using NxTools.PlatformHost.Windows;
+using NxTools.PlatformHost.Windows.MouseGestures;
 
 namespace NxTools.PlatformHost.Tests;
 
@@ -67,28 +68,61 @@ internal static class KeyboardMonitorTests
         Assert(recognized == 1, "two post-reset taps must retain the complete-release gesture");
 
         gesture.Publish(new(true, false, QuickLaunchTriggerKind.DoubleControl, 2));
-        platform.Tap(0xA2, 1000, 0x10);
-        platform.Tap(0xA2, 1200, 0x02);
+        var ownKeyboardMarker = LowLevelKeyboardMonitor.OwnSyntheticKeyboardMarker;
+        var ownGestureMarker = (UIntPtr)MouseGestureStateMachine.SyntheticClickMarker;
+        platform.Tap(0xA2, 1000, 0x10, ownKeyboardMarker);
+        platform.Tap(0xA2, 1200, 0x02, ownKeyboardMarker);
+        platform.Tap(0xA2, 1350, 0x10, ownGestureMarker);
+        platform.Tap(0xA2, 1500, 0x10, ownGestureMarker);
         platform.Drain();
-        Assert(recognized == 1, "injected events must not enter the detector");
-        platform.Tap(0xA2, 1400);
-        platform.Key(0xA2, true, 1600);
+        Assert(recognized == 1, "NxTools-owned synthetic keyboard events must not enter the detector");
+
+        // External remote-control / virtual-keyboard injected Ctrl taps (e.g. GameViewer) must still trigger.
+        gesture.Publish(new(true, false, QuickLaunchTriggerKind.DoubleControl, 3));
+        platform.Tap(0xA2, 2000, 0x10);
+        platform.Tap(0xA2, 2200, 0x10);
         platform.Drain();
-        gesture.Publish(new(false, true, QuickLaunchTriggerKind.DoubleControl, 3));
-        platform.Key(0xA2, false, 1610);
+        Assert(recognized == 2, "remote-injected left Ctrl double tap must trigger");
+
+        platform.Tap(0xA3, 3000, 0x02, new UIntPtr(0x1234));
+        platform.Tap(0xA3, 3200, 0x02, new UIntPtr(0x1234));
         platform.Drain();
-        Assert(recognized == 1, "recording reset on key-up must cancel an armed gesture");
-        gesture.Publish(new(true, false, QuickLaunchTriggerKind.HotKey, 4));
-        platform.Tap(0xA2, 1800);
-        platform.Tap(0xA2, 2000);
+        Assert(recognized == 3, "lower-IL injected right Ctrl double tap with foreign ExtraInfo must trigger");
+
+        platform.Tap(0x11, 4000, 0x10);
+        platform.Tap(0x11, 4200, 0x10);
         platform.Drain();
-        Assert(recognized == 1, "custom hotkey mode must not emit double Ctrl");
-        gesture.Publish(new(true, false, QuickLaunchTriggerKind.DoubleControl, 5));
-        platform.Tap(0xA2, 2200);
-        platform.Tap(0xA3, 2400);
-        platform.Tap(0xA3, 2600);
+        Assert(recognized == 4, "remote-injected generic VK_CONTROL double tap must trigger");
+
+        platform.Tap(0x11, 5000, 0x10);
+        platform.Tap(0xA2, 5200, 0x10);
         platform.Drain();
-        Assert(recognized == 2, "left and right Ctrl have independent tap sequences");
+        Assert(recognized == 4, "generic VK_CONTROL and left Ctrl must remain independent tap sequences");
+
+        platform.Tap(0x11, 6000, 0x10);
+        platform.Tap(0x43, 6100, 0x10);
+        platform.Tap(0x11, 6200, 0x10);
+        platform.Drain();
+        Assert(recognized == 4, "intervening injected key must cancel generic VK_CONTROL double tap");
+
+        platform.Tap(0xA2, 7400);
+        platform.Key(0xA2, true, 7600);
+        platform.Drain();
+        gesture.Publish(new(false, true, QuickLaunchTriggerKind.DoubleControl, 4));
+        platform.Key(0xA2, false, 7610);
+        platform.Drain();
+        Assert(recognized == 4, "recording reset on key-up must cancel an armed gesture");
+        gesture.Publish(new(true, false, QuickLaunchTriggerKind.HotKey, 5));
+        platform.Tap(0xA2, 7800);
+        platform.Tap(0xA2, 8000);
+        platform.Drain();
+        Assert(recognized == 4, "custom hotkey mode must not emit double Ctrl");
+        gesture.Publish(new(true, false, QuickLaunchTriggerKind.DoubleControl, 6));
+        platform.Tap(0xA2, 8200);
+        platform.Tap(0xA3, 8400);
+        platform.Tap(0xA3, 8600);
+        platform.Drain();
+        Assert(recognized == 5, "left and right Ctrl have independent tap sequences");
         return Task.CompletedTask;
     }
 
@@ -268,7 +302,7 @@ internal static class KeyboardMonitorTests
         public bool PostQuit(uint threadId) { Interlocked.Increment(ref QuitRequests); _messages.Add(null); return true; }
         public void Uninstall(IntPtr hook) => UninstallThread = Environment.CurrentManagedThreadId;
         public IntPtr CallNext(IntPtr hook, int code, IntPtr message, IntPtr data) => IntPtr.Zero;
-        public void Tap(uint key, uint timestamp, uint flags = 0) { Key(key, true, timestamp, flags); Key(key, false, timestamp + 10, flags); }
+        public void Tap(uint key, uint timestamp, uint flags = 0, UIntPtr extraInfo = default) { Key(key, true, timestamp, flags, extraInfo); Key(key, false, timestamp + 10, flags, extraInfo); }
         public void ExitWithError(int nativeError) => _messages.Add(() => throw new Win32Exception(nativeError));
         public void Drain()
         {
@@ -276,12 +310,12 @@ internal static class KeyboardMonitorTests
             _messages.Add(() => completion.SetResult());
             Assert(completion.Task.Wait(TimeSpan.FromSeconds(1)), "dedicated loop did not consume queued input");
         }
-        public void Key(uint key, bool down, uint timestamp, uint flags = 0) => _messages.Add(() =>
+        public void Key(uint key, bool down, uint timestamp, uint flags = 0, UIntPtr extraInfo = default) => _messages.Add(() =>
         {
             var pointer = Marshal.AllocHGlobal(Marshal.SizeOf<KeyboardHookData>());
             try
             {
-                Marshal.StructureToPtr(new KeyboardHookData { VirtualKey = key, Timestamp = timestamp, Flags = flags }, pointer, false);
+                Marshal.StructureToPtr(new KeyboardHookData { VirtualKey = key, Timestamp = timestamp, Flags = flags, ExtraInfo = extraInfo }, pointer, false);
                 _procedure!(0, new IntPtr(down ? 0x0100 : 0x0101), pointer);
             }
             finally { Marshal.FreeHGlobal(pointer); }

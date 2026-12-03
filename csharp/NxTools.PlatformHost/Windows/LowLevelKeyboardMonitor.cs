@@ -2,12 +2,14 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using NxTools.PlatformHost.Diagnostics;
+using NxTools.PlatformHost.Windows.MouseGestures;
 
 namespace NxTools.PlatformHost.Windows;
 
 /// <summary>Owns one blocking hook thread. The callback only translates input and posts a gesture.</summary>
 internal sealed class LowLevelKeyboardMonitor : IDisposable
 {
+    internal static readonly UIntPtr OwnSyntheticKeyboardMarker = new(0x4E58_4B42);
     private static readonly TimeSpan ThreadWaitBudget = TimeSpan.FromSeconds(2);
     private readonly Action<int, uint> _keyDown;
     private readonly Action<int> _keyUp;
@@ -164,12 +166,17 @@ internal sealed class LowLevelKeyboardMonitor : IDisposable
         catch { /* The bounded diagnostic sink cannot change hook ownership. */ }
     }
 
+    private static bool IsOwnSyntheticKeyboardEvent(KeyboardHookData key) =>
+        (key.Flags & 0x12) != 0 && // LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED
+        (key.ExtraInfo == OwnSyntheticKeyboardMarker ||
+         key.ExtraInfo == MouseGestureStateMachine.SyntheticClickMarker);
+
     private IntPtr HookCallback(int code, IntPtr message, IntPtr data)
     {
         if (code >= 0)
         {
             var key = Marshal.PtrToStructure<KeyboardHookData>(data);
-            if ((key.Flags & 0x12) == 0) // LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED
+            if (!IsOwnSyntheticKeyboardEvent(key))
             {
                 switch (message.ToInt32())
                 {

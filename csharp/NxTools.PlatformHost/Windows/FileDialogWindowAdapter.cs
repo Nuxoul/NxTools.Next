@@ -396,7 +396,8 @@ internal sealed class Win32FileDialogWindowOperations : IFileDialogWindowOperati
                 Keyboard = new KeyboardInputData
                 {
                     VirtualKey = virtualKey,
-                    Flags = flags
+                    Flags = flags,
+                    ExtraInfo = LowLevelKeyboardMonitor.OwnSyntheticKeyboardMarker
                 }
             }
         };
