@@ -62,7 +62,7 @@ function controlledHandoffState(response, record) {
 function browserHandoffRequest(type, record) {
   return sendDesktopRequest(type, { payload: {
     handoffId: record.handoffId, ...(record.taskId ? { taskId: record.taskId } : {})
-  } }, 12000, record.handoffId);
+  } }, 12000, nextRequestId());
 }
 
 function controlledHandoffStatus(record, state, reason, details = {}) {
@@ -280,19 +280,27 @@ const firefoxResponseDecisions = new Map();
 const FIREFOX_RESPONSE_DECISION_TTL_MS = 120000;
 
 function firefoxResponseDownload(details) {
-  if (!isHttpUrl(details.url) || !["main_frame", "sub_frame"].includes(details.type) ||
+  if (!isHttpUrl(details.url) || !["main_frame", "sub_frame", "other"].includes(details.type) ||
       details.method !== "GET" || details.statusCode < 200 || details.statusCode >= 300 ||
       [204, 205, 206].includes(details.statusCode)) return null;
   const disposition = responseHeaderValue(details.responseHeaders, "content-disposition");
-  const mime = responseHeaderValue(details.responseHeaders, "content-type").split(";")[0].toLowerCase();
-  const attachment = /^attachment(?:\s*;|\s*$)/i.test(disposition);
+  const mime = responseHeaderValue(details.responseHeaders, "content-type").split(";")[0].trim().toLowerCase();
+  const filename = parseContentDispositionFilename(disposition);
+  const attachment = /^attachment(?:\s*[;\s]|$)/i.test(disposition) ||
+    (!/^inline(?:\s*[;\s]|$)/i.test(disposition) && Boolean(filename));
   // Inline documents/media and unknown types remain the browser's; do not infer a download from the URL.
   const inline = /^(?:text\/|image\/|audio\/|video\/|multipart\/)|^application\/(?:pdf|xml|xhtml\+xml|json|javascript|x-javascript|ecmascript|ogg|x-xpinstall|[\w.+-]+\+(?:xml|json))$/i;
-  if (!attachment && (!mime || inline.test(mime))) return null;
+  if (details.type === "other") {
+    const observedRequest = recentRequestsByRequestId.get(details.requestId);
+    if (observedRequest?.isPrefetch) return null;
+    const subresourceMime = /^(?:font\/|application\/(?:font-|x-font-|vnd\.ms-fontobject|wasm|ocsp-response|pkix-cert|x-x509-ca-cert|pkcs))/i;
+    if (!attachment && (!(details.tabId > 0) || !mime || inline.test(mime) || subresourceMime.test(mime))) return null;
+  } else if (!attachment && (!mime || inline.test(mime))) {
+    return null;
+  }
   const length = responseHeaderValue(details.responseHeaders, "content-encoding") ? 0
     : Number(responseHeaderValue(details.responseHeaders, "content-length")) || 0;
   const redirect = resolveRedirectHint(details);
-  const filename = parseContentDispositionFilename(disposition);
   if (filename) rememberContentDisposition(details.url, filename);
   return { ...details, url: redirect?.sourceUrl || details.url, finalUrl: details.url, mime,
     filename: filename || getFileNameFromUrl(details.url),
@@ -331,7 +339,10 @@ async function recoverFirefoxResponseHandoff(record) {
     const reply = await browserHandoffRequest("get_browser_handoff", record);
     const state = controlledHandoffState(reply, record);
     if (state === "held") await commitControlledHandoff(record);
-    else if (state === "committed") await forgetBrowserHandoff(record);
+    else if (state === "committed") {
+      controlledHandoffStatus(record, "transferred", "browser_transferred", { queued: reply.data?.queued });
+      await forgetBrowserHandoff(record);
+    }
     else await abortControlledHandoff(record, "confirmation_cancelled");
   } else if (record.phase === "cancelling") {
     // A restarted event page cannot reconstruct a lost request cancellation acknowledgment.
@@ -390,10 +401,9 @@ async function runFirefoxResponseHandoff(active, item) {
       controlledHandoffStatus(record, "skipped", "browser_control_failed");
       return {};
     }
-    await updateBrowserHandoff(record, "waiting");
     active.release = retainDesktopPort();
-    record.prepared = true;
-    await updateBrowserHandoff(record, "waiting");
+    try { await updateBrowserHandoff(record, "waiting", { prepared: true }); }
+    catch (error) { record.prepared = false; throw error; }
     controlledHandoffStatus(record, "submitting", "handoff_started");
     const result = await sendDownloadItem(item, record.handoffId, requestContext, true);
     const port = desktopPort;
@@ -449,7 +459,7 @@ function interceptFirefoxResponse(details) {
   const existing = firefoxResponseRequests.get(details.requestId);
   if (existing) return existing.decision;
   const item = firefoxResponseDownload(details);
-  if (!item || firefoxResponseRequests.size >= BROWSER_HANDOFF_LIMIT) return Promise.resolve({});
+  if (!item || firefoxResponseRequests.size >= BROWSER_HANDOFF_LIMIT) return {};
   // Keep method/source identity available even when no request-header event preceded this response.
   if (!recentRequestsByRequestId.has(details.requestId)) rememberRequestHeaders({ ...details, requestHeaders: [] });
   for (const [id, decision] of firefoxResponseDecisions) {
@@ -470,9 +480,14 @@ function interceptFirefoxResponse(details) {
 }
 
 function registerFirefoxResponseHandoff() {
+  const webRequestApi = (typeof browser !== "undefined" &&
+    browser?.webRequest?.onHeadersReceived?.addListener &&
+    browser?.webRequest?.onErrorOccurred?.addListener)
+    ? browser.webRequest
+    : chrome.webRequest;
   if (!chrome.runtime.getManifest().permissions?.includes("webRequestBlocking") ||
-      !chrome.webRequest?.onHeadersReceived?.addListener || !chrome.webRequest?.onErrorOccurred?.addListener) return;
-  const filter = { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] };
-  chrome.webRequest.onHeadersReceived.addListener(interceptFirefoxResponse, filter, ["blocking", "responseHeaders"]);
-  chrome.webRequest.onErrorOccurred.addListener(details => noteFirefoxResponseTerminal(details, "failed"), filter);
+      !webRequestApi?.onHeadersReceived?.addListener || !webRequestApi?.onErrorOccurred?.addListener) return;
+  const filter = { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame", "other"] };
+  webRequestApi.onHeadersReceived.addListener(interceptFirefoxResponse, filter, ["blocking", "responseHeaders"]);
+  webRequestApi.onErrorOccurred.addListener(details => noteFirefoxResponseTerminal(details, "failed"), filter);
 }

@@ -751,6 +751,9 @@ impl DownloadApplication {
                 format!("已导出:{file_name}"),
                 cx,
             );
+            if pending.format == "chrome" {
+                self.request_browser_registration(uuid::Uuid::new_v4(), cx);
+            }
             info!(event = "download.browser_extension.exported", operation_id = %pending.operation_id,
                 format = pending.format, elapsed_ms, "browser extension export completed");
         } else {

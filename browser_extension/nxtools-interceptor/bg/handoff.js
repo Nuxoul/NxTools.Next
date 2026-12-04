@@ -17,9 +17,16 @@ async function sendBlobResourceViaContentScript(resource) {
     filename: buildResourceFileName(resource)
   };
   let infoResult = await sendMessageToTab(tabId, infoMessage, target);
-  if (!(infoResult.ok && infoResult.response?.ok) && Number.isInteger(frameId)) {
+  let resolvedTarget = target;
+  if (!(infoResult.ok && infoResult.response?.ok)) {
     const frameResults = await sendMessageToTabFrames(tabId, infoMessage);
-    infoResult = frameResults.find((item) => item.ok && item.response?.ok) || infoResult;
+    const matched = frameResults.find((item) => item.ok && item.response?.ok);
+    if (matched) {
+      infoResult = matched;
+      if (Number.isInteger(matched.frameId)) {
+        resolvedTarget = { frameId: matched.frameId };
+      }
+    }
   }
   if (!(infoResult.ok && infoResult.response?.ok)) {
     return {
@@ -67,11 +74,7 @@ async function sendBlobResourceViaContentScript(resource) {
     expectedSize: metadata.size,
     chunkBytes
   };
-  let uploadResult = await sendMessageToTab(tabId, uploadMessage, target);
-  if (!(uploadResult.ok && uploadResult.response?.ok) && Number.isInteger(frameId)) {
-    const frameResults = await sendMessageToTabFrames(tabId, uploadMessage);
-    uploadResult = frameResults.find((item) => item.ok && item.response?.ok) || uploadResult;
-  }
+  const uploadResult = await sendMessageToTab(tabId, uploadMessage, resolvedTarget);
   if (!(uploadResult.ok && uploadResult.response?.ok)) {
     return {
       ok: false,

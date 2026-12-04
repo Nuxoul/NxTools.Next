@@ -239,6 +239,8 @@
       cookieContext: _cookieContext,
       referer: _referer,
       pageUrl: _pageUrl,
+      frameUrl: _frameUrl,
+      frameDocumentId: _frameDocumentId,
       pendingBatchHandoffId: _pendingBatchHandoffId,
       ...presentation
     } = resource || {};
@@ -258,6 +260,8 @@
       pageUrl: _pageUrl,
       pageTitle: _pageTitle,
       pageKey: _pageKey,
+      frameUrl: _frameUrl,
+      frameDocumentId: _frameDocumentId,
       ...persistent
     } = resource || {};
     return persistent;

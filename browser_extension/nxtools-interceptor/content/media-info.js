@@ -154,10 +154,23 @@
 
   function firstSrcsetUrl(srcset) {
     const text = String(srcset || "").trim();
-    if (!text) {
-      return "";
+    let i = 0, lastUrl = "";
+    while (i < text.length) {
+      while (i < text.length && (text[i] === "," || /\s/.test(text[i]))) i += 1;
+      const start = i;
+      while (i < text.length && !/\s/.test(text[i])) i += 1;
+      const token = text.slice(start, i);
+      if (token.endsWith(",")) lastUrl = token.replace(/,+$/, "") || lastUrl;
+      else if (token) {
+        lastUrl = token;
+        for (let parens = false; i < text.length; i += 1) {
+          if (text[i] === "(") parens = true;
+          else if (text[i] === ")") parens = false;
+          else if (text[i] === "," && !parens) { i += 1; break; }
+        }
+      }
     }
-    return text.split(",").map((part) => part.trim().split(/\s+/, 1)[0]).filter(Boolean).pop() || "";
+    return lastUrl;
   }
 
   function mediaMimeFromElement(element) {

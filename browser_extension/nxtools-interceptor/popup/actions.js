@@ -63,7 +63,7 @@ function sendMessage(message, timeoutMs = 10000) {
 }
 
 function messageTone(text) {
-  if (/失败|超时|错误|拒绝|无法|未接受|不可用|重试/.test(text || "")) return "error";
+  if (/失败|超时|错误|拒绝|无法|未接受|不可用|重试|未注册|未获允许|已断开|未运行|不存在|不支持|未确认|无效|受保护|尚未完成|请使用|请选择|没有可|不是可|超过|已变化|不能提交|请更正/.test(text || "")) return "error";
   if (text === "确认窗口已打开，尚未创建任务") return "status";
   if (/^正在|中…?$|…$/.test(text || "")) return "status";
   return "success";
@@ -71,10 +71,10 @@ function messageTone(text) {
 
 // The status bar only occupies space while there is feedback. Errors stay until
 // dismissed or replaced; progress stays until replaced; success fades after 4s.
-function setMessage(text) {
+function setMessage(text, explicitTone = "") {
   clearTimeout(messageHideTimer);
   const value = String(text || "");
-  const tone = messageTone(value);
+  const tone = explicitTone || messageTone(value);
   elements.messageText.textContent = value;
   elements.messageText.dataset.tone = tone;
   if (statusFooter) {
@@ -238,12 +238,18 @@ async function toggleFeature(feature, button) {
   button.disabled = true;
   button.setAttribute("aria-busy", "true");
   try {
-    setMessage("正在切换功能");
+    setMessage("正在切换功能", "status");
     const state = await sendMessage({ type: "popup_toggle_feature", feature, currentView }, 12000);
+    if (state?.ok === false) {
+      throw new Error(state.message || "切换功能失败");
+    }
     render(state);
-    setMessage(state.operationResult?.message || "功能状态已更新");
+    setMessage(
+      state.operationResult?.message || "功能状态已更新",
+      state.operationResult?.ok === false ? "error" : ""
+    );
   } catch (error) {
-    setMessage(error instanceof Error ? error.message : "切换功能失败");
+    setMessage(error instanceof Error ? error.message : "切换功能失败", "error");
   } finally {
     button.disabled = false;
     button.removeAttribute("aria-busy");
@@ -263,9 +269,9 @@ async function mediaAction(payload) {
   try {
     const result = await sendMessage({ type: "popup_media_action", index: localIndex,
       frameId: playback.frameId || 0, payload }, 12000);
-    setMessage(result.message || (result.ok ? "媒体操作已发送" : "媒体操作失败"));
+    setMessage(result.message || (result.ok ? "媒体操作已发送" : "媒体操作失败"), result.ok ? "" : "error");
     await refresh({ force: true });
-  } catch (error) { setMessage(error instanceof Error ? error.message : "媒体操作失败"); }
+  } catch (error) { setMessage(error instanceof Error ? error.message : "媒体操作失败", "error"); }
   finally {
     mediaActionInFlight = false;
     endBusy(null);
@@ -332,9 +338,12 @@ async function testConnection() {
     const status = await sendMessage({ type: "popup_test_connection" }, 9000);
     renderConnection(status || {});
     const presentation = connectionPresentation(status || {});
-    setMessage(status?.ok ? presentation.message : `${presentation.message}：${presentation.guidance}`);
+    setMessage(
+      status?.ok ? presentation.message : `${presentation.message}：${presentation.guidance}`,
+      status?.ok ? "success" : "error"
+    );
   } catch (error) {
-    setMessage(error instanceof Error ? error.message : "连接测试失败");
+    setMessage(error instanceof Error ? error.message : "连接测试失败", "error");
   } finally {
     setButtonGroupBusy(buttons, false);
     endBusy(null);
@@ -464,12 +473,16 @@ function bindPopupEvents() {
     beginBusy(elements.clearResourcesButton, "清空中");
     try {
       const tabId = currentState?.activeTab?.id || 0;
+      const clearedIds = new Set((currentState?.currentResources || []).map((item) => item.id));
       const state = await sendMessage({ type: "popup_clear_resources", tabId, currentView }, 9000);
-      selectedResourceIds.clear();
+      if (state?.ok === false) {
+        throw new Error(state.message || "清空失败");
+      }
+      for (const id of clearedIds) selectedResourceIds.delete(id);
       render(state);
       setMessage("已清空当前页面资源");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "清空失败");
+      setMessage(error instanceof Error ? error.message : "清空失败", "error");
     } finally {
       endBusy(elements.clearResourcesButton);
     }
@@ -483,7 +496,7 @@ function bindPopupEvents() {
 
   elements.batchResourcesButton.addEventListener("click", async () => {
     if (selectedResourceIds.size === 0 || selectedResourceIds.size > 32) {
-      setMessage("请选择 1–32 个普通 HTTP/HTTPS 资源");
+      setMessage("请选择 1–32 个普通 HTTP/HTTPS 资源", "error");
       return;
     }
     beginBusy(elements.batchResourcesButton, "提交中");
@@ -495,10 +508,10 @@ function bindPopupEvents() {
       for (const resourceId of result.acceptedResourceIds || []) {
         selectedResourceIds.delete(resourceId);
       }
-      setMessage(result.message || (result.ok ? "资源已加入队列" : "批量提交失败"));
+      setMessage(result.message || (result.ok ? "资源已加入队列" : "批量提交失败"), result.ok ? "" : "error");
       await refresh({ force: true });
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "批量提交失败");
+      setMessage(error instanceof Error ? error.message : "批量提交失败", "error");
     } finally {
       endBusy(elements.batchResourcesButton);
       updateBatchBar();

@@ -89,6 +89,7 @@ function resourcesForPopup(activeTabId) {
 
 async function buildPopupState(preferredMediaIndex = null, currentView = "tasks") {
   const settings = await getSettings();
+  await ensurePersistentResourcesLoaded();
   const status = await checkApiStatus();
   const tab = await activeTab();
   const tabId = tab?.id || lastActiveTabId || 0;
@@ -99,7 +100,7 @@ async function buildPopupState(preferredMediaIndex = null, currentView = "tasks"
   }
 
   const resources = resourcesForPopup(tabId);
-  const savedIndex = selectedMediaIndexByTab.get(tabId) ?? 0;
+  const savedIndex = selectedMediaIndexByTab.has(tabId) ? selectedMediaIndexByTab.get(tabId) : null;
   const requestedIndex = Number.isInteger(preferredMediaIndex) ? preferredMediaIndex : savedIndex;
   const mediaState = shouldReadMedia
     ? await getMediaState(tabId, requestedIndex)
@@ -107,7 +108,7 @@ async function buildPopupState(preferredMediaIndex = null, currentView = "tasks"
         mediaItems: [],
         mediaPlaybackState: {
           available: false,
-          message: "切换到高级页后检测页面媒体",
+          message: "切换到媒体工具页后检测页面媒体",
           tabId: tabId || null,
           frameId: 0,
           mediaIndex: -1,

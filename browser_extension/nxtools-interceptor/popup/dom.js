@@ -13,7 +13,7 @@ let viewSelectionRevision = 0;
 let lastHandledLinkReviewId = "";
 let localLinkReviewStatus = null;
 const inspectingResourceIds = new Set();
-let selectedMediaIndex = 0;
+let selectedMediaIndex = null;
 let refreshTimer = null;
 let refreshInFlight = null;
 let busyActionCount = 0;
@@ -180,8 +180,8 @@ function collectSettings() {
     mediaOverlayEnabled: elements.mediaOverlayEnabled.checked,
     dropTargetEnabled: elements.dropTargetEnabled.checked,
     dropTargetPosition: elements.dropTargetPosition.value,
-    dropTargetWidth: Math.max(96, Math.min(360, Number(elements.dropTargetWidth.value || 188))),
-    dropTargetHeight: Math.max(48, Math.min(220, Number(elements.dropTargetHeight.value || 86))),
+    dropTargetWidth: Math.max(96, Math.min(360, Number.isFinite(Number(elements.dropTargetWidth.value)) && elements.dropTargetWidth.value.trim() !== "" ? Number(elements.dropTargetWidth.value) : 188)),
+    dropTargetHeight: Math.max(48, Math.min(220, Number.isFinite(Number(elements.dropTargetHeight.value)) && elements.dropTargetHeight.value.trim() !== "" ? Number(elements.dropTargetHeight.value) : 86)),
     eraseBrowserHistory: elements.eraseBrowserHistory.checked,
     includeRequestHeaders: elements.includeRequestHeaders.checked,
     includeCookies: elements.includeCookies.checked

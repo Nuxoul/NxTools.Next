@@ -293,7 +293,7 @@ function payloadResourceIndexMap(payload) {
 
 function payloadResourceIndex(resource, indexMap) {
   const key = normalizeResourceUrlKey(resource?.url || "");
-  return key && indexMap.has(key) ? indexMap.get(key) : Number.MAX_SAFE_INTEGER;
+  return key && indexMap.has(key) ? indexMap.get(key) : Infinity;
 }
 
 function payloadCandidateInfo(resource, candidateMap) {
@@ -605,6 +605,35 @@ async function downloadPageMedia(sender, payload = {}) {
     };
   }
 
+  const userSelectedUrl = String(payload.selectedResourceUrl || "");
+  if (userSelectedUrl) {
+    const selectedResource = findResourceByUrl(userSelectedUrl, tabId);
+    if (selectedResource && canSendOneClickResource(selectedResource)) {
+      sendExtensionLog("info", "page_media_resource_selected", "页面媒体已按用户选择发送资源", {
+        reason: "user_selected_resource",
+        url: selectedResource.url,
+        selectionUrl: payload.selectionUrl || "",
+        tabId,
+        resolution: resourceResolutionText(selectedResource)
+      }, 10000);
+      return sendResource(selectedResource.id);
+    }
+    if (isHttpUrl(userSelectedUrl)) {
+      sendExtensionLog("info", "page_media_resource_selected", "页面媒体已按用户选择发送直连 URL", {
+        reason: "user_selected_url",
+        url: userSelectedUrl,
+        selectionUrl: payload.selectionUrl || "",
+        tabId
+      }, 10000);
+      return sendUrl(userSelectedUrl, {
+        cookieSource: { ...cookieSourceDetails(sender.tab), tabId },
+        fileName: cleanFileName(payload.selectedResourceFileName || "") || payload.filename || getFileNameFromUrl(userSelectedUrl),
+        referrer: payload.href || sender.tab?.url || "",
+        size: Number(payload.selectedResourceSize || payload.size || 0)
+      });
+    }
+  }
+
   const siteSelection = pickSiteMediaResources(resources, payload);
   if (siteSelection?.resources.length === 1) {
     return sendResource(siteSelection.resources[0].id);
@@ -627,7 +656,7 @@ async function downloadPageMedia(sender, payload = {}) {
     };
   }
 
-  const explicitUrl = String(payload.selectedResourceUrl || (payload.forceDirectResource ? payload.url : "") || "");
+  const explicitUrl = String(payload.forceDirectResource ? payload.url : "");
   if (explicitUrl) {
     const explicitResource = findResourceByUrl(explicitUrl, tabId);
     if (explicitResource && canSendOneClickResource(explicitResource)) {
@@ -650,9 +679,9 @@ async function downloadPageMedia(sender, payload = {}) {
       }, 10000);
       return sendUrl(explicitUrl, {
         cookieSource: { ...cookieSourceDetails(sender.tab), tabId },
-        fileName: payload.filename || getFileNameFromUrl(explicitUrl),
+        fileName: cleanFileName(payload.selectedResourceFileName || "") || payload.filename || getFileNameFromUrl(explicitUrl),
         referrer: payload.href || sender.tab?.url || "",
-        size: Number(payload.size || 0)
+        size: Number(payload.selectedResourceSize || payload.size || 0)
       });
     }
   }

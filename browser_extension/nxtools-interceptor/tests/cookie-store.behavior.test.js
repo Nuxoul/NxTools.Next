@@ -163,9 +163,20 @@ test("REF-02 same URL request snapshots select source credentials, not latest UR
 test("REF-02 every context fallback URL queries the same originating store", async () => {
   const bg = loadBackground({ browser: "firefox", desktop: desktop() }); await bg.settle();
   const queries = installCookies(bg);
-  const payload = await download(bg, item(34, { cookieStoreId: "firefox-container-4", referrer: "https://www.youtube.com/watch?v=fixture" }));
+  const gvUrl = "https://rr1---sn-fixture.googlevideo.com/videoplayback?id=1";
+  const payload = await download(bg, item(34, { url: gvUrl, finalUrl: gvUrl, cookieStoreId: "firefox-container-4", referrer: "https://www.youtube.com/watch?v=fixture" }));
   assert.equal(queries.length, 5); assert.ok(queries.every(query => query.storeId === "firefox-container-4"));
   assert.equal(payload.cookie, "session=firefox-container-4");
+});
+
+test("cross-origin download never leaks referring page cookies to a third-party target", async () => {
+  const bg = loadBackground({ browser: "firefox", desktop: desktop() }); await bg.settle();
+  const queries = installCookies(bg);
+  await download(bg, item(340, { cookieStoreId: "firefox-container-4", referrer: "https://bank.example.test/account" }));
+  assert.deepEqual(queries, [{ url: URL, storeId: "firefox-container-4" }]);
+  queries.length = 0;
+  await download(bg, item(341, { cookieStoreId: "firefox-container-4", referrer: "https://www.youtube.com/watch?v=fixture" }));
+  assert.deepEqual(queries, [{ url: URL, storeId: "firefox-container-4" }]);
 });
 
 test("REF-02 Chromium private download never borrows a normal tab's captured credentials", async () => {

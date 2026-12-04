@@ -7,6 +7,7 @@
 async function captureNetworkResource(details) {
   let owner = details.tabId > 0 ? bucketForTab(details.tabId) : null;
   const settings = await getSettings();
+  await ensurePersistentResourcesLoaded();
   if (!settings.captureResources || !isHttpUrl(details.url) || !isUsableGoogleVideoUrl(details.url)) {
     return;
   }
@@ -22,17 +23,7 @@ async function captureNetworkResource(details) {
   meta.size = Number(meta.size || 0) > 0 ? meta.size : Number(redirectHint?.size || 0);
   meta.supportsRange = Boolean(meta.supportsRange || redirectHint?.supportsRange);
   const filename = ensureFileNameForUrl(meta.filename || getFileNameFromUrl(details.url), details.url, meta.mime);
-  const extension = getFileExtension(filename || details.url) || extensionFromMime(meta.mime) || "";
   if (details.type !== "media" && !shouldTrackBlobSource(details, { ...meta, filename }) && !shouldCaptureOpaqueBinaryResponse(details, { ...meta, filename })) {
-    if (details.type === "media") {
-      sendExtensionLog("warn", "resource_rejected", "浏览器标记为媒体但未通过资源类型识别", {
-        reason: "unsupported_media_resource",
-        url: details.url,
-        mime: meta.mime,
-        extension,
-        statusCode: details.statusCode
-      }, 30000);
-    }
     return;
   }
 
@@ -55,8 +46,13 @@ async function captureNetworkResource(details) {
   if (tab && !matchesRequestContext({ ...cookieSourceDetails(tab), tabId: resolvedTabId, tabIdObserved: true }, source)) {
     tab = null;
   }
+  const inheritedHeaders = { ...(redirectHint?.headers || {}) };
+  if (redirectHint?.sourceUrl && !sameOriginUrls(redirectHint.sourceUrl, details.url)) {
+    delete inheritedHeaders.authorization;
+    delete inheritedHeaders.cookie;
+  }
   const headers = {
-    ...(redirectHint?.headers || {}),
+    ...inheritedHeaders,
     ...(headerSnapshot?.headers || {})
   };
   const referer = headers.referer ||
@@ -129,6 +125,7 @@ function shouldCaptureRequestResource(details) {
 async function captureRequestResource(details) {
   let owner = details.tabId > 0 ? bucketForTab(details.tabId) : null;
   const settings = await getSettings();
+  await ensurePersistentResourcesLoaded();
   if (!settings.captureResources || !shouldCaptureRequestResource(details)) {
     return;
   }
@@ -186,12 +183,13 @@ async function captureRequestResource(details) {
   }, owner);
 }
 
-async function capturePageResource(sender, payload) {
+async function capturePageResource(sender, payload, options = {}) {
   const tabId = sender.tab?.id || lastActiveTabId || 0;
   const owner = tabId > 0 ? bucketForTab(tabId) : null;
   const payloadUrl = boundedCapturedUrl(payload?.url);
   const settings = await getSettings();
-  if (!settings.captureResources || !payloadUrl || !/^(https?:|blob:)/i.test(payloadUrl)) {
+  await ensurePersistentResourcesLoaded();
+  if ((!options.ignoreCaptureToggle && !settings.captureResources) || !payloadUrl || !/^(https?:|blob:)/i.test(payloadUrl)) {
     return;
   }
   if (!isSiteEnabled(sender.tab?.url, payload?.pageUrl, payload?.href)) {
@@ -228,7 +226,14 @@ async function capturePageResource(sender, payload) {
     id: `${tabId}:${normalizeResourceUrlKey(payloadUrl)}`,
     tabId,
     frameId,
+    frameDocumentId: String(sender.documentId || ""),
+    frameUrl: boundedCapturedUrl(sender.url || payload.href || ""),
     url: payloadUrl,
+    ...(payloadUrl.startsWith("blob:") && sourceUrl ? {
+      sourceUrl,
+      sourceMime,
+      sourceSize: Number(payload.sourceSize || payload.size || 0)
+    } : {}),
     pageKey: String(payload.pageKey || ""),
     pageTitle: tab?.title || "",
     pageUrl: pageContext.pageUrl,
@@ -266,6 +271,8 @@ async function capturePageResource(sender, payload) {
       id: `${tabId}:${normalizeResourceUrlKey(sourceUrl)}`,
       tabId,
       frameId,
+      frameDocumentId: String(sender.documentId || ""),
+      frameUrl: boundedCapturedUrl(sender.url || payload.href || ""),
       url: sourceUrl,
       pageKey: String(payload.pageKey || ""),
       blobUrl: payloadUrl,

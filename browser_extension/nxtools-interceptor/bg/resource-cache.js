@@ -165,6 +165,7 @@ function serializeResources() {
   pruneResources();
   const result = {};
   for (const [tabId, bucket] of resourcesByTab) {
+    if (bucket.size === 0) continue;
     result[String(tabId)] = NxToolsCapturePolicy.uniqueCapturedResources([...bucket.values()])
       .sort((left, right) => right.capturedAt - left.capturedAt)
       .slice(0, RESOURCE_LIMIT_PER_TAB)
@@ -206,16 +207,19 @@ async function loadPersistentResources() {
     [STORAGE_DISABLED_SITES_KEY]: []
   });
 
-  lastActiveTabId = Number(stored[STORAGE_LAST_TAB_KEY] || 0);
+  if (!lastActiveTabId) {
+    lastActiveTabId = Number(stored[STORAGE_LAST_TAB_KEY] || 0);
+  }
   loadDisabledSites(stored[STORAGE_DISABLED_SITES_KEY]);
   mobileUserAgentTabs.clear();
   for (const tabId of stored[STORAGE_MOBILE_UA_TABS_KEY] || []) {
     if (Number.isInteger(tabId) && tabId > 0) {
       mobileUserAgentTabs.add(tabId);
-      void updateMobileUserAgentRule(tabId, true);
+      void Promise.resolve(updateMobileUserAgentRule(tabId, true)).catch(() => {});
     }
   }
 
+  const liveResources = [...new Set(resourcesById.values())];
   resourcesByTab.clear();
   resourcesById.clear();
   for (const [tabIdText, resources] of Object.entries(stored[STORAGE_RESOURCE_KEY] || {})) {
@@ -231,11 +235,30 @@ async function loadPersistentResources() {
     }
     enforceResourceCapacity(tabId);
   }
+  for (const resource of liveResources) {
+    if (!resource?.id || !resource?.url || !isUsableGoogleVideoUrl(resource.url)) continue;
+    indexCachedResource(resource);
+    if (Number.isInteger(resource.tabId) && resource.tabId > 0) {
+      enforceResourceCapacity(resource.tabId);
+    }
+  }
   pruneResources();
   await chrome.storage.local.set({
     [STORAGE_RESOURCE_KEY]: serializeResources(),
     [STORAGE_LAST_TAB_KEY]: lastActiveTabId
   });
+}
+
+async function ensurePersistentResourcesLoaded() {
+  if (persistentResourcesLoaded) return;
+  if (!persistentResourcesLoadPromise) {
+    persistentResourcesLoadPromise = loadPersistentResources().then(() => {
+      persistentResourcesLoaded = true;
+    }, () => {}).finally(() => {
+      persistentResourcesLoadPromise = null;
+    });
+  }
+  return persistentResourcesLoadPromise;
 }
 
 function clearTabResources(tabId) {
@@ -256,7 +279,7 @@ function clearTabResources(tabId) {
 function clearTab(tabId) {
   clearTabResources(tabId);
   if (mobileUserAgentTabs.delete(tabId)) {
-    void updateMobileUserAgentRule(tabId, false);
+    void Promise.resolve(updateMobileUserAgentRule(tabId, false)).catch(() => {});
     void persistFeatureState();
   }
 }

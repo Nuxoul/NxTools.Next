@@ -38,6 +38,8 @@
   let selectedMediaIndex = 0;
   let resetTimer = 0;
   let lastPageKey = "";
+  let pageHookInjected = false;
+  const isHtmlDocument = () => !document.contentType || /html/i.test(document.contentType);
 
   function resetMediaCandidatesForNavigation(reason = "navigation") {
     const nextKey = currentPageKey();
@@ -51,12 +53,14 @@
     detectedCount = 0;
     overlayDismissed = false;
     scheduleOverlayUpdate();
-    safeRuntimeSendMessage({
-      type: "content_page_context_changed",
-      href: location.href,
-      pageKey: nextKey,
-      reason
-    });
+    if (!window.top || window === window.top) {
+      safeRuntimeSendMessage({
+        type: "content_page_context_changed",
+        href: location.href,
+        pageKey: nextKey,
+        reason
+      });
+    }
     return true;
   }
 
@@ -269,16 +273,14 @@
   }
 
   function installPageHook() {
-    if (!document.documentElement || document.getElementById("nxToolsPageHookScript")) {
-      return;
-    }
-
+    if (pageHookInjected || !isHtmlDocument() || !document.documentElement || document.getElementById("nxToolsPageHookScript")) return;
+    pageHookInjected = true;
     const script = document.createElement("script");
     script.id = "nxToolsPageHookScript";
     script.src = chrome.runtime.getURL("page-hook.js");
     script.async = false;
     script.onload = () => script.remove();
-    script.onerror = () => script.remove();
+    script.onerror = () => { pageHookInjected = false; script.remove(); };
     (document.documentElement || document.head || document.body).appendChild(script);
   }
 
@@ -556,7 +558,9 @@
   }
 
   function ensureOverlay() {
-    if (overlayHost || !document.documentElement) {
+    if (!isHtmlDocument() || !document.documentElement) return null;
+    if (overlayHost) {
+      if (overlayHost.isConnected === false) document.documentElement.appendChild(overlayHost);
       return overlayHost;
     }
 
@@ -755,8 +759,10 @@
 
       button.disabled = true;
       setStatus("读取资源");
+      const pageKeyAtClick = currentPageKey();
       const choices = await resourceChoiceCandidates(selected);
       button.disabled = false;
+      if (currentPageKey() !== pageKeyAtClick || overlayDismissed) { setStatus(""); return; }
       if (choices.length > 0) {
         showResourceChoices(selected, choices);
         return;
@@ -786,21 +792,23 @@
 
   function updateOverlayPosition() {
     updateQueued = false;
-    const host = ensureOverlay();
-    if (!host || !overlayEnabled || overlayDismissed) {
-      if (host) {
+    if (!overlayEnabled || overlayDismissed) {
+      if (overlayHost) {
         closeOverlayPanel(false);
-        host.style.display = "none";
+        overlayHost.style.display = "none";
       }
       return;
     }
-
     const selected = findActiveMedia();
     if (!selected) {
-      closeOverlayPanel(false);
-      host.style.display = "none";
+      if (overlayHost) {
+        closeOverlayPanel(false);
+        overlayHost.style.display = "none";
+      }
       return;
     }
+    const host = ensureOverlay();
+    if (!host) return;
 
     host.style.display = "block";
     const shadowRoot = host.shadowRoot;
@@ -1022,7 +1030,9 @@
   }
 
   function ensureDropTarget() {
-    if (dropTargetHost || !document.documentElement) {
+    if (!isHtmlDocument() || !document.documentElement) return null;
+    if (dropTargetHost) {
+      if (dropTargetHost.isConnected === false) document.documentElement.appendChild(dropTargetHost);
       return dropTargetHost;
     }
 
@@ -1140,17 +1150,7 @@
   }
 
   function handleDragLeave(event) {
-    if (!dropTargetVisible) {
-      return;
-    }
-
-    const x = Number(event.clientX || 0);
-    const y = Number(event.clientY || 0);
-    const stillInsideViewport = x > 0 && y > 0 && x < innerWidth && y < innerHeight;
-    if (event.relatedTarget || stillInsideViewport) {
-      return;
-    }
-
+    if (!dropTargetVisible || event.relatedTarget) return;
     hideDropTargetSoon();
   }
 
@@ -1179,13 +1179,10 @@
     }
 
     const url = urlFromDragData(event.dataTransfer);
+    hideDropTargetNow();
+    if (!url) return;
     event.preventDefault();
     event.stopPropagation();
-    hideDropTargetNow();
-
-    if (!url) {
-      return;
-    }
 
     safeRuntimeSendMessage({
       type: "drop_target_download",
@@ -1276,7 +1273,7 @@
       type: "content_direct_download_request",
       url: absoluteUrl,
       href: location.href,
-      filename: anchor.getAttribute("download") || anchor.getAttribute("title") || anchor.textContent || filenameFromUrl(absoluteUrl)
+      filename: anchor.getAttribute("download") || filenameFromUrl(absoluteUrl) || anchor.getAttribute("title") || anchor.textContent
     }, (result, lastError) => {
       if (!lastError && result?.ok !== false) {
         return;

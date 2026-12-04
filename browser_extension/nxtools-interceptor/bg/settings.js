@@ -38,6 +38,7 @@ function isSiteEnabled(...urls) {
 }
 
 async function setSiteEnabled(host, enabled) {
+  await ensurePersistentResourcesLoaded();
   const key = String(host || "").trim().toLowerCase();
   if (!key) {
     return false;
@@ -155,6 +156,7 @@ async function setCapturePaused(paused) {
 }
 
 async function automaticCaptureDecision(item, settings) {
+  await ensurePersistentResourcesLoaded();
   if (!settings.interceptDownloads || await getCapturePaused()) {
     return { state: "skipped", reason: "temporarily_paused" };
   }

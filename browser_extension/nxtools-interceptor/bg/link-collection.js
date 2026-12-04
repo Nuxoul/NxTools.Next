@@ -25,7 +25,14 @@ function collectDocumentLinks(mode, selectedText = "") {
   if (mode === "selection") {
     const text = String(selectedText || selection || "").slice(0, 64 * 1024);
     for (const match of text.matchAll(/https?:\/\/[^\s<>"`]+/gi)) {
-      add(match[0].replace(/[.,;]+$/, ""));
+      let candidate = match[0].replace(/[.,;'"\u3002\uff0c\uff1b\uff01\uff1f\u3001\u3011\u300b\u300d\u300f\uff09]+$/, "");
+      while (candidate.endsWith(")") && (candidate.split("(").length - 1) < (candidate.split(")").length - 1)) {
+        candidate = candidate.slice(0, -1);
+      }
+      while (candidate.endsWith("]") && (candidate.split("[").length - 1) < (candidate.split("]").length - 1)) {
+        candidate = candidate.slice(0, -1);
+      }
+      add(candidate);
       if (links.length >= 120) break;
     }
   }

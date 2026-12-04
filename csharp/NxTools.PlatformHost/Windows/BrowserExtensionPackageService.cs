@@ -212,6 +212,20 @@ public static class BrowserExtensionPackageService
         }
     }
 
+    private static bool ShouldIncludePackagedFile(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath)) return false;
+        if (relativePath.StartsWith("tests/", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(relativePath, "README.md", StringComparison.OrdinalIgnoreCase)) return false;
+        var fileName = Path.GetFileName(relativePath);
+        if (string.Equals(fileName, ".DS_Store", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileName, "Thumbs.db", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
+    }
+
     private static void CreateZipFile(
         string sourceDirectory,
         string destinationPath,
@@ -229,6 +243,10 @@ public static class BrowserExtensionPackageService
                      .Order(StringComparer.OrdinalIgnoreCase))
         {
             var relativePath = Path.GetRelativePath(sourceDirectory, file).Replace('\\', '/');
+            if (!ShouldIncludePackagedFile(relativePath))
+            {
+                continue;
+            }
             var entry = archive.CreateEntry(relativePath, CompressionLevel.Fastest);
 
             if (string.Equals(relativePath, "manifest.json", StringComparison.OrdinalIgnoreCase) &&
@@ -255,6 +273,9 @@ public static class BrowserExtensionPackageService
         var manifestPath = Path.Combine(sourceDirectory, "manifest.json");
         var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))?.AsObject()
                        ?? throw new InvalidDataException("浏览器扩展 manifest.json 无法解析。");
+
+        manifest.Remove("key");
+        manifest.Remove("minimum_chrome_version");
 
         if (manifest["permissions"] is JsonArray permissions)
         {

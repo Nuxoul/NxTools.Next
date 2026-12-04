@@ -193,6 +193,10 @@ function getFileExtension(value) {
   }
 
   name = name.split(/[?#]/, 1)[0];
+  const slash = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+  if (slash >= 0) {
+    name = name.slice(slash + 1);
+  }
   const index = name.lastIndexOf(".");
   return index >= 0 ? name.slice(index + 1).toLowerCase() : "";
 }

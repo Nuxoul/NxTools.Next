@@ -226,11 +226,14 @@ try {
     }
     Copy-PackageFile (Join-Path $packageBuild 'host-publish\NxTools.PlatformHost.exe') (Join-Path $destination 'NxTools.PlatformHost.exe')
     $packagedBrowserExtensionRoot = Join-Path $destination 'browser_extension'
-    New-Item -ItemType Directory -Force -Path $packagedBrowserExtensionRoot | Out-Null
-    Copy-Item '.\browser_extension\nxtools-interceptor' `
-        $packagedBrowserExtensionRoot `
-        -Recurse `
-        -Force
+    $packagedExtensionDir = Join-Path $packagedBrowserExtensionRoot 'nxtools-interceptor'
+    if (Test-Path -LiteralPath $packagedExtensionDir) {
+        Remove-Item -LiteralPath $packagedExtensionDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $packagedExtensionDir | Out-Null
+    Get-ChildItem -LiteralPath '.\browser_extension\nxtools-interceptor' -Force |
+        Where-Object { $_.Name -notin @('tests', 'README.md', '.DS_Store', 'Thumbs.db') } |
+        Copy-Item -Destination $packagedExtensionDir -Recurse -Force
     Copy-Item '.\LICENSE-MIT', '.\LICENSE-APACHE', '.\THIRD_PARTY_NOTICES.md' $destination
     & python (Join-Path $PSScriptRoot 'package-archive-source.py') `
         --output (Join-Path $root 'artifacts\installer\third_party\archive-worker\archive-worker-source.zip')

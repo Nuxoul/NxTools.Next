@@ -229,12 +229,19 @@ async function ensureDesktopConnection(force = false) {
     if (Date.now() - desktopConnectStartedAt < DESKTOP_CONNECT_TIMEOUT_MS) {
       return desktopConnectPromise;
     }
-    closeDesktopPort();
+    const rejectPrevious = desktopConnectReject;
+    desktopConnectReject = null;
     desktopConnectPromise = null;
+    closeDesktopPort();
+    rejectPrevious?.(desktopHandoffError("连接 NxTools Native Messaging 超时", "handoff_timeout", "connect_timeout", "connection_timeout"));
   }
 
   if (force) {
+    const rejectPrevious = desktopConnectReject;
+    desktopConnectReject = null;
+    desktopConnectPromise = null;
     closeDesktopPort();
+    rejectPrevious?.(desktopHandoffError("原生连接已重置", "handoff_disconnected", "port_disconnected", "connection_lost"));
   }
 
   connectionState = "connecting";
@@ -251,6 +258,13 @@ async function ensureDesktopConnection(force = false) {
     }
     desktopPort = port;
     let settled = false;
+    const rejectOnce = (error) => {
+      if (settled) return;
+      settled = true;
+      if (desktopConnectReject === rejectOnce) desktopConnectReject = null;
+      reject(error);
+    };
+    desktopConnectReject = rejectOnce;
 
     const fail = (message, reason = "desktop_unavailable", boundaryCode = "connect_failed", code = "desktop_unavailable") => {
       if (desktopPort !== port) return;
@@ -260,10 +274,7 @@ async function ensureDesktopConnection(force = false) {
       connectionFailureCode = code;
       connectionMessage = disconnectedStatus().message;
       desktopConnectPromise = null;
-      if (!settled) {
-        settled = true;
-        reject(desktopHandoffError(connectionMessage, reason, boundaryCode, code));
-      }
+      rejectOnce(desktopHandoffError(connectionMessage, reason, boundaryCode, code));
       try { port.disconnect(); } catch { /* Already disconnected. */ }
     };
 
@@ -284,6 +295,7 @@ async function ensureDesktopConnection(force = false) {
         connectionState = "connected";
         connectionMessage = message.message || "Native Messaging 已连接 NxTools";
         desktopConnectPromise = null;
+        if (desktopConnectReject === rejectOnce) desktopConnectReject = null;
         resolve(port);
         scheduleDesktopIdleRelease();
       }
@@ -302,10 +314,7 @@ async function ensureDesktopConnection(force = false) {
       connectionFailureCode = nativeConnectionCode(runtimeError, settled ? "connection_lost" : "desktop_unavailable");
       connectionMessage = disconnectedStatus().message;
       rejectPendingDesktopRequests("与 NxTools 的 Native Messaging 连接已断开");
-      if (!settled) {
-        settled = true;
-        reject(desktopHandoffError(connectionMessage, "desktop_unavailable", "connect_failed", connectionFailureCode));
-      }
+      rejectOnce(desktopHandoffError(connectionMessage, "desktop_unavailable", "connect_failed", connectionFailureCode));
       // A future user request may reconnect; idle disconnect never restarts a host.
     });
 
@@ -346,9 +355,6 @@ async function sendDesktopRequest(type, payload = {}, timeoutMs = 12000, request
   };
   if (new TextEncoder().encode(JSON.stringify(message)).byteLength > MAX_NATIVE_REQUEST_BYTES) {
     throw desktopHandoffError("发送到 NxTools 的消息超过 256 KiB 上限", "desktop_refused", "request_too_large");
-  }
-  if (type === "create_task" && lastHandoff?.correlationId === requestId && lastHandoff.state === "submitting") {
-    emitBrowserHandoffState(lastHandoff);
   }
 
   return await new Promise((resolve, reject) => {

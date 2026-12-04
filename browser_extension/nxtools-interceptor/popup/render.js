@@ -55,16 +55,40 @@ function inspectionPanel(resource) {
     el("p", { text: isProtectedResource(resource) ? `${message} 此资源已禁止选择和发送。` : message }));
 }
 
+let expandedPreviewCache = { key: "", node: null };
+
+function releaseExpandedPreviewMedia() {
+  if (!expandedPreviewCache.node) return;
+  const node = expandedPreviewCache.node;
+  expandedPreviewCache = { key: "", node: null };
+  node.remove();
+  if (node.tagName === "VIDEO" || node.tagName === "AUDIO") {
+    node.removeAttribute("src");
+    node.load();
+  }
+}
+
 function expandedPreview(resource) {
   const kind = previewKind(resource);
   const url = resource.url || "";
   const name = resource.filename || compactUrl(url) || "resource";
   const details = resourceDetails(resource);
-  const media = !url || !kind
-    ? null
-    : kind === "image"
-      ? el("img", { attrs: { src: url, alt: name } })
-      : el(kind, { attrs: { src: url, controls: "", preload: "metadata", ...(kind === "video" ? { playsinline: "" } : {}) } });
+  const canRenderMedia = Boolean(url && kind && isHttpSource(url));
+  let media = null;
+  if (canRenderMedia) {
+    const key = `${resource.id}\n${kind}\n${url}`;
+    if (expandedPreviewCache.key === key && expandedPreviewCache.node) {
+      media = expandedPreviewCache.node;
+    } else {
+      releaseExpandedPreviewMedia();
+      media = kind === "image"
+        ? el("img", { attrs: { src: url, alt: name } })
+        : el(kind, { attrs: { src: url, controls: "", preload: "metadata", ...(kind === "video" ? { playsinline: "" } : {}) } });
+      expandedPreviewCache = { key, node: media };
+    }
+  } else {
+    releaseExpandedPreviewMedia();
+  }
   return el("div", { className: "resource-preview-panel", attrs: { id: `resource-preview-${resource.id}` } },
     media,
     el("dl", { className: "resource-facts" },
@@ -357,14 +381,22 @@ function renderAdvanced(state) {
     selectedMediaIndex = playback.mediaIndex;
   }
 
-  const options = mediaItems.length
-    ? mediaItems.map((item) => {
-        const option = el("option", { text: item.label, attrs: { value: item.index } });
-        option.selected = item.index === selectedMediaIndex;
-        return option;
-      })
-    : [el("option", { text: "未检测到媒体", attrs: { value: "" } })];
-  elements.mediaSelect.replaceChildren(...options);
+  const nextOptionsSignature = mediaItems.length
+    ? mediaItems.map((item) => `${item.index}:${item.label}`).join("\n")
+    : "__empty__";
+  if (elements.mediaSelect.dataset.optionsSignature !== nextOptionsSignature) {
+    elements.mediaSelect.dataset.optionsSignature = nextOptionsSignature;
+    const options = mediaItems.length
+      ? mediaItems.map((item) => {
+          const option = el("option", { text: item.label, attrs: { value: item.index } });
+          option.selected = item.index === selectedMediaIndex;
+          return option;
+        })
+      : [el("option", { text: "未检测到媒体", attrs: { value: "" } })];
+    elements.mediaSelect.replaceChildren(...options);
+  } else if (mediaItems.length && document.activeElement !== elements.mediaSelect) {
+    elements.mediaSelect.value = String(selectedMediaIndex ?? "");
+  }
 
   const available = Boolean(playback.available);
   elements.mediaStateText.textContent = available
@@ -391,9 +423,15 @@ function renderAdvanced(state) {
   elements.mediaLoopButton.textContent = playback.loop ? "关闭循环" : "循环";
   elements.mediaMuteButton.setAttribute("aria-pressed", String(Boolean(playback.muted)));
   elements.mediaLoopButton.setAttribute("aria-pressed", String(Boolean(playback.loop)));
-  elements.mediaSpeedInput.value = String(Number(playback.speed || 1).toFixed(2).replace(/\.?0+$/, ""));
-  elements.mediaTimeRange.value = String(Math.round(Math.max(0, Math.min(1, playback.progress || 0)) * 1000));
-  elements.mediaVolumeRange.value = String(Math.round(Math.max(0, Math.min(1, playback.volume ?? 1)) * 100));
+  if (document.activeElement !== elements.mediaSpeedInput) {
+    elements.mediaSpeedInput.value = String(Number(playback.speed || 1).toFixed(2).replace(/\.?0+$/, ""));
+  }
+  if (document.activeElement !== elements.mediaTimeRange) {
+    elements.mediaTimeRange.value = String(Math.round(Math.max(0, Math.min(1, playback.progress || 0)) * 1000));
+  }
+  if (document.activeElement !== elements.mediaVolumeRange) {
+    elements.mediaVolumeRange.value = String(Math.round(Math.max(0, Math.min(1, playback.volume ?? 1)) * 100));
+  }
 }
 
 function renderSiteToggle(site) {
@@ -564,7 +602,10 @@ function render(state) {
 
   renderSiteToggle(state.siteControl || {});
   renderCaptureSummary(state);
-  if (!previewResourceId || !findResourceById(previewResourceId, state)) previewResourceId = "";
+  if (!previewResourceId || !findResourceById(previewResourceId, state)) {
+    previewResourceId = "";
+    releaseExpandedPreviewMedia();
+  }
   renderResourceLists(state);
   renderLinkReview(state);
   renderAdvanced(state);
@@ -595,6 +636,7 @@ function setView(view, options = {}) {
 
 function toggleResourcePreview(resourceId) {
   previewResourceId = previewResourceId === resourceId ? "" : resourceId;
+  if (!previewResourceId) releaseExpandedPreviewMedia();
   renderResourceLists();
   document.querySelector(`[data-resource-preview="${CSS.escape(resourceId)}"]`)?.focus({ preventScroll: true });
   if (previewResourceId) document.querySelector(`[data-resource-row="${CSS.escape(resourceId)}"] .resource-preview-panel`)?.scrollIntoView({ block: "nearest", behavior: "instant" });

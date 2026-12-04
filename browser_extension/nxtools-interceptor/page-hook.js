@@ -15,7 +15,9 @@
   // we never pin more than a handful of blobs.
   const objectUrlBlobs = new Map();
   const MAX_RETAINED_BLOBS = 48;
+  const MAX_SENT_ENTRIES = 600;
   const MAX_BLOB_READ_BYTES = 48 * 1024 * 1024;
+  const nativeFetch = typeof window.fetch === "function" ? window.fetch : null;
   const nativeJsonParse = JSON.parse;
   const interestingExtensions = new Set([
     "avif", "bmp",
@@ -97,6 +99,9 @@
       ext: ext || previous?.ext || "",
       source: extra.source || ""
     });
+    while (sent.size > MAX_SENT_ENTRIES) {
+      sent.delete(sent.keys().next().value);
+    }
 
     window.dispatchEvent(new CustomEvent("nxtools-media-candidate", {
       detail: {
@@ -313,7 +318,7 @@
     }
 
     const metadata = metadataFromObjectUrl(href);
-    if (!anchor.hasAttribute("download") && !metadata?.sourceUrl && !metadata?.mime) {
+    if (!anchor.hasAttribute("download")) {
       return false;
     }
 
@@ -584,8 +589,14 @@
   }
 
   function shouldInspectResponseText(url, mime, length) {
-    const type = String(mime || "").toLowerCase();
+    const type = String(mime || "").split(";")[0].trim().toLowerCase();
     const size = Number(length || 0);
+    if (size > MAX_TEXT_INSPECT_LENGTH) {
+      return false;
+    }
+    if (type === "text/event-stream" || type === "application/x-ndjson" || type === "application/ndjson") {
+      return false;
+    }
     if (type.includes("mpegurl") || type.includes("dash+xml") || type.includes("json") || type.includes("xml") || type.startsWith("text/") || type.includes("javascript")) {
       return true;
     }
@@ -593,6 +604,37 @@
       return true;
     }
     return size > 0 && size <= 512 * 1024 && type.includes("octet-stream");
+  }
+
+  async function readBoundedResponseText(clone, maxBytes) {
+    if (!clone?.body?.getReader) {
+      return clone.text();
+    }
+    const reader = clone.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const item = await reader.read();
+        if (!item || item.done) break;
+        const chunk = item.value instanceof Uint8Array ? item.value : new Uint8Array(item.value || 0);
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          void reader.cancel().catch(() => {});
+          return "";
+        }
+        chunks.push(chunk);
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new TextDecoder().decode(bytes);
+    } finally {
+      try { reader.releaseLock(); } catch { /* Already released. */ }
+    }
   }
 
   function inspectResponseClone(response, fallbackUrl, source) {
@@ -603,8 +645,13 @@
       if (!shouldInspectResponseText(url, mime, length)) {
         return;
       }
+      const clone = response.clone();
+      if (!clone?.body?.getReader && (!length || length > MAX_TEXT_INSPECT_LENGTH)) {
+        return;
+      }
 
-      response.clone().text().then((text) => {
+      readBoundedResponseText(clone, MAX_TEXT_INSPECT_LENGTH).then((text) => {
+        if (!text) return;
         inspectMediaText(text, url, source, mime);
         const json = tryParseJson(text);
         if (json) {
@@ -618,8 +665,7 @@
     }
   }
 
-  if (typeof window.fetch === "function") {
-    const nativeFetch = window.fetch;
+  if (nativeFetch) {
     window.fetch = async function nxToolsFetch(input, init) {
       const url = requestUrl(input);
       notify(url, { source: "fetch" });
@@ -677,70 +723,73 @@
 
     XMLHttpRequest.prototype.send = function nxToolsSend() {
       notify(this.__nxToolsUrl, { source: "xhr" });
-      this.addEventListener("readystatechange", () => {
-        if (!this.__nxToolsNotifiedHeaders && this.readyState >= 2) {
-          this.__nxToolsNotifiedHeaders = true;
+      if (!this.__nxToolsListenersAttached) {
+        this.__nxToolsListenersAttached = true;
+        this.addEventListener("readystatechange", () => {
+          if (!this.__nxToolsNotifiedHeaders && this.readyState >= 2) {
+            this.__nxToolsNotifiedHeaders = true;
+            try {
+              const responseUrl = this.responseURL || this.__nxToolsUrl;
+              notify(this.responseURL || this.__nxToolsUrl, {
+                source: "xhr-response",
+                mime: safeXhrHeader(this, "content-type", responseUrl),
+                size: Number(safeXhrHeader(this, "content-length", responseUrl) || 0),
+                filename: parseFilenameFromDisposition(safeXhrHeader(this, "content-disposition", responseUrl)) || filenameFromUrl(this.responseURL || this.__nxToolsUrl),
+                statusCode: this.status
+              });
+            } catch {
+              notify(this.responseURL || this.__nxToolsUrl, {
+                source: "xhr-response",
+                statusCode: this.status
+              });
+            }
+          }
+
+          if (this.__nxToolsInspectedBody || this.readyState < 4 || this.status < 200 || this.status >= 400) {
+            return;
+          }
+          this.__nxToolsInspectedBody = true;
           try {
-            const responseUrl = this.responseURL || this.__nxToolsUrl;
-            notify(this.responseURL || this.__nxToolsUrl, {
-              source: "xhr-response",
-              mime: safeXhrHeader(this, "content-type", responseUrl),
-              size: Number(safeXhrHeader(this, "content-length", responseUrl) || 0),
-              filename: parseFilenameFromDisposition(safeXhrHeader(this, "content-disposition", responseUrl)) || filenameFromUrl(this.responseURL || this.__nxToolsUrl),
-              statusCode: this.status
+            const responseUrl = this.responseURL || this.__nxToolsUrl || location.href;
+            const responseMime = safeXhrHeader(this, "content-type", responseUrl);
+            const responseLength = Number(safeXhrHeader(this, "content-length", responseUrl) || 0);
+            if (!shouldInspectResponseText(responseUrl, responseMime, responseLength)) {
+              return;
+            }
+            if (this.responseType === "" || this.responseType === "text") {
+              const text = this.responseText || this.response || "";
+              inspectMediaText(text, responseUrl, "xhr-response", responseMime);
+              const json = tryParseJson(text);
+              if (json) {
+                inspectObject(json, "xhr-json", responseUrl);
+              }
+            } else if (this.responseType === "json") {
+              inspectObject(this.response, "xhr-json", responseUrl);
+            }
+          } catch {
+            // Binary/cross-origin response wrappers can throw on responseText.
+          }
+        });
+        this.addEventListener("load", () => {
+          try {
+            const response = this.response;
+            if (!(response instanceof Blob)) {
+              return;
+            }
+
+            rememberBlobSource(response, {
+              url: this.responseURL || this.__nxToolsUrl || location.href,
+              mime: safeXhrHeader(this, "content-type", this.responseURL || this.__nxToolsUrl || location.href) || response.type || "",
+              size: Number(safeXhrHeader(this, "content-length", this.responseURL || this.__nxToolsUrl || location.href) || response.size || 0),
+              filename: parseFilenameFromDisposition(safeXhrHeader(this, "content-disposition", this.responseURL || this.__nxToolsUrl || location.href)) || filenameFromUrl(this.responseURL || this.__nxToolsUrl || ""),
+              statusCode: this.status,
+              source: "xhr-blob"
             });
           } catch {
-            notify(this.responseURL || this.__nxToolsUrl, {
-              source: "xhr-response",
-              statusCode: this.status
-            });
+            // Blob metadata is best-effort.
           }
-        }
-
-        if (this.__nxToolsInspectedBody || this.readyState < 4 || this.status < 200 || this.status >= 400) {
-          return;
-        }
-        this.__nxToolsInspectedBody = true;
-        try {
-          const responseUrl = this.responseURL || this.__nxToolsUrl || location.href;
-          const responseMime = safeXhrHeader(this, "content-type", responseUrl);
-          const responseLength = Number(safeXhrHeader(this, "content-length", responseUrl) || 0);
-          if (!shouldInspectResponseText(responseUrl, responseMime, responseLength)) {
-            return;
-          }
-          if (this.responseType === "" || this.responseType === "text") {
-            const text = this.responseText || this.response || "";
-            inspectMediaText(text, responseUrl, "xhr-response", responseMime);
-            const json = tryParseJson(text);
-            if (json) {
-              inspectObject(json, "xhr-json", responseUrl);
-            }
-          } else if (this.responseType === "json") {
-            inspectObject(this.response, "xhr-json", responseUrl);
-          }
-        } catch {
-          // Binary/cross-origin response wrappers can throw on responseText.
-        }
-      });
-      this.addEventListener("load", () => {
-        try {
-          const response = this.response;
-          if (!(response instanceof Blob)) {
-            return;
-          }
-
-          rememberBlobSource(response, {
-            url: this.responseURL || this.__nxToolsUrl || location.href,
-            mime: safeXhrHeader(this, "content-type", this.responseURL || this.__nxToolsUrl || location.href) || response.type || "",
-            size: Number(safeXhrHeader(this, "content-length", this.responseURL || this.__nxToolsUrl || location.href) || response.size || 0),
-            filename: parseFilenameFromDisposition(safeXhrHeader(this, "content-disposition", this.responseURL || this.__nxToolsUrl || location.href)) || filenameFromUrl(this.responseURL || this.__nxToolsUrl || ""),
-            statusCode: this.status,
-            source: "xhr-blob"
-          });
-        } catch {
-          // Blob metadata is best-effort.
-        }
-      });
+        });
+      }
       return nativeSend.apply(this, arguments);
     };
     XMLHttpRequest.prototype.open.toString = function () {
@@ -807,14 +856,20 @@
 
   async function resolveBlobObject(url) {
     const key = String(url || "");
+    if (!key.startsWith("blob:")) {
+      return null;
+    }
     let blob = objectUrlBlobs.get(key) || null;
-    if (!blob) {
-      // Not retained (created before the hook, or evicted). Try a same-realm fetch: a main-world
-      // fetch of a live blob URL is far more reliable than an isolated-world content-script fetch.
+    if (!blob && nativeFetch) {
+      // Not retained (created before the hook, or evicted). Use nativeFetch to bypass hooks
+      // and retain the resolved Blob so chunked uploads do not re-fetch it for every chunk.
       try {
-        const response = await fetch(key);
+        const response = await nativeFetch.call(window, key);
         if (response.ok) {
           blob = await response.blob();
+          if (blob instanceof Blob) {
+            rememberObjectUrlBlob(key, blob);
+          }
         }
       } catch {
         blob = null;
@@ -985,6 +1040,7 @@
           objectUrlMetadata.set(objectUrl, blobPayload);
           notify(objectUrl, blobPayload);
           imageBlobDimensions(value, objectUrl).then((dimensions) => {
+            if (!objectUrlMetadata.has(objectUrl)) return;
             if (dimensions?.width > 0 && dimensions?.height > 0) {
               objectUrlMetadata.set(objectUrl, {
                 ...blobPayload,

@@ -54,9 +54,27 @@ function uniqueHttpUrls(urls) {
   return result;
 }
 
+function stripCrossOriginCredentials(headers) {
+  const copy = { ...(headers || {}) };
+  delete copy.authorization;
+  delete copy.cookie;
+  return copy;
+}
+
+function sameOriginUrls(left, right) {
+  const leftUrl = parseUrlOrNull(left);
+  const rightUrl = parseUrlOrNull(right);
+  return Boolean(leftUrl && rightUrl && leftUrl.origin === rightUrl.origin);
+}
+
 function youtubeCookieFallbackUrls(url, contextUrl = "") {
-  const urls = [url, contextUrl];
-  if (isGoogleVideoUrl(url) || /(^|\.)youtube\.com$/i.test(parseUrlOrNull(contextUrl)?.hostname || "")) {
+  const urls = [url];
+  const isYoutubeTarget = isGoogleVideoUrl(url) || /(^|\.)youtube\.com$/i.test(parseUrlOrNull(url)?.hostname || "");
+  const isYoutubeContext = /(^|\.)youtube\.com$/i.test(parseUrlOrNull(contextUrl)?.hostname || "");
+  if (contextUrl && (sameOriginUrls(url, contextUrl) || (isYoutubeTarget && isYoutubeContext))) {
+    urls.push(contextUrl);
+  }
+  if (isYoutubeTarget) {
     urls.push("https://www.youtube.com/");
     urls.push("https://youtube.com/");
     urls.push("https://m.youtube.com/");
@@ -304,14 +322,16 @@ function dispositionStorageKey(normalizedUrl) {
 function persistDispositionNames() {
   const area = sessionStorageArea();
   if (!area) return;
-  const merged = new Map(restoredDispositionNames);
-  for (const [url, name] of contentDispositionByUrl) {
-    const key = dispositionStorageKey(url);
-    merged.delete(key);
-    merged.set(key, name);
-  }
-  const entries = [...merged].slice(-DISPOSITION_SESSION_LIMIT);
-  void Promise.resolve(area.set({ [STORAGE_SESSION_DISPOSITION_KEY]: entries })).catch(() => {
+  void ensureDispositionNamesRestored().then(() => {
+    const merged = new Map(restoredDispositionNames);
+    for (const [url, name] of contentDispositionByUrl) {
+      const key = dispositionStorageKey(url);
+      merged.delete(key);
+      merged.set(key, name);
+    }
+    const entries = [...merged].slice(-DISPOSITION_SESSION_LIMIT);
+    return area.set({ [STORAGE_SESSION_DISPOSITION_KEY]: entries });
+  }).catch(() => {
     // Best-effort hint cache; a lost write only means the browser-provided name is used.
   });
 }
@@ -463,6 +483,10 @@ function rememberRequestHeaders(details) {
   }
 
   const headers = normalizeHeaders(details.requestHeaders);
+  const isPrefetch = details.requestHeaders.some((header) =>
+    /^(?:sec-purpose|purpose)$/i.test(String(header?.name || "")) &&
+    /prefetch|preload/i.test(String(header?.value || ""))
+  );
 
   const snapshot = {
     requestId: details.requestId,
@@ -474,6 +498,7 @@ function rememberRequestHeaders(details) {
     method: typeof details.method === "string" ? details.method.trim().toUpperCase() : "",
     time: Date.now(),
     headers,
+    isPrefetch,
     supportsRange: Object.keys(headers).some((name) => name === "range")
   };
 
@@ -545,7 +570,9 @@ function rememberRedirectHint(details) {
     filename: meta.filename || "",
     size: Number(meta.size || 0),
     supportsRange: Boolean(meta.supportsRange || snapshot?.supportsRange),
-    headers: { ...(snapshot?.headers || {}) }
+    headers: targetUrl && !sameOriginUrls(details.url, targetUrl)
+      ? stripCrossOriginCredentials(snapshot?.headers)
+      : { ...(snapshot?.headers || {}) }
   };
 
   if (hint.requestId) {
@@ -626,7 +653,11 @@ function responseMeta(details) {
 function resolveHeaderSnapshot(url, source = {}) {
   cleanupRequestCache();
   const exactRequest = recentRequestsByRequestId.get(source.requestId);
-  if (exactRequest && matchesRequestContext(exactRequest, source)) return exactRequest;
+  if (exactRequest && matchesRequestContext(exactRequest, source)) {
+    return !sameOriginUrls(exactRequest.url, url)
+      ? { ...exactRequest, headers: stripCrossOriginCredentials(exactRequest.headers) }
+      : exactRequest;
+  }
   let best = null;
   let bestScore = 0;
   const snapshots = new Set([...recentRequestsByRequestId.values(), ...recentRequestsByUrl.values(), ...redirectHintsByRequestId.values()]);

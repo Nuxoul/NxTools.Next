@@ -174,7 +174,11 @@
           const sniff = new TextDecoder().decode(sniffChunks.length === 1 ? sniffChunks[0] :
             Uint8Array.from(sniffChunks.flatMap(value => [...value])));
           kind = manifestKind(effectiveMime, url, sniff);
-          if (!kind && bytesRead >= UNKNOWN_SNIFF_BYTES) return fixedResult("ready", "file");
+          if (!kind && bytesRead >= UNKNOWN_SNIFF_BYTES) {
+            return effectiveMime && !effectiveMime.startsWith("text/")
+              ? fixedResult("ready", "file")
+              : fixedResult("failed", "unknown", { reason: "unsupported" });
+          }
         }
       }
       if (!kind) return effectiveMime && !effectiveMime.startsWith("text/")

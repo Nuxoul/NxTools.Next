@@ -89,6 +89,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "content_page_context_changed") {
+    if (Number.isInteger(sender.frameId) && sender.frameId !== 0) {
+      sendResponse({ ok: true });
+      return false;
+    }
     const tabId = sender.tab?.id || lastActiveTabId || 0;
     if (tabId > 0) {
       clearTabResources(tabId);
@@ -118,7 +122,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }, settings);
       if (excluded) return automaticCaptureFallback(excluded);
 
-      await capturePageResource(sender, payload);
+      await capturePageResource(sender, payload, { ignoreCaptureToggle: true });
       const tabId = sender.tab?.id || lastActiveTabId || 0;
       const sourceUrl = String(payload.sourceUrl || "");
       let resource = sourceUrl && isHttpUrl(sourceUrl)
@@ -287,7 +291,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "popup_get_state") {
     const index = Number.isInteger(message.mediaIndex) ? message.mediaIndex : null;
-    void buildPopupState(index, String(message.currentView || "tasks")).then(sendResponse);
+    void buildPopupState(index, String(message.currentView || "tasks")).then(sendResponse, (error) => {
+      sendResponse({ ok: false, message: error instanceof Error ? error.message : "读取扩展状态失败" });
+    });
     return true;
   }
 
@@ -452,7 +458,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const index = Number(message.index || 0);
       selectedMediaIndexByTab.set(tabId, Math.max(0, index));
       return buildPopupState(index, String(message.currentView || "advanced"));
-    })().then(sendResponse);
+    })().then(sendResponse, (error) => {
+      sendResponse({ ok: false, message: error instanceof Error ? error.message : "切换媒体对象失败" });
+    });
     return true;
   }
 
@@ -478,6 +486,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!result.ok) {
         return { ok: false, message: result.message };
       }
+      if (result.response?.ok === false) {
+        return { ok: false, message: result.response.message || "媒体操作失败", state: result.response };
+      }
       return { ok: true, state: result.response };
     })().then(sendResponse, (error) => {
       sendResponse({
@@ -490,9 +501,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "popup_clear_resources") {
     if (typeof message.tabId === "number" && message.tabId > 0) {
-      clearTab(message.tabId);
+      clearTabResources(message.tabId);
     }
-    void buildPopupState(null, String(message.currentView || "resources")).then(sendResponse);
+    void buildPopupState(null, String(message.currentView || "resources")).then(sendResponse, (error) => {
+      sendResponse({ ok: false, message: error instanceof Error ? error.message : "清空资源失败" });
+    });
     return true;
   }
 

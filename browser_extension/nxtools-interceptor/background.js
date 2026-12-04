@@ -38,13 +38,13 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   createContextMenus();
-  void loadPersistentResources();
+  void ensurePersistentResourcesLoaded();
 });
 
 registerHeaderCapture();
 void getSettings();
 void getCapturePaused();
-void loadPersistentResources();
+void ensurePersistentResourcesLoaded();
 void ensureDispositionNamesRestored();
 void restoreBrowserHandoffs();
 void activeTab().then((tab) => {
@@ -87,13 +87,14 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     return;
   }
 
-  for (const settingName of Object.keys(DEFAULT_SETTINGS)) {
-    if (changes[settingName]) {
-      cachedSettings[settingName] = changes[settingName].newValue ?? DEFAULT_SETTINGS[settingName];
-      settingsLoaded = true;
+  if (settingsLoaded) {
+    for (const settingName of Object.keys(DEFAULT_SETTINGS)) {
+      if (changes[settingName]) {
+        cachedSettings[settingName] = changes[settingName].newValue ?? DEFAULT_SETTINGS[settingName];
+      }
     }
+    cachedSettings = sanitizeSettings(cachedSettings);
   }
-  cachedSettings = sanitizeSettings(cachedSettings);
 
   if (changes[STORAGE_DISABLED_SITES_KEY]) {
     loadDisabledSites(changes[STORAGE_DISABLED_SITES_KEY].newValue);

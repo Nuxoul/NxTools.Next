@@ -113,6 +113,7 @@ internal static class BrowserExtensionSigningTests
         using (var payload = new MemoryStream(crx.AsSpan(12 + headerLength).ToArray()))
         using (var archive = new System.IO.Compression.ZipArchive(payload, System.IO.Compression.ZipArchiveMode.Read))
         {
+            Require(archive.Entries.All(e => !e.FullName.StartsWith("tests/", StringComparison.OrdinalIgnoreCase) && !string.Equals(e.FullName, "README.md", StringComparison.OrdinalIgnoreCase)), "CRX must exclude development tests and README.");
             var entry = archive.GetEntry("manifest.json") ?? throw new InvalidOperationException("CRX manifest missing.");
             using var reader = new StreamReader(entry.Open());
             var exported = System.Text.Json.Nodes.JsonNode.Parse(reader.ReadToEnd())!.AsObject();
@@ -142,6 +143,7 @@ internal static class BrowserExtensionSigningTests
         }
         using (var store = System.IO.Compression.ZipFile.OpenRead(storeZip))
         {
+            Require(store.Entries.All(e => !e.FullName.StartsWith("tests/", StringComparison.OrdinalIgnoreCase) && !string.Equals(e.FullName, "README.md", StringComparison.OrdinalIgnoreCase)), "Chrome Web Store ZIP must exclude development tests and README.");
             var manifestEntry = store.GetEntry("manifest.json") ?? throw new InvalidOperationException("Store ZIP manifest must be at root.");
             using var manifestReader = new StreamReader(manifestEntry.Open());
             var storeManifest = System.Text.Json.Nodes.JsonNode.Parse(manifestReader.ReadToEnd())!.AsObject();
@@ -155,9 +157,11 @@ internal static class BrowserExtensionSigningTests
         Require(File.Exists(xpi) && !Directory.Exists(Path.GetDirectoryName(untouched)), "Firefox never reads/creates RSA key.");
         using (var archive = System.IO.Compression.ZipFile.OpenRead(xpi))
         {
+            Require(archive.Entries.All(e => !e.FullName.StartsWith("tests/", StringComparison.OrdinalIgnoreCase) && !string.Equals(e.FullName, "README.md", StringComparison.OrdinalIgnoreCase)), "Firefox XPI must exclude development tests and README.");
             var entry = archive.GetEntry("manifest.json") ?? throw new InvalidOperationException("XPI manifest missing.");
             using var reader = new StreamReader(entry.Open());
             var exported = System.Text.Json.Nodes.JsonNode.Parse(reader.ReadToEnd())!.AsObject();
+            Require(!exported.ContainsKey("key") && !exported.ContainsKey("minimum_chrome_version"), "Firefox XPI omits Chrome-only manifest keys.");
             Require(exported["version"]!.GetValue<string>() == FixtureVersion, "Firefox XPI preserves the source release version.");
             var background = exported["background"]!.AsObject();
             var scripts = background["scripts"]!.AsArray().Select(node => node!.GetValue<string>()).ToArray();
@@ -217,7 +221,14 @@ internal static class BrowserExtensionSigningTests
         internal string Root { get; } = Path.Combine(Path.GetTempPath(), "nxtools-signing-fixture-" + Guid.NewGuid().ToString("N"));
         internal string Source => Path.Combine(Root, "source");
         internal string KeyPath => Path.Combine(Root, "isolated.pem");
-        internal SigningFixture() { Directory.CreateDirectory(Source); File.WriteAllText(Path.Combine(Source, "background.js"), "// fixture"); }
+        internal SigningFixture()
+        {
+            Directory.CreateDirectory(Source);
+            File.WriteAllText(Path.Combine(Source, "background.js"), "// fixture");
+            File.WriteAllText(Path.Combine(Source, "README.md"), "# fixture");
+            Directory.CreateDirectory(Path.Combine(Source, "tests"));
+            File.WriteAllText(Path.Combine(Source, "tests", "fixture.test.js"), "// test");
+        }
         internal void Manifest(string key)
         {
             var manifest = new System.Text.Json.Nodes.JsonObject
@@ -225,6 +236,7 @@ internal static class BrowserExtensionSigningTests
                 ["manifest_version"] = 3,
                 ["name"] = "fixture",
                 ["version"] = FixtureVersion,
+                ["minimum_chrome_version"] = "121",
                 ["key"] = key,
                 ["permissions"] = new System.Text.Json.Nodes.JsonArray("declarativeNetRequest", "storage"),
                 ["background"] = new System.Text.Json.Nodes.JsonObject

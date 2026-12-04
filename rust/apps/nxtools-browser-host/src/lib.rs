@@ -88,6 +88,7 @@ const ALLOWED_EXTENSION_LOG_EVENTS: &[&str] = &[
     "resource_cached",
     "resource_no_tab",
     "resource_rejected",
+    "runtime_message_sender_rejected",
     "send_resource_missing",
     "youtube_captured_selected",
     "youtube_progressive_selected",

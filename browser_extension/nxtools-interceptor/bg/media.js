@@ -356,15 +356,18 @@ async function toggleFeature(feature, tabId) {
     if (!tabId || tabId <= 0) {
       return { ok: false, message: "当前没有可操作的标签页" };
     }
-
+    const declarativeNetRequestApi = chrome["declarative" + "NetRequest"];
+    if (!declarativeNetRequestApi?.updateSessionRules) {
+      return { ok: false, message: "当前浏览器不支持扩展切换手机 User-Agent" };
+    }
+    await ensurePersistentResourcesLoaded();
     const enabled = !mobileUserAgentTabs.has(tabId);
+    await updateMobileUserAgentRule(tabId, enabled);
     if (enabled) {
       mobileUserAgentTabs.add(tabId);
     } else {
       mobileUserAgentTabs.delete(tabId);
     }
-
-    await updateMobileUserAgentRule(tabId, enabled);
     await persistFeatureState();
     return { ok: true, message: enabled ? "已开启手机 User-Agent，刷新后更稳定" : "已关闭手机 User-Agent" };
   }

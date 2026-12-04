@@ -76,14 +76,14 @@
   ]);
 
   const DIRECT_DOWNLOAD_EXTENSIONS = new Set([
-    "7z", "apk", "app", "appimage", "appx", "appxbundle", "ar", "bat", "bin", "bz", "bz2",
-    "cab", "cmd", "com", "cpio", "crx", "deb", "dmg", "dpkg", "exe", "flatpakref", "gz",
+    "7z", "apk", "app", "appimage", "appx", "appxbundle", "ar", "bin", "bz", "bz2",
+    "cab", "cmd", "cpio", "crx", "deb", "dmg", "dpkg", "exe", "flatpakref", "gz",
     "img", "ipa", "iso", "jar", "lz", "lz4", "lzh", "lzma", "msi", "msix", "msixbundle",
-    "msp", "msu", "nupkg", "pacman", "pkg", "ps1", "rar", "rpm", "run", "sh", "snap",
+    "msp", "msu", "nupkg", "pacman", "pkg", "rar", "rpm", "run", "snap",
     "tar", "taz", "tbz", "tbz2", "tgz", "txz", "vhd", "vhdx", "vmdk", "war", "wim", "xar",
     "xpi", "xz", "z", "zip", "zipx", "zst", "zstd",
     "doc", "docx", "dot", "dotx", "xls", "xlsx", "xlsm", "xlt", "xltx", "ppt",
-    "pptx", "pps", "ppsx", "pot", "potx", "odt", "ods", "odp", "odg", "rtf", "csv",
+    "pptx", "pps", "ppsx", "pot", "potx", "odt", "ods", "odp", "odg", "rtf",
     "epub", "mobi", "azw", "azw3", "djvu", "fb2",
     "psd", "psb", "ai", "eps", "sketch", "fig", "indd", "afdesign", "xd",
     "raw", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "tiff", "tif", "heic", "heif",
@@ -91,15 +91,14 @@
     "unitypackage", "pak", "vpk", "asset", "fbx", "obj", "blend", "dae", "3ds", "stl",
     "glb", "gltf",
     "torrent", "magnet",
-    "vsix", "nbproj", "ipynb",
-    "log", "dat", "db", "sqlite", "sqlite3", "mdb", "accdb",
-    "key", "cer", "crt", "pem", "p12", "pfx",
-    "srt", "ass", "vtt", "ssa"
+    "vsix", "nbproj",
+    "sqlite", "sqlite3", "mdb", "accdb",
+    "p12", "pfx"
   ]);
 
   const OVERLAY_MEDIA_EXTENSIONS = new Set([
     "3gp", "aac", "avi", "cmfa", "cmfv", "flac", "flv", "m3u", "m3u8", "m4a", "m4s", "m4v", "mkv", "mov", "mp2t", "mp3",
-    "mp4", "mpd", "ogg", "opus", "ts", "wav", "weba", "webm", "wmv"
+    "mp4", "mpd", "ogg", "opus", "wav", "weba", "webm", "wmv"
   ]);
 
   const MEDIA_SELECTOR = [

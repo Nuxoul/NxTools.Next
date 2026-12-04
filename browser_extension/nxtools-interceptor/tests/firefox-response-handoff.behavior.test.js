@@ -52,7 +52,7 @@ test("Firefox holds the attachment response through Pending, then verifies cance
   const event = f.bg.chrome.api.webRequest.onHeadersReceived;
   assert.equal(event.listeners.length, 1, "Firefox must intercept before downloads.onCreated");
   assert.deepEqual(plain(event.registrations[0].extra), ["blocking", "responseHeaders"]);
-  assert.deepEqual(plain(event.registrations[0].filter.types), ["main_frame", "sub_frame"]);
+  assert.deepEqual(plain(event.registrations[0].filter.types), ["main_frame", "sub_frame", "other"]);
   let settled = false;
   const decision = f.fire().then(value => { settled = true; return value; });
   await f.bg.waitFor(() => f.bg.desktop.requestsOfType("prepare_browser_handoff").length === 1);
@@ -353,4 +353,59 @@ test("Firefox response diagnostics use one handoff UUID and fixed lifecycle fiel
   assert.ok(serialized.includes(id));
   assert.ok(!/files\.test|page\.test|synthetic|report\.zip|authorization|referer/i.test(serialized));
   for (const log of logs) assert.equal(log.payload.correlationId, id);
+});
+
+test("Firefox catches type=other (<a download> / Save Link As) and filename-only Content-Disposition before onCreated", async () => {
+  const f = await fixture();
+  const otherDownload = {
+    ...request,
+    requestId: "saveas-other",
+    type: "other",
+    responseHeaders: [
+      { name: "Content-Disposition", value: 'filename="installer.exe"' },
+      { name: "Content-Type", value: "application/octet-stream ; charset=binary" },
+      { name: "Content-Length", value: "8192" }
+    ]
+  };
+  assert.deepEqual(plain(await f.fire(otherDownload)), { cancel: true });
+  const prepare = f.bg.desktop.requestsOfType("prepare_browser_handoff")[0].message.payload;
+  assert.equal(prepare.fileName, "installer.exe");
+  await f.cancelled(otherDownload);
+  assert.equal(f.bg.desktop.requestsOfType("commit_browser_handoff").length, 1);
+  noDownloadEffects(f.bg);
+});
+
+test("Firefox ignores type=other non-download subresources, browser background fetches, and OWS inline PDFs", async () => {
+  const f = await fixture();
+  for (const ignored of [
+    { ...request, requestId: "ows-pdf", responseHeaders: [{ name: "Content-Type", value: "application/pdf ; charset=binary" }] },
+    { ...request, requestId: "other-font", type: "other", responseHeaders: [{ name: "Content-Type", value: "font/woff2" }] },
+    { ...request, requestId: "other-wasm", type: "other", responseHeaders: [{ name: "Content-Type", value: "application/wasm" }] },
+    { ...request, requestId: "other-bg-no-attach", type: "other", tabId: -1, responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }] },
+    { ...request, requestId: "other-icon", type: "other", responseHeaders: [{ name: "Content-Type", value: "image/x-icon" }] }
+  ]) {
+    assert.deepEqual(plain(await f.fire(ignored)), {}, `ignored ${ignored.requestId}`);
+  }
+  // A prefetch request of type=other must remain native even with an octet-stream MIME.
+  const prefetch = { ...request, requestId: "other-prefetch", type: "other", responseHeaders: [{ name: "Content-Type", value: "application/octet-stream" }] };
+  f.bg.chrome.api.webRequest.onBeforeSendHeaders.fire({ ...prefetch, requestHeaders: [{ name: "Sec-Purpose", value: "prefetch" }] });
+  const prefetchResult = f.bg.chrome.api.webRequest.onHeadersReceived.fire(prefetch)[0];
+  assert.deepEqual(plain(await prefetchResult), {});
+  assert.equal(f.bg.desktop.requestsOfType("prepare_browser_handoff").length, 0);
+});
+
+test("Firefox controlled handoff uses distinct transport requestId across retries/abort to avoid stale correlation", async () => {
+  const f = await fixture({ phase: "pending" });
+  const decision = f.fire();
+  await f.bg.waitFor(() => f.bg.desktop.requestsOfType("prepare_browser_handoff").length === 1);
+  const prepare = f.bg.desktop.requestsOfType("prepare_browser_handoff")[0].message;
+  const handoffId = prepare.payload.handoffId;
+  f.bg.clock.advance(1000);
+  await f.bg.waitFor(() => f.bg.desktop.requestsOfType("get_browser_handoff").length === 1);
+  const poll = f.bg.desktop.requestsOfType("get_browser_handoff")[0].message;
+  assert.equal(poll.payload.handoffId, handoffId);
+  assert.notEqual(poll.requestId, handoffId, "status poll must use a fresh transport requestId");
+  f.responder.records.get(handoffId).state = "aborted";
+  f.bg.clock.advance(1000);
+  assert.deepEqual(plain(await decision), {});
 });

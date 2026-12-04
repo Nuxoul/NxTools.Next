@@ -52,7 +52,10 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       mode: info.menuItemId === "nxtools-download-selection" ? "selection" : "page",
       frameId: info.frameId || 0,
       selectionText: info.selectionText || ""
-    }).then(result => setBadge(result.ok ? "…" : "!", result.ok ? "#138a72" : "#9a3412"));
+    }).then(result => {
+      setBadge(result.ok ? "…" : "!", result.ok ? "#138a72" : "#9a3412");
+      setTimeout(() => setBadge("", "#138a72"), 2400);
+    });
     openLinkReviewPopup();
     return;
   }
