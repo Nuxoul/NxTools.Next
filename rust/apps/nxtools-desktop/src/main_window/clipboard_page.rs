@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::group_box::GroupBoxVariant;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
@@ -768,6 +769,23 @@ impl MainWindow {
                         .item(image_setting)
                         .footer(move |_, _| image_mode_summary.clone()),
                 ),
+            SettingPage::new("文字识别")
+                .icon(Icon::new(MaterialIcon::ManageSearch))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .title("离线 OCR 扩展包")
+                        .item(item(
+                            13,
+                            "图片文字识别 (PP-OCRv5)",
+                            "按需下载离线运行时与中英文模型；未安装时不显示右键入口",
+                            false,
+                            true,
+                        ))
+                        .footer(|_, _| {
+                            "安装后可在剪贴板图片条目的右键菜单中使用「识别文字」手动提取文字并复制到剪贴板；不会在后台自动识别。"
+                        }),
+                ),
         ];
         let clipboard = self.clipboard.clone();
         let status = clipboard.upgrade().map_or_else(
@@ -834,7 +852,12 @@ impl MainWindow {
                             })
                             .when(
                                 !status.is_empty()
-                                    && status != if settings.enabled { "已启用" } else { "已停用" },
+                                    && status
+                                        != if settings.enabled {
+                                            "已启用"
+                                        } else {
+                                            "已停用"
+                                        },
                                 |row| {
                                     row.child(
                                         div()
@@ -1189,6 +1212,206 @@ impl MainWindow {
                     ),
                 )
                 .into_any_element(),
+            13 => {
+                let ocr_state = self
+                    .clipboard
+                    .upgrade()
+                    .map(|application| application.read(cx).ocr_pack_view_state())
+                    .unwrap_or(crate::clipboard_ocr::OcrPackViewState::NotInstalled {
+                        last_error: None,
+                    });
+                let install_owner = self.clipboard.clone();
+                let cancel_owner = self.clipboard.clone();
+                let uninstall_owner = self.clipboard.clone();
+                let status_tag = match &ocr_state {
+                    crate::clipboard_ocr::OcrPackViewState::Installed { .. } => {
+                        Tag::success().small().child("已安装")
+                    }
+                    crate::clipboard_ocr::OcrPackViewState::Installing { .. } => {
+                        Tag::primary().small().child("下载中")
+                    }
+                    crate::clipboard_ocr::OcrPackViewState::NotInstalled {
+                        last_error: Some(_),
+                    } => Tag::danger().small().child("安装失败"),
+                    crate::clipboard_ocr::OcrPackViewState::NotInstalled { last_error: None } => {
+                        Tag::secondary().small().child("未安装")
+                    }
+                };
+                let mut body = div()
+                    .debug_selector(|| "clipboard-ocr-pack-section".into())
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child("图片文字识别扩展包"),
+                                    )
+                                    .child(status_tag),
+                            )
+                            .child(match &ocr_state {
+                                crate::clipboard_ocr::OcrPackViewState::NotInstalled {
+                                    last_error,
+                                } => Button::new("clipboard-ocr-install")
+                                    .debug_selector(|| "clipboard-ocr-install".into())
+                                    .primary()
+                                    .small()
+                                    .label(if last_error.is_some() {
+                                        "重试下载"
+                                    } else {
+                                        "下载扩展包"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let owner = install_owner.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = owner.update(cx, |application, cx| {
+                                                application.start_ocr_pack_install(cx);
+                                            });
+                                        });
+                                    })
+                                    .into_any_element(),
+                                crate::clipboard_ocr::OcrPackViewState::Installing {
+                                    cancelling,
+                                    ..
+                                } => Button::new("clipboard-ocr-cancel")
+                                    .debug_selector(|| "clipboard-ocr-cancel".into())
+                                    .outline()
+                                    .small()
+                                    .disabled(*cancelling)
+                                    .label(if *cancelling {
+                                        "正在取消…"
+                                    } else {
+                                        "取消下载"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let owner = cancel_owner.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = owner.update(cx, |application, cx| {
+                                                application.cancel_ocr_pack_install(cx);
+                                            });
+                                        });
+                                    })
+                                    .into_any_element(),
+                                crate::clipboard_ocr::OcrPackViewState::Installed { .. } => {
+                                    Button::new("clipboard-ocr-uninstall")
+                                        .debug_selector(|| "clipboard-ocr-uninstall".into())
+                                        .outline()
+                                        .danger()
+                                        .small()
+                                        .label("卸载扩展包")
+                                        .on_click(move |_, _, cx| {
+                                            let owner = uninstall_owner.clone();
+                                            cx.defer(move |cx| {
+                                                let _ = owner.update(cx, |application, cx| {
+                                                    application.uninstall_ocr_pack(cx);
+                                                });
+                                            });
+                                        })
+                                        .into_any_element()
+                                }
+                            }),
+                    );
+                match ocr_state {
+                    crate::clipboard_ocr::OcrPackViewState::NotInstalled { last_error } => {
+                        body = body.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.theme.text_secondary)
+                                .child("包含 ONNX Runtime 1.22.1 与 PP-OCRv5 Mobile 中英文离线模型（约 34 MB，支持代理与 SHA256 校验）。"),
+                        );
+                        if let Some(error) = last_error {
+                            body = body.child(
+                                div()
+                                    .debug_selector(|| "clipboard-ocr-install-error".into())
+                                    .text_xs()
+                                    .text_color(self.theme.danger)
+                                    .whitespace_normal()
+                                    .child(error),
+                            );
+                        }
+                    }
+                    crate::clipboard_ocr::OcrPackViewState::Installing {
+                        progress,
+                        cancelling,
+                    } => {
+                        let detail = if cancelling {
+                            "正在取消下载并清理临时文件…".to_owned()
+                        } else if let Some(total) = progress.total_bytes {
+                            format!(
+                                "{} ({}/{}) · {} / {}",
+                                progress.phase.label(),
+                                progress.step_index,
+                                progress.total_steps,
+                                crate::clipboard_ocr::format_pack_size(progress.downloaded_bytes),
+                                crate::clipboard_ocr::format_pack_size(total),
+                            )
+                        } else {
+                            format!(
+                                "{} ({}/{})",
+                                progress.phase.label(),
+                                progress.step_index,
+                                progress.total_steps
+                            )
+                        };
+                        body = body
+                            .child(
+                                Progress::new("clipboard-ocr-install-progress")
+                                    .xsmall()
+                                    .value(progress.overall_percent)
+                                    .accessibility_label("OCR 扩展包下载进度"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.theme.text_secondary)
+                                    .child(detail),
+                            );
+                    }
+                    crate::clipboard_ocr::OcrPackViewState::Installed {
+                        pack_version,
+                        total_bytes,
+                        pack_dir,
+                    } => {
+                        body = body
+                            .child(div().text_xs().text_color(self.theme.text_secondary).child(
+                                format!(
+                                    "{pack_version} · 占用 {}",
+                                    crate::clipboard_ocr::format_pack_size(total_bytes)
+                                ),
+                            ))
+                            .child(
+                                div()
+                                    .id("clipboard-ocr-pack-path")
+                                    .debug_selector(|| "clipboard-ocr-pack-path".into())
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(self.theme.border_subtle)
+                                    .font_family(UI_MONO_FONT_FAMILY)
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(pack_dir.to_string_lossy().into_owned()),
+                            );
+                    }
+                }
+                body.into_any_element()
+            }
             _ => div().into_any_element(),
         }
     }

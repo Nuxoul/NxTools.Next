@@ -26,7 +26,8 @@ use nxtools_core::{
 };
 use nxtools_ipc::{PlatformBridge, PlatformBridgeError, PlatformNotification};
 use nxtools_protocol::{
-    BeginWindowMoveCommand, BeginWindowResizeCommand, ClipboardArchivePickerMode, ClipboardCapture,
+    ActivateWindowCommand, BeginWindowMoveCommand, BeginWindowResizeCommand,
+    ClipboardArchivePickerMode, ClipboardCapture,
     ClipboardNativeFormat as ProtocolClipboardNativeFormat, ClipboardPanelRequest,
     ConfigureClipboardCommand, ForegroundContext, OpenShellTargetCommand, PasteFilesCommand,
     PasteImageCommand, PasteNativeFormatsCommand, PasteTextCommand,
@@ -160,6 +161,9 @@ pub struct ClipboardApplication {
     popup_monitor: Option<nxtools_protocol::CursorMonitorSnapshot>,
     pending_link_panel_actions: HashMap<uuid::Uuid, PendingLinkPanelAction>,
     pending_extension_copies: HashMap<uuid::Uuid, extension_adapter::PendingExtensionCopy>,
+    ocr: crate::clipboard_ocr::ClipboardOcrState,
+    ocr_overlay: OcrOverlaySession,
+    last_pointer_event_sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +217,23 @@ struct PopupSession {
     pending_size: Option<(uuid::Uuid, nxtools_core::ClipboardPanelSize)>,
     size_revision: u64,
     size_save_active: bool,
+}
+
+#[derive(Clone)]
+struct OcrOverlayWindow {
+    window: AnyWindowHandle,
+    view: WeakEntity<crate::ui::ocr_overlay::ClipboardOcrOverlay>,
+    native_window_handle: i64,
+    operation_id: uuid::Uuid,
+    generation: u64,
+    opened_at_unix_ms: i64,
+    opened_after_event_sequence: u64,
+}
+
+#[derive(Default)]
+struct OcrOverlaySession {
+    current: Option<OcrOverlayWindow>,
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -491,6 +512,7 @@ impl ClipboardApplication {
         notifications: Entity<NotificationCenter>,
         _cx: &mut Context<Self>,
     ) -> Self {
+        let ocr = crate::clipboard_ocr::ClipboardOcrState::new(&config_path);
         let application = Self {
             history_worker,
             platform,
@@ -526,6 +548,9 @@ impl ClipboardApplication {
             popup_monitor: None,
             pending_link_panel_actions: HashMap::new(),
             pending_extension_copies: HashMap::new(),
+            ocr,
+            ocr_overlay: OcrOverlaySession::default(),
+            last_pointer_event_sequence: 0,
         };
         application
     }
@@ -660,6 +685,7 @@ impl ClipboardApplication {
     }
 
     fn retire_feature_surfaces(&mut self, cx: &mut Context<Self>) {
+        self.close_ocr_overlay("disabled", cx);
         self.retire_link_placement("disabled", cx);
         self.popup.load_generation = self.popup.load_generation.wrapping_add(1).max(1);
         self.popup.pending_load_generation = None;
@@ -2108,8 +2134,15 @@ impl ClipboardApplication {
             return;
         }
         if entered {
-            // Mouse movement inside the same row must not restart the original hover clock.
-            if self.preview.hovered_item_id == Some(item.id) {
+            // Mouse movement inside the same row must not restart an active hover clock or
+            // presentation, while still allowing recovery if a prior hidden presentation failed.
+            let active_for_item = self.preview.hovered_item_id == Some(item.id)
+                && (self.preview.scroll_suppressed
+                    || self.preview.visible
+                    || self.preview.timing.is_some()
+                    || self.preview.pending_stage.is_some()
+                    || self.preview.pending_material.is_some());
+            if active_for_item {
                 return;
             }
             if preview_open_action(
@@ -2208,10 +2241,21 @@ impl ClipboardApplication {
     }
 
     pub(crate) fn set_preview_pointer_inside(&mut self, inside: bool, cx: &mut Context<Self>) {
+        // Hidden preview paints emit `on_hover(false)` (or stale hit-test `true`) before reveal;
+        // redundant or hidden callbacks must not bump `generation` and cancel in-flight staging.
+        if inside && !self.preview.visible {
+            return;
+        }
+        if self.preview.pointer_inside == inside {
+            return;
+        }
         self.preview.pointer_inside = inside;
-        self.preview.generation = self.preview.generation.wrapping_add(1);
-        if !inside && self.preview.hovered_item_id.is_none() {
-            self.schedule_preview_hide(PREVIEW_LEAVE_DELAY, cx);
+        if self.preview.hovered_item_id.is_none() {
+            if inside {
+                self.preview.generation = self.preview.generation.wrapping_add(1);
+            } else {
+                self.schedule_preview_hide(PREVIEW_LEAVE_DELAY, cx);
+            }
         }
     }
 
@@ -3398,6 +3442,40 @@ impl ClipboardApplication {
                 }
             }
             PlatformEvent::ForegroundChanged(foreground) => {
+                if let Some(overlay) = self.ocr_overlay.current.clone() {
+                    let elapsed =
+                        nxtools_ipc::unix_time_ms().saturating_sub(overlay.opened_at_unix_ms);
+                    if elapsed >= 500
+                        && foreground.window_handle != 0
+                        && foreground.window_handle != overlay.native_window_handle
+                        && !crate::notifications::screen::owns_native_window(
+                            foreground.window_handle,
+                            cx,
+                        )
+                        && !crate::ui::is_transient_foreground_host(&foreground.process_name)
+                    {
+                        let app_handle = cx.entity().downgrade();
+                        let overlay_window = overlay.window;
+                        let generation = overlay.generation;
+                        cx.defer(move |cx| {
+                            let is_active = overlay_window
+                                .update(cx, |_, window, _| window.is_window_active())
+                                .unwrap_or(false);
+                            if !is_active {
+                                let _ = app_handle.update(cx, |app, cx| {
+                                    if app
+                                        .ocr_overlay
+                                        .current
+                                        .as_ref()
+                                        .is_some_and(|current| current.generation == generation)
+                                    {
+                                        app.close_ocr_overlay("foreground_changed", cx);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
                 let Some(popup) = self.popup.lifecycle.current().cloned() else {
                     return;
                 };
@@ -3415,6 +3493,25 @@ impl ClipboardApplication {
                 });
             }
             PlatformEvent::GlobalPointerPressed(pointer) => {
+                self.last_pointer_event_sequence =
+                    self.last_pointer_event_sequence.max(pointer.event_sequence);
+                if let Some(overlay) = self.ocr_overlay.current.clone()
+                    && !crate::notifications::screen::owns_native_window(
+                        pointer.root_window_handle,
+                        cx,
+                    )
+                    && should_dismiss_ocr_overlay_for_pointer(
+                        overlay.native_window_handle,
+                        overlay.opened_at_unix_ms,
+                        overlay.opened_after_event_sequence,
+                        pointer.window_handle,
+                        pointer.root_window_handle,
+                        pointer.sampled_at_unix_ms,
+                        pointer.event_sequence,
+                    )
+                {
+                    self.close_ocr_overlay("outside_pointer", cx);
+                }
                 let Some(popup) = self.popup.lifecycle.current().cloned() else {
                     return;
                 };
@@ -3469,6 +3566,7 @@ impl ClipboardApplication {
         if !self.config.clipboard.enabled {
             return;
         }
+        self.close_ocr_overlay("clipboard_summoned", cx);
         if self.popup.lifecycle.replacement_pending() {
             info!(
                 "ignored clipboard panel request while a replacement is awaiting topmost confirmation"
@@ -3537,6 +3635,8 @@ impl ClipboardApplication {
         initial_error: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.ocr.refresh_installed_state();
+        let ocr_available = self.ocr.installed();
         let panel_size = self.config.clipboard_panel;
         let modifier_actions = self.config.clipboard.modifier_actions;
         let text_card_max_height = self.config.clipboard.text_card_max_height;
@@ -3592,6 +3692,7 @@ impl ClipboardApplication {
                     .with_summary_counts(snapshot.summary_counts)
                     .with_text_card_max_height(text_card_max_height)
                     .with_capture_pause(capture_pause)
+                    .with_ocr_available(ocr_available)
                 });
                 *opened_panel_slot.borrow_mut() = Some(panel.downgrade());
                 cx.new(|cx| crate::ui::popup_surface::root(panel, window, cx))
@@ -3783,6 +3884,575 @@ impl ClipboardApplication {
         }
         cx.notify();
     }
+
+    pub(crate) fn bind_ocr_runtime(
+        &mut self,
+        pack_dir: PathBuf,
+        network_policy: nxtools_network::NetworkPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.ocr.bind_runtime(pack_dir, network_policy);
+        self.sync_panel_ocr_available(cx);
+        cx.notify();
+    }
+
+    fn sync_panel_ocr_available(&self, cx: &mut Context<Self>) {
+        if let Some(panel) = self
+            .popup
+            .lifecycle
+            .current()
+            .map(|popup| popup.panel.clone())
+        {
+            let available = self.ocr.installed();
+            cx.defer(move |cx| {
+                let _ = panel.update(cx, |panel, cx| panel.update_ocr_available(available, cx));
+            });
+        }
+    }
+
+    pub(crate) fn ocr_pack_view_state(&self) -> crate::clipboard_ocr::OcrPackViewState {
+        self.ocr.view.clone()
+    }
+
+    pub(crate) fn start_ocr_pack_install(&mut self, cx: &mut Context<Self>) {
+        if self.ocr.view.is_installing() {
+            return;
+        }
+        self.ocr.install_generation = self.ocr.install_generation.wrapping_add(1).max(1);
+        let generation = self.ocr.install_generation;
+        let correlation_id = uuid::Uuid::new_v4();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ocr.cancel_flag = Some(std::sync::Arc::clone(&cancel));
+        self.ocr.view = crate::clipboard_ocr::OcrPackViewState::Installing {
+            progress: crate::clipboard_ocr::initial_install_progress(),
+            cancelling: false,
+        };
+        let events = crate::clipboard_ocr::spawn_pack_install_thread(
+            self.ocr.pack_dir.clone(),
+            self.ocr.network_policy.clone(),
+            self.config.network.clone(),
+            correlation_id,
+            cancel,
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let keep_going = this
+                    .update(cx, |application, cx| {
+                        if application.ocr.install_generation != generation {
+                            return false;
+                        }
+                        match event {
+                            crate::clipboard_ocr::OcrInstallEvent::Progress(progress) => {
+                                let cancelling = matches!(
+                                    application.ocr.view,
+                                    crate::clipboard_ocr::OcrPackViewState::Installing {
+                                        cancelling: true,
+                                        ..
+                                    }
+                                );
+                                application.ocr.view =
+                                    crate::clipboard_ocr::OcrPackViewState::Installing {
+                                        progress,
+                                        cancelling,
+                                    };
+                                cx.notify();
+                                true
+                            }
+                            crate::clipboard_ocr::OcrInstallEvent::Finished(result) => {
+                                application.ocr.cancel_flag = None;
+                                match result {
+                                    Ok(inspection) => {
+                                        application.ocr.view =
+                                            crate::clipboard_ocr::OcrPackViewState::Installed {
+                                                pack_version: inspection.pack_version.unwrap_or_else(
+                                                    || nxtools_ocr::DEFAULT_PACK_VERSION.to_owned(),
+                                                ),
+                                                total_bytes: inspection.total_bytes,
+                                                pack_dir: inspection.pack_dir,
+                                            };
+                                        application.notify_success(
+                                            "clipboard-ocr-pack",
+                                            "OCR 扩展包已安装",
+                                            "现在可以在剪贴板图片条目的右键菜单中使用「识别文字」。",
+                                            cx,
+                                        );
+                                    }
+                                    Err(nxtools_ocr::OcrError::Cancelled) => {
+                                        application.ocr.view =
+                                            crate::clipboard_ocr::OcrPackViewState::NotInstalled {
+                                                last_error: None,
+                                            };
+                                        application.notify_info(
+                                            "clipboard-ocr-pack",
+                                            "已取消下载",
+                                            "未安装 OCR 扩展包。",
+                                            cx,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        let message = error.to_string();
+                                        application.ocr.view =
+                                            crate::clipboard_ocr::OcrPackViewState::NotInstalled {
+                                                last_error: Some(message.clone()),
+                                            };
+                                        application.notify_error(
+                                            "clipboard-ocr-pack",
+                                            "OCR 扩展包安装失败",
+                                            message,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                application.sync_panel_ocr_available(cx);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_ocr_pack_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.ocr.cancel_flag.as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let crate::clipboard_ocr::OcrPackViewState::Installing { cancelling, .. } =
+            &mut self.ocr.view
+        {
+            *cancelling = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn uninstall_ocr_pack(&mut self, cx: &mut Context<Self>) {
+        if self.ocr.view.is_installing() {
+            return;
+        }
+        if self.ocr.has_active_worker() {
+            self.notify_info(
+                "clipboard-ocr-pack",
+                "OCR 扩展包正在使用",
+                "请等待当前图片文字识别完成后再卸载。",
+                cx,
+            );
+            return;
+        }
+        self.close_ocr_overlay("pack_uninstalled", cx);
+        let correlation_id = uuid::Uuid::new_v4();
+        match crate::clipboard_ocr::uninstall_pack_dir(&self.ocr.pack_dir, correlation_id) {
+            Ok(()) => {
+                self.ocr.install_generation = self.ocr.install_generation.wrapping_add(1).max(1);
+                self.ocr.cancel_flag = None;
+                self.ocr.view =
+                    crate::clipboard_ocr::OcrPackViewState::NotInstalled { last_error: None };
+                self.notify_success(
+                    "clipboard-ocr-pack",
+                    "OCR 扩展包已卸载",
+                    "已移除离线运行组件和模型，图片右键菜单已隐藏「识别文字」。",
+                    cx,
+                );
+                self.sync_panel_ocr_available(cx);
+            }
+            Err(error) => {
+                self.notify_error(
+                    "clipboard-ocr-pack",
+                    "卸载 OCR 扩展包失败",
+                    error.to_string(),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_ocr_overlay(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        self.ocr_overlay.generation = self.ocr_overlay.generation.wrapping_add(1).max(1);
+        let Some(overlay) = self.ocr_overlay.current.take() else {
+            return;
+        };
+        info!(
+            event = "clipboard.ocr.overlay_closed",
+            correlation_id = %overlay.operation_id,
+            reason,
+            generation = overlay.generation,
+            window_handle = overlay.native_window_handle,
+            "clipboard OCR overlay closed"
+        );
+        let _ = overlay
+            .window
+            .update(cx, |_, window, _| window.remove_window());
+    }
+
+    pub(crate) fn begin_ocr_overlay_move(&self, window_handle: i64) {
+        if window_handle == 0 {
+            return;
+        }
+        if let Err(error) =
+            self.platform
+                .send_command(PlatformCommand::BeginWindowMove(BeginWindowMoveCommand {
+                    window_handle,
+                }))
+        {
+            warn!(%error, window_handle, "failed to begin OCR overlay window move");
+        }
+    }
+
+    pub(crate) fn copy_ocr_overlay_and_close(
+        &mut self,
+        item_id: i64,
+        operation_id: uuid::Uuid,
+        text: String,
+        is_selection: bool,
+        line_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let char_count = text.chars().count();
+        let copy_id = uuid::Uuid::new_v4();
+        let copy_result = self.platform.send_command_with_id_correlated(
+            PlatformCommand::PasteText(PasteTextCommand {
+                text,
+                paste_after_write: false,
+                target_window_handle: 0,
+                target_focus_window_handle: 0,
+            }),
+            copy_id,
+            operation_id,
+        );
+        match copy_result {
+            Ok(_) => {
+                info!(
+                    event = "clipboard.ocr.copy_queued",
+                    correlation_id = %operation_id,
+                    copy_command_id = %copy_id,
+                    item_id,
+                    selection_kind = if is_selection { "selected" } else { "all" },
+                    line_count,
+                    char_count,
+                    "clipboard OCR text queued for copy"
+                );
+                self.close_ocr_overlay("copied", cx);
+                let notice = if is_selection {
+                    format!("已复制选中的 {char_count} 个字符")
+                } else {
+                    format!("已复制全部 {line_count} 行识别文字")
+                };
+                self.notify_success("clipboard-ocr-run", "已复制文字", notice, cx);
+            }
+            Err(error) => {
+                let message = format!("写入剪贴板失败：{error}");
+                warn!(
+                    event = "clipboard.ocr.copy_failed",
+                    correlation_id = %operation_id,
+                    copy_command_id = %copy_id,
+                    item_id,
+                    error = %error,
+                    "clipboard OCR copy failed"
+                );
+                self.notify_error("clipboard-ocr-run", "复制识别文字", message, cx);
+            }
+        }
+    }
+
+    pub(crate) fn start_clipboard_image_ocr(
+        &mut self,
+        item_id: i64,
+        image_path: PathBuf,
+        panel: WeakEntity<ClipboardPanel>,
+        operation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        self.ocr.refresh_installed_state();
+        if !self.ocr.installed() {
+            self.sync_panel_ocr_available(cx);
+            let message = "未安装 OCR 扩展包，请先在剪贴板设置中下载".to_owned();
+            let _ = panel.update(cx, |panel, cx| {
+                panel.finish_ocr_status(operation_id, Err(message.clone()), cx);
+            });
+            self.notify_error("clipboard-ocr-run", "识别文字", message, cx);
+            cx.notify();
+            return;
+        }
+        if !image_path.is_file() {
+            let message = "剪贴板图片文件不存在".to_owned();
+            let _ = panel.update(cx, |panel, cx| {
+                panel.finish_ocr_status(operation_id, Err(message.clone()), cx);
+            });
+            self.notify_error("clipboard-ocr-run", "识别文字", message, cx);
+            cx.notify();
+            return;
+        }
+
+        self.close_ocr_overlay("replaced", cx);
+        self.dismiss_preview(cx);
+
+        let popup_to_close = self.popup.lifecycle.current().cloned();
+        let placement = crate::ui::monitor_placement::owner_monitor_placement(
+            self.popup_monitor,
+            popup_to_close.as_ref().map(|popup| popup.window),
+            cx,
+        );
+        let (source_width, source_height) =
+            image::image_dimensions(&image_path).unwrap_or((640, 480));
+        let plan = crate::ui::ocr_overlay::plan_ocr_overlay(
+            source_width,
+            source_height,
+            placement.work_area,
+            placement.scale,
+        );
+        let bounds = placement.centered(size(px(plan.window_width), px(plan.window_height)));
+
+        let application = cx.entity().downgrade();
+        let overlay_path = image_path.clone();
+        let view_slot = Rc::new(RefCell::new(None));
+        let native_window_slot = Rc::new(RefCell::new(None));
+        let opened_view_slot = Rc::clone(&view_slot);
+        let opened_native_slot = Rc::clone(&native_window_slot);
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                display_id: placement.display_id,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("NxTools.ClipboardOcr".into()),
+                window_decorations: Some(WindowDecorations::Client),
+                app_owns_titlebar_drag: false,
+                inactive_frame_interval: None,
+                icon: None,
+                tabbing_identifier: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                *opened_native_slot.borrow_mut() = native_window_handle(window);
+                let view = cx.new(|cx| {
+                    crate::ui::ocr_overlay::ClipboardOcrOverlay::new(
+                        item_id,
+                        operation_id,
+                        overlay_path,
+                        plan,
+                        application,
+                        cx,
+                    )
+                });
+                *opened_view_slot.borrow_mut() = Some(view.downgrade());
+                cx.new(|cx| crate::ui::popup_surface::root(view, window, cx))
+            },
+        );
+
+        let Ok(opened_window) = opened else {
+            let message = "无法打开原位文字识别窗口".to_owned();
+            error!(
+                event = "clipboard.ocr.overlay_open_failed",
+                correlation_id = %operation_id,
+                item_id,
+                "failed to open clipboard OCR overlay window"
+            );
+            let _ = panel.update(cx, |panel, cx| {
+                panel.finish_ocr_status(operation_id, Err(message.clone()), cx);
+            });
+            self.notify_error("clipboard-ocr-run", "识别文字", message, cx);
+            return;
+        };
+
+        let Some(overlay_view) = view_slot.borrow_mut().take() else {
+            let _ = opened_window.update(cx, |_, window, _| window.remove_window());
+            return;
+        };
+        let overlay_handle: AnyWindowHandle = opened_window.into();
+        let native_handle = native_window_slot.borrow_mut().take().unwrap_or(0);
+        self.ocr_overlay.generation = self.ocr_overlay.generation.wrapping_add(1).max(1);
+        let generation = self.ocr_overlay.generation;
+        self.ocr_overlay.current = Some(OcrOverlayWindow {
+            window: overlay_handle,
+            view: overlay_view.clone(),
+            native_window_handle: native_handle,
+            operation_id,
+            generation,
+            opened_at_unix_ms: nxtools_ipc::unix_time_ms(),
+            opened_after_event_sequence: self.last_pointer_event_sequence,
+        });
+
+        if native_handle != 0 {
+            let device_bounds = bounds.to_device_pixels(placement.scale);
+            let _ = self.platform.send_command_with_id_correlated(
+                PlatformCommand::SetWindowBounds(SetWindowBoundsCommand {
+                    window_handle: native_handle,
+                    x: i32::from(device_bounds.origin.x),
+                    y: i32::from(device_bounds.origin.y),
+                    width: i32::from(device_bounds.size.width),
+                    height: i32::from(device_bounds.size.height),
+                }),
+                uuid::Uuid::new_v4(),
+                operation_id,
+            );
+            let _ = self.platform.send_command_with_id_correlated(
+                PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
+                    window_handle: native_handle,
+                    enabled: true,
+                }),
+                uuid::Uuid::new_v4(),
+                operation_id,
+            );
+            let _ = self.platform.send_command_with_id_correlated(
+                PlatformCommand::SetWindowVisibility(SetWindowVisibilityCommand {
+                    window_handle: native_handle,
+                    visible: true,
+                }),
+                uuid::Uuid::new_v4(),
+                operation_id,
+            );
+            let _ = self.platform.send_command_with_id_correlated(
+                PlatformCommand::ActivateWindow(ActivateWindowCommand {
+                    window_handle: native_handle,
+                }),
+                uuid::Uuid::new_v4(),
+                operation_id,
+            );
+        }
+
+        let focus_window = overlay_handle;
+        let focus_view = overlay_view.clone();
+        cx.defer(move |cx| {
+            let _ = focus_window.update(cx, |_, window, app| {
+                let _ = focus_view.update(app, |view, cx| view.focus(window, cx));
+            });
+            if let Some(popup) = popup_to_close {
+                let _ = popup.window.update(cx, |_, window, app| {
+                    let _ = popup
+                        .panel
+                        .update(app, |panel, cx| panel.close_from_native_menu(window, cx));
+                });
+            }
+        });
+
+        info!(
+            event = "clipboard.ocr.overlay_opened",
+            correlation_id = %operation_id,
+            item_id,
+            generation,
+            window_handle = native_handle,
+            width = plan.window_width,
+            height = plan.window_height,
+            "clipboard OCR pinned overlay opened"
+        );
+
+        self.ocr.active_workers = self.ocr.active_workers.saturating_add(1);
+        let rx = crate::clipboard_ocr::spawn_image_ocr_worker(
+            self.ocr.pack_dir.clone(),
+            image_path,
+            operation_id,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match rx.recv().await {
+                Ok(result) => result,
+                Err(_) => Err("OCR 工作线程异常中断".to_owned()),
+            };
+            let _ = this.update(cx, |application, cx| {
+                application.ocr.active_workers = application.ocr.active_workers.saturating_sub(1);
+                let Some(current) = application
+                    .ocr_overlay
+                    .current
+                    .as_ref()
+                    .filter(|current| current.generation == generation)
+                    .cloned()
+                else {
+                    info!(
+                        event = "clipboard.ocr.overlay_result_discarded",
+                        correlation_id = %operation_id,
+                        generation,
+                        "discarded OCR result because overlay was already closed or replaced"
+                    );
+                    cx.notify();
+                    return;
+                };
+                match &result {
+                    Ok(recognition) => {
+                        info!(
+                            event = "clipboard.ocr.overlay_ready",
+                            correlation_id = %operation_id,
+                            generation,
+                            item_id,
+                            line_count = recognition.lines.len(),
+                            elapsed_ms = recognition.elapsed_ms,
+                            "clipboard OCR overlay populated with recognized regions"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            event = "clipboard.ocr.overlay_failed",
+                            correlation_id = %operation_id,
+                            generation,
+                            item_id,
+                            error = %error,
+                            "clipboard OCR overlay recognition failed"
+                        );
+                    }
+                }
+                let panel_notice = match &result {
+                    Ok(recognition) if recognition.lines.is_empty() => {
+                        Ok("图片中未识别到文字".to_owned())
+                    }
+                    Ok(recognition) => Ok(format!("已识别 {} 行文字", recognition.lines.len())),
+                    Err(error) => Err(format!("识别文字失败：{error}")),
+                };
+                let overlay_view = current.view;
+                let overlay_window = current.window;
+                cx.defer(move |cx| {
+                    let _ = overlay_window.update(cx, |_, window, app| {
+                        let _ = overlay_view.update(app, |view, cx| {
+                            view.set_result(result, cx);
+                            view.focus(window, cx);
+                        });
+                    });
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.finish_ocr_status(operation_id, panel_notice, cx);
+                    });
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+pub(crate) fn should_dismiss_ocr_overlay_for_pointer(
+    overlay_window_handle: i64,
+    opened_at_unix_ms: i64,
+    opened_after_event_sequence: u64,
+    pressed_window_handle: i64,
+    pressed_root_window_handle: i64,
+    pressed_at_unix_ms: i64,
+    pressed_event_sequence: u64,
+) -> bool {
+    if pressed_event_sequence != 0 && pressed_event_sequence <= opened_after_event_sequence {
+        return false;
+    }
+    if pressed_event_sequence == 0 && pressed_at_unix_ms.saturating_sub(opened_at_unix_ms) < 200 {
+        return false;
+    }
+    if overlay_window_handle != 0
+        && (pressed_window_handle == overlay_window_handle
+            || pressed_root_window_handle == overlay_window_handle)
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -4759,6 +5429,329 @@ mod asset_tests {
             .update(cx, |_, window, _| window.remove_window())
             .expect("close current fixture");
         worker.shutdown().expect("flush synthetic history");
+    }
+
+    #[gpui_kit::test]
+    fn open_panel_initial_render_does_not_reenter_leased_application(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::apply_component_theme);
+        cx.executor().allow_parking();
+        let temporary = tempfile::tempdir().expect("synthetic clipboard popup dir");
+        let config_path = temporary.path().join("config.json");
+        let cached = AppConfig::default();
+        cached.save_to(&config_path).expect("save config");
+        let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+            temporary.path().join("history.db"),
+            temporary.path().join("assets"),
+            ClipboardRetentionPolicy {
+                max_items: 1000,
+                retention_days: 30,
+            },
+            1000,
+        )
+        .expect("spawn synthetic worker");
+        let shutdown = worker.clone();
+        let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+        let application = cx.update(|cx| {
+            let notifications = cx.new(|_| NotificationCenter::default());
+            cx.new(|cx| {
+                ClipboardApplication::new(
+                    worker,
+                    Rc::new(platform),
+                    cached,
+                    config_path,
+                    notifications,
+                    cx,
+                )
+            })
+        });
+        let worker_for_panel = cx.read(|cx| application.read(cx).history_worker.clone());
+        let app_weak = application.downgrade();
+
+        // Reproduce Windows synchronously pumping WM_PAINT inside open_window
+        // while ClipboardApplication is still mutably leased in open_panel.
+        let popup_window = application.update(cx, |app, cx| {
+            app.ocr.refresh_installed_state();
+            let ocr_available = app.ocr.installed();
+            let capture_pause = app.capture_pause_snapshot();
+            let modifier_actions = app.config.clipboard.modifier_actions;
+            let text_card_max_height = app.config.clipboard.text_card_max_height;
+            let opened = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(100.0), px(100.0)),
+                            size(px(360.0), px(480.0)),
+                        ))),
+                        focus: false,
+                        show: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let panel = cx.new(|cx| {
+                            ClipboardPanel::new(
+                                ClipboardHistoryPage {
+                                    items: vec![fixture_text()],
+                                    total: 1,
+                                    has_more: false,
+                                },
+                                Vec::new(),
+                                HashMap::new(),
+                                Vec::new(),
+                                modifier_actions,
+                                fixture_target(),
+                                worker_for_panel,
+                                app_weak,
+                                uuid::Uuid::new_v4(),
+                                None,
+                                window,
+                                cx,
+                            )
+                            .with_text_card_max_height(text_card_max_height)
+                            .with_capture_pause(capture_pause)
+                            .with_ocr_available(ocr_available)
+                        });
+                        cx.new(|cx| crate::ui::popup_surface::root(panel, window, cx))
+                    },
+                )
+                .expect("open clipboard panel window");
+            cx.update_window(opened.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("synchronous first render must not re-enter ClipboardApplication");
+            opened
+        });
+
+        popup_window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close popup fixture");
+        shutdown.shutdown().expect("flush synthetic worker");
+    }
+
+    #[test]
+    fn ocr_overlay_pointer_dismiss_ignores_self_and_stale_clicks_and_closes_on_outside_click() {
+        // Stale pointer sequence from the context menu click that opened OCR must not dismiss.
+        assert!(!should_dismiss_ocr_overlay_for_pointer(
+            0x2001, 10_000, 50, 0x9999, 0x9999, 10_010, 50,
+        ));
+        // Missing sequence within opening grace period must not dismiss.
+        assert!(!should_dismiss_ocr_overlay_for_pointer(
+            0x2001, 10_000, 50, 0x9999, 0x9999, 10_150, 0,
+        ));
+        // Clicking inside the OCR overlay (either direct HWND or root HWND) must stay open.
+        assert!(!should_dismiss_ocr_overlay_for_pointer(
+            0x2001, 10_000, 50, 0x2001, 0x2001, 10_500, 51,
+        ));
+        assert!(!should_dismiss_ocr_overlay_for_pointer(
+            0x2001, 10_000, 50, 0x2002, 0x2001, 10_500, 52,
+        ));
+        // Clicking any other window after opening immediately dismisses.
+        assert!(should_dismiss_ocr_overlay_for_pointer(
+            0x2001, 10_000, 50, 0x8888, 0x8888, 10_500, 53,
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn ocr_overlay_copy_and_outside_pointer_auto_close_window(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::apply_component_theme);
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("clipboard.sqlite");
+        let assets_dir = temp.path().join("assets");
+        let config_path = temp.path().join("config.json");
+        let image_path = temp.path().join("sample.png");
+        image::RgbImage::from_pixel(320, 180, image::Rgb([240, 240, 240]))
+            .save(&image_path)
+            .expect("write fixture image");
+
+        let cached = AppConfig::default();
+        let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+            db_path,
+            assets_dir,
+            nxtools_clipboard::ClipboardRetentionPolicy {
+                max_items: 1000,
+                retention_days: 30,
+            },
+            1000,
+        )
+        .expect("spawn synthetic worker");
+        let shutdown = worker.clone();
+        let (platform, endpoint) = nxtools_ipc::platform_bridge(16);
+        endpoint.set_connected_for_contract_test(true);
+        let application = cx.update(|cx| {
+            let notifications = cx.new(|_| NotificationCenter::default());
+            cx.new(|cx| {
+                ClipboardApplication::new(
+                    worker,
+                    Rc::new(platform),
+                    cached,
+                    config_path,
+                    notifications,
+                    cx,
+                )
+            })
+        });
+
+        let open_fixture_overlay = |app: &Entity<ClipboardApplication>,
+                                    cx: &mut gpui_kit::TestAppContext,
+                                    native_handle: i64| {
+            let image_path = image_path.clone();
+            let app_weak = app.downgrade();
+            app.update(cx, |app, cx| {
+                let operation_id = uuid::Uuid::new_v4();
+                let plan = crate::ui::ocr_overlay::plan_ocr_overlay(
+                    320,
+                    180,
+                    Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1040.0))),
+                    1.0,
+                );
+                let view_slot = Rc::new(RefCell::new(None));
+                let opened_view_slot = Rc::clone(&view_slot);
+                let opened = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(100.0), px(100.0)),
+                                size(px(plan.window_width), px(plan.window_height)),
+                            ))),
+                            focus: true,
+                            show: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| {
+                                crate::ui::ocr_overlay::ClipboardOcrOverlay::new(
+                                    7,
+                                    operation_id,
+                                    image_path,
+                                    plan,
+                                    app_weak,
+                                    cx,
+                                )
+                            });
+                            *opened_view_slot.borrow_mut() = Some(view.downgrade());
+                            cx.new(|cx| crate::ui::popup_surface::root(view, window, cx))
+                        },
+                    )
+                    .expect("open OCR overlay");
+                let view = view_slot.borrow_mut().take().expect("overlay view");
+                app.ocr_overlay.generation += 1;
+                let generation = app.ocr_overlay.generation;
+                app.ocr_overlay.current = Some(OcrOverlayWindow {
+                    window: opened.into(),
+                    view: view.clone(),
+                    native_window_handle: native_handle,
+                    operation_id,
+                    generation,
+                    opened_at_unix_ms: 10_000,
+                    opened_after_event_sequence: 10,
+                });
+                (operation_id, view)
+            })
+        };
+
+        // Case 1: Initial Recognizing -> Ready render works without re-entrancy,
+        // and Ctrl+C / copy queues PasteText (copy-only) and immediately closes the overlay.
+        let (operation_id, view) = open_fixture_overlay(&application, cx, 0x3001);
+        cx.update(|cx| {
+            let _ = view.update(cx, |overlay, cx| {
+                assert!(matches!(
+                    overlay.status(),
+                    crate::ui::ocr_overlay::OcrOverlayStatus::Recognizing
+                ));
+                overlay.set_result(
+                    Ok(nxtools_ocr::OcrRecognition {
+                        lines: vec![nxtools_ocr::OcrLine {
+                            text: "选中文字测试".to_owned(),
+                            score: 0.99,
+                            quad: [[10.0, 20.0], [180.0, 20.0], [180.0, 50.0], [10.0, 50.0]],
+                        }],
+                        text: "选中文字测试".to_owned(),
+                        image_width: 320,
+                        image_height: 180,
+                        elapsed_ms: 15,
+                    }),
+                    cx,
+                );
+                assert!(matches!(
+                    overlay.status(),
+                    crate::ui::ocr_overlay::OcrOverlayStatus::Ready(_)
+                ));
+            });
+        });
+        let overlay_win = cx.read(|cx| {
+            application
+                .read(cx)
+                .ocr_overlay
+                .current
+                .as_ref()
+                .expect("open overlay")
+                .window
+        });
+        cx.update(|cx| {
+            cx.update_window(overlay_win, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("render ready OCR overlay");
+        });
+        application.update(cx, |app, cx| {
+            app.copy_ocr_overlay_and_close(7, operation_id, "选中文字".to_owned(), true, 1, cx);
+            assert!(
+                app.ocr_overlay.current.is_none(),
+                "copy must auto-close overlay"
+            );
+        });
+        let sent = endpoint
+            .try_receive_command_for_contract_test()
+            .expect("PasteText command sent");
+        match sent.message {
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::PasteText(cmd)) => {
+                assert_eq!(cmd.text, "选中文字");
+                assert!(!cmd.paste_after_write);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Case 2: Global pointer press inside overlay keeps it open; press outside closes it.
+        let (_op2, _view2) = open_fixture_overlay(&application, cx, 0x3002);
+        application.update(cx, |app, cx| {
+            app.handle_platform_event(
+                PlatformEvent::GlobalPointerPressed(nxtools_protocol::PointerPressContext {
+                    window_handle: 0x3002,
+                    root_window_handle: 0x3002,
+                    process_id: std::process::id(),
+                    sampled_at_unix_ms: 10_500,
+                    event_sequence: 11,
+                }),
+                cx,
+            );
+            assert!(
+                app.ocr_overlay.current.is_some(),
+                "click inside overlay must keep overlay open"
+            );
+
+            app.handle_platform_event(
+                PlatformEvent::GlobalPointerPressed(nxtools_protocol::PointerPressContext {
+                    window_handle: 0x9999,
+                    root_window_handle: 0x9999,
+                    process_id: 9999,
+                    sampled_at_unix_ms: 10_600,
+                    event_sequence: 12,
+                }),
+                cx,
+            );
+            assert!(
+                app.ocr_overlay.current.is_none(),
+                "click outside overlay must auto-close overlay"
+            );
+        });
+
+        shutdown.shutdown().expect("flush synthetic worker");
     }
 }
 

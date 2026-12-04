@@ -634,6 +634,7 @@ internal static class TestEffects
         "RustyFilesFileManagerTests.AdapterPreservesCapturedWindowAndNavigates",
         "RustyFilesFileManagerTests.RealNamedPipeRoundtripMatchesRustyFilesProtocol",
         "RustyFilesFileManagerTests.RegistryRefreshesTrackedRustyFilesSourceOnDialogReturn",
+        "RustyFilesFileManagerTests.TargetObservationConfirmsDirectoryAndSelectedFile",
         "BoundedStaCompletionSignalContainsCallbackFailures",
         "BoundedStaOperationsReleaseCompletionWaitHandles",
         "StaDispatcherFocusTests.DispatcherOwnersShutdownBeforeRelease",

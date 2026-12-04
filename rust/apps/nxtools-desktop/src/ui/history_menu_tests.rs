@@ -6,6 +6,7 @@ use std::cell::RefCell;
 
 struct HistoryMenuFixture {
     item: ClipboardItem,
+    ocr_available: bool,
     actions: Rc<RefCell<Vec<ClipboardAction>>>,
     management: Rc<RefCell<Vec<ClipboardItemAction>>>,
 }
@@ -51,6 +52,7 @@ impl Render for HistoryMenuFixture {
                     handler_id: "unique".into(),
                     title: "按行去重".into(),
                 }],
+                ocr_available: self.ocr_available,
             },
         )
     }
@@ -92,6 +94,7 @@ fn production_history_menu_preserves_all_actions_categories_and_disabled_capabil
         let management = management.clone();
         move |_| HistoryMenuFixture {
             item: item(),
+            ocr_available: false,
             actions,
             management,
         }
@@ -231,4 +234,94 @@ fn production_history_menu_preserves_all_actions_categories_and_disabled_capabil
         4,
         "disabled transform must not dispatch"
     );
+}
+
+#[gpui_kit::test]
+fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let management = Rc::new(RefCell::new(Vec::new()));
+    let mut image_item = item();
+    image_item.kind = ClipboardKind::Image;
+    image_item.text.clear();
+    image_item.image_path = "C:\\Synthetic\\capture.png".into();
+    image_item.image_width = 320;
+    image_item.image_height = 180;
+
+    let fixture = cx.new({
+        let actions = actions.clone();
+        let management = management.clone();
+        move |_| HistoryMenuFixture {
+            item: image_item,
+            ocr_available: false,
+            actions,
+            management,
+        }
+    });
+    let content = fixture.clone();
+    let (_, surface) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(300.0), px(440.0)));
+        Root::new(content, window, cx)
+    });
+    surface.simulate_resize(size(px(300.0), px(440.0)));
+    let open = |surface: &mut gpui_kit::VisualTestContext| {
+        let row = surface
+            .debug_bounds("history-row-slot-0")
+            .expect("history row");
+        surface.simulate_mouse_down(
+            row.center(),
+            gpui_kit::MouseButton::Right,
+            Default::default(),
+        );
+        surface.simulate_mouse_up(
+            row.center(),
+            gpui_kit::MouseButton::Right,
+            Default::default(),
+        );
+        surface.refresh().expect("open context menu");
+    };
+
+    // Pack not installed: image menu must omit OCR item completely.
+    open(surface);
+    assert!(
+        surface.debug_bounds("clipboard-menu-ocr").is_none(),
+        "OCR menu entry must stay hidden while the optional pack is not installed"
+    );
+    surface.simulate_keystrokes("escape");
+    surface.refresh().expect("close context menu");
+
+    // Pack installed: image menu exposes OCR item and dispatches RecognizeText.
+    fixture.update(surface, |fixture, cx| {
+        fixture.ocr_available = true;
+        cx.notify();
+    });
+    surface.refresh().expect("refresh installed state");
+    open(surface);
+    let ocr_bounds = surface
+        .debug_bounds("clipboard-menu-ocr")
+        .expect("installed pack must expose OCR entry on image rows");
+    surface.simulate_click(ocr_bounds.center(), Default::default());
+    assert_eq!(
+        management.borrow().as_slice(),
+        &[ClipboardItemAction::RecognizeText]
+    );
+
+    // Pack installed, non-image rows: text and files must NOT expose OCR entry.
+    for kind in [ClipboardKind::Text, ClipboardKind::Files] {
+        fixture.update(surface, |fixture, cx| {
+            fixture.item.kind = kind;
+            fixture.item.text = "文本条目".into();
+            fixture.item.file_paths = vec!["C:\\Synthetic\\doc.txt".into()];
+            cx.notify();
+        });
+        surface.refresh().expect("refresh non-image kind");
+        open(surface);
+        assert!(
+            surface.debug_bounds("clipboard-menu-ocr").is_none(),
+            "OCR entry must never appear on non-image kind {kind:?}"
+        );
+        surface.simulate_keystrokes("escape");
+        surface.refresh().expect("close context menu");
+    }
 }

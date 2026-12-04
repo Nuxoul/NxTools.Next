@@ -217,6 +217,46 @@ internal static class ArchiveDropLocateTests
                 Check(failure.HResult == unchecked((int)0x80040064),
                     $"expected DV_E_FORMATETC (0x80040064) for bitmask TYMED with HGLOBAL, got 0x{failure.HResult:X8}");
             }
+
+            var unknownNonHGlobal = new FORMATETC
+            {
+                cfFormat = unchecked((short)0xC123),
+                dwAspect = DVASPECT.DVASPECT_CONTENT,
+                lindex = -1,
+                tymed = TYMED.TYMED_ISTREAM
+            };
+            Check(data.QueryGetData(ref unknownNonHGlobal) == unchecked((int)0x80040064),
+                $"expected DV_E_FORMATETC (0x80040064) from QueryGetData for unsupported format with TYMED_ISTREAM, got 0x{data.QueryGetData(ref unknownNonHGlobal):X8}");
+            try
+            {
+                data.GetData(ref unknownNonHGlobal, out _);
+                throw new InvalidOperationException("unsupported clipboard format with TYMED_ISTREAM succeeded");
+            }
+            catch (COMException failure)
+            {
+                Check(failure.HResult == unchecked((int)0x80040064),
+                    $"expected DV_E_FORMATETC (0x80040064) from GetData for unsupported format with TYMED_ISTREAM, got 0x{failure.HResult:X8}");
+            }
+
+            var supportedWrongMedium = new FORMATETC
+            {
+                cfFormat = 15,
+                dwAspect = DVASPECT.DVASPECT_CONTENT,
+                lindex = -1,
+                tymed = TYMED.TYMED_ISTREAM
+            };
+            Check(data.QueryGetData(ref supportedWrongMedium) == unchecked((int)0x80040069),
+                $"expected DV_E_TYMED (0x80040069) from QueryGetData for CF_HDROP with TYMED_ISTREAM");
+            try
+            {
+                data.GetData(ref supportedWrongMedium, out _);
+                throw new InvalidOperationException("CF_HDROP with TYMED_ISTREAM succeeded");
+            }
+            catch (COMException failure)
+            {
+                Check(failure.HResult == unchecked((int)0x80040069),
+                    $"expected DV_E_TYMED (0x80040069) from GetData for CF_HDROP with TYMED_ISTREAM, got 0x{failure.HResult:X8}");
+            }
         }
 
         var defaultIgnored = ArchiveDropLocator.DefaultIgnoredHoldingRoots();

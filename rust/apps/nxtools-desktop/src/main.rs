@@ -9,6 +9,7 @@ mod archive_component_spike;
 mod archive_launch;
 mod assets;
 mod clipboard;
+mod clipboard_ocr;
 mod clipboard_worker;
 mod completion_actions;
 #[cfg(test)]
@@ -404,7 +405,12 @@ fn run(
                 )
             });
             clipboard.update(cx, |owner, cx| {
-                owner.bind_currency_network(network_policy.clone(), cx)
+                owner.bind_currency_network(network_policy.clone(), cx);
+                owner.bind_ocr_runtime(
+                    nxtools_ocr::default_pack_dir(&desktop_paths.data_dir),
+                    network_policy.clone(),
+                    cx,
+                );
             });
             network_settings.update(cx, |owner, _| {
                 owner.bind_clipboard(clipboard.downgrade());
@@ -747,6 +753,12 @@ fn install_panic_logging() {
 
 fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|arg| arg == clipboard_ocr::WORKER_ARGUMENT)
+    {
+        std::process::exit(clipboard_ocr::run_worker(&arguments));
+    }
     #[cfg(windows)]
     if arguments
         .first()

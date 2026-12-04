@@ -1000,3 +1000,89 @@ fn runtime_feedback_menu_cancels_visible_preview_and_late_ack(cx: &mut TestAppCo
     });
     fixture.shutdown.shutdown().expect("stop fixture");
 }
+
+#[gpui_kit::test]
+fn first_hover_hidden_preview_hover_events_do_not_cancel_presentation(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let fixture = setup(cx);
+    fixture.application.update(cx, |owner, cx| {
+        owner.begin_initial_preview_presentation(stage(), cx);
+        // Hidden preview paint emits on_hover(false) (or hit-test on_hover(true)) before reveal.
+        owner.set_preview_pointer_inside(false, cx);
+        owner.set_preview_pointer_inside(true, cx);
+        assert_eq!(
+            owner.preview.generation, 4,
+            "redundant or hidden preview hover callbacks must not invalidate in-flight presentation"
+        );
+        assert!(!owner.preview.pointer_inside);
+    });
+    for step in 0..4 {
+        let envelope = receive(&fixture, cx);
+        if step == 1 {
+            // A second paint before reveal also emits on_hover(false) and must keep staging intact.
+            fixture.application.update(cx, |owner, cx| {
+                owner.set_preview_pointer_inside(false, cx);
+            });
+        }
+        confirm(&fixture, &envelope, true, cx);
+    }
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(owner.preview.visible);
+        assert_eq!(owner.preview.displayed_item_id, Some(7));
+    });
+    // Once visible, leaving the history row and entering the preview keeps it open until pointer leaves.
+    fixture.application.update(cx, |owner, cx| {
+        owner.preview.hovered_item_id = None;
+        owner.schedule_preview_hide(PREVIEW_LEAVE_DELAY, cx);
+        owner.set_preview_pointer_inside(true, cx);
+    });
+    cx.executor().advance_clock(PREVIEW_LEAVE_DELAY);
+    cx.run_until_parked();
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(owner.preview.visible);
+        assert!(owner.preview.pointer_inside);
+    });
+    fixture.application.update(cx, |owner, cx| {
+        owner.set_preview_pointer_inside(false, cx);
+    });
+    cx.executor().advance_clock(PREVIEW_LEAVE_DELAY);
+    cx.run_until_parked();
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(!owner.preview.visible);
+        assert!(!owner.preview.pointer_inside);
+    });
+    fixture.shutdown.shutdown().expect("stop fixture");
+}
+
+#[gpui_kit::test]
+fn failed_preview_presentation_does_not_wedge_same_row_rehover(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let fixture = setup(cx);
+    let item = stage().item;
+    fixture.application.update(cx, |owner, cx| {
+        owner.begin_initial_preview_presentation(stage(), cx);
+    });
+    let request = receive(&fixture, cx);
+    confirm(&fixture, &request, false, cx);
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(!owner.preview.visible);
+        assert!(owner.preview.pending_stage.is_none());
+    });
+    fixture.application.update(cx, |owner, cx| {
+        owner.schedule_preview(
+            true,
+            item,
+            Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(440.0))),
+            point(px(180.0), px(200.0)),
+            1.25,
+            cx,
+        );
+    });
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(
+            owner.preview.timing.is_some() && owner.preview.candidate.is_some(),
+            "same-row movement after a failed presentation must be able to re-arm preview"
+        );
+    });
+    fixture.shutdown.shutdown().expect("stop fixture");
+}

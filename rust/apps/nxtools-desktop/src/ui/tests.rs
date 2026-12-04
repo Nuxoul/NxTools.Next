@@ -668,9 +668,24 @@ fn transient_text_services_hosts_never_hide_the_panel() {
         20,
         200,
         "TextInputHost.EXE",
-        true,
+        false,
     ));
-    // The kept-open panel re-asserts topmost for transient hosts only.
+    assert!(!should_hide_for_foreground_change(
+        dismiss,
+        20,
+        200,
+        "MetasequoiaImeServer.exe",
+        false,
+    ));
+    assert!(!should_hide_for_foreground_change(
+        dismiss,
+        20,
+        200,
+        "D:\\Program Files\\Rime\\WeaselServer.exe",
+        false,
+    ));
+    // The kept-open panel re-asserts topmost for Windows system hosts only, not
+    // third-party IME servers whose candidate windows share the topmost band.
     assert!(foreground_kept_panel_without_focus(
         dismiss,
         20,
@@ -682,6 +697,18 @@ fn transient_text_services_hosts_never_hide_the_panel() {
         20,
         200,
         "TextInputHost"
+    ));
+    assert!(!foreground_kept_panel_without_focus(
+        dismiss,
+        20,
+        200,
+        "MetasequoiaImeServer.exe"
+    ));
+    assert!(!foreground_kept_panel_without_focus(
+        dismiss,
+        20,
+        200,
+        "WeaselServer.exe"
     ));
     assert!(!foreground_kept_panel_without_focus(
         dismiss,

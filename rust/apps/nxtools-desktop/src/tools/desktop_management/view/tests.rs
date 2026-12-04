@@ -1775,7 +1775,10 @@ fn desktop_drawer_context_menu_open_elevated_rename_and_delete(cx: &mut TestAppC
     assert!(surface.debug_bounds("desktop-drawer-rename-bar").is_some());
 
     let rename_input = view.read_with(surface, |view, _| view.rename_input.clone());
-    assert_eq!(rename_input.read_with(surface, |state, _| state.value().to_string()), "微信");
+    assert_eq!(
+        rename_input.read_with(surface, |state, _| state.value().to_string()),
+        "微信"
+    );
     surface.update(|window, cx| {
         rename_input.update(cx, |state, cx| state.set_value("微信桌面", window, cx));
     });
@@ -1862,5 +1865,8 @@ fn desktop_drawer_context_menu_open_elevated_rename_and_delete(cx: &mut TestAppC
     }
     let delete_cmd = delete_cmd.expect("DeleteItems command must be dispatched");
     assert!(delete_cmd.recycle);
-    assert_eq!(delete_cmd.paths, vec![txt_path.to_string_lossy().into_owned()]);
+    assert_eq!(
+        delete_cmd.paths,
+        vec![txt_path.to_string_lossy().into_owned()]
+    );
 }

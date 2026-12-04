@@ -1,0 +1,5 @@
+# OCR structure
+
+Evidence: `repo:rust/crates/nxtools-ocr/Cargo.toml`, `repo:rust/crates/nxtools-ocr/src/lib.rs#OcrRecognition`, `repo:rust/crates/nxtools-ocr/src/pack.rs#OcrPackSources`, `repo:rust/crates/nxtools-ocr/src/geometry.rs#extract_text_boxes`, `repo:rust/crates/nxtools-ocr/src/pipeline.rs#recognize_image_file`.
+
+Pure safe Rust library (`unsafe_code = "deny"` inherited from workspace) with three focused modules: `pack` owns pinned artifact URLs, SHA256 verification, zip wheel DLL extraction, atomic staging install, inspection and uninstall; `geometry` owns BGR transforms, 2x2 dilation, connected components, convex hull, rotating-calipers min-area boxes, box scoring, rectangle unclipping and perspective crops; `pipeline` loads `onnxruntime.dll` dynamically via `ort` `load-dynamic` and runs PP-OCRv5 Mobile `det -> cls -> rec` CTC decoding. Desktop (`repo:rust/apps/nxtools-desktop/src/clipboard_ocr.rs#run_ocr_subprocess`) owns subprocess isolation, UI state and manual right-click triggers. Keep [shared boundaries](../../shared/architecture.md).

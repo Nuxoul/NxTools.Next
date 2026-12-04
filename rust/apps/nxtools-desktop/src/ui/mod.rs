@@ -15,6 +15,7 @@ pub(crate) mod monitor_placement;
 pub(crate) mod motion;
 #[cfg(debug_assertions)]
 pub(crate) mod native_acceptance;
+pub(crate) mod ocr_overlay;
 pub(crate) mod popup_surface;
 mod preview;
 pub(crate) mod preview_image;
@@ -337,6 +338,7 @@ pub(crate) struct ClipboardPanel {
     summary_counts: HashMap<i64, usize>,
     full_item_request: Option<uuid::Uuid>,
     capture_pause: crate::clipboard::CapturePauseSnapshot,
+    ocr_available: bool,
     open_targets: HashMap<i64, Vec<nxtools_clipboard::ClipboardOpenTarget>>,
     open_targets_pending: bool,
     total_entries: usize,
@@ -455,6 +457,23 @@ impl ClipboardPanel {
             },
             cx,
         );
+    }
+
+    pub(crate) fn finish_ocr_status(
+        &mut self,
+        operation_id: uuid::Uuid,
+        outcome: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(notice) => {
+                self.set_operation_status_for(operation_id, PanelStatus::Notice(notice), cx);
+            }
+            Err(error) => {
+                self.set_operation_status_for(operation_id, PanelStatus::Error(error), cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn handle_platform_reconnected(&mut self, cx: &mut Context<Self>) {
@@ -916,6 +935,7 @@ impl ClipboardPanel {
             summary_counts: HashMap::new(),
             full_item_request: None,
             capture_pause: crate::clipboard::CapturePauseSnapshot::default(),
+            ocr_available: false,
             open_targets: HashMap::new(),
             open_targets_pending: false,
             has_more_entries: page.has_more,
@@ -1686,6 +1706,40 @@ impl ClipboardPanel {
                 });
             }
             ClipboardItemAction::Edit => self.begin_edit(entry, window, cx),
+            ClipboardItemAction::RecognizeText => {
+                if entry.kind != ClipboardKind::Image || entry.image_path.is_empty() {
+                    self.set_operation_status(
+                        PanelStatus::Error("仅支持对图片条目识别文字".into()),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.dismiss_preview_for_input("ocr", cx);
+                let operation_id = uuid::Uuid::new_v4();
+                let item_id = entry.id;
+                let image_path = PathBuf::from(&entry.image_path);
+                let panel = cx.entity().downgrade();
+                self.set_operation_status_for(
+                    operation_id,
+                    PanelStatus::Pending("正在识别图片文字…"),
+                    cx,
+                );
+                schedule_entity_update(
+                    self.application.clone(),
+                    move |application, cx| {
+                        application.start_clipboard_image_ocr(
+                            item_id,
+                            image_path,
+                            panel,
+                            operation_id,
+                            cx,
+                        );
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
             ClipboardItemAction::TogglePinned => {
                 let worker = self.history_worker.clone();
                 let panel = cx.entity().downgrade();
@@ -2939,6 +2993,7 @@ impl Render for ClipboardPanel {
                         let image_resource_cache = Rc::clone(&self.image_resource_cache);
                         let thumbnails = self.list_thumbnails.clone();
                         let source_icon_colors = self.source_icon_colors.clone();
+                        let ocr_available = self.ocr_available;
                         let theme = self.theme;
                         container.child(
                             list(self.list_scroll.clone(), move |index, _window, app| {
@@ -3125,6 +3180,7 @@ impl Render for ClipboardPanel {
                                         preview: on_preview,
                                         extension_actions,
                                         extension_feedback: feedback,
+                                        ocr_available,
                                     },
                                 )
                                 .into_any_element()
@@ -3550,8 +3606,11 @@ fn should_hide_for_foreground_change(
 }
 
 /// True when a foreground change kept the panel open but moved the OS focus to
-/// another window: a transient system host or a pending paste. The panel then
-/// needs a topmost re-assertion so it cannot sink behind the new foreground.
+/// a Windows immersive text-services host (`TextInputHost` / `ctfmon`). Those
+/// hosts live in a higher OS Z-order band, so re-asserting topmost keeps the
+/// panel above the underlying app without covering them. Third-party desktop
+/// IME candidate servers share the regular topmost band and must NOT trigger a
+/// topmost re-assertion that would cover their candidate window.
 fn foreground_kept_panel_without_focus(
     dismiss: PopupDismissContext,
     foreground_window_handle: i64,
@@ -3564,22 +3623,40 @@ fn foreground_kept_panel_without_focus(
         && foreground_process_id != dismiss.current_process_id
         && foreground_window_handle != dismiss.popup_window_handle
         && foreground_window_handle != dismiss.preview_window_handle
-        && is_transient_foreground_host(foreground_process_name)
+        && is_system_text_services_host(foreground_process_name)
 }
 
-/// Windows text-services hosts transiently take the foreground while the user
-/// types with an IME inside the panel's search box; treating them as a real
-/// foreground change hid the panel mid-typing.
-fn is_transient_foreground_host(process_name: &str) -> bool {
-    const TRANSIENT_HOSTS: [&str; 2] = ["textinputhost", "ctfmon"];
+fn normalized_process_stem(process_name: &str) -> &str {
     let name = process_name
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(process_name);
-    let name = name.strip_suffix(".exe").unwrap_or(name);
-    TRANSIENT_HOSTS
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn is_system_text_services_host(process_name: &str) -> bool {
+    const SYSTEM_HOSTS: [&str; 2] = ["textinputhost", "ctfmon"];
+    let name = normalized_process_stem(process_name);
+    SYSTEM_HOSTS
         .iter()
         .any(|host| name.eq_ignore_ascii_case(host))
+}
+
+fn is_third_party_ime_host(process_name: &str) -> bool {
+    const IME_HOSTS: [&str; 2] = ["metasequoiaimeserver", "weaselserver"];
+    let name = normalized_process_stem(process_name);
+    IME_HOSTS.iter().any(|host| name.eq_ignore_ascii_case(host))
+}
+
+/// Windows text-services hosts and third-party IME candidate UI servers
+/// transiently take focus while the user types in the search box; treating them
+/// as an external foreground switch would dismiss the panel mid-composition.
+pub(crate) fn is_transient_foreground_host(process_name: &str) -> bool {
+    is_system_text_services_host(process_name) || is_third_party_ime_host(process_name)
 }
 
 #[cfg(test)]

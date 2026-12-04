@@ -24,6 +24,17 @@ impl ClipboardPanel {
         self.capture_pause = snapshot;
         cx.notify();
     }
+    pub(crate) fn with_ocr_available(mut self, available: bool) -> Self {
+        self.ocr_available = available;
+        self
+    }
+    pub(crate) fn update_ocr_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.ocr_available == available {
+            return;
+        }
+        self.ocr_available = available;
+        cx.notify();
+    }
     fn request_capture_pause(&mut self, paused: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.capture_pause.pending {
             return;

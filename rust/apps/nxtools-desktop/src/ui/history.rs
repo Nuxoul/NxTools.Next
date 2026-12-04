@@ -83,11 +83,13 @@ pub struct HistoryRowHandlers {
     pub(crate) extension_actions: Vec<crate::extensions::manual_actions::ManualAction>,
     pub(crate) extension_feedback:
         Option<gpui_kit::Entity<super::extension_feedback::InlineExtensionFeedback>>,
+    pub ocr_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardItemAction {
     Edit,
+    RecognizeText,
     TogglePinned,
     ToggleFavorite,
     Delete,
@@ -203,6 +205,7 @@ fn render_history_row(
         open_targets,
         extension_actions,
         extension_feedback,
+        ocr_available,
     } = handlers;
     let text_card_max_height = text_card_max_height.clamp(
         nxtools_core::CLIPBOARD_TEXT_CARD_MIN_HEIGHT,
@@ -255,6 +258,7 @@ fn render_history_row(
     let favorite_action = Rc::clone(&on_management);
     let delete_action = Rc::clone(&on_management);
     let menu_edit_action = Rc::clone(&on_management);
+    let menu_ocr_action = Rc::clone(&on_management);
     let menu_pin_action = Rc::clone(&on_management);
     let menu_favorite_action = Rc::clone(&on_management);
     let menu_delete_action = Rc::clone(&on_management);
@@ -346,6 +350,16 @@ fn render_history_row(
         MenuItem::separator(),
         MenuItem::new("clipboard-menu-categories", "来源分类").submenu(category_items),
     ];
+    if entry.kind == ClipboardKind::Image && ocr_available {
+        menu_items.insert(
+            3,
+            MenuItem::new("clipboard-menu-ocr", "识别文字")
+                .icon(MaterialIcon::ManageSearch)
+                .on_click(move |event, window, cx| {
+                    menu_ocr_action(ClipboardItemAction::RecognizeText, event, window, cx)
+                }),
+        );
+    }
     if crate::extensions::manual_actions::clipboard_context(&entry).is_some() {
         let children = extension_actions
             .into_iter()
@@ -754,6 +768,7 @@ fn management_button(
 ) -> impl IntoElement {
     let key = match &action {
         ClipboardItemAction::Edit => "edit",
+        ClipboardItemAction::RecognizeText => "ocr",
         ClipboardItemAction::TogglePinned => "pin",
         ClipboardItemAction::ToggleFavorite => "favorite",
         ClipboardItemAction::Delete => "delete",

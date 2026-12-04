@@ -35,6 +35,7 @@ impl Render for RowFixture {
                 open_targets: None,
                 extension_actions: Vec::new(),
                 extension_feedback: None,
+                ocr_available: false,
             },
         )
     }

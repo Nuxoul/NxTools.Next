@@ -80,13 +80,7 @@ unsafe extern "system" {
     fn GetTopWindow(hwnd: *mut c_void) -> *mut c_void;
     fn GetWindow(hwnd: *mut c_void, cmd: u32) -> *mut c_void;
     fn IsWindow(hwnd: *mut c_void) -> i32;
-    fn PeekMessageW(
-        msg: *mut TestMsg,
-        hwnd: *mut c_void,
-        min: u32,
-        max: u32,
-        remove: u32,
-    ) -> i32;
+    fn PeekMessageW(msg: *mut TestMsg, hwnd: *mut c_void, min: u32, max: u32, remove: u32) -> i32;
     fn TranslateMessage(msg: *const TestMsg) -> i32;
     fn DispatchMessageW(msg: *const TestMsg) -> isize;
 }
@@ -96,12 +90,7 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
 }
 
-unsafe extern "system" fn test_wnd_proc(
-    hwnd: *mut c_void,
-    msg: u32,
-    w: usize,
-    l: isize,
-) -> isize {
+unsafe extern "system" fn test_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
     // SAFETY: plain default window procedure for test host windows.
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }

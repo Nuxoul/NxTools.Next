@@ -342,6 +342,7 @@ impl Render for HistoryKeyboardFixture {
                 open_targets: None,
                 extension_actions: Vec::new(),
                 extension_feedback: None,
+                ocr_available: false,
             },
         ))
     }

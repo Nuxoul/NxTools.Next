@@ -3407,6 +3407,9 @@ internal sealed partial class WindowsPlatformAdapter
         PasteWindowSnapshot IWindowsPasteOperations.CaptureWindowState(long targetWindowHandle) =>
             NativeMethods.CaptureWindowState(new IntPtr(targetWindowHandle));
 
+        ModifierReleaseResult IWindowsPasteOperations.PrepareActivationModifiers() =>
+            NativeMethods.ReleaseActivationModifiers();
+
         ModifierReleaseResult IWindowsPasteOperations.ReleaseActivationModifiers() =>
             NativeMethods.ReleaseActivationModifiers();
 

@@ -31,6 +31,7 @@ nxtools-extensions = { path = "../../crates/nxtools-extensions" }
 nxtools-finder = { path = "../../crates/nxtools-finder" }
 nxtools-ipc = { path = "../../crates/nxtools-ipc" }
 nxtools-network = { path = "../../crates/nxtools-network" }
+nxtools-ocr = { path = "../../crates/nxtools-ocr" }
 nxtools-protocol = { path = "../../crates/nxtools-protocol" }
 rusqlite.workspace = true
 similar = "2.7.0"

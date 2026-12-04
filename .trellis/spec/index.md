@@ -15,6 +15,7 @@ This is the first-party standards navigation entry. Read [authority and architec
 | Download | [backend](nxtools-download/backend/index.md) | Request/task/plan, HTTP/media, scheduling, artifact/SQLite ownership |
 | Archive | [backend](nxtools-archive/backend/index.md) | Host-neutral bounded metadata/codecs/control; partial Phase A ZIP and isolated RAR4/5+7z native-output fixtures, not full safety/UI completion |
 | Clipboard | [backend](nxtools-clipboard/backend/index.md) | History, query cursors, retention, archive/assets, migration staging |
+| OCR | [backend](nxtools-ocr/backend/index.md) | Optional offline PP-OCRv5 pack download/verification and dynamic ONNX Runtime inference |
 | Finder | [backend](nxtools-finder/backend/index.md) | Catalog/ranking/query/command preparation and usage history |
 | Extensions | [backend](nxtools-extensions/backend/index.md) | Host-neutral package identity/registry/manifest and bounded cross-feature invocation contracts |
 | Indexer | [backend](nxtools-indexer/backend/index.md) | Rust MFT/USN, mmap base+delta, authenticated service sessions |

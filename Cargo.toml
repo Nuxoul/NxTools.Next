@@ -14,6 +14,7 @@ members = [
     "rust/crates/nxtools-finder",
     "rust/crates/nxtools-ipc",
     "rust/crates/nxtools-network",
+    "rust/crates/nxtools-ocr",
     "rust/crates/nxtools-protocol",
 ]
 
@@ -38,6 +39,7 @@ imagesize = "0.13.0"
 jiff = "1.0"
 markdown = "=1.0.0"
 memmap2 = "0.9.11"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic", "std"] }
 rayon = "1.12.0"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "system-proxy"] }
 roxmltree = "0.20.0"

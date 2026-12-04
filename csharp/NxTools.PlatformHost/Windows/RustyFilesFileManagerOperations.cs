@@ -16,6 +16,10 @@ internal readonly record struct RustyFilesWindowInspection(
     RustyFilesWindowKind Kind,
     string? CurrentDirectory);
 
+internal readonly record struct RustyFilesActiveState(
+    string Directory,
+    IReadOnlyList<string> SelectedPaths);
+
 internal interface IRustyFilesWindowOperations
 {
     bool IsMainWindow(long windowHandle);
@@ -205,6 +209,9 @@ internal static class RustyFilesNavProtocol
     internal static string EncodeGetActiveDir(long windowHandle) =>
         $"GET_ACTIVE_DIR\t{windowHandle}";
 
+    internal static string EncodeGetActiveState(long windowHandle) =>
+        $"GET_ACTIVE_STATE\t{windowHandle}";
+
     internal static string EncodeNavigate(
         long windowHandle,
         string targetDirectory) =>
@@ -275,6 +282,72 @@ internal static class RustyFilesNavProtocol
         }
         ok = true;
         payload = string.IsNullOrEmpty(decodedPath) ? null : decodedPath;
+        return true;
+    }
+
+    internal static bool TryParseActiveStateReply(
+        string? line,
+        out bool ok,
+        out RustyFilesActiveState state,
+        out string? errorCode)
+    {
+        ok = false;
+        state = default;
+        errorCode = null;
+        if (string.IsNullOrEmpty(line))
+        {
+            return false;
+        }
+        var trimmed = line.TrimEnd('\r', '\n');
+        var firstTab = trimmed.IndexOf('\t');
+        if (firstTab <= 0)
+        {
+            return false;
+        }
+        var prefix = trimmed[..firstTab];
+        var rest = trimmed[(firstTab + 1)..];
+        if (prefix.Equals("ERR", StringComparison.Ordinal))
+        {
+            if (rest.Contains('\t') ||
+                !TryUnescape(rest, out var errCode) ||
+                string.IsNullOrEmpty(errCode))
+            {
+                return false;
+            }
+            errorCode = errCode;
+            return true;
+        }
+        if (!prefix.Equals("OK", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var secondTab = rest.IndexOf('\t');
+        if (secondTab <= 0)
+        {
+            return false;
+        }
+        if (!rest[..secondTab].Equals("state", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var fields = rest[(secondTab + 1)..].Split('\t');
+        if (fields.Length == 0 ||
+            !TryUnescape(fields[0], out var directory) ||
+            string.IsNullOrEmpty(directory))
+        {
+            return false;
+        }
+        var selected = new List<string>(Math.Max(0, fields.Length - 1));
+        for (var i = 1; i < fields.Length; i++)
+        {
+            if (!TryUnescape(fields[i], out var item) || string.IsNullOrEmpty(item))
+            {
+                return false;
+            }
+            selected.Add(item);
+        }
+        ok = true;
+        state = new RustyFilesActiveState(directory, selected);
         return true;
     }
 
@@ -502,6 +575,41 @@ internal static class RustyFilesNavClient
             return false;
         }
         transportError = "RustyFiles returned an unrecognized inspection reply.";
+        return false;
+    }
+
+    internal static bool TryGetActiveState(
+        string pipeName,
+        long windowHandle,
+        int connectTimeoutMs,
+        int totalTimeoutMs,
+        out RustyFilesActiveState state,
+        out string? errorCode,
+        out string? transportError,
+        out int? nativeErrorCode)
+    {
+        state = default;
+        errorCode = null;
+        if (!TrySendRaw(
+                pipeName,
+                RustyFilesNavProtocol.EncodeGetActiveState(windowHandle),
+                connectTimeoutMs,
+                totalTimeoutMs,
+                out var replyLine,
+                out transportError,
+                out nativeErrorCode))
+        {
+            return false;
+        }
+        if (RustyFilesNavProtocol.TryParseActiveStateReply(
+                replyLine,
+                out var ok,
+                out state,
+                out errorCode))
+        {
+            return ok;
+        }
+        transportError = "RustyFiles returned an unrecognized active-state reply.";
         return false;
     }
 

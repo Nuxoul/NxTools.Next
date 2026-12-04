@@ -25,6 +25,9 @@ internal sealed partial class WindowsPlatformAdapter
         public bool IsForegroundWindowForTarget(long targetWindowHandle) =>
             NativeMethods.IsForegroundWindowForTarget(new IntPtr(targetWindowHandle));
 
+        public ModifierReleaseResult PrepareActivationModifiers() =>
+            NativeMethods.ReleaseActivationModifiers();
+
         public ModifierReleaseResult ReleaseActivationModifiers() =>
             NativeMethods.ReleaseActivationModifiers();
 

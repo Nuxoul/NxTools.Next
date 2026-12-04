@@ -534,6 +534,7 @@ internal static class ExplorerShellActivation
         public int LastErrorCode => _lastNativeError;
 
         private NativeDirectoryOpusTargetPlatform? _directoryOpus;
+        private NativeRustyFilesTargetPlatform? _rustyFiles;
         public bool SupportsTargetObservation => true;
         public IntPtr FindConfirmedTarget(string target, bool isDirectory)
         {
@@ -550,12 +551,33 @@ internal static class ExplorerShellActivation
                 ReportObservationStage("observation_explorer_reader_failed");
             }
             _directoryOpus ??= new NativeDirectoryOpusTargetPlatform(ReportObservationStage);
-            return ObserveTarget(target, isDirectory, new DirectoryOpusTargetObservation(
+            var opusRoot = ObserveTarget(target, isDirectory, new DirectoryOpusTargetObservation(
                 target, isDirectory, _directoryOpus, ReportObservationStage, code => _lastNativeError = code));
+            if (opusRoot != IntPtr.Zero) return opusRoot;
+            _rustyFiles ??= new NativeRustyFilesTargetPlatform(ReportObservationStage);
+            return ObserveTarget(target, isDirectory, new RustyFilesTargetObservation(
+                enterDirectory: false, _rustyFiles, ReportObservationStage, code => _lastNativeError = code));
         }
         public IntPtr FindExplorerWindow(string directory) => FindConfirmedTarget(directory, true);
 
-        public IntPtr FindEnteredDirectory(string target) => ObserveTarget(target,true,new NativeTargetObservationPlatform(code=>_lastNativeError=code,observationStage:ReportObservationStage),true);
+        public IntPtr FindEnteredDirectory(string target)
+        {
+            try
+            {
+                var root = ObserveTarget(target, true, new NativeTargetObservationPlatform(
+                    code => _lastNativeError = code, observationStage: ReportObservationStage), true);
+                if (root != IntPtr.Zero) return root;
+            }
+            catch (Exception error) when (error is COMException or InvalidCastException or
+                Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+            {
+                _lastNativeError = error.HResult;
+                ReportObservationStage("observation_explorer_reader_failed");
+            }
+            _rustyFiles ??= new NativeRustyFilesTargetPlatform(ReportObservationStage);
+            return ObserveTarget(target, true, new RustyFilesTargetObservation(
+                enterDirectory: true, _rustyFiles, ReportObservationStage, code => _lastNativeError = code), true);
+        }
         public int EnterDirectory(string target) => ExplorerNativeFolder.Enter(target);
         public int OpenNative(string target, bool isDirectory)
         {

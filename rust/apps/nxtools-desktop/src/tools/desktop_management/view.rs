@@ -444,7 +444,10 @@ impl DrawerView {
                 self.press = None;
             }
             if self.renaming.as_ref().is_some_and(|pending| {
-                !snapshot.entries.iter().any(|entry| entry.path == pending.path)
+                !snapshot
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path == pending.path)
             }) {
                 self.renaming = None;
                 self.rename_composing = false;
@@ -724,14 +727,12 @@ impl DrawerView {
                 self.anchor = self.cursor.clone();
             }
         } else if key == "f2" && !modifiers.control && !modifiers.shift {
-            let entry = current
-                .map(|index| entries[index].clone())
-                .or_else(|| {
-                    entries
-                        .iter()
-                        .find(|entry| self.selected.contains(&entry.path))
-                        .cloned()
-                });
+            let entry = current.map(|index| entries[index].clone()).or_else(|| {
+                entries
+                    .iter()
+                    .find(|entry| self.selected.contains(&entry.path))
+                    .cloned()
+            });
             let Some(entry) = entry else { return };
             self.begin_rename(entry, window, cx);
             cx.stop_propagation();
@@ -743,7 +744,9 @@ impl DrawerView {
                 .map(|entry| entry.path.clone())
                 .collect();
             let targets = if targets.is_empty() {
-                current.map(|index| vec![entries[index].path.clone()]).unwrap_or_default()
+                current
+                    .map(|index| vec![entries[index].path.clone()])
+                    .unwrap_or_default()
             } else {
                 targets
             };
@@ -1187,12 +1190,7 @@ impl DrawerView {
         });
     }
 
-    fn item_right_down(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn item_right_down(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.press = None;
         self.toggle_on_click = false;
@@ -1257,7 +1255,11 @@ impl DrawerView {
         let raw = self.rename_input.read(cx).value().to_string();
         let trimmed = raw.trim();
         let final_name = match &pending.hidden_extension {
-            Some(ext) if !trimmed.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) => {
+            Some(ext)
+                if !trimmed
+                    .to_ascii_lowercase()
+                    .ends_with(&ext.to_ascii_lowercase()) =>
+            {
                 format!("{trimmed}{ext}")
             }
             _ => trimmed.to_owned(),
@@ -1318,7 +1320,11 @@ impl DrawerView {
         cx.notify();
     }
 
-    fn render_rename_bar(&self, busy: bool, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+    fn render_rename_bar(
+        &self,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
         let pending = self.renaming.as_ref()?;
         let basket = self.basket;
         let ext_hint = pending.hidden_extension.clone();
@@ -1414,7 +1420,15 @@ impl DrawerView {
                     Some(drawer.focus.clone()),
                 )
             })
-            .unwrap_or_else(|| (vec![fallback_entry], true, Uuid::nil(), WeakEntity::new_invalid(), None));
+            .unwrap_or_else(|| {
+                (
+                    vec![fallback_entry],
+                    true,
+                    Uuid::nil(),
+                    WeakEntity::new_invalid(),
+                    None,
+                )
+            });
 
         let single = (targets.len() == 1).then(|| targets[0].clone());
         let can_elevate = single.as_ref().is_some_and(is_elevatable_entry);
@@ -1427,17 +1441,22 @@ impl DrawerView {
         let open_item = {
             let owner = owner.clone();
             let path = single.as_ref().map(|entry| entry.path.clone());
-            drawer_menu_item("desktop-drawer-menu-open", "打开", MaterialIcon::OpenInNew, false)
-                .disabled(path.is_none())
-                .on_click(move |_, _, cx| {
-                    let Some(path) = path.clone() else { return };
-                    let owner = owner.clone();
-                    cx.defer(move |cx| {
-                        let _ = owner.update(cx, |app, cx| {
-                            app.open_from_drawer(basket, path, ShellOpenAction::Open, cx)
-                        });
+            drawer_menu_item(
+                "desktop-drawer-menu-open",
+                "打开",
+                MaterialIcon::OpenInNew,
+                false,
+            )
+            .disabled(path.is_none())
+            .on_click(move |_, _, cx| {
+                let Some(path) = path.clone() else { return };
+                let owner = owner.clone();
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |app, cx| {
+                        app.open_from_drawer(basket, path, ShellOpenAction::Open, cx)
                     });
-                })
+                });
+            })
         };
 
         let elevated_item = {
@@ -1478,12 +1497,7 @@ impl DrawerView {
                 let owner = owner.clone();
                 cx.defer(move |cx| {
                     let _ = owner.update(cx, |app, cx| {
-                        app.open_from_drawer(
-                            basket,
-                            path,
-                            ShellOpenAction::SelectInExplorer,
-                            cx,
-                        )
+                        app.open_from_drawer(basket, path, ShellOpenAction::SelectInExplorer, cx)
                     });
                 });
             })

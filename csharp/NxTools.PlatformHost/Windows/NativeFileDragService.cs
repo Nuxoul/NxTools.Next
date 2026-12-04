@@ -590,6 +590,15 @@ internal static class NativeFileDragService
         format.lindex == -1 &&
         (format.tymed & TYMED.TYMED_HGLOBAL) != 0;
 
+    private static int RejectUnsupportedFormat(FORMATETC format) =>
+        (format.cfFormat == ClipboardFormatDropFiles ||
+         format.cfFormat == PreferredDropEffectFormat) &&
+        format.dwAspect == DVASPECT.DVASPECT_CONTENT &&
+        format.lindex == -1 &&
+        (format.tymed & TYMED.TYMED_HGLOBAL) == 0
+            ? DataViewTymed
+            : DataViewFormatEtc;
+
     private static IntPtr CreateDropFilesHandle(IReadOnlyList<string> paths)
     {
         var payload = string.Join('\0', paths.Select(Path.GetFullPath)) + "\0\0";
@@ -709,10 +718,7 @@ internal static class NativeFileDragService
                 medium.pUnkForRelease = null;
                 return;
             }
-            ThrowCom(
-                (format.tymed & TYMED.TYMED_HGLOBAL) != 0
-                    ? DataViewFormatEtc
-                    : DataViewTymed);
+            ThrowCom(RejectUnsupportedFormat(format));
         }
 
         public void GetDataHere(ref FORMATETC format, ref STGMEDIUM medium) =>
@@ -727,9 +733,7 @@ internal static class NativeFileDragService
             {
                 return Succeeded;
             }
-            return (format.tymed & TYMED.TYMED_HGLOBAL) == 0
-                ? DataViewTymed
-                : DataViewFormatEtc;
+            return RejectUnsupportedFormat(format);
         }
 
         public int GetCanonicalFormatEtc(

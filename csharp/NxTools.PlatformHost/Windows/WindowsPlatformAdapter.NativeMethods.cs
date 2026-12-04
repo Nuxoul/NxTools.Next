@@ -38,19 +38,6 @@ internal sealed partial class WindowsPlatformAdapter
         private const int SwRestore = 9;
         private const int SwMaximize = 3;
         private const uint InputKeyboard = 1;
-        private const uint KeyeventfKeyup = 0x0002;
-        private const ushort VkControl = 0x11;
-        private const ushort VkV = 0x56;
-        private const ushort VkShift = 0x10;
-        private const ushort VkMenu = 0x12;
-        private const ushort VkLWin = 0x5B;
-        private const ushort VkRWin = 0x5C;
-        private const ushort VkLShift = 0xA0;
-        private const ushort VkRShift = 0xA1;
-        private const ushort VkLControl = 0xA2;
-        private const ushort VkRControl = 0xA3;
-        private const ushort VkLMenu = 0xA4;
-        private const ushort VkRMenu = 0xA5;
         private const int WmPaste = 0x0302;
         private const int WmCancelMode = 0x001F;
         private const int WmSysCommand = 0x0112;
@@ -277,6 +264,9 @@ private static extern bool GetClientRect(
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint inputCount, Input[] inputs, int inputSize);
 
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKeyW(uint code, uint mapType);
+
         internal static bool ActivateWindow(IntPtr target, IntPtr focusWindow)
         {
             WindowsKeyboardHookPlatform.EnsureThreadMessageQueue();
@@ -398,63 +388,15 @@ private static extern bool GetClientRect(
                 foregroundProcess);
         }
 
-        internal static ModifierReleaseResult ReleaseActivationModifiers()
-        {
-            ushort[] keys =
-            [
-                VkShift, VkControl, VkMenu,
-                VkLShift, VkRShift, VkLControl, VkRControl, VkLMenu, VkRMenu,
-                VkLWin, VkRWin
-            ];
-            var initiallyPressed = keys.Where(IsKeyDown).ToArray();
-            var inputSteps = new List<KeyboardInputStep>();
-            var attempts = 0;
-            for (; attempts < 12; attempts++)
-            {
-                var pressed = keys.Where(IsKeyDown).ToArray();
-                if (pressed.Length == 0)
-                {
-                    return new ModifierReleaseResult(true, initiallyPressed, [], attempts, inputSteps);
-                }
-                foreach (var key in pressed)
-                {
-                    inputSteps.Add(SendKeyboardInput("modifier_up", key, KeyeventfKeyup));
-                }
-                Thread.Sleep(3);
-            }
-            var finallyPressed = keys.Where(IsKeyDown).ToArray();
-            return new ModifierReleaseResult(
-                finallyPressed.Length == 0,
-                initiallyPressed,
-                finallyPressed,
-                attempts,
-                inputSteps);
-        }
+        internal static ModifierReleaseResult ReleaseActivationModifiers() =>
+            ActivationModifierReleaser.Release(IsKeyDown, SendKeyboardBatch, Thread.Sleep);
 
-        internal static PasteShortcutResult SendPasteShortcut()
-        {
-            KeyboardInputStep[] steps =
-            [
-                SendKeyboardInput("ctrl_down", VkControl, 0),
-                DelayThenSend(10, "v_down", VkV, 0),
-                DelayThenSend(10, "v_up", VkV, KeyeventfKeyup),
-                DelayThenSend(5, "ctrl_up", VkControl, KeyeventfKeyup)
-            ];
-            return new PasteShortcutResult(
-                steps.Aggregate(0U, static (sent, step) => sent + step.Sent),
-                Marshal.SizeOf<Input>(),
-                steps);
-        }
-
-        private static KeyboardInputStep DelayThenSend(
-            int milliseconds,
-            string name,
-            ushort key,
-            uint flags)
-        {
-            Thread.Sleep(milliseconds);
-            return SendKeyboardInput(name, key, flags);
-        }
+        internal static PasteShortcutResult SendPasteShortcut() =>
+            ActivationModifierReleaser.SendPasteShortcut(
+                IsKeyDown,
+                SendKeyboardBatch,
+                Thread.Sleep,
+                Marshal.SizeOf<Input>());
 
         internal static PostPasteResult PostPaste(IntPtr target)
         {
@@ -1316,6 +1258,9 @@ private static extern bool GetClientRect(
                 Keyboard = new KeyboardInputData
                 {
                     VirtualKey = key,
+                    ScanCode = key == ActivationModifierReleaser.VkMenuMask
+                        ? (ushort)0
+                        : (ushort)(MapVirtualKeyW(key, 0) & 0xFF),
                     Flags = flags,
                     ExtraInfo = LowLevelKeyboardMonitor.OwnSyntheticKeyboardMarker
                 }
@@ -1324,13 +1269,33 @@ private static extern bool GetClientRect(
 
         private static bool IsKeyDown(ushort key) => (GetAsyncKeyState(key) & 0x8000) != 0;
 
-        private static KeyboardInputStep SendKeyboardInput(string name, ushort key, uint flags)
+        private static IReadOnlyList<KeyboardInputStep> SendKeyboardBatch(
+            IReadOnlyList<KeyboardInputSpec> specs)
         {
-            var input = new[] { KeyboardInput(key, flags) };
+            if (specs.Count == 0)
+            {
+                return [];
+            }
+            var inputs = new Input[specs.Count];
+            for (var i = 0; i < specs.Count; i++)
+            {
+                inputs[i] = KeyboardInput(specs[i].VirtualKey, specs[i].Flags);
+            }
             Marshal.SetLastPInvokeError(0);
-            var sent = SendInput(1, input, Marshal.SizeOf<Input>());
-            var error = sent == 0 ? Marshal.GetLastPInvokeError() : 0;
-            return new KeyboardInputStep(name, key, flags, sent, error);
+            var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
+            var error = sent < inputs.Length ? Marshal.GetLastPInvokeError() : 0;
+            var steps = new KeyboardInputStep[specs.Count];
+            for (var i = 0; i < specs.Count; i++)
+            {
+                var accepted = i < sent ? 1U : 0U;
+                steps[i] = new KeyboardInputStep(
+                    specs[i].Name,
+                    specs[i].VirtualKey,
+                    specs[i].Flags,
+                    accepted,
+                    accepted == 1 ? 0 : error);
+            }
+            return steps;
         }
 
         [StructLayout(LayoutKind.Sequential)]

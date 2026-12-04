@@ -309,7 +309,10 @@ impl DesktopManagementApplication {
         }
         let trimmed = new_name.trim().to_owned();
         if !valid_desktop_item_name(&trimmed) {
-            self.fail("名称无效：不能包含 \\ / : * ? \" < > | 等非法字符或保留名。", cx);
+            self.fail(
+                "名称无效：不能包含 \\ / : * ? \" < > | 等非法字符或保留名。",
+                cx,
+            );
             return false;
         }
         let Some(old_name) = path
@@ -468,10 +471,9 @@ impl DesktopManagementApplication {
                 let reply = result
                     .success
                     .then(|| {
-                        result
-                            .data
-                            .as_deref()
-                            .and_then(|data| serde_json::from_str::<DesktopRenameItemReply>(data).ok())
+                        result.data.as_deref().and_then(|data| {
+                            serde_json::from_str::<DesktopRenameItemReply>(data).ok()
+                        })
                     })
                     .flatten()
                     .filter(|reply| reply.is_for(&command));
@@ -544,10 +546,9 @@ impl DesktopManagementApplication {
                 let reply = result
                     .success
                     .then(|| {
-                        result
-                            .data
-                            .as_deref()
-                            .and_then(|data| serde_json::from_str::<DesktopDeleteItemsReply>(data).ok())
+                        result.data.as_deref().and_then(|data| {
+                            serde_json::from_str::<DesktopDeleteItemsReply>(data).ok()
+                        })
                     })
                     .flatten()
                     .filter(|reply| reply.is_for(&command));

@@ -606,6 +606,7 @@ internal static class Program
             ("RustyFiles adapter preserves captured window and navigates in place", RustyFilesFileManagerTests.AdapterPreservesCapturedWindowAndNavigates),
             ("RustyFiles control pipe roundtrips query navigate and missing pipe errors", RustyFilesFileManagerTests.RealNamedPipeRoundtripMatchesRustyFilesProtocol),
             ("RustyFiles dialog return refresh tracks in-window navigation", RustyFilesFileManagerTests.RegistryRefreshesTrackedRustyFilesSourceOnDialogReturn),
+            ("RustyFiles target observation confirms entered directory and selected file", RustyFilesFileManagerTests.TargetObservationConfirmsDirectoryAndSelectedFile),
             ("bounded STA completion signal contains callback failures", BoundedStaCompletionSignalContainsCallbackFailures),
             ("bounded STA operations release completion wait handles", BoundedStaOperationsReleaseCompletionWaitHandles),
             ("bounded STA operations cancel before a stalled provider can perform late work", BoundedStaOperationsCancelLateWork),
@@ -1296,7 +1297,17 @@ internal static class Program
             new TestCase("trusted update peer fixture start-pending settles to running", TrustedUpdatePeerTests.StartPendingSameOwnServiceSettlesToRunning,
                 TestEffect.Fixture, "Reviewed: self-owned GUID named pipe and synthetic SCM identity reads only; verifies startup settlement to Running and strict fail-closed rejection without SCM/process access"),
             new TestCase("archive Root drop locate avoids temp interception and bitmask tymed", ArchiveDropLocateTests.DefaultStagingAvoidsTempAndBitmaskTymedReturnsFormatEtc,
-                TestEffect.Fixture, "Reviewed: GUID-owned drop-staging folder with empty watch roots and synthetic IDataObject.GetData probe only; no physical OLE drag, Explorer, RustyFiles or system mutation")
+                TestEffect.Fixture, "Reviewed: GUID-owned drop-staging folder with empty watch roots and synthetic IDataObject.GetData probe only; no physical OLE drag, Explorer, RustyFiles or system mutation"),
+            new TestCase("paste modifier release masks alt before keyup and deduplicates generic alt", PasteModifierReleaseTests.AltReleaseInjectsMenuMaskBeforeKeyUpAndDeduplicatesGenericAlt,
+                TestEffect.Fixture, "Reviewed: pure synthetic key-state and SendInput batch recorder; no live SendInput or OS state mutation"),
+            new TestCase("paste modifier release uses extended keyup for right alt and win with menu mask", PasteModifierReleaseTests.RightAltAndWinUseExtendedKeyFlagWithMenuMask,
+                TestEffect.Fixture, "Reviewed: pure synthetic key-state and SendInput batch recorder; no live SendInput or OS state mutation"),
+            new TestCase("paste modifier release skips menu mask for shift and ctrl only", PasteModifierReleaseTests.ShiftAndCtrlOnlyDoNotInjectMenuMask,
+                TestEffect.Fixture, "Reviewed: pure batch builder assertion; no live SendInput or OS state mutation"),
+            new TestCase("paste shortcut clears reasserted alt before v down", PasteModifierReleaseTests.SendPasteShortcutClearsReassertedAltBeforeVDown,
+                TestEffect.Fixture, "Reviewed: pure synthetic key-state and SendInput recorder simulating typematic Alt repeat; no live SendInput or OS state mutation"),
+            new TestCase("paste coordinator releases held modifiers before activating target", PasteModifierReleaseTests.CoordinatorReleasesHeldModifiersBeforeActivatingTarget,
+                TestEffect.Fixture, "Reviewed: pure fake IWindowsPasteOperations order verification; no live Win32 calls")
         }).ToArray();
     }
 

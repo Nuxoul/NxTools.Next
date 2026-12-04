@@ -80,8 +80,7 @@ fn rule_matches_filter(
         return true;
     }
     let process_lower = rule.process.to_lowercase();
-    process_lower.contains(query_lower)
-        || format!("{process_lower}.exe").contains(query_lower)
+    process_lower.contains(query_lower) || format!("{process_lower}.exe").contains(query_lower)
 }
 
 impl NetworkSettingsView {
@@ -372,22 +371,24 @@ impl NetworkSettingsView {
                                 .small()
                                 .label("移除")
                                 .disabled(pending)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.saving {
-                                        return;
-                                    }
-                                    this.observe_picker_page(0, cx);
-                                    this.rules.remove(index);
-                                    this.editing_rule = None;
-                                    info!(
-                                        event = "global.blacklist.draft_removed",
-                                        correlation_id = %uuid::Uuid::new_v4(),
-                                        rule_count = this.rules.len(),
-                                        elapsed_ms = 0,
-                                        "application rule removed from draft"
-                                    );
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if this.saving {
+                                            return;
+                                        }
+                                        this.observe_picker_page(0, cx);
+                                        this.rules.remove(index);
+                                        this.editing_rule = None;
+                                        info!(
+                                            event = "global.blacklist.draft_removed",
+                                            correlation_id = %uuid::Uuid::new_v4(),
+                                            rule_count = this.rules.len(),
+                                            elapsed_ms = 0,
+                                            "application rule removed from draft"
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -460,13 +461,12 @@ impl NetworkSettingsView {
                           target: BlacklistScopeFilter,
                           cx: &mut Context<Self>| {
             let active = scope_filter == target;
-            let button = Button::new(id)
-                .xsmall()
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let button = Button::new(id).xsmall().label(label).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.blacklist_scope_filter = target;
                     cx.notify();
-                }));
+                },
+            ));
             if active {
                 button.primary()
             } else {
@@ -493,8 +493,9 @@ impl NetworkSettingsView {
                                     .accessibility_label("清除搜索")
                                     .tooltip("清除搜索")
                                     .on_click(move |_, window, cx| {
-                                        clear_input
-                                            .update(cx, |input, cx| input.set_value("", window, cx));
+                                        clear_input.update(cx, |input, cx| {
+                                            input.set_value("", window, cx)
+                                        });
                                     }),
                             ),
                     )
@@ -688,7 +689,11 @@ impl NetworkSettingsView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(Label::new("编辑应用规则").text_xs().text_color(theme.text_secondary))
+                        .child(
+                            Label::new("编辑应用规则")
+                                .text_xs()
+                                .text_color(theme.text_secondary),
+                        )
                         .child(Tag::warning().xsmall().child("编辑中")),
                 )
             })

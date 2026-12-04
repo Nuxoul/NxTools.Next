@@ -424,8 +424,13 @@ fn sync_shadow(hwnd: *mut c_void) {
     }
     let shadow = shadow as *mut c_void;
     // SAFETY: `hwnd` is a live window of this thread.
-    let (zoomed, iconic, visible) =
-        unsafe { (IsZoomed(hwnd) != 0, IsIconic(hwnd) != 0, IsWindowVisible(hwnd) != 0) };
+    let (zoomed, iconic, visible) = unsafe {
+        (
+            IsZoomed(hwnd) != 0,
+            IsIconic(hwnd) != 0,
+            IsWindowVisible(hwnd) != 0,
+        )
+    };
     if iconic {
         with_shape(hwnd, |shape| shape.was_iconic = true);
         cancel_restore_shadow_delay(hwnd);

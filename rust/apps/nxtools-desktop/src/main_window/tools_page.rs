@@ -54,19 +54,17 @@ fn tool_card_artwork(id: &str) -> Option<Arc<gpui_kit::Image>> {
     match id {
         "tool-link-detector" => Some(cached_png!("../../assets/icons/tools/link-detector.png")),
         "tool-currency" => Some(cached_png!("../../assets/icons/tools/currency.png")),
-        "tool-floating-assistant" => {
-            Some(cached_png!("../../assets/icons/tools/floating-assistant.png"))
-        }
-        "tool-desktop-management" => {
-            Some(cached_png!("../../assets/icons/tools/desktop-management.png"))
-        }
+        "tool-floating-assistant" => Some(cached_png!(
+            "../../assets/icons/tools/floating-assistant.png"
+        )),
+        "tool-desktop-management" => Some(cached_png!(
+            "../../assets/icons/tools/desktop-management.png"
+        )),
         "tool-mouse-gestures" => Some(cached_png!("../../assets/icons/tools/mouse-gestures.png")),
         "tool-blue-light-filter" => Some(cached_png!(
             "../../assets/icons/tools/blue-light-filter.png"
         )),
-        "tool-markdown-reader" => {
-            Some(cached_png!("../../assets/icons/tools/markdown-reader.png"))
-        }
+        "tool-markdown-reader" => Some(cached_png!("../../assets/icons/tools/markdown-reader.png")),
         _ => None,
     }
 }
@@ -250,22 +248,25 @@ fn render_tool_card(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(if let Some(artwork) = tool_card_artwork(id)
-                                                {
-                                                    gpui_kit::img(artwork)
-                                                        .size(px(20.0))
-                                                        .when(!enabled, |image| image.opacity(0.58))
-                                                        .into_any_element()
-                                                } else {
-                                                    Icon::new(card.icon)
-                                                        .size(px(18.0))
-                                                        .text_color(if enabled {
-                                                            theme.accent
-                                                        } else {
-                                                            theme.text_secondary
-                                                        })
-                                                        .into_any_element()
-                                                }),
+                                                .child(
+                                                    if let Some(artwork) = tool_card_artwork(id) {
+                                                        gpui_kit::img(artwork)
+                                                            .size(px(20.0))
+                                                            .when(!enabled, |image| {
+                                                                image.opacity(0.58)
+                                                            })
+                                                            .into_any_element()
+                                                    } else {
+                                                        Icon::new(card.icon)
+                                                            .size(px(18.0))
+                                                            .text_color(if enabled {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_secondary
+                                                            })
+                                                            .into_any_element()
+                                                    },
+                                                ),
                                         )
                                         .child(
                                             div()

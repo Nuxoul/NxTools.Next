@@ -58,6 +58,7 @@ pub struct WindowsWindowState {
     pub frame_signal: Arc<PlatformFrameSignal>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
+    pub ime_caret_active: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
@@ -76,9 +77,12 @@ pub struct WindowsWindowState {
     pub force_render_pending: Cell<bool>,
     /// Inside the native size/move modal loop. A pure move changes no content, yet every
     /// `moved` callback refreshes the whole GPUI window; presenting a frame per mouse step
-    /// makes DWM recompose the accent blur on each step, so a dragged frosted window lags
-    /// behind the cursor on Windows 10. Moves inside the loop are reported once at its exit.
+    /// makes DWM recompose the backdrop blur on each step, so a dragged frosted window lags
+    /// behind the cursor. Moves inside the loop are reported once at its exit, and pure-move
+    /// repaints stay deferred until a real `WM_SIZE` or `WM_EXITSIZEMOVE`.
     pub size_move_loop: Cell<bool>,
+    pub size_changed_in_loop: Cell<bool>,
+    pub paint_deferred_in_move: Cell<bool>,
     pub move_pending: Cell<bool>,
 
     pub click_state: ClickState,
@@ -181,6 +185,7 @@ impl WindowsWindowState {
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
+            ime_caret_active: Cell::new(false),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
@@ -189,6 +194,8 @@ impl WindowsWindowState {
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             size_move_loop: Cell::new(false),
+            size_changed_in_loop: Cell::new(false),
+            paint_deferred_in_move: Cell::new(false),
             move_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -1119,13 +1126,9 @@ impl PlatformWindow for WindowsWindow {
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let scale_factor = self.state.scale_factor.get();
-        let caret_position = POINT {
-            x: (bounds.origin.x.as_f32() * scale_factor) as i32,
-            y: (bounds.origin.y.as_f32() * scale_factor) as i32
-                + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
-        };
+        let caret_rect = ime_caret_rect(bounds, scale_factor);
 
-        self.0.update_ime_position(self.0.hwnd, caret_position);
+        self.0.update_ime_position(self.0.hwnd, caret_rect);
     }
 
     fn play_system_bell(&self) {

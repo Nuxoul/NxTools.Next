@@ -62,13 +62,34 @@ pub(crate) struct DrawCoordinator {
     /// nest GPUI draws. Nested draws are wasted work whose output is
     /// immediately redrawn, so we defer them instead.
     drawing: Cell<bool>,
+    /// Number of windows on this UI thread currently inside a pure move modal
+    /// loop (`WM_ENTERSIZEMOVE` with no `WM_SIZE` yet). While non-zero, non-forced
+    /// repaints on this thread are validated and deferred until resize or loop exit
+    /// so VSync invalidations, `high_rate_input` presents, and companion-window
+    /// animations do not stall fast window dragging or DWM backdrop composition.
+    pure_move_depth: Cell<u32>,
 }
 
 impl DrawCoordinator {
     pub(crate) fn new() -> Self {
         Self {
             drawing: Cell::new(false),
+            pure_move_depth: Cell::new(0),
         }
+    }
+
+    pub(crate) fn enter_pure_move(&self) {
+        self.pure_move_depth
+            .set(self.pure_move_depth.get().saturating_add(1));
+    }
+
+    pub(crate) fn leave_pure_move(&self) {
+        self.pure_move_depth
+            .set(self.pure_move_depth.get().saturating_sub(1));
+    }
+
+    pub(crate) fn is_in_pure_move(&self) -> bool {
+        self.pure_move_depth.get() > 0
     }
 
     fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
@@ -123,22 +144,28 @@ impl WindowsWindowInner {
                 } as isize)
             }
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_SETFOCUS => self.handle_set_focus_msg(handle),
+            WM_KILLFOCUS => self.handle_kill_focus_msg(),
             WM_CREATE => self.handle_create_msg(handle),
             WM_WINDOWPOSCHANGING => self.handle_window_pos_changing(handle, lparam),
             WM_WINDOWPOSCHANGED => {
-                // The native client rect is final here. DefWindowProc sends WM_MOVE/WM_SIZE
-                // next, and their callbacks may immediately read saved window bounds.
-                self.state
-                    .border_offset
-                    .update(handle, self.state.is_fullscreen())
-                    .log_err();
+                if should_refresh_border_offset(lparam) {
+                    // The native client rect is final here. DefWindowProc sends WM_MOVE/WM_SIZE
+                    // next, and their callbacks may immediately read saved window bounds.
+                    self.state
+                        .border_offset
+                        .update(handle, self.state.is_fullscreen())
+                        .log_err();
+                }
                 None
             }
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_ENTERSIZEMOVE => self.handle_size_move_loop(handle),
+            WM_EXITSIZEMOVE => self.handle_size_move_loop_exit(handle),
+            WM_ENTERMENULOOP => self.handle_menu_loop(handle),
+            WM_EXITMENULOOP => self.handle_menu_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
@@ -188,6 +215,7 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_IME_SETCONTEXT => self.handle_ime_set_context(handle, wparam, lparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -266,7 +294,20 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(
+        self: &Rc<Self>,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        // Transition from a pure move into a live resize loop as soon as WM_SIZE arrives
+        // (including DPI-change resizes across monitors).
+        if self.state.size_move_loop.get() && !self.state.size_changed_in_loop.get() {
+            self.state.size_changed_in_loop.set(true);
+            self.state.draw_coordinator.leave_pure_move();
+            self.arm_modal_loop_timer(handle);
+        }
+
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -322,8 +363,7 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-        self.state.size_move_loop.set(true);
+    fn arm_modal_loop_timer(&self, handle: HWND) {
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -338,16 +378,46 @@ impl WindowsWindowInner {
                 );
             }
         }
+    }
+
+    fn handle_size_move_loop(&self, _handle: HWND) -> Option<isize> {
+        if !self.state.size_move_loop.replace(true) {
+            self.state.size_changed_in_loop.set(false);
+            self.state.paint_deferred_in_move.set(false);
+            self.state.draw_coordinator.enter_pure_move();
+        }
         None
     }
 
     fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
-        unsafe {
-            KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+        let was_in_loop = self.state.size_move_loop.take();
+        let was_resizing = self.state.size_changed_in_loop.take();
+        if was_resizing {
+            unsafe {
+                KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+            }
+        } else if was_in_loop {
+            self.state.draw_coordinator.leave_pure_move();
         }
-        self.state.size_move_loop.set(false);
         if self.state.move_pending.take() {
             self.report_moved();
+        }
+        if self.state.paint_deferred_in_move.take() {
+            unsafe {
+                let _ = InvalidateRect(Some(handle), None, false);
+            }
+        }
+        None
+    }
+
+    fn handle_menu_loop(&self, handle: HWND) -> Option<isize> {
+        self.arm_modal_loop_timer(handle);
+        None
+    }
+
+    fn handle_menu_loop_exit(&self, handle: HWND) -> Option<isize> {
+        unsafe {
+            KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
         None
     }
@@ -380,6 +450,16 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        if self.state.size_move_loop.take() {
+            if self.state.size_changed_in_loop.take() {
+                unsafe {
+                    KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+                }
+            } else {
+                self.state.draw_coordinator.leave_pure_move();
+            }
+        }
+        self.destroy_ime_caret();
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -699,52 +779,74 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
+    fn retrieve_caret_bounds(&self) -> Option<RECT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
             let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
+            let caret_bounds = input_handler.bounds_for_range(caret_range.range)?;
+            Some(ime_caret_rect(caret_bounds, scale_factor))
         })
     }
 
-    fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
-        if let Some(caret_position) = self.retrieve_caret_position() {
-            self.update_ime_position(handle, caret_position);
+    fn handle_set_focus_msg(&self, handle: HWND) -> Option<isize> {
+        if self.state.ime_enabled.get()
+            && let Some(caret_rect) = self.retrieve_caret_bounds()
+        {
+            self.update_ime_position(handle, caret_rect);
         }
-        Some(0)
+        None
     }
 
-    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    fn handle_kill_focus_msg(&self) -> Option<isize> {
+        self.destroy_ime_caret();
+        None
+    }
+
+    fn destroy_ime_caret(&self) {
+        if self.state.ime_caret_active.replace(false) {
+            unsafe { DestroyCaret() }.log_err();
+        }
+    }
+
+    fn handle_ime_set_context(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        let filtered = ime_setcontext_lparam(lparam);
+        Some(unsafe { DefWindowProcW(handle, WM_IME_SETCONTEXT, wparam, filtered).0 })
+    }
+
+    fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
+        if let Some(caret_rect) = self.retrieve_caret_bounds() {
+            self.update_ime_position(handle, caret_rect);
+        }
+        // Forward to DefWindowProcW so CUAS/TSF IMEs initialize candidate UI while
+        // WM_IME_SETCONTEXT suppresses the legacy composition box.
+        None
+    }
+
+    pub(crate) fn update_ime_position(&self, handle: HWND, caret_rect: RECT) {
+        if unsafe { GetFocus() } == handle {
+            let caret_height = (caret_rect.bottom - caret_rect.top).max(1);
+            if unsafe { CreateCaret(handle, None, 1, caret_height) }.is_ok() {
+                self.state.ime_caret_active.set(true);
+                unsafe { SetCaretPos(caret_rect.left, caret_rect.top) }.log_err();
+            }
+        }
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
+        let composition_form = ime_composition_form(caret_rect);
+        let candidate_form = ime_candidate_form(caret_rect);
+        let mut logfont = LOGFONTW::default();
+        logfont.lfHeight = -(caret_rect.bottom - caret_rect.top).max(1);
         unsafe {
-            ImmSetCompositionWindow(
-                *ctx,
-                &COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
-
-            ImmSetCandidateWindow(
-                *ctx,
-                &CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
+            ImmSetCompositionFontW(*ctx, &logfont).ok().log_err();
+            ImmSetCompositionWindow(*ctx, &composition_form)
+                .ok()
+                .log_err();
+            ImmSetCandidateWindow(*ctx, &candidate_form).ok().log_err();
         }
     }
 
@@ -761,7 +863,11 @@ impl WindowsWindowInner {
                 ImmAssociateContextEx(handle, HIMC::default(), IACE_DEFAULT)
                     .ok()
                     .log_err();
+                if let Some(caret_rect) = self.retrieve_caret_bounds() {
+                    self.update_ime_position(handle, caret_rect);
+                }
             } else {
+                self.destroy_ime_caret();
                 // The IME context is per-thread, so without this check a change in this
                 // window's text input state could commit an IME composition happening in another window.
                 if GetFocus() == handle
@@ -779,8 +885,14 @@ impl WindowsWindowInner {
     }
 
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+        let result = {
+            let ctx = ImeContext::get(handle)?;
+            self.handle_ime_composition_inner(*ctx, lparam)
+        };
+        if let Some(caret_rect) = self.retrieve_caret_bounds() {
+            self.update_ime_position(handle, caret_rect);
+        }
+        result
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -1441,6 +1553,11 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+        if !force_render && self.state.draw_coordinator.is_in_pure_move() {
+            self.state.paint_deferred_in_move.set(true);
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            return Some(0);
+        }
         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
@@ -1995,4 +2112,165 @@ pub(crate) fn custom_frame_resize_hit_test(handle: HWND, lparam: LPARAM) -> Opti
         (_, _, _, true) => HTBOTTOM,
         _ => return None,
     } as isize)
+}
+
+pub(crate) fn should_refresh_border_offset(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return true;
+    }
+    let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+    (pos.flags.0 & SWP_NOSIZE.0) == 0 || (pos.flags.0 & SWP_FRAMECHANGED.0) != 0
+}
+
+pub(crate) fn ime_setcontext_lparam(lparam: LPARAM) -> LPARAM {
+    LPARAM((lparam.0 as u32 & !ISC_SHOWUICOMPOSITIONWINDOW) as usize as isize)
+}
+
+pub(crate) fn ime_caret_rect(bounds: Bounds<Pixels>, scale_factor: f32) -> RECT {
+    let left = (bounds.origin.x.as_f32() * scale_factor).round() as i32;
+    let top = (bounds.origin.y.as_f32() * scale_factor).round() as i32;
+    let width = (bounds.size.width.as_f32() * scale_factor).round().max(1.0) as i32;
+    let height = (bounds.size.height.as_f32() * scale_factor)
+        .round()
+        .max(1.0) as i32;
+    RECT {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    }
+}
+
+pub(crate) fn ime_composition_form(caret_rect: RECT) -> COMPOSITIONFORM {
+    COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: caret_rect.left,
+            y: caret_rect.top,
+        },
+        rcArea: caret_rect,
+    }
+}
+
+pub(crate) fn ime_candidate_form(caret_rect: RECT) -> CANDIDATEFORM {
+    CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT {
+            x: caret_rect.left,
+            y: caret_rect.bottom,
+        },
+        rcArea: caret_rect,
+    }
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::{ime_candidate_form, ime_caret_rect, ime_composition_form, ime_setcontext_lparam};
+    use gpui::{Bounds, point, px, size};
+    use windows::Win32::{
+        Foundation::LPARAM,
+        UI::Input::Ime::{
+            CFS_EXCLUDE, CFS_POINT, ISC_SHOWUIALL, ISC_SHOWUICANDIDATEWINDOW,
+            ISC_SHOWUICOMPOSITIONWINDOW,
+        },
+    };
+
+    #[test]
+    fn ime_setcontext_clears_composition_window_and_preserves_candidates() {
+        let all_ui = LPARAM((ISC_SHOWUIALL as usize) as isize);
+        let filtered = ime_setcontext_lparam(all_ui).0 as u32;
+        assert_eq!(filtered & ISC_SHOWUICOMPOSITIONWINDOW, 0);
+        assert_eq!(
+            filtered & ISC_SHOWUICANDIDATEWINDOW,
+            ISC_SHOWUICANDIDATEWINDOW
+        );
+        assert_eq!(
+            filtered & (ISC_SHOWUICANDIDATEWINDOW << 1),
+            ISC_SHOWUICANDIDATEWINDOW << 1
+        );
+    }
+
+    #[test]
+    fn ime_candidate_form_uses_non_empty_exclude_rect_at_caret_bottom() {
+        let bounds = Bounds::new(point(px(12.0), px(20.0)), size(px(0.0), px(18.0)));
+        let rect = ime_caret_rect(bounds, 1.5);
+        assert_eq!(rect.left, 18);
+        assert_eq!(rect.top, 30);
+        assert_eq!(rect.right, 19);
+        assert_eq!(rect.bottom, 57);
+
+        let candidate = ime_candidate_form(rect);
+        assert_eq!(candidate.dwStyle, CFS_EXCLUDE);
+        assert_eq!(candidate.ptCurrentPos.x, 18);
+        assert_eq!(candidate.ptCurrentPos.y, 57);
+        assert_eq!(candidate.rcArea, rect);
+
+        let composition = ime_composition_form(rect);
+        assert_eq!(composition.dwStyle, CFS_POINT);
+        assert_eq!(composition.ptCurrentPos.x, 18);
+        assert_eq!(composition.ptCurrentPos.y, 30);
+        assert_eq!(composition.rcArea, rect);
+    }
+
+    #[test]
+    fn windowpos_pure_move_skips_border_offset_refresh() {
+        use super::should_refresh_border_offset;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            WINDOWPOS,
+        };
+
+        assert!(should_refresh_border_offset(LPARAM(0)));
+
+        let pure_move = WINDOWPOS {
+            flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ..Default::default()
+        };
+        assert!(!should_refresh_border_offset(LPARAM(
+            &raw const pure_move as isize
+        )));
+
+        let resize = WINDOWPOS {
+            flags: SWP_NOZORDER | SWP_NOACTIVATE,
+            ..Default::default()
+        };
+        assert!(should_refresh_border_offset(LPARAM(
+            &raw const resize as isize
+        )));
+
+        let frame_changed = WINDOWPOS {
+            flags: SWP_NOSIZE | SWP_FRAMECHANGED,
+            ..Default::default()
+        };
+        assert!(should_refresh_border_offset(LPARAM(
+            &raw const frame_changed as isize
+        )));
+
+        let empty_flags = WINDOWPOS {
+            flags: SET_WINDOW_POS_FLAGS(0),
+            ..Default::default()
+        };
+        assert!(should_refresh_border_offset(LPARAM(
+            &raw const empty_flags as isize
+        )));
+    }
+
+    #[test]
+    fn draw_coordinator_pure_move_gates_draws_until_resize_or_exit() {
+        use super::DrawCoordinator;
+
+        let coordinator = DrawCoordinator::new();
+        assert!(!coordinator.is_in_pure_move());
+
+        coordinator.enter_pure_move();
+        assert!(coordinator.is_in_pure_move());
+
+        coordinator.leave_pure_move();
+        assert!(!coordinator.is_in_pure_move());
+
+        // Saturating underflow safety if cleanup runs redundantly.
+        coordinator.leave_pure_move();
+        assert!(!coordinator.is_in_pure_move());
+    }
 }

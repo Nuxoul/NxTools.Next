@@ -79,8 +79,33 @@ internal static class RustyFilesFileManagerTests
         Check(
             !RustyFilesNavProtocol.TryParseReply("OK\t\n", out _, out _) &&
             !RustyFilesNavProtocol.TryParseReply("UNKNOWN\tfoo\n", out _, out _) &&
-            !RustyFilesNavProtocol.TryParseInspectReply("OK\tinvalid\tC:\\\n", out _, out _, out _),
+            !RustyFilesNavProtocol.TryParseInspectReply("OK\tinvalid\tC:\\\n", out _, out _, out _) &&
+            !RustyFilesNavProtocol.TryParseActiveStateReply("OK\tstate\t\n", out _, out _, out _) &&
+            !RustyFilesNavProtocol.TryParseActiveStateReply("OK\tbrowser\tC:\\\n", out _, out _, out _),
             "Malformed protocol replies must be rejected.");
+        Check(
+            RustyFilesNavProtocol.TryParseActiveStateReply(
+                $"OK\tstate\t{RustyFilesNavProtocol.Escape(@"D:\Downloads\测试")}\t{RustyFilesNavProtocol.Escape(@"D:\Downloads\测试\a.zip")}\t{RustyFilesNavProtocol.Escape(@"D:\Downloads\测试\b.txt")}\n",
+                out var stateOk,
+                out var state,
+                out var stateErr) &&
+            stateOk &&
+            stateErr is null &&
+            state.Directory == @"D:\Downloads\测试" &&
+            state.SelectedPaths.Count == 2 &&
+            state.SelectedPaths[0] == @"D:\Downloads\测试\a.zip" &&
+            state.SelectedPaths[1] == @"D:\Downloads\测试\b.txt",
+            "Expected GET_ACTIVE_STATE reply to parse directory and selected items.");
+        Check(
+            RustyFilesNavProtocol.TryParseActiveStateReply(
+                $"OK\tstate\t{RustyFilesNavProtocol.Escape(@"D:\Downloads")}\n",
+                out var emptySelOk,
+                out var emptySelState,
+                out _) &&
+            emptySelOk &&
+            emptySelState.Directory == @"D:\Downloads" &&
+            emptySelState.SelectedPaths.Count == 0,
+            "Expected GET_ACTIVE_STATE reply with no selection to parse directory.");
         return Task.CompletedTask;
     }
 
@@ -364,6 +389,80 @@ internal static class RustyFilesFileManagerTests
             candidate!.Source.CurrentDirectory == @"D:\Updated\Project",
             $"Expected refreshed RustyFiles directory D:\\Updated\\Project, got {candidate.Source.CurrentDirectory}");
         return Task.CompletedTask;
+    }
+
+    internal static Task TargetObservationConfirmsDirectoryAndSelectedFile()
+    {
+        var root = new IntPtr(7001);
+        var dir = @"D:\Downloads\Extracted";
+        var file = @"D:\Downloads\Extracted\readme.txt";
+        var fake = new FakeRustyFilesTargetPlatform
+        {
+            Hosts = [new RustyFilesObservationHost(root, 4242, true)],
+            ActiveState = new RustyFilesActiveState(dir, [file])
+        };
+
+        var fileObs = new RustyFilesTargetObservation(enterDirectory: false, fake);
+        Check(
+            ExplorerShellActivation.ObserveTarget(file, isDirectory: false, fileObs) == root,
+            "RustyFiles active state with matching directory and selected file must confirm target.");
+        Check(
+            ExplorerShellActivation.ObserveTarget(@"D:\Downloads\Extracted\other.txt", isDirectory: false, fileObs) == IntPtr.Zero,
+            "RustyFiles active state must reject unselected files in the same directory.");
+
+        var dirObs = new RustyFilesTargetObservation(enterDirectory: true, fake);
+        Check(
+            ExplorerShellActivation.ObserveTarget(dir, isDirectory: true, dirObs, enterDirectory: true) == root,
+            "RustyFiles active state must confirm explicit directory entry.");
+
+        // Legacy fallback: GET_ACTIVE_STATE returns invalid_request; INSPECT confirms directory entry only, never file selection.
+        fake.ActiveStateErrorCode = "invalid_request";
+        fake.LegacyInspectDirectory = dir;
+        Check(
+            ExplorerShellActivation.ObserveTarget(dir, isDirectory: true, dirObs, enterDirectory: true) == root,
+            "Legacy RustyFiles INSPECT fallback must confirm explicit directory entry.");
+        Check(
+            ExplorerShellActivation.ObserveTarget(file, isDirectory: false, fileObs) == IntPtr.Zero,
+            "Legacy RustyFiles INSPECT fallback must never confirm file selection without selection evidence.");
+        return Task.CompletedTask;
+    }
+
+    private sealed class FakeRustyFilesTargetPlatform : IRustyFilesTargetPlatform
+    {
+        public IReadOnlyList<RustyFilesObservationHost> Hosts { get; set; } = [];
+        public RustyFilesActiveState? ActiveState { get; set; }
+        public string? ActiveStateErrorCode { get; set; }
+        public string? LegacyInspectDirectory { get; set; }
+
+        public IReadOnlyList<RustyFilesObservationHost> CaptureHosts() => Hosts;
+
+        public bool TryReadActiveState(
+            RustyFilesObservationHost host,
+            out RustyFilesActiveState state,
+            out string? errorCode,
+            out int? nativeErrorCode)
+        {
+            nativeErrorCode = null;
+            if (ActiveStateErrorCode is not null || ActiveState is null)
+            {
+                state = default;
+                errorCode = ActiveStateErrorCode ?? "no_window";
+                return false;
+            }
+            state = ActiveState.Value;
+            errorCode = null;
+            return true;
+        }
+
+        public bool TryInspectBrowserDirectory(
+            RustyFilesObservationHost host,
+            out string? directory,
+            out int? nativeErrorCode)
+        {
+            nativeErrorCode = null;
+            directory = LegacyInspectDirectory;
+            return !string.IsNullOrEmpty(directory);
+        }
     }
 
     private sealed class FakeRustyFilesWindowOperations : IRustyFilesWindowOperations

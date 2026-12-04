@@ -104,6 +104,7 @@ internal interface IWindowsPasteOperations
     PasteWindowSnapshot CaptureWindowState(long targetWindowHandle);
     bool TryActivateWindow(long targetWindowHandle, long focusWindowHandle);
     bool IsForegroundWindowForTarget(long targetWindowHandle);
+    ModifierReleaseResult PrepareActivationModifiers() => new(true, [], [], 0, []);
     ModifierReleaseResult ReleaseActivationModifiers();
     PasteShortcutResult SendPasteShortcut();
     PostPasteResult PostPaste(long targetWindowHandle);
@@ -216,6 +217,26 @@ internal sealed class WindowsPasteCoordinator(
         var correlationId = command.CorrelationId;
         if (command.TargetWindowHandle == 0 || !operations.IsWindow(command.TargetWindowHandle))
             return Fail(correlationId, "paste.target_invalid", "The target window no longer exists.");
+
+        // Release held invocation modifiers (e.g. Alt during Alt+Click) before activating
+        // the target window so its menu loop never observes the initial Alt release.
+        var preRelease = operations.PrepareActivationModifiers();
+        if (preRelease.InitiallyPressed.Count > 0)
+        {
+            Log(preRelease.Success ? "info" : "warning", "paste.pre_activation_modifier_release", correlationId,
+                new Dictionary<string, object?>
+                {
+                    ["success"] = preRelease.Success,
+                    ["initially_pressed"] = preRelease.InitiallyPressed.Select(KeyName).ToArray(),
+                    ["finally_pressed"] = preRelease.FinallyPressed.Select(KeyName).ToArray(),
+                    ["attempts"] = preRelease.Attempts
+                });
+            foreach (var step in preRelease.InputSteps)
+            {
+                Log(step.Sent == 1 ? "info" : "error", "paste.pre_activation_modifier_input_step", correlationId,
+                    InputStepFields(step, WindowsPlatformAdapter.NativeInputSize));
+            }
+        }
 
         var targetReady = false;
         for (var attempt = 0; attempt < ActivationAttempts; attempt++)
