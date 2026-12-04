@@ -352,6 +352,7 @@ pub(crate) struct ClipboardPanel {
     fixed_display: bool,
     hide_suppressed_until: Instant,
     last_observed_size: gpui_kit::Size<Pixels>,
+    last_observed_origin: Point<Pixels>,
     size_tracking_enabled: bool,
     categories: Vec<ClipboardCategory>,
     source_process_names: Vec<String>,
@@ -363,8 +364,9 @@ pub(crate) struct ClipboardPanel {
     modifier_actions: ClipboardModifierActions,
     text_card_max_height: u32,
     active_modifier_action: Option<(ClipboardClickModifier, ClipboardClickAction)>,
+    suppressed_summon_modifiers: Rc<std::cell::Cell<gpui_kit::Modifiers>>,
     list_scroll: ListState,
-    preview_pointer: Rc<std::cell::Cell<Point<Pixels>>>,
+    preview_motion_anchor: Rc<std::cell::Cell<Option<Point<Pixels>>>>,
     image_resource_cache: Rc<RefCell<BoundedImageResourceCache>>,
     list_thumbnails: HashMap<String, Option<PathBuf>>,
     thumbnail_pending: HashSet<String>,
@@ -434,17 +436,32 @@ impl ClipboardPanel {
             && self.query_error.is_none()
     }
 
+    pub(crate) fn with_summon_modifiers(self, modifiers: gpui_kit::Modifiers) -> Self {
+        self.suppressed_summon_modifiers.set(modifiers);
+        self
+    }
+
     pub(crate) fn enable_size_tracking(&mut self, window: &Window) {
         // Capture confirmed initial viewport, not hidden HWND defaults.
         self.last_observed_size = window.viewport_size();
+        self.last_observed_origin = window.bounds().origin;
         self.size_tracking_enabled = true;
     }
 
     fn observe_panel_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.preview_pointer
-            .set(window.bounds().origin + window.mouse_position());
+        let origin = window.bounds().origin;
         let viewport = window.viewport_size();
-        if !self.size_tracking_enabled || !self.is_open || viewport == self.last_observed_size {
+        if !self.size_tracking_enabled || !self.is_open {
+            return;
+        }
+        if origin != self.last_observed_origin || viewport != self.last_observed_size {
+            // Suppress stationary-pointer hover only when an already-open popup
+            // moves or resizes under the cursor, never during initial placement.
+            self.last_observed_origin = origin;
+            self.preview_motion_anchor
+                .set(Some(origin + window.mouse_position()));
+        }
+        if viewport == self.last_observed_size {
             return;
         }
         self.last_observed_size = viewport;
@@ -949,6 +966,7 @@ impl ClipboardPanel {
             categories,
             hide_suppressed_until: Instant::now() + POPUP_OPEN_GRACE,
             last_observed_size: window.viewport_size(),
+            last_observed_origin: window.bounds().origin,
             size_tracking_enabled: false,
             category_sources,
             source_process_names,
@@ -959,10 +977,13 @@ impl ClipboardPanel {
             modifier_actions,
             text_card_max_height: nxtools_core::default_clipboard_text_card_max_height(),
             active_modifier_action: None,
-            list_scroll,
-            preview_pointer: Rc::new(std::cell::Cell::new(
-                window.bounds().origin + window.mouse_position(),
+            suppressed_summon_modifiers: Rc::new(std::cell::Cell::new(
+                gpui_kit::Modifiers::default(),
             )),
+            list_scroll,
+            preview_motion_anchor: Rc::new(std::cell::Cell::new(Some(
+                window.bounds().origin + window.mouse_position(),
+            ))),
             image_resource_cache: Rc::new(RefCell::new(BoundedImageResourceCache::new(
                 IMAGE_RESOURCE_CACHE_CAPACITY,
             ))),
@@ -2697,7 +2718,10 @@ impl Render for ClipboardPanel {
         let resize_application = self.application.clone();
         let extension_feedback = self.extension_feedback.clone();
         let capture_controls = self.render_capture_controls(cx);
-        let preview_motion = Rc::clone(&self.preview_pointer);
+        let preview_motion = Rc::clone(&self.preview_motion_anchor);
+        let suppressed_on_down = Rc::clone(&self.suppressed_summon_modifiers);
+        let suppressed_on_move = Rc::clone(&self.suppressed_summon_modifiers);
+        let suppressed_on_modifiers = Rc::clone(&self.suppressed_summon_modifiers);
         let content = div()
             .track_focus(&self.focus_scope)
             .relative()
@@ -2706,7 +2730,11 @@ impl Render for ClipboardPanel {
             .flex()
             .flex_col()
             .gap(px(0.0))
-            .capture_any_mouse_down(|_, window, cx| {
+            .capture_any_mouse_down(move |event, window, cx| {
+                suppressed_on_down.set(reconcile_suppressed_summon_modifiers(
+                    suppressed_on_down.get(),
+                    event.modifiers,
+                ));
                 if components::native_context_menu::consume_source_press(window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -2719,12 +2747,28 @@ impl Render for ClipboardPanel {
                 }
             })
             .on_mouse_move(move |event, window, _| {
-                preview_motion.set(window.bounds().origin + event.position);
+                suppressed_on_move.set(reconcile_suppressed_summon_modifiers(
+                    suppressed_on_move.get(),
+                    event.modifiers,
+                ));
+                let pointer = window.bounds().origin + event.position;
+                if preview_motion
+                    .get()
+                    .is_some_and(|anchor| anchor != pointer)
+                {
+                    preview_motion.set(None);
+                }
             })
             .on_modifiers_changed(move |event, _window, app| {
+                let remaining = reconcile_suppressed_summon_modifiers(
+                    suppressed_on_modifiers.get(),
+                    event.modifiers,
+                );
+                suppressed_on_modifiers.set(remaining);
+                let effective = effective_click_modifiers(event.modifiers, remaining);
                 let _ = modifier_panel.update(app, |panel, cx| {
                     let action =
-                        modifier_feedback_from_modifiers(event.modifiers, modifier_actions);
+                        modifier_feedback_from_modifiers(effective, modifier_actions);
                     if panel.active_modifier_action != action {
                         panel.active_modifier_action = action;
                         cx.notify();
@@ -2988,7 +3032,9 @@ impl Render for ClipboardPanel {
                         let shell_application = self.application.clone();
                         let preview_session_id = self.session_id;
                         let preview_query_generation = self.query_dispatch_generation;
-                        let preview_pointer = Rc::clone(&self.preview_pointer);
+                        let preview_motion_anchor = Rc::clone(&self.preview_motion_anchor);
+                        let suppressed_summon_modifiers =
+                            Rc::clone(&self.suppressed_summon_modifiers);
                         let item_feedback = extension_feedback.clone();
                         let image_resource_cache = Rc::clone(&self.image_resource_cache);
                         let thumbnails = self.list_thumbnails.clone();
@@ -3109,7 +3155,7 @@ impl Render for ClipboardPanel {
                                 let preview_enabled = !is_editing_category;
                                 let preview_application = shell_application.clone();
                                 let preview_panel = history_panel.clone();
-                                let preview_pointer = Rc::clone(&preview_pointer);
+                                let preview_motion_anchor = Rc::clone(&preview_motion_anchor);
                                 let on_preview = Rc::new(
                                     move |entered: bool,
                                           item: ClipboardItem,
@@ -3120,9 +3166,12 @@ impl Render for ClipboardPanel {
                                         if !preview_enabled {
                                             return;
                                         }
-                                        // Activation/hit-test refresh can deliver the same coordinates.
-                                        if entered && preview_pointer.replace(pointer_position) == pointer_position {
-                                            return;
+                                        // Suppress only stationary-pointer hit-test noise at the initial/drag anchor.
+                                        if entered {
+                                            if preview_motion_anchor.get() == Some(pointer_position) {
+                                                return;
+                                            }
+                                            preview_motion_anchor.set(None);
                                         }
                                         let application = preview_application.clone();
                                         let panel = preview_panel.clone();
@@ -3181,6 +3230,9 @@ impl Render for ClipboardPanel {
                                         extension_actions,
                                         extension_feedback: feedback,
                                         ocr_available,
+                                        suppressed_summon_modifiers: Rc::clone(
+                                            &suppressed_summon_modifiers,
+                                        ),
                                     },
                                 )
                                 .into_any_element()
@@ -3719,6 +3771,47 @@ fn modifier_from_modifiers(modifiers: gpui_kit::Modifiers) -> Option<ClipboardCl
         (false, true, false, false) => Some(ClipboardClickModifier::Alt),
         (false, false, true, false) => Some(ClipboardClickModifier::Shift),
         _ => None,
+    }
+}
+
+pub(crate) fn modifiers_from_hotkey(
+    hotkey: &nxtools_core::ClipboardHotKey,
+) -> gpui_kit::Modifiers {
+    let mut modifiers = gpui_kit::Modifiers::default();
+    for modifier in &hotkey.modifiers {
+        match modifier {
+            nxtools_core::ClipboardHotKeyModifier::Control => modifiers.control = true,
+            nxtools_core::ClipboardHotKeyModifier::Alt => modifiers.alt = true,
+            nxtools_core::ClipboardHotKeyModifier::Shift => modifiers.shift = true,
+            nxtools_core::ClipboardHotKeyModifier::Win => modifiers.platform = true,
+        }
+    }
+    modifiers
+}
+
+pub(crate) fn reconcile_suppressed_summon_modifiers(
+    suppressed: gpui_kit::Modifiers,
+    observed: gpui_kit::Modifiers,
+) -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers {
+        control: suppressed.control && observed.control,
+        alt: suppressed.alt && observed.alt,
+        shift: suppressed.shift && observed.shift,
+        platform: suppressed.platform && observed.platform,
+        function: suppressed.function && observed.function,
+    }
+}
+
+pub(crate) fn effective_click_modifiers(
+    observed: gpui_kit::Modifiers,
+    suppressed: gpui_kit::Modifiers,
+) -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers {
+        control: observed.control && !suppressed.control,
+        alt: observed.alt && !suppressed.alt,
+        shift: observed.shift && !suppressed.shift,
+        platform: observed.platform && !suppressed.platform,
+        function: observed.function && !suppressed.function,
     }
 }
 

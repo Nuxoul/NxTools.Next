@@ -14,18 +14,18 @@ use crate::pack::{
 };
 use crate::{OcrError, OcrLine, OcrRecognition};
 
-const GLOBAL_MAX_SIDE_LEN: usize = 2000;
+const GLOBAL_MAX_SIDE_LEN: usize = 1600;
 const GLOBAL_MIN_SIDE_LEN: usize = 30;
 const GLOBAL_MIN_HEIGHT: usize = 30;
 const GLOBAL_WIDTH_HEIGHT_RATIO: f32 = 8.0;
-const DET_MAX_RESIZED_SIDE: usize = 2048;
+const DET_MAX_RESIZED_SIDE: usize = 1600;
 const CLS_HEIGHT: usize = 48;
 const CLS_WIDTH: usize = 192;
-const CLS_BATCH_SIZE: usize = 6;
+const CLS_BATCH_SIZE: usize = 4;
 const CLS_THRESH: f32 = 0.9;
 const REC_HEIGHT: usize = 48;
 const REC_MIN_WIDTH: usize = 320;
-const REC_BATCH_SIZE: usize = 6;
+const REC_MAX_BATCH_SIZE: usize = 4;
 const TEXT_SCORE_THRESH: f32 = 0.5;
 
 pub fn recognize_image_file(
@@ -43,20 +43,6 @@ pub fn recognize_image_file(
         )));
     }
 
-    let ort_dll = pack_dir.join(ORT_DLL_FILE);
-    ort::init_from(ort_dll.to_string_lossy())
-        .commit()
-        .map_err(|error| OcrError::Inference(format!("加载 ONNX Runtime 失败：{error}")))?;
-
-    let threads = std::thread::available_parallelism()
-        .map(|count| count.get().clamp(1, 4))
-        .unwrap_or(2);
-
-    let mut det_session = load_session(&pack_dir.join(DET_MODEL_FILE), threads)?;
-    let mut cls_session = load_session(&pack_dir.join(CLS_MODEL_FILE), threads)?;
-    let mut rec_session = load_session(&pack_dir.join(REC_MODEL_FILE), threads)?;
-    let decoder = load_ctc_decoder(&rec_session, &pack_dir.join(REC_DICT_FILE))?;
-
     let dyn_img = image::open(image_path)
         .map_err(|error| OcrError::Image(format!("无法解码图片：{error}")))?;
     let image_width = dyn_img.width();
@@ -71,7 +57,20 @@ pub fn recognize_image_file(
         image = image.pad_vertical(pad_top, pad_top);
     }
 
-    let boxes = run_det(&mut det_session, &image)?;
+    let ort_dll = pack_dir.join(ORT_DLL_FILE);
+    ort::init_from(ort_dll.to_string_lossy())
+        .commit()
+        .map_err(|error| OcrError::Inference(format!("加载 ONNX Runtime 失败：{error}")))?;
+
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get().clamp(1, 2))
+        .unwrap_or(2);
+
+    // Load and release each stage session sequentially so det/cls/rec weights and arenas never overlap.
+    let boxes = {
+        let mut det_session = load_session(&pack_dir.join(DET_MODEL_FILE), threads)?;
+        run_det(&mut det_session, &image)?
+    };
     if boxes.is_empty() {
         return Ok(OcrRecognition {
             lines: Vec::new(),
@@ -86,9 +85,19 @@ pub fn recognize_image_file(
         .iter()
         .map(|quad| perspective_crop(&image, *quad))
         .collect();
+    drop(image);
 
-    run_cls(&mut cls_session, &mut crops)?;
-    let decoded = run_rec(&mut rec_session, &decoder, &crops)?;
+    {
+        let mut cls_session = load_session(&pack_dir.join(CLS_MODEL_FILE), threads)?;
+        run_cls(&mut cls_session, &mut crops)?;
+    }
+
+    let decoded = {
+        let mut rec_session = load_session(&pack_dir.join(REC_MODEL_FILE), threads)?;
+        let decoder = load_ctc_decoder(&rec_session, &pack_dir.join(REC_DICT_FILE))?;
+        run_rec(&mut rec_session, &decoder, &crops)?
+    };
+    drop(crops);
 
     let lines: Vec<OcrLine> = boxes
         .into_iter()
@@ -143,6 +152,10 @@ fn load_session(model_path: &Path, threads: usize) -> Result<Session, OcrError> 
         .and_then(|builder| builder.with_optimization_level(GraphOptimizationLevel::Level3))
         .and_then(|builder| builder.with_intra_threads(threads))
         .and_then(|builder| builder.with_inter_threads(1))
+        .and_then(|builder| builder.with_parallel_execution(false))
+        .and_then(|builder| builder.with_memory_pattern(false))
+        .and_then(|builder| builder.with_intra_op_spinning(false))
+        .and_then(|builder| builder.with_inter_op_spinning(false))
         .and_then(|builder| builder.commit_from_file(model_path))
         .map_err(|error| {
             OcrError::Inference(format!(
@@ -212,8 +225,10 @@ fn run_det(
     image: &BgrImage,
 ) -> Result<Vec<crate::geometry::Quad>, OcrError> {
     let (resize_w, resize_h) = det_resize_dimensions(image.width, image.height);
-    let resized = image.resize_bilinear(resize_w, resize_h);
-    let input_data = normalize_bgr_to_nchw(&resized);
+    let input_data = {
+        let resized = image.resize_bilinear(resize_w, resize_h);
+        normalize_bgr_to_nchw(&resized)
+    };
     let tensor = Tensor::from_array(([1usize, 3, resize_h, resize_w], input_data))
         .map_err(|error| OcrError::Inference(format!("构造检测输入失败：{error}")))?;
     let outputs = session
@@ -291,6 +306,16 @@ fn run_cls(session: &mut Session, crops: &mut [BgrImage]) -> Result<(), OcrError
     Ok(())
 }
 
+pub(crate) fn rec_batch_limit(dst_w: usize) -> usize {
+    if dst_w > 1024 {
+        1
+    } else if dst_w > 640 {
+        2
+    } else {
+        REC_MAX_BATCH_SIZE
+    }
+}
+
 fn run_rec(
     session: &mut Session,
     decoder: &CtcDecoder,
@@ -312,7 +337,27 @@ fn run_rec(
         crops.len()
     ];
 
-    for chunk in indices.chunks(REC_BATCH_SIZE) {
+    let mut start = 0usize;
+    while start < indices.len() {
+        let first_idx = indices[start];
+        let first_ratio = (crops[first_idx].width as f32 / crops[first_idx].height.max(1) as f32)
+            .max(REC_MIN_WIDTH as f32 / REC_HEIGHT as f32);
+        let first_w = ((REC_HEIGHT as f32 * first_ratio).ceil() as usize).max(REC_MIN_WIDTH);
+        let mut end = (start + rec_batch_limit(first_w)).min(indices.len());
+        // Shrink batch if its widest crop would exceed the adaptive width threshold.
+        while end - start > 1 {
+            let widest_idx = indices[end - 1];
+            let ratio = (crops[widest_idx].width as f32 / crops[widest_idx].height.max(1) as f32)
+                .max(REC_MIN_WIDTH as f32 / REC_HEIGHT as f32);
+            let candidate_w = ((REC_HEIGHT as f32 * ratio).ceil() as usize).max(REC_MIN_WIDTH);
+            if end - start <= rec_batch_limit(candidate_w) {
+                break;
+            }
+            end -= 1;
+        }
+        let chunk = &indices[start..end];
+        start = end;
+
         let mut max_wh_ratio = REC_MIN_WIDTH as f32 / REC_HEIGHT as f32;
         for &idx in chunk {
             let ratio = crops[idx].width as f32 / crops[idx].height.max(1) as f32;
@@ -505,6 +550,9 @@ mod tests {
         assert_eq!(lw % 32, 0);
         assert_eq!(lh % 32, 0);
         assert!(lw <= DET_MAX_RESIZED_SIDE && lh <= DET_MAX_RESIZED_SIDE);
+        assert_eq!(rec_batch_limit(320), 4);
+        assert_eq!(rec_batch_limit(800), 2);
+        assert_eq!(rec_batch_limit(1400), 1);
     }
 
     #[test]

@@ -23,12 +23,9 @@ impl BgrImage {
         if width == 0 || height == 0 {
             return Err(OcrError::Image("图片尺寸为空".to_owned()));
         }
-        let raw = rgb.into_raw();
-        let mut data = vec![0u8; raw.len()];
-        for (src, dst) in raw.chunks_exact(3).zip(data.chunks_exact_mut(3)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
+        let mut data = rgb.into_raw();
+        for pixel in data.chunks_exact_mut(3) {
+            pixel.swap(0, 2);
         }
         Ok(Self {
             width,

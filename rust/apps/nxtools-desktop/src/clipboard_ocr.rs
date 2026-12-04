@@ -1,10 +1,11 @@
 //! Optional Clipboard OCR worker entrypoint, subprocess runner, and extension pack state.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nxtools_ocr::{
     OcrError, OcrInstallPhase, OcrInstallProgress, OcrPackInspection, OcrPackSources,
@@ -19,9 +20,12 @@ pub(crate) const WORKER_ARGUMENT: &str = "--clipboard-ocr-worker";
 const WORKER_PACK_DIR_FLAG: &str = "--pack-dir";
 const WORKER_IMAGE_FLAG: &str = "--image";
 const OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+const OCR_RESULT_CACHE_CAPACITY: usize = 4;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -56,6 +60,30 @@ impl OcrPackViewState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OcrCacheKey {
+    path: PathBuf,
+    byte_len: u64,
+    modified_unix_ms: i128,
+}
+
+impl OcrCacheKey {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified_unix_ms = meta
+            .modified()
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map(|dur| dur.as_millis() as i128)
+            .unwrap_or(0);
+        Some(Self {
+            path: path.to_path_buf(),
+            byte_len: meta.len(),
+            modified_unix_ms,
+        })
+    }
+}
+
 pub(crate) struct ClipboardOcrState {
     pub(crate) pack_dir: PathBuf,
     pub(crate) network_policy: Option<nxtools_network::NetworkPolicy>,
@@ -63,6 +91,7 @@ pub(crate) struct ClipboardOcrState {
     pub(crate) install_generation: u64,
     pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) active_workers: usize,
+    result_cache: VecDeque<(OcrCacheKey, OcrRecognition)>,
 }
 
 impl ClipboardOcrState {
@@ -76,11 +105,50 @@ impl ClipboardOcrState {
             install_generation: 0,
             cancel_flag: None,
             active_workers: 0,
+            result_cache: VecDeque::with_capacity(OCR_RESULT_CACHE_CAPACITY),
         }
     }
 
     pub(crate) fn has_active_worker(&self) -> bool {
         self.active_workers > 0
+    }
+
+    pub(crate) fn lookup_cached_recognition(
+        &mut self,
+        image_path: &Path,
+    ) -> Option<OcrRecognition> {
+        let key = OcrCacheKey::from_path(image_path)?;
+        let pos = self
+            .result_cache
+            .iter()
+            .position(|(cached_key, _)| *cached_key == key)?;
+        let entry = self.result_cache.remove(pos)?;
+        let recognition = entry.1.clone();
+        self.result_cache.push_back(entry);
+        Some(recognition)
+    }
+
+    pub(crate) fn store_cached_recognition(
+        &mut self,
+        image_path: &Path,
+        recognition: OcrRecognition,
+    ) {
+        if recognition.lines.is_empty() {
+            return;
+        }
+        let Some(key) = OcrCacheKey::from_path(image_path) else {
+            return;
+        };
+        self.result_cache
+            .retain(|(cached_key, _)| cached_key.path != key.path);
+        while self.result_cache.len() >= OCR_RESULT_CACHE_CAPACITY {
+            self.result_cache.pop_front();
+        }
+        self.result_cache.push_back((key, recognition));
+    }
+
+    pub(crate) fn clear_recognition_cache(&mut self) {
+        self.result_cache.clear();
     }
 
     pub(crate) fn bind_runtime(
@@ -262,7 +330,7 @@ fn run_image_ocr_subprocess(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 
     let mut child = command
@@ -510,5 +578,52 @@ mod tests {
         assert_eq!(format_pack_size(512), "512 B");
         assert_eq!(format_pack_size(4096), "4 KB");
         assert_eq!(format_pack_size(34 * 1024 * 1024), "34.0 MB");
+    }
+
+    #[test]
+    fn recognition_cache_hits_evicts_lru_and_invalidates_on_file_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = ClipboardOcrState::new(&dir.path().join("config").join("config.json"));
+        let make_rec = |label: &str| OcrRecognition {
+            lines: vec![nxtools_ocr::OcrLine {
+                text: label.to_owned(),
+                score: 0.99,
+                quad: [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            }],
+            text: label.to_owned(),
+            image_width: 100,
+            image_height: 40,
+            elapsed_ms: 10,
+        };
+
+        let mut paths = Vec::new();
+        for idx in 0..5 {
+            let p = dir.path().join(format!("img_{idx}.png"));
+            std::fs::write(&p, format!("payload-{idx}")).expect("write image");
+            paths.push(p);
+        }
+
+        for idx in 0..4 {
+            state.store_cached_recognition(&paths[idx], make_rec(&format!("line-{idx}")));
+        }
+        // Touch img_0 so img_1 becomes the least recently used entry.
+        assert_eq!(
+            state
+                .lookup_cached_recognition(&paths[0])
+                .expect("img_0 cached")
+                .text,
+            "line-0"
+        );
+        // Inserting a 5th entry evicts img_1 while keeping img_0.
+        state.store_cached_recognition(&paths[4], make_rec("line-4"));
+        assert!(state.lookup_cached_recognition(&paths[1]).is_none());
+        assert!(state.lookup_cached_recognition(&paths[0]).is_some());
+
+        // Modifying file length invalidates its cached recognition.
+        std::fs::write(&paths[0], "longer-modified-payload").expect("modify file");
+        assert!(state.lookup_cached_recognition(&paths[0]).is_none());
+
+        state.clear_recognition_cache();
+        assert!(state.lookup_cached_recognition(&paths[4]).is_none());
     }
 }

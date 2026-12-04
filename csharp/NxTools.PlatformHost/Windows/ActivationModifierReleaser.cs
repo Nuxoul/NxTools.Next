@@ -72,20 +72,33 @@ internal static class ActivationModifierReleaser
         Action<int> delay,
         int inputStructSize)
     {
-        var ctrlDown = SendSingle(sendBatch, "ctrl_down", VkControl, 0);
-        delay(10);
-        // Physical modifier auto-repeat (especially held Alt during Alt+Click) can re-assert
-        // between ctrl_down and v_down; mask and clear non-Ctrl modifiers right before V.
+        // Pack any reasserted non-Ctrl modifier release with ctrl_down and v_down into one
+        // atomic SendInput batch so physical Alt auto-repeat cannot interleave before V.
+        var pressBatch = new List<KeyboardInputSpec>(6);
         var reasserted = QueryPressed(NonControlModifierKeys, isKeyDown);
         if (reasserted.Length > 0)
         {
-            _ = sendBatch(BuildReleaseBatch(reasserted));
+            pressBatch.AddRange(BuildReleaseBatch(reasserted));
         }
-        var vDown = SendSingle(sendBatch, "v_down", VkV, 0);
+        var ctrlDownIndex = pressBatch.Count;
+        pressBatch.Add(new KeyboardInputSpec("ctrl_down", VkControl, 0));
+        var vDownIndex = pressBatch.Count;
+        pressBatch.Add(new KeyboardInputSpec("v_down", VkV, 0));
+
+        var pressSteps = sendBatch(pressBatch);
+        var ctrlDown = ExtractStep(pressSteps, ctrlDownIndex, "ctrl_down", VkControl, 0);
+        var vDown = ExtractStep(pressSteps, vDownIndex, "v_down", VkV, 0);
+
         delay(10);
-        var vUp = SendSingle(sendBatch, "v_up", VkV, KeyeventfKeyup);
-        delay(5);
-        var ctrlUp = SendSingle(sendBatch, "ctrl_up", VkControl, KeyeventfKeyup);
+
+        var releaseSteps = sendBatch(
+        [
+            new KeyboardInputSpec("v_up", VkV, KeyeventfKeyup),
+            new KeyboardInputSpec("ctrl_up", VkControl, KeyeventfKeyup)
+        ]);
+        var vUp = ExtractStep(releaseSteps, 0, "v_up", VkV, KeyeventfKeyup);
+        var ctrlUp = ExtractStep(releaseSteps, 1, "ctrl_up", VkControl, KeyeventfKeyup);
+
         KeyboardInputStep[] steps = [ctrlDown, vDown, vUp, ctrlUp];
         return new PasteShortcutResult(
             steps.Aggregate(0U, static (sent, step) => sent + step.Sent),
@@ -141,15 +154,15 @@ internal static class ActivationModifierReleaser
         return batch;
     }
 
-    private static KeyboardInputStep SendSingle(
-        Func<IReadOnlyList<KeyboardInputSpec>, IReadOnlyList<KeyboardInputStep>> sendBatch,
+    private static KeyboardInputStep ExtractStep(
+        IReadOnlyList<KeyboardInputStep> steps,
+        int index,
         string name,
         ushort key,
-        uint flags)
-    {
-        var steps = sendBatch([new KeyboardInputSpec(name, key, flags)]);
-        return steps.Count > 0 ? steps[0] : new KeyboardInputStep(name, key, flags, 0, 0);
-    }
+        uint flags) =>
+        index >= 0 && index < steps.Count
+            ? steps[index]
+            : new KeyboardInputStep(name, key, flags, 0, 0);
 
     private static ushort[] QueryPressed(ushort[] keys, Func<ushort, bool> isKeyDown)
     {

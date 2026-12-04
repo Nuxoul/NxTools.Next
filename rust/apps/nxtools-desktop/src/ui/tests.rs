@@ -1528,3 +1528,405 @@ fn round2_active_clipboard_preview_does_not_close_on_conflicting_foreground(
     });
     shutdown.shutdown().expect("close fixture worker");
 }
+
+#[test]
+fn summon_hotkey_modifier_latch_ignores_lingering_alt_until_released() {
+    let hotkey = nxtools_core::ClipboardHotKey::default();
+    let initial = modifiers_from_hotkey(&hotkey);
+    assert!(initial.alt, "default Alt+C hotkey must latch Alt");
+    assert!(!initial.control && !initial.shift && !initial.platform);
+
+    let alt_only = gpui_kit::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let remaining = reconcile_suppressed_summon_modifiers(initial, alt_only);
+    assert!(
+        remaining.alt,
+        "lingering Alt must stay latched while never observed released"
+    );
+    assert_eq!(
+        effective_click_modifiers(alt_only, remaining),
+        gpui_kit::Modifiers::default(),
+        "lingering Alt on click must resolve to plain click"
+    );
+
+    let alt_and_ctrl = gpui_kit::Modifiers {
+        alt: true,
+        control: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_click_modifiers(alt_and_ctrl, remaining),
+        gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        "non-summon modifiers must still pass through while Alt is latched"
+    );
+
+    let released = reconcile_suppressed_summon_modifiers(remaining, gpui_kit::Modifiers::default());
+    assert!(!released.alt, "observing Alt up must release the latch");
+    assert_eq!(
+        effective_click_modifiers(alt_only, released),
+        alt_only,
+        "re-pressed Alt after release must trigger the configured modifier action"
+    );
+}
+
+#[gpui_kit::test]
+fn summon_hotkey_panel_ignores_lingering_alt_click_and_allows_re_pressed_alt(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("summon modifier test directory");
+    let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+        directory.path().join("clipboard.db"),
+        directory.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 100,
+            retention_days: 30,
+        },
+        1_000,
+    )
+    .expect("start summon modifier worker");
+    let shutdown = worker.clone();
+    let panel_worker = worker.clone();
+    let (platform, endpoint) = nxtools_ipc::platform_bridge(8);
+    endpoint.set_connected_for_contract_test(true);
+    let notifications =
+        cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            crate::clipboard::ClipboardApplication::new(
+                worker,
+                Rc::new(platform),
+                nxtools_core::AppConfig::default(),
+                directory.path().join("config.json"),
+                notifications,
+                cx,
+            )
+        })
+    });
+    let application_for_panel = application.downgrade();
+    let panel_slot = Rc::new(RefCell::new(None));
+    let panel_slot_for_window = Rc::clone(&panel_slot);
+    let image_path = directory.path().join("sample.png");
+    std::fs::write(&image_path, b"png-placeholder").expect("seed image placeholder");
+    let image_path_str = image_path.to_string_lossy().into_owned();
+    let expected_path = image_path_str.clone();
+    let (_root, window) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(320.0), px(440.0)));
+        let item = ClipboardItem {
+            id: 77,
+            kind: ClipboardKind::Image,
+            text: String::new(),
+            image_path: image_path_str,
+            image_width: 64,
+            image_height: 64,
+            file_paths: Vec::new(),
+            source: nxtools_clipboard::CaptureSource {
+                window_handle: 1,
+                process_id: 2,
+                process_name: "QQ.exe".into(),
+                process_icon_path: String::new(),
+                window_title: "QQ".into(),
+            },
+            captured_at_unix_ms: 1,
+            last_used_at_unix_ms: 1,
+            copy_count: 1,
+            is_favorite: false,
+            is_pinned: false,
+            deleted_at_unix_ms: None,
+        };
+        let panel = cx.new(|cx| {
+            ClipboardPanel::new(
+                ClipboardHistoryPage {
+                    items: vec![item],
+                    total: 1,
+                    has_more: false,
+                },
+                vec![ClipboardCategory {
+                    id: BUILTIN_ALL_CATEGORY_ID.into(),
+                    name: "全部".into(),
+                    kind: ClipboardCategoryKind::All,
+                    sort_order: 0,
+                }],
+                HashMap::new(),
+                Vec::new(),
+                ClipboardModifierActions::default(),
+                nxtools_protocol::ForegroundContext {
+                    window_handle: 42,
+                    focus_window_handle: 43,
+                    process_id: 7,
+                    process_name: "QQ.exe".into(),
+                    window_title: "QQ".into(),
+                },
+                panel_worker.clone(),
+                application_for_panel,
+                uuid::Uuid::new_v4(),
+                None,
+                window,
+                cx,
+            )
+            .with_summon_modifiers(modifiers_from_hotkey(&nxtools_core::ClipboardHotKey::default()))
+        });
+        *panel_slot_for_window.borrow_mut() = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    window.refresh().expect("render summon modifier panel");
+    let panel = panel_slot.borrow().clone().expect("panel entity");
+    let row_bounds = window
+        .debug_bounds("history-row-slot-0")
+        .expect("history row 0 bounds");
+    let alt_mods = gpui_kit::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+
+    // Click while lingering Alt from Alt+C has never been observed released.
+    window.simulate_click(row_bounds.center(), alt_mods);
+    let (first_command_id, first_action, _) = window.read(|cx| {
+        panel
+            .read(cx)
+            .pending_action
+            .expect("lingering Alt click must dispatch an action")
+    });
+    assert_eq!(
+        first_action,
+        ClipboardAction::OriginalPaste,
+        "lingering Alt from Alt+C must not convert an image click into PlainText"
+    );
+    let mut first_envelope = None;
+    for _ in 0..50 {
+        window.run_until_parked();
+        if let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+            first_envelope = Some(envelope);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let first_envelope = first_envelope.expect("first image paste command");
+    assert!(
+        matches!(
+            first_envelope.message,
+            nxtools_protocol::Message::PlatformCommand(nxtools_protocol::PlatformCommand::PasteImage(_))
+        ),
+        "expected PasteImage, got {:?}",
+        first_envelope.message
+    );
+
+    // Clear pending action without closing the panel.
+    panel.update_in(window, |panel, window, cx| {
+        panel.handle_command_result(
+            first_command_id,
+            PlatformCommandResult {
+                success: false,
+                error: Some("keep panel open for second click".into()),
+                native_error_code: None,
+                data: None,
+            },
+            window,
+            cx,
+        );
+    });
+    window.refresh().expect("redraw panel after first command result");
+    assert!(
+        window.read(|cx| panel.read(cx).suppressed_summon_modifiers.get().alt),
+        "Alt latch must remain active until Alt-up is observed"
+    );
+
+    // Observe Alt released on pointer motion, then perform an intentional Alt+Click.
+    let row_bounds = window
+        .debug_bounds("history-row-slot-0")
+        .expect("history row 0 bounds after result");
+    window.simulate_mouse_move(row_bounds.center(), None, gpui_kit::Modifiers::default());
+    assert!(
+        !window.read(|cx| panel.read(cx).suppressed_summon_modifiers.get().alt),
+        "pointer motion without Alt must release the summon-modifier latch"
+    );
+    window.refresh().expect("redraw panel before intentional Alt+Click");
+    let row_bounds = window
+        .debug_bounds("history-row-slot-0")
+        .expect("history row 0 bounds before second click");
+    window.simulate_click(row_bounds.center(), alt_mods);
+    let (_, second_action, _) = window.read(|cx| {
+        let state = panel.read(cx);
+        state.pending_action.unwrap_or_else(|| {
+            panic!(
+                "intentional Alt+Click must dispatch an action (status={:?}, is_open={}, suppressed={:?}, row_bounds={:?}, queued={:?})",
+                state.status,
+                state.is_open,
+                state.suppressed_summon_modifiers.get(),
+                row_bounds,
+                endpoint.try_receive_command_for_contract_test()
+            )
+        })
+    });
+    assert_eq!(
+        second_action,
+        ClipboardAction::PlainText,
+        "re-pressed Alt after release must intentionally trigger PlainText"
+    );
+    window.run_until_parked();
+    let second_envelope = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("second plain-text path command");
+    assert!(
+        matches!(
+            second_envelope.message,
+            nxtools_protocol::Message::PlatformCommand(
+                nxtools_protocol::PlatformCommand::PasteText(ref cmd)
+            ) if cmd.text == expected_path
+        ),
+        "expected PasteText with image path, got {:?}",
+        second_envelope.message
+    );
+    shutdown.shutdown().expect("close summon modifier worker");
+}
+
+#[gpui_kit::test]
+fn initial_bounds_observation_before_size_tracking_does_not_drop_first_hover(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let directory = tempfile::tempdir().expect("first hover test directory");
+    let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+        directory.path().join("clipboard.db"),
+        directory.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 100,
+            retention_days: 30,
+        },
+        1_000,
+    )
+    .expect("start first hover worker");
+    let shutdown = worker.clone();
+    let panel_worker = worker.clone();
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(8);
+    let notifications =
+        cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            crate::clipboard::ClipboardApplication::new(
+                worker,
+                Rc::new(platform),
+                nxtools_core::AppConfig::default(),
+                directory.path().join("config.json"),
+                notifications,
+                cx,
+            )
+        })
+    });
+    let application_for_panel = application.downgrade();
+    let panel_slot = Rc::new(RefCell::new(None));
+    let panel_slot_for_window = Rc::clone(&panel_slot);
+    let (_root, window) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(320.0), px(440.0)));
+        let item = ClipboardItem {
+            id: 88,
+            kind: ClipboardKind::Text,
+            text: "first hover preview fixture".into(),
+            image_path: String::new(),
+            image_width: 0,
+            image_height: 0,
+            file_paths: Vec::new(),
+            source: nxtools_clipboard::CaptureSource {
+                window_handle: 1,
+                process_id: 2,
+                process_name: "Code.exe".into(),
+                process_icon_path: String::new(),
+                window_title: "Editor".into(),
+            },
+            captured_at_unix_ms: 1,
+            last_used_at_unix_ms: 1,
+            copy_count: 1,
+            is_favorite: false,
+            is_pinned: false,
+            deleted_at_unix_ms: None,
+        };
+        let panel = cx.new(|cx| {
+            ClipboardPanel::new(
+                ClipboardHistoryPage {
+                    items: vec![item],
+                    total: 1,
+                    has_more: false,
+                },
+                vec![ClipboardCategory {
+                    id: BUILTIN_ALL_CATEGORY_ID.into(),
+                    name: "全部".into(),
+                    kind: ClipboardCategoryKind::All,
+                    sort_order: 0,
+                }],
+                HashMap::new(),
+                Vec::new(),
+                ClipboardModifierActions::default(),
+                nxtools_protocol::ForegroundContext {
+                    window_handle: 42,
+                    focus_window_handle: 43,
+                    process_id: 7,
+                    process_name: "Code.exe".into(),
+                    window_title: "Editor".into(),
+                },
+                panel_worker.clone(),
+                application_for_panel,
+                uuid::Uuid::new_v4(),
+                None,
+                window,
+                cx,
+            )
+        });
+        *panel_slot_for_window.borrow_mut() = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    window.refresh().expect("render first hover panel");
+    let panel = panel_slot.borrow().clone().expect("panel entity");
+    let row_bounds = window
+        .debug_bounds("history-row-slot-0")
+        .expect("history row 0 bounds");
+    let row_center = row_bounds.center();
+
+    // Case 1: Stationary synthetic move at the initial anchor is suppressed.
+    panel.update_in(window, |panel, window, _| {
+        let origin = window.bounds().origin;
+        panel.preview_motion_anchor.set(Some(origin + row_center));
+        panel.size_tracking_enabled = false;
+    });
+    window.simulate_mouse_move(row_center, None, gpui_kit::Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(
+        window.read(|cx| application.read(cx).preview_hover_for_test().1),
+        None,
+        "stationary pointer at initial anchor must not open preview"
+    );
+
+    // Case 2: Initial placement bounds observation before size tracking must NOT overwrite
+    // the initial anchor with the new cursor position, so the first real hover succeeds.
+    let initial_anchor = point(px(4.0), px(4.0));
+    panel.update_in(window, |panel, window, cx| {
+        let origin = window.bounds().origin;
+        panel
+            .preview_motion_anchor
+            .set(Some(origin + initial_anchor));
+        panel.size_tracking_enabled = false;
+        panel.observe_panel_bounds(window, cx);
+        assert_eq!(
+            panel.preview_motion_anchor.get(),
+            Some(origin + initial_anchor),
+            "initial placement bounds observation must not poison preview_motion_anchor"
+        );
+        panel.enable_size_tracking(window);
+    });
+    let moved_point = point(row_center.x + px(4.0), row_center.y);
+    window.simulate_mouse_move(moved_point, None, gpui_kit::Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(
+        window.read(|cx| application.read(cx).preview_hover_for_test().1),
+        Some(88),
+        "first hover after opening must schedule preview without requiring a second move"
+    );
+    shutdown.shutdown().expect("close first hover worker");
+}

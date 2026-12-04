@@ -104,15 +104,19 @@ internal static class PasteModifierReleaseTests
 
     public static Task SendPasteShortcutClearsReassertedAltBeforeVDown()
     {
-        var altReasserted = false;
-        var down = new HashSet<ushort>();
-        var events = new List<KeyboardInputSpec>();
+        var down = new HashSet<ushort>
+        {
+            ActivationModifierReleaser.VkMenu,
+            ActivationModifierReleaser.VkLMenu
+        };
+        var batches = new List<IReadOnlyList<KeyboardInputSpec>>();
+        var delays = new List<int>();
 
         var result = ActivationModifierReleaser.SendPasteShortcut(
             key => down.Contains(key),
             specs =>
             {
-                events.AddRange(specs);
+                batches.Add(specs.ToArray());
                 foreach (var spec in specs)
                 {
                     if ((spec.Flags & ActivationModifierReleaser.KeyeventfKeyup) != 0)
@@ -126,31 +130,58 @@ internal static class PasteModifierReleaseTests
                 }
                 return specs.Select(spec => new KeyboardInputStep(spec.Name, spec.VirtualKey, spec.Flags, 1, 0)).ToArray();
             },
-            delayMs =>
-            {
-                if (!altReasserted && delayMs == 10)
-                {
-                    // Simulate physical Alt typematic auto-repeat arriving between ctrl_down and v_down.
-                    altReasserted = true;
-                    down.Add(ActivationModifierReleaser.VkMenu);
-                    down.Add(ActivationModifierReleaser.VkLMenu);
-                }
-            },
+            delayMs => delays.Add(delayMs),
             WindowsPlatformAdapter.NativeInputSize);
 
         Assert(result.Sent == 4, $"Paste shortcut must still report 4 confirmed paste events, got {result.Sent}");
         Assert(result.Steps.Select(step => step.Name).SequenceEqual(["ctrl_down", "v_down", "v_up", "ctrl_up"]),
             "Paste shortcut diagnostic steps must remain unchanged");
-        Assert(events.Select(spec => (spec.Name, spec.VirtualKey)).SequenceEqual(
+        Assert(batches.Count == 2, $"Expected 2 atomic batches (press + release), got {batches.Count}");
+        Assert(delays.SequenceEqual([10]), $"Expected single 10ms delay between press and release batches, got [{string.Join(",", delays)}]");
+        Assert(batches[0].Select(spec => (spec.Name, spec.VirtualKey)).SequenceEqual(
         [
-            ("ctrl_down", ActivationModifierReleaser.VkControl),
             ("menu_mask_down", ActivationModifierReleaser.VkMenuMask),
             ("menu_mask_up", ActivationModifierReleaser.VkMenuMask),
             ("modifier_up", ActivationModifierReleaser.VkLMenu),
-            ("v_down", ActivationModifierReleaser.VkV),
+            ("ctrl_down", ActivationModifierReleaser.VkControl),
+            ("v_down", ActivationModifierReleaser.VkV)
+        ]), "Reasserted Alt release must be packed atomically with ctrl_down and v_down");
+        Assert(batches[1].Select(spec => (spec.Name, spec.VirtualKey)).SequenceEqual(
+        [
             ("v_up", ActivationModifierReleaser.VkV),
             ("ctrl_up", ActivationModifierReleaser.VkControl)
-        ]), "Reasserted Alt must be masked and lifted before v_down");
+        ]), "Key-up batch must release V then Ctrl atomically");
+        return Task.CompletedTask;
+    }
+
+    public static Task SendPasteShortcutPairsCtrlAndVDownAtomicallyWhenModifiersClear()
+    {
+        var batches = new List<IReadOnlyList<KeyboardInputSpec>>();
+        var delays = new List<int>();
+
+        var result = ActivationModifierReleaser.SendPasteShortcut(
+            _ => false,
+            specs =>
+            {
+                batches.Add(specs.ToArray());
+                return specs.Select(spec => new KeyboardInputStep(spec.Name, spec.VirtualKey, spec.Flags, 1, 0)).ToArray();
+            },
+            delayMs => delays.Add(delayMs),
+            WindowsPlatformAdapter.NativeInputSize);
+
+        Assert(result.Sent == 4, $"Expected 4 confirmed paste events, got {result.Sent}");
+        Assert(batches.Count == 2, $"Expected 2 atomic batches, got {batches.Count}");
+        Assert(delays.SequenceEqual([10]), $"Expected single 10ms hold delay, got [{string.Join(",", delays)}]");
+        Assert(batches[0].Select(spec => (spec.Name, spec.VirtualKey, spec.Flags)).SequenceEqual(
+        [
+            ("ctrl_down", ActivationModifierReleaser.VkControl, 0U),
+            ("v_down", ActivationModifierReleaser.VkV, 0U)
+        ]), "ctrl_down and v_down must share one atomic SendInput batch with no delay between them");
+        Assert(batches[1].Select(spec => (spec.Name, spec.VirtualKey, spec.Flags)).SequenceEqual(
+        [
+            ("v_up", ActivationModifierReleaser.VkV, ActivationModifierReleaser.KeyeventfKeyup),
+            ("ctrl_up", ActivationModifierReleaser.VkControl, ActivationModifierReleaser.KeyeventfKeyup)
+        ]), "v_up and ctrl_up must share one atomic release batch");
         return Task.CompletedTask;
     }
 

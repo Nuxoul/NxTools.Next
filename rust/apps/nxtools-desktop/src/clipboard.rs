@@ -307,8 +307,12 @@ struct PendingPreviewStage {
     content_measured: bool,
 }
 
+const CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS: i64 = 750;
+const CLIPBOARD_ACTION_INFLIGHT_MAX_MS: i64 = 10_000;
+
 #[derive(Debug, Clone)]
 struct ClipboardCaptureSuppression {
+    command_id: Option<uuid::Uuid>,
     since_unix_ms: i64,
     until_unix_ms: i64,
     action: ClipboardAction,
@@ -686,6 +690,7 @@ impl ClipboardApplication {
 
     fn retire_feature_surfaces(&mut self, cx: &mut Context<Self>) {
         self.close_ocr_overlay("disabled", cx);
+        self.ocr.clear_recognition_cache();
         self.retire_link_placement("disabled", cx);
         self.popup.load_generation = self.popup.load_generation.wrapping_add(1).max(1);
         self.popup.pending_load_generation = None;
@@ -1825,13 +1830,35 @@ impl ClipboardApplication {
             .process_is_blacklisted(process_name, ProcessBlacklistFeature::Clipboard)
     }
 
+    #[cfg(test)]
     fn arm_capture_suppression(&mut self, action: ClipboardAction) {
         let since_unix_ms = nxtools_ipc::unix_time_ms();
         self.capture_suppression = Some(ClipboardCaptureSuppression {
+            command_id: None,
             since_unix_ms,
-            until_unix_ms: since_unix_ms.saturating_add(750),
+            until_unix_ms: since_unix_ms.saturating_add(CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS),
             action,
         });
+    }
+
+    fn arm_action_capture_suppression(&mut self, command_id: uuid::Uuid, action: ClipboardAction) {
+        let since_unix_ms = nxtools_ipc::unix_time_ms();
+        self.capture_suppression = Some(ClipboardCaptureSuppression {
+            command_id: Some(command_id),
+            since_unix_ms,
+            until_unix_ms: since_unix_ms.saturating_add(CLIPBOARD_ACTION_INFLIGHT_MAX_MS),
+            action,
+        });
+    }
+
+    fn complete_action_capture_suppression(&mut self, command_id: uuid::Uuid) {
+        if let Some(suppression) = self.capture_suppression.as_mut()
+            && suppression.command_id == Some(command_id)
+        {
+            suppression.command_id = None;
+            suppression.until_unix_ms = nxtools_ipc::unix_time_ms()
+                .saturating_add(CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS);
+        }
     }
 
     fn suppress_action_capture(&mut self, capture: &ClipboardCapture) -> bool {
@@ -1868,7 +1895,7 @@ impl ClipboardApplication {
             "clipboard feature is disabled"
         );
         let command = command_for_action(entry, target, action, native_formats)?;
-        self.arm_capture_suppression(action);
+        self.arm_action_capture_suppression(command_id, action);
         match self.platform.send_command_with_id(command, command_id) {
             Ok(accepted_id) => {
                 info!(
@@ -1882,7 +1909,13 @@ impl ClipboardApplication {
                 Ok(accepted_id)
             }
             Err(error) => {
-                self.capture_suppression = None;
+                if self
+                    .capture_suppression
+                    .as_ref()
+                    .is_some_and(|s| s.command_id == Some(command_id))
+                {
+                    self.capture_suppression = None;
+                }
                 Err(error.into())
             }
         }
@@ -3315,6 +3348,7 @@ impl ClipboardApplication {
                     self.popup_material_topmost(topmost_failed.then_some(topmost_reason), cx);
                     return;
                 }
+                self.complete_action_capture_suppression(correlation_id);
                 let Some(popup) = self.popup.lifecycle.current().cloned() else {
                     return;
                 };
@@ -3639,6 +3673,7 @@ impl ClipboardApplication {
         let ocr_available = self.ocr.installed();
         let panel_size = self.config.clipboard_panel;
         let modifier_actions = self.config.clipboard.modifier_actions;
+        let summon_modifiers = crate::ui::modifiers_from_hotkey(&self.config.clipboard.hotkey);
         let text_card_max_height = self.config.clipboard.text_card_max_height;
         let (bounds, display_id) = panel_bounds(&request, panel_size, cx);
         let session_id = uuid::Uuid::new_v4();
@@ -3693,6 +3728,7 @@ impl ClipboardApplication {
                     .with_text_card_max_height(text_card_max_height)
                     .with_capture_pause(capture_pause)
                     .with_ocr_available(ocr_available)
+                    .with_summon_modifiers(summon_modifiers)
                 });
                 *opened_panel_slot.borrow_mut() = Some(panel.downgrade());
                 cx.new(|cx| crate::ui::popup_surface::root(panel, window, cx))
@@ -4046,6 +4082,7 @@ impl ClipboardApplication {
             return;
         }
         self.close_ocr_overlay("pack_uninstalled", cx);
+        self.ocr.clear_recognition_cache();
         let correlation_id = uuid::Uuid::new_v4();
         match crate::clipboard_ocr::uninstall_pack_dir(&self.ocr.pack_dir, correlation_id) {
             Ok(()) => {
@@ -4212,8 +4249,13 @@ impl ClipboardApplication {
         );
         let bounds = placement.centered(size(px(plan.window_width), px(plan.window_height)));
 
+        let cached_recognition = self.ocr.lookup_cached_recognition(&image_path);
+        let cache_hit = cached_recognition.is_some();
+        let cached_line_count = cached_recognition.as_ref().map_or(0, |rec| rec.lines.len());
+
         let application = cx.entity().downgrade();
         let overlay_path = image_path.clone();
+        let initial_recognition = cached_recognition;
         let view_slot = Rc::new(RefCell::new(None));
         let native_window_slot = Rc::new(RefCell::new(None));
         let opened_view_slot = Rc::clone(&view_slot);
@@ -4249,6 +4291,7 @@ impl ClipboardApplication {
                         application,
                         cx,
                     )
+                    .with_initial_recognition(initial_recognition)
                 });
                 *opened_view_slot.borrow_mut() = Some(view.downgrade());
                 cx.new(|cx| crate::ui::popup_surface::root(view, window, cx))
@@ -4349,10 +4392,22 @@ impl ClipboardApplication {
             window_handle = native_handle,
             width = plan.window_width,
             height = plan.window_height,
+            cache_hit,
             "clipboard OCR pinned overlay opened"
         );
 
+        if cache_hit {
+            let notice = format!("已识别 {cached_line_count} 行文字");
+            cx.defer(move |cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.finish_ocr_status(operation_id, Ok(notice), cx);
+                });
+            });
+            return;
+        }
+
         self.ocr.active_workers = self.ocr.active_workers.saturating_add(1);
+        let cache_image_path = image_path.clone();
         let rx = crate::clipboard_ocr::spawn_image_ocr_worker(
             self.ocr.pack_dir.clone(),
             image_path,
@@ -4365,6 +4420,13 @@ impl ClipboardApplication {
             };
             let _ = this.update(cx, |application, cx| {
                 application.ocr.active_workers = application.ocr.active_workers.saturating_sub(1);
+                if let Ok(recognition) = &result
+                    && !recognition.lines.is_empty()
+                {
+                    application
+                        .ocr
+                        .store_cached_recognition(&cache_image_path, recognition.clone());
+                }
                 let Some(current) = application
                     .ocr_overlay
                     .current
@@ -4989,6 +5051,99 @@ mod asset_tests {
             .expect("image plain-text action must produce a path");
         assert_eq!(entry.kind, ClipboardKind::Image);
         assert_eq!(text, "C:/clipboard-images/example.png");
+    }
+
+    #[gpui_kit::test]
+    fn slow_action_capture_suppression_survives_until_completion_grace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temporary = tempfile::tempdir().expect("create suppression test directory");
+        let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+            temporary.path().join("history.db"),
+            temporary.path().join("assets"),
+            ClipboardRetentionPolicy {
+                max_items: 100,
+                retention_days: 30,
+            },
+            1_000,
+        )
+        .expect("spawn suppression worker");
+        let shutdown = worker.clone();
+        let (platform, _) = nxtools_ipc::platform_bridge(8);
+        let application = cx.update(|cx| {
+            let notifications = cx.new(|_| NotificationCenter::default());
+            cx.new(|cx| {
+                ClipboardApplication::new(
+                    worker,
+                    Rc::new(platform),
+                    AppConfig::default(),
+                    temporary.path().join("config.json"),
+                    notifications,
+                    cx,
+                )
+            })
+        });
+
+        let make_capture = |captured_at_unix_ms: i64| ClipboardCapture {
+            text: Some("C:/clipboard-images/example.png".into()),
+            image: None,
+            paths: Vec::new(),
+            native_formats: Vec::new(),
+            source_icon_staging_path: None,
+            source: ForegroundContext {
+                window_handle: 1,
+                focus_window_handle: 1,
+                process_id: 2,
+                process_name: "NxTools.PlatformHost.exe".into(),
+                window_title: String::new(),
+            },
+            captured_at_unix_ms,
+        };
+
+        application.update(cx, |app, _| {
+            // Case 1: Echo arrives after >750ms while command is still in flight.
+            let in_flight_id = uuid::Uuid::new_v4();
+            app.arm_action_capture_suppression(in_flight_id, ClipboardAction::PlainText);
+            let now = nxtools_ipc::unix_time_ms();
+            let suppression = app.capture_suppression.as_mut().expect("armed suppression");
+            suppression.since_unix_ms = now.saturating_sub(900);
+            suppression.until_unix_ms = suppression
+                .since_unix_ms
+                .saturating_add(CLIPBOARD_ACTION_INFLIGHT_MAX_MS);
+            assert!(
+                app.suppress_action_capture(&make_capture(now)),
+                "clipboard echo after >750ms while paste is still in flight must be suppressed"
+            );
+            assert!(app.capture_suppression.is_none());
+
+            // Case 2: Slow command completes after 900ms, then echo arrives within post-completion grace.
+            let completed_id = uuid::Uuid::new_v4();
+            app.arm_action_capture_suppression(completed_id, ClipboardAction::PlainText);
+            let suppression = app.capture_suppression.as_mut().expect("second suppression");
+            suppression.since_unix_ms = now.saturating_sub(900);
+            suppression.until_unix_ms = suppression
+                .since_unix_ms
+                .saturating_add(CLIPBOARD_ACTION_INFLIGHT_MAX_MS);
+
+            app.complete_action_capture_suppression(completed_id);
+            let completed = app.capture_suppression.as_ref().expect("grace suppression");
+            assert_eq!(completed.command_id, None);
+            assert!(completed.until_unix_ms >= now);
+            assert!(
+                app.suppress_action_capture(&make_capture(nxtools_ipc::unix_time_ms())),
+                "clipboard echo arriving within 750ms after slow command completion must be suppressed"
+            );
+
+            // Case 3: Capture arriving after post-completion grace expires is NOT suppressed.
+            app.arm_capture_suppression(ClipboardAction::PlainText);
+            let expired = app.capture_suppression.as_mut().expect("expired suppression");
+            expired.until_unix_ms = now.saturating_sub(1);
+            assert!(
+                !app.suppress_action_capture(&make_capture(now)),
+                "unrelated copy after grace expiry must not be suppressed"
+            );
+        });
+        shutdown.shutdown().expect("flush suppression worker");
     }
 
     #[test]

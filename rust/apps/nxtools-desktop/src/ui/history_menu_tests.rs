@@ -53,6 +53,9 @@ impl Render for HistoryMenuFixture {
                     title: "按行去重".into(),
                 }],
                 ocr_available: self.ocr_available,
+                suppressed_summon_modifiers: Rc::new(std::cell::Cell::new(
+                    gpui_kit::Modifiers::default(),
+                )),
             },
         )
     }

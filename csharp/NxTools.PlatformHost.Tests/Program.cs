@@ -1305,7 +1305,9 @@ internal static class Program
             new TestCase("paste modifier release skips menu mask for shift and ctrl only", PasteModifierReleaseTests.ShiftAndCtrlOnlyDoNotInjectMenuMask,
                 TestEffect.Fixture, "Reviewed: pure batch builder assertion; no live SendInput or OS state mutation"),
             new TestCase("paste shortcut clears reasserted alt before v down", PasteModifierReleaseTests.SendPasteShortcutClearsReassertedAltBeforeVDown,
-                TestEffect.Fixture, "Reviewed: pure synthetic key-state and SendInput recorder simulating typematic Alt repeat; no live SendInput or OS state mutation"),
+                TestEffect.Fixture, "Reviewed: pure synthetic key-state and SendInput batch recorder simulating reasserted Alt; no live SendInput or OS state mutation"),
+            new TestCase("paste shortcut pairs ctrl and v down atomically when modifiers clear", PasteModifierReleaseTests.SendPasteShortcutPairsCtrlAndVDownAtomicallyWhenModifiersClear,
+                TestEffect.Fixture, "Reviewed: pure synthetic SendInput batch recorder verifying atomic Ctrl+V pairing; no live SendInput or OS state mutation"),
             new TestCase("paste coordinator releases held modifiers before activating target", PasteModifierReleaseTests.CoordinatorReleasesHeldModifiersBeforeActivatingTarget,
                 TestEffect.Fixture, "Reviewed: pure fake IWindowsPasteOperations order verification; no live Win32 calls")
         }).ToArray();

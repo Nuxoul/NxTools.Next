@@ -217,7 +217,9 @@ impl WindowsWindowInner {
             WM_CHAR => self.handle_char_msg(wparam),
             WM_IME_SETCONTEXT => self.handle_ime_set_context(handle, wparam, lparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
-            WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_COMPOSITION => self.handle_ime_composition(handle, wparam, lparam),
+            WM_IME_NOTIFY => self.handle_ime_notify(handle, wparam),
+            WM_IME_REQUEST => self.handle_ime_request(handle, wparam, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -787,8 +789,37 @@ impl WindowsWindowInner {
         })
     }
 
+    fn retrieve_char_bounds(&self, char_pos: u32) -> Option<RECT> {
+        self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
+            if let Some(marked) = input_handler.marked_text_range() {
+                let offset = (char_pos as usize).min(marked.len());
+                let start = marked.start.saturating_add(offset);
+                let end = start.saturating_add(1).min(marked.end);
+                if let Some(bounds) = input_handler
+                    .bounds_for_range(start..end)
+                    .or_else(|| input_handler.bounds_for_range(start..start))
+                {
+                    return Some(ime_caret_rect(bounds, scale_factor));
+                }
+            }
+            let caret_range = input_handler.selected_text_range(false)?;
+            let caret_bounds = input_handler.bounds_for_range(caret_range.range)?;
+            Some(ime_caret_rect(caret_bounds, scale_factor))
+        })
+    }
+
     fn handle_set_focus_msg(&self, handle: HWND) -> Option<isize> {
-        if self.state.ime_enabled.get()
+        // Ensure HIMC is attached before DefWindowProcW processes WM_SETFOCUS so TSF/CUAS
+        // activates the input context immediately when a popup search field gains focus.
+        let updated_position = if let Some(ime_enabled) =
+            self.with_input_handler(|input_handler| input_handler.query_accepts_text_input())
+        {
+            self.apply_ime_enabled(handle, ime_enabled)
+        } else {
+            false
+        };
+        if !updated_position
+            && self.state.ime_enabled.get()
             && let Some(caret_rect) = self.retrieve_caret_bounds()
         {
             self.update_ime_position(handle, caret_rect);
@@ -826,6 +857,46 @@ impl WindowsWindowInner {
         None
     }
 
+    fn handle_ime_notify(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        match wparam.0 as u32 {
+            // Refresh caret/candidate geometry when an IME opens or updates its candidate UI;
+            // never react to IMN_SETCOMPOSITIONWINDOW/IMN_SETCANDIDATEPOS to avoid recursion.
+            IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE => {
+                if let Some(caret_rect) = self.retrieve_caret_bounds() {
+                    self.update_ime_position(handle, caret_rect);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_ime_request(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        if wparam.0 as u32 != IMR_QUERYCHARPOSITION || lparam.0 == 0 {
+            return None;
+        }
+        let char_pos = unsafe { &mut *(lparam.0 as *mut IMECHARPOSITION) };
+        if (char_pos.dwSize as usize) < std::mem::size_of::<IMECHARPOSITION>() {
+            return Some(0);
+        }
+        let caret_rect = self.retrieve_char_bounds(char_pos.dwCharPos)?;
+        let mut client_origin = POINT::default();
+        if !unsafe { ClientToScreen(handle, &mut client_origin) }.as_bool() {
+            return Some(0);
+        }
+        let mut client_rect = RECT::default();
+        if unsafe { GetClientRect(handle, &mut client_rect) }.is_err() {
+            return Some(0);
+        }
+        populate_ime_char_position(char_pos, caret_rect, client_origin, client_rect);
+        Some(1)
+    }
+
     pub(crate) fn update_ime_position(&self, handle: HWND, caret_rect: RECT) {
         if unsafe { GetFocus() } == handle {
             let caret_height = (caret_rect.bottom - caret_rect.top).max(1);
@@ -854,8 +925,12 @@ impl WindowsWindowInner {
         let ime_enabled = self
             .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
             .unwrap_or(false);
+        self.apply_ime_enabled(handle, ime_enabled);
+    }
+
+    fn apply_ime_enabled(&self, handle: HWND, ime_enabled: bool) -> bool {
         if ime_enabled == self.state.ime_enabled.get() {
-            return;
+            return false;
         }
         self.state.ime_enabled.set(ime_enabled);
         unsafe {
@@ -865,6 +940,7 @@ impl WindowsWindowInner {
                     .log_err();
                 if let Some(caret_rect) = self.retrieve_caret_bounds() {
                     self.update_ime_position(handle, caret_rect);
+                    return true;
                 }
             } else {
                 self.destroy_ime_caret();
@@ -882,17 +958,34 @@ impl WindowsWindowInner {
                     .log_err();
             }
         }
+        false
     }
 
-    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        let result = {
+    fn handle_ime_composition(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        let handled = {
             let ctx = ImeContext::get(handle)?;
             self.handle_ime_composition_inner(*ctx, lparam)
         };
         if let Some(caret_rect) = self.retrieve_caret_bounds() {
             self.update_ime_position(handle, caret_rect);
         }
-        result
+        match handled {
+            Some(_) => {
+                if let Some(forward_lparam) = ime_composition_forward_lparam(lparam) {
+                    Some(unsafe {
+                        DefWindowProcW(handle, WM_IME_COMPOSITION, wparam, forward_lparam).0
+                    })
+                } else {
+                    Some(0)
+                }
+            }
+            None => None,
+        }
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -2164,15 +2257,51 @@ pub(crate) fn ime_candidate_form(caret_rect: RECT) -> CANDIDATEFORM {
     }
 }
 
+pub(crate) fn populate_ime_char_position(
+    char_pos: &mut IMECHARPOSITION,
+    caret_rect: RECT,
+    client_origin_screen: POINT,
+    client_rect: RECT,
+) {
+    char_pos.pt = POINT {
+        x: client_origin_screen.x.saturating_add(caret_rect.left),
+        y: client_origin_screen.y.saturating_add(caret_rect.top),
+    };
+    char_pos.cLineHeight = (caret_rect.bottom.saturating_sub(caret_rect.top)).max(1) as u32;
+    char_pos.rcDocument = RECT {
+        left: client_origin_screen.x.saturating_add(client_rect.left),
+        top: client_origin_screen.y.saturating_add(client_rect.top),
+        right: client_origin_screen.x.saturating_add(client_rect.right),
+        bottom: client_origin_screen.y.saturating_add(client_rect.bottom),
+    };
+}
+
+pub(crate) fn ime_composition_forward_lparam(lparam: LPARAM) -> Option<LPARAM> {
+    let flags = lparam.0 as u32;
+    if flags == 0 {
+        return None;
+    }
+    let result_mask = GCS_RESULTSTR.0
+        | GCS_RESULTCLAUSE.0
+        | GCS_RESULTREADSTR.0
+        | GCS_RESULTREADCLAUSE.0;
+    let remaining = flags & !result_mask;
+    (remaining != 0).then_some(LPARAM(remaining as usize as isize))
+}
+
 #[cfg(test)]
 mod ime_tests {
-    use super::{ime_candidate_form, ime_caret_rect, ime_composition_form, ime_setcontext_lparam};
+    use super::{
+        ime_candidate_form, ime_caret_rect, ime_composition_form, ime_composition_forward_lparam,
+        ime_setcontext_lparam, populate_ime_char_position,
+    };
     use gpui::{Bounds, point, px, size};
     use windows::Win32::{
-        Foundation::LPARAM,
+        Foundation::{LPARAM, POINT, RECT},
         UI::Input::Ime::{
-            CFS_EXCLUDE, CFS_POINT, ISC_SHOWUIALL, ISC_SHOWUICANDIDATEWINDOW,
-            ISC_SHOWUICOMPOSITIONWINDOW,
+            CFS_EXCLUDE, CFS_POINT, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTCLAUSE,
+            GCS_RESULTREADCLAUSE, GCS_RESULTREADSTR, GCS_RESULTSTR, IMECHARPOSITION, ISC_SHOWUIALL,
+            ISC_SHOWUICANDIDATEWINDOW, ISC_SHOWUICOMPOSITIONWINDOW,
         },
     };
 
@@ -2211,6 +2340,62 @@ mod ime_tests {
         assert_eq!(composition.ptCurrentPos.x, 18);
         assert_eq!(composition.ptCurrentPos.y, 30);
         assert_eq!(composition.rcArea, rect);
+    }
+
+    #[test]
+    fn ime_char_position_converts_caret_and_document_rect_to_screen_coordinates() {
+        let mut char_pos = IMECHARPOSITION {
+            dwSize: std::mem::size_of::<IMECHARPOSITION>() as u32,
+            dwCharPos: 2,
+            ..Default::default()
+        };
+        let caret_rect = RECT {
+            left: 24,
+            top: 40,
+            right: 26,
+            bottom: 64,
+        };
+        let client_origin = POINT { x: 400, y: 200 };
+        let client_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 480,
+            bottom: 640,
+        };
+
+        populate_ime_char_position(&mut char_pos, caret_rect, client_origin, client_rect);
+
+        assert_eq!(char_pos.pt, POINT { x: 424, y: 240 });
+        assert_eq!(char_pos.cLineHeight, 24);
+        assert_eq!(
+            char_pos.rcDocument,
+            RECT {
+                left: 400,
+                top: 200,
+                right: 880,
+                bottom: 840,
+            }
+        );
+    }
+
+    #[test]
+    fn ime_composition_forward_strips_result_flags_and_preserves_composition_flags() {
+        assert_eq!(ime_composition_forward_lparam(LPARAM(0)), None);
+
+        let result_only = LPARAM(
+            (GCS_RESULTSTR.0 | GCS_RESULTCLAUSE.0 | GCS_RESULTREADSTR.0 | GCS_RESULTREADCLAUSE.0)
+                as isize,
+        );
+        assert_eq!(ime_composition_forward_lparam(result_only), None);
+
+        let comp_only = LPARAM((GCS_COMPSTR.0 | GCS_COMPATTR.0 | GCS_CURSORPOS.0) as isize);
+        assert_eq!(ime_composition_forward_lparam(comp_only), Some(comp_only));
+
+        let mixed = LPARAM((GCS_RESULTSTR.0 | GCS_COMPSTR.0 | GCS_CURSORPOS.0) as isize);
+        assert_eq!(
+            ime_composition_forward_lparam(mixed),
+            Some(LPARAM((GCS_COMPSTR.0 | GCS_CURSORPOS.0) as isize))
+        );
     }
 
     #[test]

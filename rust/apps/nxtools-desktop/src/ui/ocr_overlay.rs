@@ -701,6 +701,22 @@ impl ClipboardOcrOverlay {
         }
     }
 
+    pub(crate) fn with_initial_recognition(mut self, recognition: Option<OcrRecognition>) -> Self {
+        if let Some(recognition) = recognition {
+            let presentation = OcrOverlayPresentation::from_recognition(
+                &recognition,
+                self.plan.image_width,
+                self.plan.image_height,
+            );
+            self.status = if presentation.lines.is_empty() {
+                OcrOverlayStatus::Empty
+            } else {
+                OcrOverlayStatus::Ready(presentation)
+            };
+        }
+        self
+    }
+
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
     }

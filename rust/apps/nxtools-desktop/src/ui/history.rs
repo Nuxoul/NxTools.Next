@@ -84,6 +84,7 @@ pub struct HistoryRowHandlers {
     pub(crate) extension_feedback:
         Option<gpui_kit::Entity<super::extension_feedback::InlineExtensionFeedback>>,
     pub ocr_available: bool,
+    pub(crate) suppressed_summon_modifiers: Rc<std::cell::Cell<gpui_kit::Modifiers>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +207,7 @@ fn render_history_row(
         extension_actions,
         extension_feedback,
         ocr_available,
+        suppressed_summon_modifiers,
     } = handlers;
     let text_card_max_height = text_card_max_height.clamp(
         nxtools_core::CLIPBOARD_TEXT_CARD_MIN_HEIGHT,
@@ -415,7 +417,34 @@ fn render_history_row(
                 window,
                 cx,
                 move |event, window, cx| {
-                    let Some(action) = action_from_click(event, modifier_actions) else {
+                    let suppressed_before = suppressed_summon_modifiers.get();
+                    let remaining = match event {
+                        ClickEvent::Mouse(mouse) => {
+                            let after_down = crate::ui::reconcile_suppressed_summon_modifiers(
+                                suppressed_before,
+                                mouse.down.modifiers,
+                            );
+                            crate::ui::reconcile_suppressed_summon_modifiers(
+                                after_down,
+                                mouse.up.modifiers,
+                            )
+                        }
+                        _ => suppressed_before,
+                    };
+                    suppressed_summon_modifiers.set(remaining);
+                    let observed = event.modifiers();
+                    let effective = crate::ui::effective_click_modifiers(observed, remaining);
+                    if observed != effective {
+                        tracing::info!(
+                            event = "clipboard.click.summon_modifier_ignored",
+                            item_id,
+                            observed_alt = observed.alt,
+                            observed_control = observed.control,
+                            observed_shift = observed.shift,
+                            "ignored lingering summon hotkey modifier on clipboard row click"
+                        );
+                    }
+                    let Some(action) = action_from_click(effective, modifier_actions) else {
                         return;
                     };
                     click_action(action, event, window, cx);
@@ -811,10 +840,9 @@ fn state_icon(theme: Theme, icon: MaterialIcon, tooltip: &'static str) -> impl I
 }
 
 fn action_from_click(
-    event: &ClickEvent,
+    modifiers: gpui_kit::Modifiers,
     modifier_actions: ClipboardModifierActions,
 ) -> Option<ClipboardAction> {
-    let modifiers = event.modifiers();
     if modifiers.modified() {
         action_from_modifiers(modifiers, modifier_actions)
     } else {
