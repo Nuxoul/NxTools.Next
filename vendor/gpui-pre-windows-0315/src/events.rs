@@ -217,7 +217,8 @@ impl WindowsWindowInner {
             WM_CHAR => self.handle_char_msg(wparam),
             WM_IME_SETCONTEXT => self.handle_ime_set_context(handle, wparam, lparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
-            WM_IME_COMPOSITION => self.handle_ime_composition(handle, wparam, lparam),
+            WM_IME_ENDCOMPOSITION => Some(0),
+            WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_IME_NOTIFY => self.handle_ime_notify(handle, wparam),
             WM_IME_REQUEST => self.handle_ime_request(handle, wparam, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -852,9 +853,11 @@ impl WindowsWindowInner {
         if let Some(caret_rect) = self.retrieve_caret_bounds() {
             self.update_ime_position(handle, caret_rect);
         }
-        // Forward to DefWindowProcW so CUAS/TSF IMEs initialize candidate UI while
-        // WM_IME_SETCONTEXT suppresses the legacy composition box.
-        None
+        // GPUI renders the inline marked composition string itself; returning 0 prevents
+        // DefWindowProcW from opening Windows' legacy white composition box while TSF/CUAS
+        // candidate UI continues to use WM_IME_SETCONTEXT, WM_IME_NOTIFY, WM_IME_REQUEST
+        // and the Win32 caret.
+        Some(0)
     }
 
     fn handle_ime_notify(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
@@ -961,31 +964,15 @@ impl WindowsWindowInner {
         false
     }
 
-    fn handle_ime_composition(
-        &self,
-        handle: HWND,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Option<isize> {
-        let handled = {
+    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let result = {
             let ctx = ImeContext::get(handle)?;
             self.handle_ime_composition_inner(*ctx, lparam)
         };
         if let Some(caret_rect) = self.retrieve_caret_bounds() {
             self.update_ime_position(handle, caret_rect);
         }
-        match handled {
-            Some(_) => {
-                if let Some(forward_lparam) = ime_composition_forward_lparam(lparam) {
-                    Some(unsafe {
-                        DefWindowProcW(handle, WM_IME_COMPOSITION, wparam, forward_lparam).0
-                    })
-                } else {
-                    Some(0)
-                }
-            }
-            None => None,
-        }
+        result
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -1025,7 +1012,7 @@ impl WindowsWindowInner {
                     );
                 })?;
             }
-            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
+            if ime_composition_handled_by_app(LPARAM(lparam as usize as isize)) {
                 return Some(0);
             }
 
@@ -2276,23 +2263,30 @@ pub(crate) fn populate_ime_char_position(
     };
 }
 
-pub(crate) fn ime_composition_forward_lparam(lparam: LPARAM) -> Option<LPARAM> {
+pub(crate) fn ime_composition_handled_by_app(lparam: LPARAM) -> bool {
     let flags = lparam.0 as u32;
     if flags == 0 {
-        return None;
+        return true;
     }
-    let result_mask = GCS_RESULTSTR.0
+    let handled_mask = GCS_RESULTSTR.0
         | GCS_RESULTCLAUSE.0
         | GCS_RESULTREADSTR.0
-        | GCS_RESULTREADCLAUSE.0;
-    let remaining = flags & !result_mask;
-    (remaining != 0).then_some(LPARAM(remaining as usize as isize))
+        | GCS_RESULTREADCLAUSE.0
+        | GCS_COMPSTR.0
+        | GCS_COMPATTR.0
+        | GCS_COMPCLAUSE.0
+        | GCS_COMPREADSTR.0
+        | GCS_COMPREADATTR.0
+        | GCS_COMPREADCLAUSE.0
+        | GCS_CURSORPOS.0
+        | GCS_DELTASTART.0;
+    (flags & handled_mask) != 0
 }
 
 #[cfg(test)]
 mod ime_tests {
     use super::{
-        ime_candidate_form, ime_caret_rect, ime_composition_form, ime_composition_forward_lparam,
+        ime_candidate_form, ime_caret_rect, ime_composition_form, ime_composition_handled_by_app,
         ime_setcontext_lparam, populate_ime_char_position,
     };
     use gpui::{Bounds, point, px, size};
@@ -2300,8 +2294,8 @@ mod ime_tests {
         Foundation::{LPARAM, POINT, RECT},
         UI::Input::Ime::{
             CFS_EXCLUDE, CFS_POINT, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTCLAUSE,
-            GCS_RESULTREADCLAUSE, GCS_RESULTREADSTR, GCS_RESULTSTR, IMECHARPOSITION, ISC_SHOWUIALL,
-            ISC_SHOWUICANDIDATEWINDOW, ISC_SHOWUICOMPOSITIONWINDOW,
+            GCS_RESULTSTR, IMECHARPOSITION, ISC_SHOWUIALL, ISC_SHOWUICANDIDATEWINDOW,
+            ISC_SHOWUICOMPOSITIONWINDOW,
         },
     };
 
@@ -2379,23 +2373,17 @@ mod ime_tests {
     }
 
     #[test]
-    fn ime_composition_forward_strips_result_flags_and_preserves_composition_flags() {
-        assert_eq!(ime_composition_forward_lparam(LPARAM(0)), None);
-
-        let result_only = LPARAM(
-            (GCS_RESULTSTR.0 | GCS_RESULTCLAUSE.0 | GCS_RESULTREADSTR.0 | GCS_RESULTREADCLAUSE.0)
-                as isize,
-        );
-        assert_eq!(ime_composition_forward_lparam(result_only), None);
-
-        let comp_only = LPARAM((GCS_COMPSTR.0 | GCS_COMPATTR.0 | GCS_CURSORPOS.0) as isize);
-        assert_eq!(ime_composition_forward_lparam(comp_only), Some(comp_only));
-
-        let mixed = LPARAM((GCS_RESULTSTR.0 | GCS_COMPSTR.0 | GCS_CURSORPOS.0) as isize);
-        assert_eq!(
-            ime_composition_forward_lparam(mixed),
-            Some(LPARAM((GCS_COMPSTR.0 | GCS_CURSORPOS.0) as isize))
-        );
+    fn ime_composition_consumes_composition_and_result_flags_without_default_box() {
+        assert!(ime_composition_handled_by_app(LPARAM(0)));
+        assert!(ime_composition_handled_by_app(LPARAM(
+            (GCS_RESULTSTR.0 | GCS_RESULTCLAUSE.0) as isize
+        )));
+        assert!(ime_composition_handled_by_app(LPARAM(
+            (GCS_COMPSTR.0 | GCS_COMPATTR.0 | GCS_CURSORPOS.0) as isize
+        )));
+        assert!(ime_composition_handled_by_app(LPARAM(
+            GCS_CURSORPOS.0 as isize
+        )));
     }
 
     #[test]
