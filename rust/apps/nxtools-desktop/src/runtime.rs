@@ -886,6 +886,8 @@ fn bind_platform_host_to_job(job: Option<&nxtools_ipc::ChildJob>, child: &Child)
         info!(
             event = "platform_host.job_assigned",
             pid = child.id(),
+            limit_flags = format_args!("0x{:x}", job.limit_flags()),
+            silent_breakaway = job.silent_breakaway_enabled(),
             "PlatformHost bound to kill-on-close Windows Job Object"
         );
     }

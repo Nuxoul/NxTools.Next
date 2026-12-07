@@ -49,6 +49,7 @@ Name: "autostart"; Description: "开机自动启动 NxTools"; \
 ; desktop outside {app}. Embedded only; never deployed as a user workaround.
 Source: "close-owned-processes.ps1"; Flags: dontcopy
 Source: "bootstrap-migration.ps1"; Flags: dontcopy
+Source: "escape-legacy-job.ps1"; Flags: dontcopy
 ; Uninstall support is installed so the real uninstaller can run exact-image shutdown
 ; and current-user cleanup before Inno removes {app}.
 Source: "close-owned-processes.ps1"; DestDir: "{app}\installer-support"; Flags: ignoreversion
@@ -118,6 +119,77 @@ function StringFromGUID2(var Value: TGUID; Buffer: String; Count: Integer): Inte
   external 'StringFromGUID2@ole32.dll stdcall';
 function GetTickCount64(): Int64;
   external 'GetTickCount64@kernel32.dll stdcall';
+function GetCurrentProcessHandle(): THandle;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+function IsCurrentProcessInJob(ProcessHandle: THandle; JobHandle: THandle; var ResultFlag: LongBool): LongBool;
+  external 'IsProcessInJob@kernel32.dll stdcall';
+
+function HasInstallerSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  InJob: LongBool;
+  PowerShellPath, EscapeScriptPath, ArgsPath, Parameters: String;
+  ArgsLines: TArrayOfString;
+  I, Count, ResultCode: Integer;
+  Started: Boolean;
+begin
+  Result := True;
+  if HasInstallerSwitch('/NXTOOLS-DETACHED') then
+  begin
+    Log('installer.legacy_job_escape.detached_session');
+    Exit;
+  end;
+  InJob := False;
+  if (not IsCurrentProcessInJob(GetCurrentProcessHandle(), 0, InJob)) or (not InJob) then Exit;
+  try
+    ExtractTemporaryFile('escape-legacy-job.ps1');
+    EscapeScriptPath := ExpandConstant('{tmp}\escape-legacy-job.ps1');
+    ArgsPath := ExpandConstant('{tmp}\escape-legacy-job-args.txt');
+    Count := ParamCount;
+    SetArrayLength(ArgsLines, Count);
+    for I := 1 to Count do
+      ArgsLines[I - 1] := ParamStr(I);
+    SaveStringsToUTF8File(ArgsPath, ArgsLines, False);
+    PowerShellPath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+    Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + EscapeScriptPath +
+      '" -SetupPath "' + ExpandConstant('{srcexe}') + '" -ArgumentsFile "' + ArgsPath + '"';
+    Log('installer.legacy_job_escape.checking');
+    Started := Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('installer.legacy_job_escape.checked started=' + IntToStr(Ord(Started)) + ' code=' + IntToStr(ResultCode));
+    if Started and (ResultCode = 20) then
+    begin
+      Log('installer.legacy_job_escape.relaunched');
+      Result := False;
+      Exit;
+    end;
+    if Started and (ResultCode = 21) then
+    begin
+      Log('installer.legacy_job_escape.relaunch_failed');
+      if not WizardSilent then
+        SuppressibleMsgBox(
+          '检测到安装程序正由旧版 NxTools 启动，无法自动脱离旧进程环境。请直接从 Windows 资源管理器双击安装包完成升级。',
+          mbError, MB_OK, IDOK);
+      Result := False;
+      Exit;
+    end;
+  except
+    Log('installer.legacy_job_escape.unavailable');
+  end;
+end;
 
 function NewInstallerCorrelation(): String;
 var
@@ -151,6 +223,27 @@ begin
   end;
 end;
 
+function PreserveBootstrapDiagnostics(SourcePath, Correlation: String; Started: Boolean; ResultCode: Integer): String;
+var
+  DirectoryPath, Summary: String;
+begin
+  Result := ExtractFileDir(SourcePath);
+  try
+    DirectoryPath := ExpandConstant('{localappdata}\NxTools\NxTools.Next\logs\installer\') + Correlation;
+    if not ForceDirectories(DirectoryPath) then Exit;
+    Summary := 'correlation=' + Correlation + Chr(13) + Chr(10) +
+      'started=' + IntToStr(Ord(Started)) + Chr(13) + Chr(10) + 'exit=' + IntToStr(ResultCode);
+    SaveStringToFile(DirectoryPath + '\bootstrap-launch.txt', Summary, False);
+    if FileExists(SourcePath) then
+      FileCopy(SourcePath, DirectoryPath + '\bootstrap-detection.jsonl', False);
+    FileCopy(ExpandConstant('{log}'), DirectoryPath + '\setup.log', False);
+    Result := DirectoryPath;
+    Log('installer.bootstrap_diagnostics.saved directory=' + Result);
+  except
+    Log('installer.bootstrap_diagnostics.unavailable');
+  end;
+end;
+
 function EnsureBootstrapMigration(): String;
 var
   DetectionPath, Parameters, PowerShellPath, MigrationHost, DetectionDiagnostic, DiagnosticDirectory, Prompt: String;
@@ -171,8 +264,7 @@ begin
   Log('installer.bootstrap_migration.detecting');
   Started := Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Log('installer.bootstrap_migration.detected started=' + IntToStr(Ord(Started)) + ' exit=' + IntToStr(ResultCode) + ' correlation=' + UpgradeCorrelation);
-  DiagnosticDirectory := PreservePreparationDiagnostics(DetectionDiagnostic, UpgradeCorrelation, Started, ResultCode);
-  if FileExists(DetectionDiagnostic) then FileCopy(DetectionDiagnostic, DiagnosticDirectory + '\bootstrap-detection.jsonl', False);
+  DiagnosticDirectory := PreserveBootstrapDiagnostics(DetectionDiagnostic, UpgradeCorrelation, Started, ResultCode);
   if Started and (ResultCode = 0) then Exit;
   if (not Started) or ((ResultCode <> 10) and (ResultCode <> 11) and (ResultCode <> 12)) then
   begin

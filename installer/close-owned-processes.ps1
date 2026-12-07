@@ -207,6 +207,104 @@ function Get-UpgradeUpdaterProcessId {
     Resolve-UpgradeUpdaterProcessId $updaterRegistration $bootstrap $actualHash $serviceStatus
 }
 
+function Initialize-UpgradeJobNative {
+    if ('NxToolsUpgradeJobCheck' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class NxToolsUpgradeJobCheck {
+    const uint JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x00001000;
+    const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x00001000;
+    const int JobObjectBasicProcessIdList = 3;
+    const int JobObjectExtendedLimitInformation = 9;
+    const int ERROR_MORE_DATA = 234;
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr buffer, uint length, out uint returned);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder path, ref int size);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    static string TryLeaf(int pid) {
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try {
+            var path = new StringBuilder(1024); int sz = path.Capacity;
+            return QueryFullProcessImageNameW(h, 0, path, ref sz) ? Path.GetFileName(path.ToString()) : null;
+        } finally { CloseHandle(h); }
+    }
+    public static bool IsTrappedByLegacyJob(int targetDesktopPid) {
+        bool inJob;
+        if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) || !inJob) return false;
+        int extSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr extBuf = Marshal.AllocHGlobal(extSize);
+        uint flags;
+        try {
+            uint ret;
+            if (!QueryInformationJobObject(IntPtr.Zero, JobObjectExtendedLimitInformation, extBuf, (uint)extSize, out ret)) return false;
+            flags = ((JOBOBJECT_EXTENDED_LIMIT_INFORMATION)Marshal.PtrToStructure(extBuf, typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))).BasicLimitInformation.LimitFlags;
+        } finally { Marshal.FreeHGlobal(extBuf); }
+        if ((flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) == 0 || (flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0) return false;
+        int listBytes = 4096;
+        while (listBytes <= 65536) {
+            IntPtr buf = Marshal.AllocHGlobal(listBytes);
+            try {
+                uint ret;
+                bool ok = QueryInformationJobObject(IntPtr.Zero, JobObjectBasicProcessIdList, buf, (uint)listBytes, out ret);
+                int err = ok ? 0 : Marshal.GetLastWin32Error();
+                if (!ok && err == ERROR_MORE_DATA && listBytes < 65536) { listBytes *= 2; continue; }
+                if (!ok && err != ERROR_MORE_DATA) return false;
+                int count = Math.Min(Marshal.ReadInt32(buf, 4), Math.Max(0, (listBytes - 8) / IntPtr.Size));
+                bool hasHost = false; bool hasDesktop = false;
+                for (int i = 0; i < count; i++) {
+                    long raw = Marshal.ReadIntPtr(buf, 8 + i * IntPtr.Size).ToInt64();
+                    if (raw <= 0 || raw > int.MaxValue) continue;
+                    int pid = (int)raw;
+                    if (pid == targetDesktopPid) { hasDesktop = true; continue; }
+                    string leaf = TryLeaf(pid);
+                    if (string.Equals(leaf, "NxTools.PlatformHost.exe", StringComparison.OrdinalIgnoreCase)) hasHost = true;
+                    else if (string.Equals(leaf, "NxTools.exe", StringComparison.OrdinalIgnoreCase)) hasDesktop = true;
+                }
+                return hasHost && !hasDesktop;
+            } finally { Marshal.FreeHGlobal(buf); }
+        }
+        return false;
+    }
+}
+'@
+}
+
+function Test-UpgradeLegacyJobEntrapment([int]$TargetDesktopPid) {
+    try {
+        Initialize-UpgradeJobNative
+        return [NxToolsUpgradeJobCheck]::IsTrappedByLegacyJob($TargetDesktopPid)
+    } catch {
+        return $false
+    }
+}
+
 function Stop-UpgradeTargets($Targets, [string]$ProtectedRoot = '') {
     Initialize-UpgradeNative
     $stopped = 0
@@ -233,6 +331,9 @@ function Stop-UpgradeTargets($Targets, [string]$ProtectedRoot = '') {
                         continue
                     }
                     $remaining++
+                    if ($name -eq 'NxTools.exe' -and (Test-UpgradeLegacyJobEntrapment ([int]$entry.ProcessId))) {
+                        throw [InvalidOperationException]::new('Installer preparation is running inside a legacy NxTools job object; launch installer from Windows Explorer.')
+                    }
                     if ([NxToolsUpgradeProcess]::Stop([int]$entry.ProcessId, $image)) { $stopped++ }
                 } catch {
                     $identityFailure = $_.Exception

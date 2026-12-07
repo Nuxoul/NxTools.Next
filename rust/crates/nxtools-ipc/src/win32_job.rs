@@ -12,6 +12,9 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 
+const CHILD_JOB_LIMIT_FLAGS: u32 =
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+
 /// Safe RAII wrapper around a Windows Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`.
 /// Dropping the final handle terminates directly assigned child processes (e.g.
@@ -33,8 +36,7 @@ impl ChildJob {
         }
         let job = Self { handle };
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        info.BasicLimitInformation.LimitFlags = CHILD_JOB_LIMIT_FLAGS;
         let updated = unsafe {
             SetInformationJobObject(
                 job.handle,
@@ -47,6 +49,14 @@ impl ChildJob {
             return Err(std::io::Error::last_os_error());
         }
         Ok(job)
+    }
+
+    pub const fn limit_flags(&self) -> u32 {
+        CHILD_JOB_LIMIT_FLAGS
+    }
+
+    pub const fn silent_breakaway_enabled(&self) -> bool {
+        (CHILD_JOB_LIMIT_FLAGS & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0
     }
 
     pub fn assign_child(&self, child: &Child) -> std::io::Result<()> {

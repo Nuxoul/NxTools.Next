@@ -197,6 +197,7 @@ public static class InstallerArchiveFixture {
     Add-Type -TypeDefinition $archiveStub -OutputAssembly $archiveDesktop -OutputType ConsoleApplication
     $archivePayload = 'Source: "' + $archiveDesktop + '"; DestDir: "{app}"; Flags: ignoreversion'
 }
+$escapeScriptPath = Join-Path $root 'installer\escape-legacy-job.ps1'
 [IO.File]::WriteAllText($helperFile, $helperText, [Text.UTF8Encoding]::new($true))
 $definition = @"
 [Setup]
@@ -217,6 +218,7 @@ Source: "$work\close-owned-processes.ps1"; Flags: dontcopy
 Source: "$work\NxTools.release.json"; Flags: dontcopy
 Source: "$work\NxTools.release.sig"; Flags: dontcopy
 Source: "$work\bootstrap-migration.ps1"; Flags: dontcopy
+Source: "$escapeScriptPath"; Flags: dontcopy
 Source: "$probePath"; Flags: dontcopy
 $payloadFiles
 $extraFiles
@@ -295,6 +297,11 @@ try {
     }
     if (!$dependencyFailure -and !$Maintenance) {
         $passed=$passed -and @($diagnosticFiles|Where-Object Name -eq 'bootstrap-detection.jsonl').Count -eq 1
+        $passed=$passed -and @($diagnosticFiles|Where-Object Name -eq 'bootstrap-launch.txt').Count -eq 1
+        if (!$helperRan -and $Scenario -ne 'protected-cancel') {
+            $passed=$passed -and @($diagnosticFiles|Where-Object Name -eq 'preparation.jsonl').Count -eq 0
+            $passed=$passed -and @($diagnosticFiles|Where-Object Name -eq 'launch.txt').Count -eq 0
+        }
         $passed=$passed -and $runtimeText -match ('bootstrap_migration.detected started=1 exit='+$detectCode)
         $passed=$passed -and $runtimeText -match 'installer.dependency.completed'
     } else {
