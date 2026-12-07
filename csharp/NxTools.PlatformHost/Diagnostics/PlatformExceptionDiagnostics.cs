@@ -44,12 +44,16 @@ internal static class PlatformExceptionDiagnostics
         Exception exception,
         IReadOnlyDictionary<string, object?>? extraFields = null)
     {
+        var baseException = exception.GetBaseException();
+        var stackTrace = string.IsNullOrWhiteSpace(exception.StackTrace)
+            ? baseException.StackTrace
+            : exception.StackTrace;
         var fields = new Dictionary<string, object?>
         {
             ["exception_type"] = exception.GetType().FullName ?? exception.GetType().Name,
-            ["base_exception_type"] = exception.GetBaseException().GetType().FullName,
+            ["base_exception_type"] = baseException.GetType().FullName,
             ["hresult"] = $"0x{exception.HResult:X8}",
-            ["stack_trace"] = exception.StackTrace
+            ["stack_trace"] = stackTrace
         };
         if (extraFields is not null)
         {

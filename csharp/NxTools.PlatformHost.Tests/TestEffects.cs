@@ -117,6 +117,8 @@ internal static class TestEffects
         "ElevatedInputChannelTests.AutomaticRecoveryIsBounded",
         "ElevatedInputChannelTests.ActivationAndPointerUseOriginalConnection",
         "ElevatedInputChannelTests.PointerObservationSurvivesLongIdle",
+        "ElevatedInputChannelTests.ExitWatchAccessDeniedStaysHealthyWithoutUnobservedFault",
+        "ElevatedInputChannelTests.SynchronizeProcessWaitSupportsCancelSignalAndMissingPid",
         // Self-owned hidden message HWND, fake keyboard hook and fake paste operations only.
         "ElevatedInputHostTests.MessageRoutingAndOwnedCleanup",
         "ElevatedInputHostTests.PasteTargetAndDestinationValidation",

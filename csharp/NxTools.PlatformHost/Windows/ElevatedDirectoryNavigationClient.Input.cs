@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 
 namespace NxTools.PlatformHost.Windows;
@@ -169,6 +170,10 @@ internal sealed partial class ElevatedDirectoryNavigationClient
             catch (ArgumentException) { InvalidateExitedHelper(connection); }
             catch (OperationCanceledException) { }
             catch (InvalidOperationException) { }
+            catch (Win32Exception error)
+            {
+                InputDiagnostic(Guid.Empty, "helper_exit_watch_unavailable", nativeError: error.NativeErrorCode);
+            }
         });
     }
     private void InvalidateExitedHelper(HelperConnection connection) =>

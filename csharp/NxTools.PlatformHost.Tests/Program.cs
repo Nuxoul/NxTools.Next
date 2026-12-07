@@ -472,6 +472,8 @@ internal static class Program
             ("elevated input fixture activation uses configured Desktop ownership", ElevatedInputHostTests.ActivationRequiresConfiguredDesktopOwnership),
             ("elevated input fixture activation and pointer original channel", ElevatedInputChannelTests.ActivationAndPointerUseOriginalConnection),
             ("elevated input fixture pointer survives long idle and tick wrap", ElevatedInputChannelTests.PointerObservationSurvivesLongIdle),
+            ("elevated input fixture exit watch access denied stays healthy", ElevatedInputChannelTests.ExitWatchAccessDeniedStaysHealthyWithoutUnobservedFault),
+            ("elevated input fixture synchronize process wait cancel signal missing", ElevatedInputChannelTests.SynchronizeProcessWaitSupportsCancelSignalAndMissingPid),
             ("elevated input fixture configuration replay and exit", ElevatedInputChannelTests.ConfigurationReplayAndExit),
             ("elevated input fixture paste and directory share channel", ElevatedInputChannelTests.PasteAndDirectoryShareChannel),
             ("elevated input fixture unavailable keeps ordinary path", ElevatedInputChannelTests.UnavailableKeepsOrdinaryPath),
@@ -8260,16 +8262,33 @@ internal static class Program
         {
             path = log.CurrentLogPath;
             PlatformExceptionDiagnostics.Record(log, "test.process_exception", exception);
+            PlatformExceptionDiagnostics.Record(log, "test.unobserved_aggregate", new AggregateException("outer secret must not be logged", exception));
         }
-        var json = File.ReadAllText(path);
-        using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
-        Assert(root.GetProperty("event").GetString() == "test.process_exception");
-        Assert(root.GetProperty("exception_type").GetString() == typeof(InvalidOperationException).FullName);
-        Assert(root.GetProperty("hresult").GetString()?.StartsWith("0x", StringComparison.Ordinal) == true);
-        Assert(root.TryGetProperty("stack_trace", out var stackTrace));
-        Assert(stackTrace.ValueKind == JsonValueKind.String);
-        Assert(!json.Contains("clipboard secret must not be logged", StringComparison.Ordinal));
+        var lines = File.ReadAllLines(path);
+        Assert(lines.Length == 2);
+        using (var document = JsonDocument.Parse(lines[0]))
+        {
+            var root = document.RootElement;
+            Assert(root.GetProperty("event").GetString() == "test.process_exception");
+            Assert(root.GetProperty("exception_type").GetString() == typeof(InvalidOperationException).FullName);
+            Assert(root.GetProperty("hresult").GetString()?.StartsWith("0x", StringComparison.Ordinal) == true);
+            Assert(root.TryGetProperty("stack_trace", out var stackTrace));
+            Assert(stackTrace.ValueKind == JsonValueKind.String);
+            Assert(!lines[0].Contains("clipboard secret must not be logged", StringComparison.Ordinal));
+        }
+        using (var aggregateDoc = JsonDocument.Parse(lines[1]))
+        {
+            var root = aggregateDoc.RootElement;
+            Assert(root.GetProperty("event").GetString() == "test.unobserved_aggregate");
+            Assert(root.GetProperty("exception_type").GetString() == typeof(AggregateException).FullName);
+            Assert(root.GetProperty("base_exception_type").GetString() == typeof(InvalidOperationException).FullName);
+            Assert(root.TryGetProperty("stack_trace", out var stackTrace));
+            Assert(stackTrace.ValueKind == JsonValueKind.String &&
+                stackTrace.GetString()!.Contains(nameof(ProcessExceptionDiagnosticsPreserveEvidence), StringComparison.Ordinal),
+                "unthrown AggregateException must fall back to base exception stack trace");
+            Assert(!lines[1].Contains("clipboard secret must not be logged", StringComparison.Ordinal));
+            Assert(!lines[1].Contains("outer secret must not be logged", StringComparison.Ordinal));
+        }
         Directory.Delete(directory, recursive: true);
         return Task.CompletedTask;
     }

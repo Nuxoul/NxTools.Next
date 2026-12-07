@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -92,14 +93,23 @@ internal static class ElevatedInputChannelTests
         public int Disconnected;
         public readonly TaskCompletionSource Configured = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int ConfiguredCount;
+        public readonly TaskCompletionSource<int?> ExitWatchUnavailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int CriticalCount;
         public void Write(string level, string eventName, Guid? correlationId = null,
             IReadOnlyDictionary<string, object?>? fields = null)
         {
+            if (string.Equals(level, "critical", StringComparison.Ordinal)) Interlocked.Increment(ref CriticalCount);
             if (eventName == "elevated_directory_helper.disconnected") Interlocked.Increment(ref Disconnected);
             if (eventName == "elevated_input.lifecycle" && fields?.GetValueOrDefault("state") is "configured")
             {
                 Interlocked.Increment(ref ConfiguredCount);
                 Configured.TrySetResult();
+            }
+            if (eventName == "elevated_input.lifecycle" &&
+                string.Equals(level, "warning", StringComparison.Ordinal) &&
+                fields?.GetValueOrDefault("state") is "helper_exit_watch_unavailable")
+            {
+                ExitWatchUnavailable.TrySetResult(fields.GetValueOrDefault("native_error_code") as int?);
             }
         }
     }
@@ -244,6 +254,85 @@ internal static class ElevatedInputChannelTests
         Assert(!client.AcceptPointer(6001, unchecked((uint)(clock - 2000))), "expired pointer remains rejected");
     }
 
+    public static async Task ExitWatchAccessDeniedStaysHealthyWithoutUnobservedFault()
+    {
+        var platform = new Platform { WaitForExitError = 5 };
+        var log = new ConfigurationLog();
+        var unobserved = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> onUnobserved = (_, args) =>
+        {
+            if (args.Exception.GetBaseException() is Win32Exception { NativeErrorCode: 5 })
+            {
+                Interlocked.Increment(ref unobserved);
+                args.SetObserved();
+            }
+        };
+        TaskScheduler.UnobservedTaskException += onUnobserved;
+        try
+        {
+            using var requests = new BlockingCollection<ElevatedDirectoryHelperRequestedEvent>();
+            using var client = new ElevatedDirectoryNavigationClient(requests.Add, log, platform);
+            client.ConfigureInput(Config(1));
+            client.EnsureElevatedDemand();
+            using var peer = await Peer.Connect(NextRendezvous(requests), 7001);
+            var request = await peer.Next();
+            await peer.Reply(request, true);
+            await Until(() => client.OwnsInput(7001, 1));
+            var nativeError = await log.ExitWatchUnavailable.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert(nativeError == 5, "helper exit watch denial must log native error 5 at warning level");
+            Assert(Volatile.Read(ref log.CriticalCount) == 0, "helper exit watch denial must not emit critical diagnostics");
+            Assert(client.OwnsInput(7001, 1), "denied exit watch must not drop an authenticated working helper");
+            var pasteInput = new ElevatedPasteInput(10, 11, Guid.NewGuid());
+            var paste = Task.Run(() => client.TryPasteInput(pasteInput));
+            request = await peer.Next();
+            await peer.Reply(request, true);
+            Assert((await paste)?.Success == true, "helper channel remains usable after exit watch denial");
+        }
+        finally
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            TaskScheduler.UnobservedTaskException -= onUnobserved;
+        }
+        Assert(Volatile.Read(ref unobserved) == 0, "ObserveHelperExit must never leak an unobserved Win32Exception");
+    }
+
+    public static async Task SynchronizeProcessWaitSupportsCancelSignalAndMissingPid()
+    {
+        var platform = new ElevatedInputClientPlatform();
+        using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(30)))
+        {
+            var cancelled = false;
+            try
+            {
+                await platform.WaitForExitAsync(Environment.ProcessId, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            Assert(cancelled, "SYNCHRONIZE wait on live process must honor cancellation");
+        }
+
+        var missingRejected = false;
+        try
+        {
+            await platform.WaitForExitAsync(int.MaxValue, CancellationToken.None);
+        }
+        catch (ArgumentException)
+        {
+            missingRejected = true;
+        }
+        Assert(missingRejected, "non-existent PID must report ArgumentException so dead helpers invalidate");
+
+        using var exitedSignal = new ManualResetEvent(false);
+        var waitTask = ElevatedInputClientPlatform.WaitForHandleAsync(exitedSignal, CancellationToken.None);
+        Assert(!waitTask.IsCompleted, "unsignaled handle must remain pending");
+        exitedSignal.Set();
+        await waitTask.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
     private static ElevatedInputConfiguration Config(long generation, bool recording = false) =>
         new(99, new(true, recording, QuickLaunchTriggerKind.DoubleControl, generation), Guid.NewGuid());
 
@@ -264,10 +353,13 @@ internal static class ElevatedInputChannelTests
     {
         private readonly ConcurrentDictionary<int, TaskCompletionSource> _exits = new();
         public bool Elevated = true;
+        public int? WaitForExitError;
         public bool VerifyHelper(NamedPipeServerStream pipe, int processId) => pipe.IsConnected && processId > 0;
         public bool RequiresElevatedInput(long window) => Elevated;
         public Task WaitForExitAsync(int processId, CancellationToken cancellationToken) =>
-            _exits.GetOrAdd(processId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).Task.WaitAsync(cancellationToken);
+            WaitForExitError is int nativeError
+                ? Task.FromException(new Win32Exception(nativeError))
+                : _exits.GetOrAdd(processId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).Task.WaitAsync(cancellationToken);
         public void Exit(int processId) =>
             _exits.GetOrAdd(processId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
     }
