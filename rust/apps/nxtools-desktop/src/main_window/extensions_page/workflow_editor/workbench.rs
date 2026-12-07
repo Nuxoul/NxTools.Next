@@ -227,6 +227,16 @@ impl WorkflowEditor {
                                 this.trial_panel_open = !this.trial_panel_open;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        button("workflow-starter-templates", "模板")
+                            .small()
+                            .debug_selector(|| "workflow-starter-templates".into())
+                            .tooltip("从内置入门模板套用工作流")
+                            .disabled(locked || self.dialog_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_starter_template_picker(window, cx)
+                            })),
                     ),
             )
             .child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(border))

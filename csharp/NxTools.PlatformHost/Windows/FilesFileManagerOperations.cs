@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Windows.Automation;
 
 namespace NxTools.PlatformHost.Windows;
 
@@ -87,7 +86,10 @@ internal sealed class FilesFileManagerOperations :
         _windows.TryActivate(windowHandle, out error);
 }
 
-internal sealed record FilesWindowState(AutomationElement BridgeRoot);
+internal sealed record FilesWindowState(
+    long WindowHandle,
+    long BridgeWindowHandle,
+    int[]? BridgeRuntimeId);
 
 internal interface IFilesPathControls
 {
@@ -174,7 +176,7 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
         {
             return false;
         }
-        if (!BoundedStaOperationRunner.TryRun(
+        if (!BoundedStaOperationRunner.TryRunMta(
                 "NxTools.FilesCapture",
                 CaptureTimeout,
                 cancellationToken => CaptureWindow(
@@ -214,7 +216,7 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
                 false,
                 "The captured Files window context is invalid.");
         }
-        if (!BoundedStaOperationRunner.TryRun(
+        if (!BoundedStaOperationRunner.TryRunMta(
                 "NxTools.FilesNavigation",
                 NavigationTimeout,
                 cancellationToken => NavigateWindow(
@@ -258,22 +260,30 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var root = AutomationElement.FromHandle(new IntPtr(windowHandle));
+        using var automation = new NativeUiAutomation();
+        automation.SetTimeouts(120);
+        using var root = automation.ElementFromHandle(windowHandle);
         cancellationToken.ThrowIfCancellationRequested();
         if (!IsFilesRoot(root))
         {
             return null;
         }
-        var bridge = FindBridge(root, cancellationToken);
-        if (bridge is null ||
-            FindPathElement(
-                bridge,
-                CurrentPathSetter,
-                cancellationToken) is null)
+        using var bridge = FindBridge(automation, root, cancellationToken);
+        if (bridge is null)
         {
             return null;
         }
-        var getter = FindPathElement(
+        using var setter = FindPathElement(
+            automation,
+            bridge,
+            CurrentPathSetter,
+            cancellationToken);
+        if (setter is null)
+        {
+            return null;
+        }
+        using var getter = FindPathElement(
+            automation,
             bridge,
             CurrentPathGetter,
             cancellationToken);
@@ -282,7 +292,10 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
                 currentDirectory)
             ? new FilesCaptureResult(
                 currentDirectory!,
-                new FilesWindowState(bridge))
+                new FilesWindowState(
+                    windowHandle,
+                    bridge.NativeWindowHandle,
+                    bridge.RuntimeId()))
             : null;
     }
 
@@ -293,16 +306,30 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var root = AutomationElement.FromHandle(new IntPtr(windowHandle));
-        if (!IsFilesRoot(root) ||
-            !IsInsideRoot(windowState.BridgeRoot, root))
+        if (windowState.WindowHandle != windowHandle)
+        {
+            return new FilesPathNavigationResult(
+                false,
+                "The captured Files content host is no longer available.");
+        }
+        using var automation = new NativeUiAutomation();
+        automation.SetTimeouts(1_500);
+        using var root = automation.ElementFromHandle(windowHandle);
+        if (!IsFilesRoot(root))
+        {
+            return new FilesPathNavigationResult(
+                false,
+                "The captured Files content host is no longer available.");
+        }
+        using var bridge = FindBridge(automation, root, cancellationToken);
+        if (bridge is null || !MatchesCapturedBridge(bridge, windowState))
         {
             return new FilesPathNavigationResult(
                 false,
                 "The captured Files content host is no longer available.");
         }
         return FilesPathNavigation.Navigate(
-            new UiaFilesPathControls(windowState.BridgeRoot),
+            new UiaFilesPathControls(automation, bridge),
             targetDirectory,
             TimeSpan.FromSeconds(1),
             cancellationToken);
@@ -313,67 +340,59 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
         (name.Equals("Files", StringComparison.Ordinal) ||
          name.Contains("- Files", StringComparison.Ordinal));
 
-    private static bool IsFilesRoot(AutomationElement root) =>
-        IsFilesRootName(root.Current.Name);
+    private static bool IsFilesRoot(NativeUiaElement root) =>
+        IsFilesRootName(root.Name);
 
-    private static AutomationElement? FindBridge(
-        AutomationElement root,
+    private static NativeUiaElement? FindBridge(
+        NativeUiAutomation automation,
+        NativeUiaElement root,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return root.FindFirst(
-            TreeScope.Children,
-            new PropertyCondition(
-                AutomationElement.ClassNameProperty,
-                BridgeClassName));
+        using var condition = automation.ClassNameCondition(BridgeClassName);
+        return root.FindFirst(condition, treeScope: 2); // TreeScope_Children
     }
 
-    private static AutomationElement? FindPathElement(
-        AutomationElement bridge,
+    private static NativeUiaElement? FindPathElement(
+        NativeUiAutomation automation,
+        NativeUiaElement bridge,
         string automationId,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return bridge.FindFirst(
-            TreeScope.Children,
-            new PropertyCondition(
-                AutomationElement.AutomationIdProperty,
-                automationId));
+        using var condition = automation.AutomationIdCondition(automationId);
+        return bridge.FindFirst(condition, treeScope: 2); // TreeScope_Children
     }
 
     private static string? ReadValue(
-        AutomationElement? element,
+        NativeUiaElement? element,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (element is null ||
-            !element.TryGetCurrentPattern(
-                ValuePattern.Pattern,
-                out var pattern) ||
-            pattern is not ValuePattern valuePattern)
+        using var valuePattern = element?.ValuePattern();
+        if (valuePattern is null)
         {
             return null;
         }
         cancellationToken.ThrowIfCancellationRequested();
-        return valuePattern.Current.Value;
+        return valuePattern.Value;
     }
 
     private sealed class UiaFilesPathControls(
-        AutomationElement bridge) : IFilesPathControls
+        NativeUiAutomation automation,
+        NativeUiaElement bridge) : IFilesPathControls
     {
         public bool TryWrite(
             string targetDirectory,
             CancellationToken cancellationToken)
         {
-            var setter = FindPathElement(
+            using var setter = FindPathElement(
+                automation,
                 bridge,
                 CurrentPathSetter,
                 cancellationToken);
-            if (setter is null ||
-                !setter.TryGetCurrentPattern(
-                    ValuePattern.Pattern,
-                    out var setterPattern) ||
-                setterPattern is not ValuePattern setterValue)
+            using var setterValue = setter?.ValuePattern();
+            if (setterValue is null)
             {
                 return false;
             }
@@ -382,37 +401,35 @@ internal sealed class UiaFilesWindowOperations : IFilesWindowOperations
             return true;
         }
 
-        public string? Read(CancellationToken cancellationToken) =>
-            ReadValue(
-                FindPathElement(
-                    bridge,
-                    CurrentPathGetter,
-                    cancellationToken),
+        public string? Read(CancellationToken cancellationToken)
+        {
+            using var getter = FindPathElement(
+                automation,
+                bridge,
+                CurrentPathGetter,
                 cancellationToken);
+            return ReadValue(getter, cancellationToken);
+        }
     }
 
-    private static bool IsInsideRoot(
-        AutomationElement candidate,
-        AutomationElement root)
+    private static bool MatchesCapturedBridge(
+        NativeUiaElement bridge,
+        FilesWindowState windowState)
     {
-        var walker = TreeWalker.RawViewWalker;
-        AutomationElement? node = candidate;
-        for (var depth = 0; depth < 64 && node is not null; depth++)
+        if (windowState.BridgeWindowHandle != 0 &&
+            bridge.NativeWindowHandle != windowState.BridgeWindowHandle)
         {
-            try
-            {
-                if (System.Windows.Automation.Automation.Compare(node, root))
-                {
-                    return true;
-                }
-                node = walker.GetParent(node);
-            }
-            catch (ElementNotAvailableException)
+            return false;
+        }
+        if (windowState.BridgeRuntimeId is { } expectedId)
+        {
+            var actualId = bridge.RuntimeId();
+            if (actualId is null || !actualId.SequenceEqual(expectedId))
             {
                 return false;
             }
         }
-        return false;
+        return true;
     }
 
     private static bool WindowBelongsToFiles(IntPtr window)

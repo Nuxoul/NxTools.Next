@@ -52,9 +52,16 @@ internal sealed record ConfigureQuickLaunchCommand(
     bool FileDialogSearchEnabled = true,
     bool SuppressInExclusiveFullscreen = true);
 internal sealed record SetQuickLaunchHotKeyRecordingCommand(bool Recording);
+internal sealed record TrayDownloadMenuState(
+    uint ActiveCount = 0,
+    uint PausedCount = 0,
+    bool SpeedLimitEnabled = false,
+    string? SpeedLimitLabel = null);
 internal sealed record ConfigureDesktopShellCommand(
     bool StartOnLoginSilently,
-    bool TrayIconVisible);
+    bool TrayIconVisible,
+    TrayDownloadMenuState? DownloadMenuState = null,
+    bool UseCustomContextMenu = false);
 
 internal sealed record SetWindowTopmostCommand(long WindowHandle, bool Enabled);
 internal sealed record SetWindowNoActivateCommand(long WindowHandle, bool Enabled);
@@ -107,6 +114,9 @@ internal sealed record ToggleWindowMaximizedCommand(long WindowHandle);
 internal sealed record SetWindowVisibilityCommand(long WindowHandle, bool Visible);
 internal sealed record SetWindowPositionCommand(long WindowHandle, int X, int Y);
 internal sealed record ActivateWindowCommand(long WindowHandle);
+internal sealed record QuerySwitchableWindowsCommand;
+internal sealed record SwitchToWindowCommand(long WindowHandle, bool RestoreMinimized = false);
+internal sealed record PickClipboardImageSavePathCommand(long SourceWindowHandle, uint SourceProcessId, string SuggestedFileName = "");
 internal sealed record BeginWindowResizeCommand(long WindowHandle);
 internal sealed record BeginWindowMoveCommand(long WindowHandle);
 internal sealed record BeginFileDragCommand(string Path, long SourceWindowHandle, string[]? Paths = null, bool PreferMove = false);
@@ -489,6 +499,29 @@ public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envel
     public static ActivateWindowCommand ParseActivateWindow(ProtocolEnvelope envelope) =>
         Parse<ActivateWindowCommand>(envelope, "activate_window", "Activate window payload was empty.");
 
+    public static QuerySwitchableWindowsCommand ParseQuerySwitchableWindows(ProtocolEnvelope envelope)
+    {
+        var command = GetCommandName(envelope);
+        if (command != "query_switchable_windows")
+        {
+            throw new InvalidDataException($"Unsupported platform command '{command}'.");
+        }
+        return new QuerySwitchableWindowsCommand();
+    }
+
+    public static SwitchToWindowCommand ParseSwitchToWindow(ProtocolEnvelope envelope)
+    {
+        var command = Parse<SwitchToWindowCommand>(
+            envelope,
+            "switch_to_window",
+            "Switch-to-window command payload was empty.");
+        if (command.WindowHandle <= 0)
+        {
+            throw new InvalidDataException("Switch-to-window handle must be positive.");
+        }
+        return command;
+    }
+
     public static OpenShellTargetCommand ParseOpenShellTarget(ProtocolEnvelope envelope) =>
         Parse<OpenShellTargetCommand>(envelope, "open_shell_target", "Open target command payload was empty.");
 
@@ -594,6 +627,10 @@ public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envel
     public static PickClipboardArchivePathCommand ParsePickClipboardArchivePath(
         ProtocolEnvelope envelope) =>
         ParsePicker<PickClipboardArchivePathCommand>(envelope, "pick_clipboard_archive_path");
+
+    public static PickClipboardImageSavePathCommand ParsePickClipboardImageSavePath(
+        ProtocolEnvelope envelope) =>
+        ParsePicker<PickClipboardImageSavePathCommand>(envelope, "pick_clipboard_image_save_path");
 
     public static PickClipboardStorageDirectoryCommand ParsePickClipboardStorageDirectory(
         ProtocolEnvelope envelope) =>

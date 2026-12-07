@@ -1,5 +1,5 @@
 using System.Reflection;
-using System.Windows.Threading;
+using System.Windows.Forms;
 using NxTools.PlatformHost.Windows;
 
 namespace NxTools.PlatformHost.Tests;
@@ -61,10 +61,21 @@ internal static class StaDispatcherFocusTests
         return Task.CompletedTask;
     }
 
+    private sealed class TrackingSynchronizationContext(Action onDispose) : SynchronizationContext, IDisposable
+    {
+        public bool Disposed { get; private set; }
+        public void Dispose()
+        {
+            if (Disposed) return;
+            Disposed = true;
+            onDispose();
+        }
+    }
+
     private static void VerifyBoundedRunnerDispatcherLifecycle()
     {
         var threadName = $"NxTools.Tests.DispatcherCleanup.{Guid.NewGuid():N}";
-        Dispatcher? dispatcher = null;
+        TrackingSynchronizationContext? ownedContext = null;
         var shutdownObserved = 0;
         var slotRetainedDuringShutdown = 0;
 
@@ -73,8 +84,7 @@ internal static class StaDispatcherFocusTests
             TimeSpan.FromSeconds(2),
             cancellationToken =>
             {
-                dispatcher = Dispatcher.CurrentDispatcher;
-                dispatcher.ShutdownFinished += (_, _) =>
+                ownedContext = new TrackingSynchronizationContext(() =>
                 {
                     Interlocked.Exchange(ref shutdownObserved, 1);
                     var admittedDuringShutdown = BoundedStaOperationRunner.TryRun(
@@ -87,23 +97,24 @@ internal static class StaDispatcherFocusTests
                     {
                         Interlocked.Exchange(ref slotRetainedDuringShutdown, 1);
                     }
-                };
+                });
+                SynchronizationContext.SetSynchronizationContext(ownedContext);
                 return true;
             },
             out bool? result,
             out var error);
 
         Assert(completed && result == true, error ?? "The bounded STA fixture did not complete.");
-        var ownedDispatcher = dispatcher
+        var context = ownedContext
             ?? throw new InvalidOperationException(
-                "The bounded STA fixture did not create its isolated Dispatcher.");
-        Assert(Volatile.Read(ref shutdownObserved) == 1, "The bounded runner left its WPF Dispatcher active.");
+                "The bounded STA fixture did not create its synchronization context.");
+        Assert(Volatile.Read(ref shutdownObserved) == 1, "The bounded runner left its thread synchronization context active.");
         Assert(
-            ownedDispatcher.HasShutdownFinished,
-            "The bounded runner returned before WPF Dispatcher shutdown finished.");
+            context.Disposed,
+            "The bounded runner returned before thread synchronization context disposal finished.");
         Assert(
             Volatile.Read(ref slotRetainedDuringShutdown) == 1,
-            "The bounded runner released its named admission before Dispatcher shutdown.");
+            "The bounded runner released its named admission before thread cleanup.");
 
         Assert(
             BoundedStaOperationRunner.TryRun(
@@ -118,7 +129,7 @@ internal static class StaDispatcherFocusTests
     private static void VerifyShellContextMenuDispatcherLifecycle()
     {
         var worker = new ShellContextMenuSessionWorker("unused-fixture-target");
-        Dispatcher? dispatcher = null;
+        TrackingSynchronizationContext? ownedContext = null;
         using var shutdownFinished = new ManualResetEventSlim();
         try
         {
@@ -128,8 +139,8 @@ internal static class StaDispatcherFocusTests
                 .MakeGenericMethod(typeof(bool));
             Func<bool> operation = () =>
             {
-                dispatcher = Dispatcher.CurrentDispatcher;
-                dispatcher.ShutdownFinished += (_, _) => shutdownFinished.Set();
+                ownedContext = new TrackingSynchronizationContext(() => shutdownFinished.Set());
+                SynchronizationContext.SetSynchronizationContext(ownedContext);
                 return true;
             };
             object?[] arguments = [operation, CancellationToken.None, null, null];
@@ -141,15 +152,15 @@ internal static class StaDispatcherFocusTests
             worker.Dispose();
         }
 
-        var ownedDispatcher = dispatcher
+        var context = ownedContext
             ?? throw new InvalidOperationException(
-                "The Shell context-menu fixture did not create its isolated Dispatcher.");
+                "The Shell context-menu fixture did not create its synchronization context.");
         Assert(
             shutdownFinished.Wait(TimeSpan.FromSeconds(2)),
-            "The Shell context-menu worker exited without shutting down its WPF Dispatcher.");
+            "The Shell context-menu worker exited without disposing its thread synchronization context.");
         Assert(
-            ownedDispatcher.HasShutdownFinished,
-            "The Shell context-menu worker signaled exit before Dispatcher shutdown finished.");
+            context.Disposed,
+            "The Shell context-menu worker signaled exit before synchronization context cleanup finished.");
     }
 
     private static long InvokeResolve(

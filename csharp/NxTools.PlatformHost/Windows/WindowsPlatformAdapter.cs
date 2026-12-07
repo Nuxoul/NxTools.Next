@@ -17,7 +17,12 @@ internal sealed record WindowsCommandResult(
     bool Fatal = false,
     int? NativeErrorCode = null);
 
-internal readonly record struct DesktopTrayCandidate(NotifyIcon TrayIcon, Icon OwnedIcon);
+internal readonly record struct DesktopTrayCandidate(
+    NotifyIcon TrayIcon,
+    Icon OwnedIcon,
+    ToolStripMenuItem? PauseAllItem = null,
+    ToolStripMenuItem? ResumeAllItem = null,
+    ToolStripMenuItem? SpeedLimitItem = null);
 
 internal readonly record struct NativeWindowPresentationState(
     bool Exists,
@@ -129,6 +134,7 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
     public ChannelReader<WindowsPlatformEvent> Events => _events.Reader;
     internal void DiscardQueuedEventsForNewSession()
     {
+        _window?.ResetPointerMonitorForNewSession();
         ThirdPartyFileManagerAdapter.ResumeLifetime(_log, "ordinary");
         while (_events.Reader.TryRead(out var platformEvent))
         {
@@ -690,17 +696,29 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         Guid correlationId)
     {
         var started = Stopwatch.GetTimestamp();
-        // SetWindowPos can synchronously produce taskbar location notifications. Publish the
-        // requested placement first so an event-driven reapply cannot race in with stale offsets.
-        _window?.TrackTaskbarOverlayPlacement(command, correlationId, appliedBounds: null);
-        var result = TaskbarOverlayPlacement.Place(command);
-        if (result.Success)
+        WindowsCommandResult result;
+        if (command.WindowHandle == 0 && !command.Enabled)
         {
-            _window?.TrackTaskbarOverlayPlacement(command, correlationId, result.Data);
+            _window?.ForgetAllTaskbarOverlayPlacements();
+            result = new WindowsCommandResult(true, Data: "cleared");
         }
         else
         {
-            _window?.ForgetTaskbarOverlayPlacement(command.WindowHandle);
+            // SetWindowPos can synchronously produce taskbar location notifications. Publish the
+            // requested placement first so an event-driven reapply cannot race in with stale offsets.
+            if (command.Enabled)
+            {
+                _window?.TrackTaskbarOverlayPlacement(command, correlationId, appliedBounds: null);
+            }
+            result = TaskbarOverlayPlacement.Place(command);
+            if (result.Success && command.Enabled)
+            {
+                _window?.TrackTaskbarOverlayPlacement(command, correlationId, result.Data);
+            }
+            else
+            {
+                _window?.ForgetTaskbarOverlayPlacement(command.WindowHandle);
+            }
         }
         _log.Write(
             result.Success ? "info" : "warning",
@@ -815,6 +833,10 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         var window = new IntPtr(command.WindowHandle);
         var before = NativeMethods.CaptureWindowPresentation(window);
         var result = NativeMethods.SetWindowVisibility(window, command.Visible);
+        if (!command.Visible || result.Success)
+        {
+            _window?.SetPointerMonitorSurface(command.WindowHandle, command.Visible);
+        }
         var after = NativeMethods.CaptureWindowPresentation(window);
         LogWindowPresentation(
             "quick_launch.window_visibility",
@@ -952,6 +974,7 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
     {
         if (_elevatedDirectoryNavigation is ElevatedDirectoryNavigationClient client)
             client.BindDesktopInputPeer(processId);
+        _window?.SetDesktopProcessId(processId);
     }
 
     internal static bool TryActivateNativeWindow(long windowHandle) =>
@@ -978,8 +1001,19 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         uint desktopProcessId, CancellationToken cancellationToken) =>
         _processWindowPick.ExecuteAsync(command, desktopProcessId, cancellationToken);
 
-    public Task<WindowsCommandResult> ShowContextMenuAsync(ShowContextMenuCommand command, Guid sessionId,
-        CancellationToken cancellationToken) => _contextMenus.ShowAsync(command, sessionId, cancellationToken);
+    public async Task<WindowsCommandResult> ShowContextMenuAsync(ShowContextMenuCommand command, Guid sessionId,
+        CancellationToken cancellationToken)
+    {
+        _window?.SetContextMenuPointerMonitor(sessionId, true);
+        try
+        {
+            return await _contextMenus.ShowAsync(command, sessionId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _window?.SetContextMenuPointerMonitor(sessionId, false);
+        }
+    }
 
     public WindowsCommandResult CancelContextMenu(CancelContextMenuCommand command) =>
         _contextMenus.Cancel(command.SessionId);
@@ -1331,6 +1365,72 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         CancellationToken cancellationToken = default) =>
         ClipboardArchiveFilePicker.Pick(command, cancellationToken);
 
+    public WindowsCommandResult PickClipboardImageSavePath(
+        PickClipboardImageSavePathCommand command,
+        Guid correlationId = default,
+        CancellationToken cancellationToken = default)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var result = BoundedStaOperationRunner.TryRun(
+            "NxTools clipboard image save picker",
+            Timeout.InfiniteTimeSpan,
+            token => StaDialogRunner.RunInline(() =>
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return new WindowsCommandResult(false, "cancelled");
+                }
+                var suggested = string.IsNullOrWhiteSpace(command.SuggestedFileName)
+                    ? "clipboard-image.png"
+                    : Path.GetFileName(command.SuggestedFileName.Trim());
+                if (string.IsNullOrWhiteSpace(suggested) || suggested is "." or "..")
+                {
+                    suggested = "clipboard-image.png";
+                }
+                var ext = Path.GetExtension(suggested).TrimStart('.').ToLowerInvariant();
+                if (string.IsNullOrEmpty(ext))
+                {
+                    ext = "png";
+                    suggested += ".png";
+                }
+                using var dialog = new SaveFileDialog
+                {
+                    AddExtension = true,
+                    AutoUpgradeEnabled = true,
+                    CheckPathExists = true,
+                    DefaultExt = ext,
+                    FileName = suggested,
+                    Filter = "PNG 图片 (*.png)|*.png|JPEG 图片 (*.jpg;*.jpeg)|*.jpg;*.jpeg|WebP 图片 (*.webp)|*.webp|BMP 图片 (*.bmp)|*.bmp|所有文件 (*.*)|*.*",
+                    OverwritePrompt = true,
+                    RestoreDirectory = true,
+                    Title = "图片另存为"
+                };
+                return PickerOwner.Run(command.SourceWindowHandle, command.SourceProcessId, token, owner =>
+                    dialog.ShowDialog(owner) == DialogResult.OK
+                        ? new WindowsCommandResult(true, Data: dialog.FileName)
+                        : new WindowsCommandResult(true, Data: string.Empty));
+            }, token, command.SourceWindowHandle, command.SourceProcessId),
+            out WindowsCommandResult? picked,
+            out _,
+            cancellationToken)
+            ? picked ?? new WindowsCommandResult(false, "picker_failed")
+            : new WindowsCommandResult(false, "picker_busy", NativeErrorCode: 170);
+
+        _log.Write(
+            result.Success ? "info" : "warning",
+            "clipboard.image_save_picker.terminal",
+            correlationId,
+            new Dictionary<string, object?>
+            {
+                ["success"] = result.Success,
+                ["selected"] = result.Success && !string.IsNullOrEmpty(result.Data),
+                ["error"] = result.Error,
+                ["native_error_code"] = result.NativeErrorCode,
+                ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+            });
+        return result;
+    }
+
     public WindowsCommandResult PickClipboardStorageDirectory(
         PickClipboardStorageDirectoryCommand command,
         CancellationToken cancellationToken = default) =>
@@ -1537,33 +1637,38 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
 
     internal static DesktopTrayCandidate CreateTrayIcon(
         string desktopExecutable,
-        Action open,
-        Action exit)
+        DesktopTrayActions actions)
         => CreateTrayIconCore(
             () => DesktopExecutableIcon.ExtractProductIcon(desktopExecutable),
             () => new ContextMenuStrip(),
             () => new NotifyIcon(),
-            open,
-            exit);
+            actions);
 
     internal static DesktopTrayCandidate CreateTrayIconForTest(
         Action open,
         Action exit,
         Func<ContextMenuStrip> createMenu,
         Func<NotifyIcon> createTrayIcon)
+        => CreateTrayIconForTest(
+            new DesktopTrayActions(open, () => { }, () => { }, () => { }, () => { }, exit),
+            createMenu,
+            createTrayIcon);
+
+    internal static DesktopTrayCandidate CreateTrayIconForTest(
+        DesktopTrayActions actions,
+        Func<ContextMenuStrip> createMenu,
+        Func<NotifyIcon> createTrayIcon)
         => CreateTrayIconCore(
             () => (Icon)SystemIcons.Application.Clone(),
             createMenu,
             createTrayIcon,
-            open,
-            exit);
+            actions);
 
     private static DesktopTrayCandidate CreateTrayIconCore(
         Func<Icon?> createIcon,
         Func<ContextMenuStrip> createMenu,
         Func<NotifyIcon> createTrayIcon,
-        Action open,
-        Action exit)
+        DesktopTrayActions actions)
     {
         Icon? icon = null;
         ContextMenuStrip? menu = null;
@@ -1574,9 +1679,30 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
                 ?? throw new InvalidOperationException(
                     "The NxTools desktop executable does not expose its product icon.");
             menu = createMenu();
-            menu.Items.Add(DesktopTrayPresentation.OpenLabel, null, (_, _) => open());
+            menu.Items.Add(DesktopTrayPresentation.OpenLabel, null, (_, _) => actions.Open());
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(DesktopTrayPresentation.ExitLabel, null, (_, _) => exit());
+            var pauseAllItem = new ToolStripMenuItem(
+                DesktopTrayPresentation.PauseAllDownloadsLabel,
+                null,
+                (_, _) => actions.PauseAllDownloads());
+            var resumeAllItem = new ToolStripMenuItem(
+                DesktopTrayPresentation.ResumeAllDownloadsLabel,
+                null,
+                (_, _) => actions.ResumeAllDownloads());
+            var speedLimitItem = new ToolStripMenuItem(
+                DesktopTrayPresentation.SpeedLimitOffLabel,
+                null,
+                (_, _) => actions.ToggleDownloadSpeedLimit());
+            var newDownloadItem = new ToolStripMenuItem(
+                DesktopTrayPresentation.OpenNewDownloadLabel,
+                null,
+                (_, _) => actions.OpenNewDownload());
+            menu.Items.Add(pauseAllItem);
+            menu.Items.Add(resumeAllItem);
+            menu.Items.Add(speedLimitItem);
+            menu.Items.Add(newDownloadItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(DesktopTrayPresentation.ExitLabel, null, (_, _) => actions.Exit());
             trayIcon = createTrayIcon();
             trayIcon.Text = DesktopTrayPresentation.Tooltip;
             trayIcon.Icon = icon;
@@ -1585,10 +1711,19 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
             {
                 if (eventArgs.Button == MouseButtons.Left)
                 {
-                    open();
+                    actions.Open();
                 }
             };
-            return new DesktopTrayCandidate(trayIcon, icon);
+            trayIcon.MouseUp += (_, eventArgs) =>
+            {
+                if (eventArgs.Button == MouseButtons.Right &&
+                    trayIcon.ContextMenuStrip is null &&
+                    actions.ContextMenuRequested is not null)
+                {
+                    actions.ContextMenuRequested();
+                }
+            };
+            return new DesktopTrayCandidate(trayIcon, icon, pauseAllItem, resumeAllItem, speedLimitItem);
         }
         catch
         {

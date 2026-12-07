@@ -1,4 +1,29 @@
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
+
 use crate::pinyin::PinyinTerm;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SizeConstraint {
+    Range {
+        min_inclusive: Option<u64>,
+        max_inclusive: Option<u64>,
+    },
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DateModifiedConstraint {
+    Today,
+    Yesterday,
+    LastDays(u32),
+    Range {
+        min_inclusive: Option<NaiveDate>,
+        max_inclusive: Option<NaiveDate>,
+    },
+    After(NaiveDate),
+    Before(NaiveDate),
+    Invalid,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchKind {
@@ -26,6 +51,9 @@ pub struct FileQuery {
     path_pattern: Option<String>,
     directory_scope: Option<String>,
     parent_terms: Vec<QueryTerm>,
+    extension_groups: Vec<Vec<String>>,
+    size_constraints: Vec<SizeConstraint>,
+    date_constraints: Vec<DateModifiedConstraint>,
     bypass_exclusions: bool,
 }
 
@@ -48,6 +76,9 @@ impl FileQuery {
                 path_pattern: directory_scope.is_none().then_some(normalized_path),
                 directory_scope,
                 parent_terms: Vec::new(),
+                extension_groups: Vec::new(),
+                size_constraints: Vec::new(),
+                date_constraints: Vec::new(),
                 bypass_exclusions,
             };
         }
@@ -60,6 +91,9 @@ impl FileQuery {
             });
         let mut alternatives = vec![Vec::new()];
         let mut parent_terms = Vec::new();
+        let mut extension_groups = Vec::new();
+        let mut size_constraints = Vec::new();
+        let mut date_constraints = Vec::new();
         for token in parts {
             let raw = token.text.as_str();
             if raw == "|" && !token.double_quoted && !token.word_boundary_exact {
@@ -75,6 +109,21 @@ impl FileQuery {
                             parse_term(filter, token.double_quoted, token.word_boundary_exact)
                         }),
                 );
+            } else if !token.double_quoted
+                && !token.word_boundary_exact
+                && let Some(ext_spec) = strip_prefix_ascii_ci(raw, "ext:")
+            {
+                extension_groups.push(parse_extension_group(ext_spec));
+            } else if !token.double_quoted
+                && !token.word_boundary_exact
+                && let Some(size_spec) = strip_prefix_ascii_ci(raw, "size:")
+            {
+                size_constraints.push(parse_size_constraint(size_spec));
+            } else if !token.double_quoted
+                && !token.word_boundary_exact
+                && let Some(dm_spec) = strip_prefix_ascii_ci(raw, "dm:")
+            {
+                date_constraints.push(parse_date_constraint(dm_spec));
             } else if let Some(term) =
                 parse_term(raw, token.double_quoted, token.word_boundary_exact)
             {
@@ -101,6 +150,9 @@ impl FileQuery {
             path_pattern: None,
             directory_scope: None,
             parent_terms,
+            extension_groups,
+            size_constraints,
+            date_constraints,
             bypass_exclusions,
         }
     }
@@ -171,11 +223,106 @@ impl FileQuery {
         self.bypass_exclusions
     }
 
+    pub fn has_structured_filters(&self) -> bool {
+        !self.extension_groups.is_empty()
+            || !self.size_constraints.is_empty()
+            || !self.date_constraints.is_empty()
+    }
+
+    pub fn requires_file_metadata(&self) -> bool {
+        !self.size_constraints.is_empty() || !self.date_constraints.is_empty()
+    }
+
+    pub fn can_match_application_target(&self, target: &str) -> bool {
+        if self.requires_file_metadata() {
+            return false;
+        }
+        if self.extension_groups.is_empty() {
+            return true;
+        }
+        let ext = file_extension_lowercase(target);
+        ext.is_some_and(|candidate| {
+            self.extension_groups
+                .iter()
+                .all(|group| group.iter().any(|allowed| allowed == &candidate))
+        })
+    }
+
+    pub fn matches_metadata(
+        &self,
+        name: &str,
+        is_directory: bool,
+        size_bytes: Option<u64>,
+        modified_at_unix_ms: Option<i64>,
+    ) -> bool {
+        self.matches_metadata_at(
+            name,
+            is_directory,
+            size_bytes,
+            modified_at_unix_ms,
+            Local::now(),
+        )
+    }
+
+    pub fn matches_metadata_at(
+        &self,
+        name: &str,
+        is_directory: bool,
+        size_bytes: Option<u64>,
+        modified_at_unix_ms: Option<i64>,
+        now: DateTime<Local>,
+    ) -> bool {
+        if !self.extension_groups.is_empty() {
+            if is_directory {
+                return false;
+            }
+            let Some(ext) = file_extension_lowercase(name) else {
+                return false;
+            };
+            if !self
+                .extension_groups
+                .iter()
+                .all(|group| !group.is_empty() && group.iter().any(|allowed| allowed == &ext))
+            {
+                return false;
+            }
+        }
+        if !self.size_constraints.is_empty() {
+            if is_directory {
+                return false;
+            }
+            let Some(bytes) = size_bytes else {
+                return false;
+            };
+            if !self
+                .size_constraints
+                .iter()
+                .all(|constraint| constraint.matches(bytes))
+            {
+                return false;
+            }
+        }
+        if !self.date_constraints.is_empty() {
+            let Some(unix_ms) = modified_at_unix_ms else {
+                return false;
+            };
+            if !self
+                .date_constraints
+                .iter()
+                .all(|constraint| constraint.matches(unix_ms, now))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn is_name_only(&self) -> bool {
         self.drive.is_none()
             && self.path_pattern.is_none()
             && self.directory_scope.is_none()
             && self.parent_terms.is_empty()
+            && !self.has_structured_filters()
     }
 
     pub fn name_mask_may_match(&self, candidate_mask: u64) -> bool {
@@ -283,6 +430,9 @@ impl FileQuery {
         }
         if !self.parent_terms.is_empty() {
             score_terms(&self.parent_terms, path, false)?;
+        }
+        if self.alternatives.is_empty() {
+            return self.has_structured_filters().then_some(4_000);
         }
         self.alternatives
             .iter()
@@ -749,6 +899,389 @@ mod prepared_tests {
                     "name={name}, query={raw}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn structured_filters_ext_size_dm_parse_match_and_bypass_trigram() {
+        let ext_query = FileQuery::parse("report ext:pdf;DOCX");
+        assert!(!ext_query.is_name_only());
+        assert!(ext_query.required_ascii_substring().is_none());
+        assert!(
+            ext_query
+                .score("Q1 Report.PDF", r"D:\Docs\Q1 Report.PDF")
+                .is_some()
+        );
+        assert!(ext_query.matches_metadata("Q1 Report.PDF", false, None, None));
+        assert!(ext_query.matches_metadata("Q1 Report.docx", false, None, None));
+        assert!(!ext_query.matches_metadata("Q1 Report.txt", false, None, None));
+        assert!(!ext_query.matches_metadata("report.pdf", true, None, None));
+
+        let filter_only = FileQuery::parse("ext:pdf");
+        assert_eq!(
+            filter_only.score("anything.pdf", r"D:\anything.pdf"),
+            Some(4_000)
+        );
+        assert!(filter_only.matches_metadata("anything.pdf", false, None, None));
+        assert!(!filter_only.matches_metadata("anything.png", false, None, None));
+
+        let gt_mb = FileQuery::parse("size:>10mb");
+        assert!(!gt_mb.is_name_only());
+        assert!(gt_mb.required_ascii_substring().is_none());
+        assert!(!gt_mb.matches_metadata("a.bin", false, Some(10_000_000), None));
+        assert!(gt_mb.matches_metadata("a.bin", false, Some(10_000_001), None));
+
+        let iec_lt = FileQuery::parse("size:<500kib");
+        assert!(iec_lt.matches_metadata("a.bin", false, Some(500 * 1024 - 1), None));
+        assert!(!iec_lt.matches_metadata("a.bin", false, Some(500 * 1024), None));
+
+        let range = FileQuery::parse("size:1kb..5mb");
+        assert!(range.matches_metadata("a.bin", false, Some(1_000), None));
+        assert!(range.matches_metadata("a.bin", false, Some(5_000_000), None));
+        assert!(!range.matches_metadata("a.bin", false, Some(999), None));
+        assert!(!range.matches_metadata("a.bin", false, Some(5_000_001), None));
+
+        let now = Local
+            .with_ymd_and_hms(2026, 6, 15, 14, 30, 0)
+            .single()
+            .expect("valid local timestamp");
+        let same_day = Local
+            .with_ymd_and_hms(2026, 6, 15, 0, 5, 0)
+            .single()
+            .expect("valid same_day timestamp")
+            .timestamp_millis();
+        let yesterday = Local
+            .with_ymd_and_hms(2026, 6, 14, 18, 0, 0)
+            .single()
+            .expect("valid yesterday timestamp")
+            .timestamp_millis();
+        let six_days_ago = (now - Duration::days(6)).timestamp_millis();
+        let eight_days_ago = (now - Duration::days(8)).timestamp_millis();
+
+        let dm_today = FileQuery::parse("dm:today");
+        assert!(dm_today.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+        assert!(!dm_today.matches_metadata_at("a.txt", false, None, Some(yesterday), now));
+
+        let dm_yesterday = FileQuery::parse("dm:yesterday");
+        assert!(dm_yesterday.matches_metadata_at("a.txt", false, None, Some(yesterday), now));
+        assert!(!dm_yesterday.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+
+        let dm_last7 = FileQuery::parse("dm:last7d");
+        assert!(dm_last7.matches_metadata_at("a.txt", false, None, Some(six_days_ago), now));
+        assert!(!dm_last7.matches_metadata_at("a.txt", false, None, Some(eight_days_ago), now));
+
+        let dm_after = FileQuery::parse("dm:>2026-01-01");
+        assert!(dm_after.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+        let jan1 = Local
+            .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
+            .single()
+            .expect("valid jan1 timestamp")
+            .timestamp_millis();
+        assert!(!dm_after.matches_metadata_at("a.txt", false, None, Some(jan1), now));
+
+        let dm_range = FileQuery::parse("dm:2026-01-01..2026-12-31");
+        assert!(dm_range.matches_metadata_at("a.txt", false, None, Some(jan1), now));
+        assert!(dm_range.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+        let prev_year = Local
+            .with_ymd_and_hms(2025, 12, 31, 23, 59, 0)
+            .single()
+            .expect("valid prev_year timestamp")
+            .timestamp_millis();
+        assert!(!dm_range.matches_metadata_at("a.txt", false, None, Some(prev_year), now));
+    }
+}
+
+fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        .then(|| &value[prefix.len()..])
+}
+
+fn file_extension_lowercase(path_or_name: &str) -> Option<String> {
+    let file_name = path_or_name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path_or_name);
+    let (_, ext) = file_name.rsplit_once('.')?;
+    let trimmed = ext.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+}
+
+fn parse_extension_group(spec: &str) -> Vec<String> {
+    spec.split([';', ','])
+        .map(|item| item.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn parse_size_constraint(spec: &str) -> SizeConstraint {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return SizeConstraint::Invalid;
+    }
+    if let Some((min_raw, max_raw)) = trimmed.split_once("..") {
+        let min_inclusive = if min_raw.trim().is_empty() {
+            None
+        } else {
+            let Some(val) = parse_size_bytes(min_raw) else {
+                return SizeConstraint::Invalid;
+            };
+            Some(val)
+        };
+        let max_inclusive = if max_raw.trim().is_empty() {
+            None
+        } else {
+            let Some(val) = parse_size_bytes(max_raw) else {
+                return SizeConstraint::Invalid;
+            };
+            Some(val)
+        };
+        if min_inclusive.is_none() && max_inclusive.is_none() {
+            return SizeConstraint::Invalid;
+        }
+        return SizeConstraint::Range {
+            min_inclusive,
+            max_inclusive,
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        return parse_size_bytes(rest).map_or(SizeConstraint::Invalid, |val| {
+            SizeConstraint::Range {
+                min_inclusive: Some(val),
+                max_inclusive: None,
+            }
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        return parse_size_bytes(rest).map_or(SizeConstraint::Invalid, |val| {
+            SizeConstraint::Range {
+                min_inclusive: None,
+                max_inclusive: Some(val),
+            }
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return parse_size_bytes(rest).map_or(SizeConstraint::Invalid, |val| {
+            if val == u64::MAX {
+                SizeConstraint::Invalid
+            } else {
+                SizeConstraint::Range {
+                    min_inclusive: Some(val + 1),
+                    max_inclusive: None,
+                }
+            }
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        return parse_size_bytes(rest).map_or(SizeConstraint::Invalid, |val| {
+            if val == 0 {
+                SizeConstraint::Invalid
+            } else {
+                SizeConstraint::Range {
+                    min_inclusive: None,
+                    max_inclusive: Some(val - 1),
+                }
+            }
+        });
+    }
+    let exact_raw = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    parse_size_bytes(exact_raw).map_or(SizeConstraint::Invalid, |val| SizeConstraint::Range {
+        min_inclusive: Some(val),
+        max_inclusive: Some(val),
+    })
+}
+
+fn parse_size_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(trimmed.len());
+    let (num_str, unit_str) = trimmed.split_at(split);
+    if num_str.is_empty() || num_str == "." {
+        return None;
+    }
+    let unit = unit_str.trim().to_ascii_lowercase();
+    let multiplier: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
+        "kib" => 1_024,
+        "mib" => 1_024 * 1_024,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "tib" => 1_024 * 1_024 * 1_024 * 1_024,
+        _ => return None,
+    };
+    if !num_str.contains('.') {
+        let value = num_str.parse::<u64>().ok()?;
+        return Some(value.saturating_mul(multiplier));
+    }
+    let value = num_str.parse::<f64>().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let scaled = value * multiplier as f64;
+    if !scaled.is_finite() || scaled >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(scaled.round() as u64)
+    }
+}
+
+impl SizeConstraint {
+    fn matches(&self, size_bytes: u64) -> bool {
+        match *self {
+            Self::Invalid => false,
+            Self::Range {
+                min_inclusive,
+                max_inclusive,
+            } => {
+                min_inclusive.is_none_or(|min| size_bytes >= min)
+                    && max_inclusive.is_none_or(|max| size_bytes <= max)
+            }
+        }
+    }
+}
+
+fn parse_date_constraint(spec: &str) -> DateModifiedConstraint {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return DateModifiedConstraint::Invalid;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "today" => return DateModifiedConstraint::Today,
+        "yesterday" => return DateModifiedConstraint::Yesterday,
+        _ => {}
+    }
+    if let Some(days_part) = lower
+        .strip_prefix("last")
+        .and_then(|rest| rest.strip_suffix('d'))
+        && let Ok(days) = days_part.parse::<u32>()
+    {
+        return DateModifiedConstraint::LastDays(days);
+    }
+    if let Some((min_raw, max_raw)) = trimmed.split_once("..") {
+        let min_inclusive = if min_raw.trim().is_empty() {
+            None
+        } else {
+            let Some(date) = parse_iso_date(min_raw) else {
+                return DateModifiedConstraint::Invalid;
+            };
+            Some(date)
+        };
+        let max_inclusive = if max_raw.trim().is_empty() {
+            None
+        } else {
+            let Some(date) = parse_iso_date(max_raw) else {
+                return DateModifiedConstraint::Invalid;
+            };
+            Some(date)
+        };
+        if min_inclusive.is_none() && max_inclusive.is_none() {
+            return DateModifiedConstraint::Invalid;
+        }
+        return DateModifiedConstraint::Range {
+            min_inclusive,
+            max_inclusive,
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        return parse_iso_date(rest).map_or(DateModifiedConstraint::Invalid, |date| {
+            DateModifiedConstraint::Range {
+                min_inclusive: Some(date),
+                max_inclusive: None,
+            }
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        return parse_iso_date(rest).map_or(DateModifiedConstraint::Invalid, |date| {
+            DateModifiedConstraint::Range {
+                min_inclusive: None,
+                max_inclusive: Some(date),
+            }
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return parse_iso_date(rest).map_or(
+            DateModifiedConstraint::Invalid,
+            DateModifiedConstraint::After,
+        );
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        return parse_iso_date(rest).map_or(
+            DateModifiedConstraint::Invalid,
+            DateModifiedConstraint::Before,
+        );
+    }
+    let exact_raw = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    parse_iso_date(exact_raw).map_or(DateModifiedConstraint::Invalid, |date| {
+        DateModifiedConstraint::Range {
+            min_inclusive: Some(date),
+            max_inclusive: Some(date),
+        }
+    })
+}
+
+fn parse_iso_date(raw: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()
+}
+
+fn local_day_start_ms(date: NaiveDate) -> Option<i64> {
+    let dt = date.and_hms_opt(0, 0, 0)?;
+    Local
+        .from_local_datetime(&dt)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&dt).latest())
+        .map(|resolved| resolved.timestamp_millis())
+}
+
+fn local_day_end_ms(date: NaiveDate) -> Option<i64> {
+    if let Some(next_day) = date.succ_opt()
+        && let Some(next_start) = local_day_start_ms(next_day)
+    {
+        return Some(next_start.saturating_sub(1));
+    }
+    let dt = date.and_hms_milli_opt(23, 59, 59, 999)?;
+    Local
+        .from_local_datetime(&dt)
+        .latest()
+        .or_else(|| Local.from_local_datetime(&dt).earliest())
+        .map(|resolved| resolved.timestamp_millis())
+}
+
+impl DateModifiedConstraint {
+    fn matches(&self, unix_ms: i64, now: DateTime<Local>) -> bool {
+        let today = now.date_naive();
+        match *self {
+            Self::Invalid => false,
+            Self::Today => {
+                local_day_start_ms(today).is_some_and(|start| unix_ms >= start)
+                    && local_day_end_ms(today).is_some_and(|end| unix_ms <= end)
+            }
+            Self::Yesterday => today.pred_opt().is_some_and(|yesterday| {
+                local_day_start_ms(yesterday).is_some_and(|start| unix_ms >= start)
+                    && local_day_end_ms(yesterday).is_some_and(|end| unix_ms <= end)
+            }),
+            Self::LastDays(days) => now
+                .checked_sub_signed(Duration::days(i64::from(days)))
+                .is_none_or(|cutoff| unix_ms >= cutoff.timestamp_millis()),
+            Self::Range {
+                min_inclusive,
+                max_inclusive,
+            } => {
+                min_inclusive
+                    .is_none_or(|min| local_day_start_ms(min).is_some_and(|start| unix_ms >= start))
+                    && max_inclusive
+                        .is_none_or(|max| local_day_end_ms(max).is_some_and(|end| unix_ms <= end))
+            }
+            Self::After(date) => local_day_end_ms(date).is_some_and(|end| unix_ms > end),
+            Self::Before(date) => local_day_start_ms(date).is_some_and(|start| unix_ms < start),
         }
     }
 }

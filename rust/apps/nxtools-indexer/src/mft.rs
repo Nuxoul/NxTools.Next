@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use nxtools_finder::search_char_mask;
 
 #[cfg(test)]
@@ -16,7 +17,7 @@ mod cache;
 mod initial_build_tests;
 mod time_metadata;
 #[cfg(windows)]
-pub(crate) use time_metadata::read_last_write_by_id;
+pub(crate) use time_metadata::{FileMetadata, read_metadata_by_id};
 
 pub(crate) use cache::{
     cleanup_published_snapshot, load_system_snapshot, persist_system_delta, persist_system_snapshot,
@@ -68,6 +69,7 @@ impl MftEntryRef<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compact_snapshot(snapshot: &MftSnapshot) -> MftSnapshot {
     let mut entries = Vec::with_capacity(snapshot.visible_len());
     for index in 0..snapshot.base_len() {
@@ -110,7 +112,7 @@ fn compact_system_snapshot_with(
     snapshot: &MftSnapshot,
     persist: impl Fn(&mut MftSnapshot) -> Result<()>,
 ) -> Result<MftSnapshot> {
-    let mut compacted = compact_snapshot(snapshot);
+    let mut compacted = MftSnapshot::compaction_shell(snapshot);
     persist(&mut compacted)?;
     cache::reopen_persisted_snapshot(compacted)
 }
@@ -128,10 +130,20 @@ pub(crate) struct MftOverlay {
     pub deleted: HashSet<u64>,
 }
 
+pub(super) struct PersistedRecordFields {
+    pub identity: Option<MftIdentity>,
+    pub path_len: usize,
+    pub name_len: usize,
+    pub size_bytes: Option<u64>,
+    pub modified_at_unix_ms: Option<i64>,
+    pub is_directory: bool,
+}
+
 #[derive(Clone, Debug)]
 enum MftBase {
     Owned(Arc<Vec<MftEntry>>),
     Mapped(Arc<cache::MappedSnapshot>),
+    Compacted(Arc<MftSnapshot>),
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +164,7 @@ pub(crate) struct MftSnapshot {
 }
 
 impl MftSnapshot {
+    #[cfg(test)]
     pub(crate) fn from_entries(
         mount_point: impl Into<String>,
         journal_id: Option<u64>,
@@ -223,6 +236,24 @@ impl MftSnapshot {
         }
     }
 
+    fn compaction_shell(source: &MftSnapshot) -> Self {
+        Self {
+            mount_point: source.mount_point.clone(),
+            journal_id: source.journal_id,
+            next_usn: source.next_usn,
+            base_next_usn: source.next_usn,
+            base: MftBase::Compacted(Arc::new(source.clone())),
+            owned_name_masks: None,
+            search_data: None,
+            overlay: MftOverlay::default(),
+            visible_count: source.visible_count,
+            reference_index: Arc::new(HashMap::new()),
+            children_index: Arc::new(HashMap::new()),
+            cache_path: None,
+            delta_checkpoint: Arc::new(Mutex::new(None)),
+        }
+    }
+
     fn from_mapped(
         mount_point: String,
         journal_id: Option<u64>,
@@ -277,6 +308,7 @@ impl MftSnapshot {
         match &self.base {
             MftBase::Owned(entries) => entries.len(),
             MftBase::Mapped(mapped) => mapped.len(),
+            MftBase::Compacted(_) => self.visible_count,
         }
     }
 
@@ -284,6 +316,7 @@ impl MftSnapshot {
         match &self.base {
             MftBase::Owned(entries) => entries.get(index).map(MftEntry::as_ref),
             MftBase::Mapped(mapped) => mapped.entry(index),
+            MftBase::Compacted(_) => None,
         }
     }
 
@@ -291,6 +324,7 @@ impl MftSnapshot {
         match &self.base {
             MftBase::Owned(entries) => entries.get(index).map(|entry| entry.name.as_str()),
             MftBase::Mapped(mapped) => mapped.name(index),
+            MftBase::Compacted(_) => None,
         }
     }
 
@@ -298,13 +332,54 @@ impl MftSnapshot {
         match &self.base {
             MftBase::Owned(_) => self.owned_name_masks.as_ref()?.get(index).copied(),
             MftBase::Mapped(mapped) => mapped.name_mask(index),
+            MftBase::Compacted(_) => None,
         }
     }
 
     fn owned_entries(&self) -> Option<&[MftEntry]> {
         match &self.base {
             MftBase::Owned(entries) => Some(entries),
-            MftBase::Mapped(_) => None,
+            MftBase::Mapped(_) | MftBase::Compacted(_) => None,
+        }
+    }
+
+    fn compaction_source(&self) -> Option<&MftSnapshot> {
+        match &self.base {
+            MftBase::Compacted(source) => Some(source),
+            MftBase::Owned(_) | MftBase::Mapped(_) => None,
+        }
+    }
+
+    fn base_row_meta(&self, index: usize) -> Option<(Option<MftIdentity>, usize, usize)> {
+        match &self.base {
+            MftBase::Owned(entries) => entries
+                .get(index)
+                .map(|entry| (entry.identity, entry.name.len(), entry.path.len())),
+            MftBase::Mapped(mapped) => mapped.row_identity_and_lengths(index),
+            MftBase::Compacted(_) => None,
+        }
+    }
+
+    fn base_record_fields(&self, index: usize) -> Option<PersistedRecordFields> {
+        match &self.base {
+            MftBase::Owned(entries) => entries.get(index).map(|entry| PersistedRecordFields {
+                identity: entry.identity,
+                path_len: entry.path.len(),
+                name_len: entry.name.len(),
+                size_bytes: entry.size_bytes,
+                modified_at_unix_ms: entry.modified_at_unix_ms,
+                is_directory: entry.is_directory,
+            }),
+            MftBase::Mapped(mapped) => mapped.record_fields(index),
+            MftBase::Compacted(_) => None,
+        }
+    }
+
+    fn base_path(&self, index: usize) -> Option<&str> {
+        match &self.base {
+            MftBase::Owned(entries) => entries.get(index).map(|entry| entry.path.as_str()),
+            MftBase::Mapped(mapped) => mapped.path_of(index),
+            MftBase::Compacted(_) => None,
         }
     }
 
@@ -324,6 +399,7 @@ impl MftSnapshot {
             MftBase::Mapped(mapped) => mapped
                 .find_by_reference(file_reference)
                 .map(MftEntryRef::to_owned),
+            MftBase::Compacted(source) => source.visible_entry(file_reference),
         }
     }
 
@@ -335,13 +411,36 @@ impl MftSnapshot {
                 .cloned()
                 .unwrap_or_default(),
             MftBase::Mapped(mapped) => mapped.children(parent_reference),
+            MftBase::Compacted(_) => Vec::new(),
         }
+    }
+
+    pub(crate) fn base_child_rows(&self, parent_reference: u64) -> Vec<usize> {
+        match &self.base {
+            MftBase::Owned(_) => self
+                .children_index
+                .get(&parent_reference)
+                .map(|children| {
+                    children
+                        .iter()
+                        .filter_map(|reference| self.reference_index.get(reference).copied())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            MftBase::Mapped(mapped) => mapped.child_rows(parent_reference),
+            MftBase::Compacted(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_owned_without_identities(&self) -> bool {
+        matches!(self.base, MftBase::Owned(_)) && self.reference_index.is_empty()
     }
 
     pub(crate) fn contains_base_reference(&self, file_reference: u64) -> bool {
         match &self.base {
             MftBase::Owned(_) => self.reference_index.contains_key(&file_reference),
             MftBase::Mapped(mapped) => mapped.find_by_reference(file_reference).is_some(),
+            MftBase::Compacted(source) => source.visible_entry(file_reference).is_some(),
         }
     }
 
@@ -365,21 +464,47 @@ struct RawMftRecord {
     parent_reference: u64,
     name: String,
     is_directory: bool,
+    size_bytes: Option<u64>,
     modified_at_unix_ms: Option<i64>,
 }
 
 #[cfg(any(windows, test))]
 // Injection seam shared by production enumeration and synthetic native-boundary fixtures.
+#[cfg_attr(not(test), allow(dead_code))]
 fn hydrate_record_times_while(
     records: &mut [RawMftRecord],
     mut read: impl FnMut(u64, i64) -> Result<Option<i64>>,
+    is_current: &impl Fn() -> bool,
+) -> Result<bool> {
+    hydrate_record_metadata_while(
+        records,
+        |reference, usn| {
+            Ok(time_metadata::FileMetadata {
+                modified_at_unix_ms: read(reference, usn)?,
+                size_bytes: None,
+            })
+        },
+        is_current,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn hydrate_record_metadata_while(
+    records: &mut [RawMftRecord],
+    mut read: impl FnMut(u64, i64) -> Result<time_metadata::FileMetadata>,
     is_current: &impl Fn() -> bool,
 ) -> Result<bool> {
     for (index, record) in records.iter_mut().enumerate() {
         if !is_current() {
             return Ok(false);
         }
-        record.modified_at_unix_ms = read(record.file_reference, record.last_usn)?;
+        let metadata = read(record.file_reference, record.last_usn)?;
+        record.modified_at_unix_ms = metadata.modified_at_unix_ms;
+        record.size_bytes = if record.is_directory {
+            None
+        } else {
+            metadata.size_bytes
+        };
         if index.is_multiple_of(64) {
             std::thread::yield_now();
         }
@@ -463,7 +588,11 @@ fn unsorted_entries_from_records(mount_point: &str, records: Vec<RawMftRecord>) 
                 path,
                 name: record.name,
                 is_directory: record.is_directory,
-                size_bytes: None,
+                size_bytes: if record.is_directory {
+                    None
+                } else {
+                    record.size_bytes
+                },
                 modified_at_unix_ms: record.modified_at_unix_ms,
             });
         }
@@ -579,6 +708,7 @@ fn parse_enumeration_batch(buffer: &[u8]) -> Result<(u64, Vec<RawMftRecord>)> {
                     parent_reference: read_u64(buffer, offset + 16)?,
                     name,
                     is_directory: read_u32(buffer, offset + 52)? & 0x10 != 0,
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                 });
             }
@@ -720,7 +850,7 @@ mod windows {
 
     use super::{
         MftSnapshot, RawMftRecord, SnapshotConstructor, enumerate_initial_snapshot,
-        hydrate_record_times_while, parse_enumeration_batch,
+        hydrate_record_metadata_while, parse_enumeration_batch,
     };
 
     const ENUMERATION_BUFFER_BYTES: usize = 1024 * 1024;
@@ -859,9 +989,9 @@ mod windows {
             // bounded raw blocks on this worker, never from interactive search.
             let metadata_started = Instant::now();
             metadata_rows += batch.len();
-            let _ = hydrate_record_times_while(
+            let _ = hydrate_record_metadata_while(
                 &mut batch,
-                |reference, usn| times.last_write(reference, usn),
+                |reference, usn| times.read_metadata(reference, usn),
                 &|| true,
             )?;
             metadata_elapsed += metadata_started.elapsed();
@@ -974,6 +1104,7 @@ mod tests {
                         parent_reference,
                         name: name.into(),
                         is_directory,
+                        size_bytes: None,
                         modified_at_unix_ms: Some(1),
                     },
                 )
@@ -1059,6 +1190,7 @@ mod tests {
                 parent_reference: 5,
                 name: "notes.txt".into(),
                 is_directory: false,
+                size_bytes: None,
                 modified_at_unix_ms: None,
             },
             RawMftRecord {
@@ -1067,6 +1199,7 @@ mod tests {
                 parent_reference: 5,
                 name: "denied.txt".into(),
                 is_directory: false,
+                size_bytes: None,
                 modified_at_unix_ms: None,
             },
         ];
@@ -1109,6 +1242,7 @@ mod tests {
             parent_reference: 5,
             name: "notes.txt".into(),
             is_directory: false,
+            size_bytes: None,
             modified_at_unix_ms: None,
         }];
         assert!(
@@ -1134,6 +1268,7 @@ mod tests {
                     file_reference: 5,
                     parent_reference: 5,
                     name: ".".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: true,
                 },
@@ -1142,6 +1277,7 @@ mod tests {
                     file_reference: 10,
                     parent_reference: 5,
                     name: "Work".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: true,
                 },
@@ -1150,6 +1286,7 @@ mod tests {
                     file_reference: 11,
                     parent_reference: 10,
                     name: "Budget.xlsx".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: false,
                 },
@@ -1254,6 +1391,7 @@ mod tests {
                     file_reference: (3_u64 << 48) | 10,
                     parent_reference: root_reference,
                     name: "Work".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: true,
                 },
@@ -1262,6 +1400,7 @@ mod tests {
                     file_reference: (8_u64 << 48) | 11,
                     parent_reference: (3_u64 << 48) | 10,
                     name: "Budget.xlsx".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: false,
                 },
@@ -1287,6 +1426,7 @@ mod tests {
                     file_reference: 10,
                     parent_reference: 11,
                     name: "first".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: true,
                 },
@@ -1295,6 +1435,7 @@ mod tests {
                     file_reference: 11,
                     parent_reference: 10,
                     name: "second".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: true,
                 },
@@ -1303,6 +1444,7 @@ mod tests {
                     file_reference: 12,
                     parent_reference: 99,
                     name: "orphan.txt".into(),
+                    size_bytes: None,
                     modified_at_unix_ms: None,
                     is_directory: false,
                 },

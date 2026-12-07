@@ -32,7 +32,7 @@
       || type.includes("mpegurl")
       || type.includes("dash+xml")
       || type.includes("mp4")
-      || type.includes("octet-stream");
+      || type.includes("octet-stream") || type === "text/vtt" || type === "text/srt" || type.includes("subrip") || type.includes("x-ssa") || type.includes("x-ass") || type.includes("ttml");
   }
 
   function isOverlayMediaMime(mime) {

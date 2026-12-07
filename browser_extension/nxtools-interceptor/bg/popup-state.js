@@ -87,7 +87,7 @@ function resourcesForPopup(activeTabId) {
   };
 }
 
-async function buildPopupState(preferredMediaIndex = null, currentView = "tasks") {
+async function buildPopupState(preferredMediaIndex = null, currentView = "tasks", deepScan = false) {
   const settings = await getSettings();
   await ensurePersistentResourcesLoaded();
   const status = await checkApiStatus();
@@ -96,7 +96,7 @@ async function buildPopupState(preferredMediaIndex = null, currentView = "tasks"
   const shouldScanPage = currentView === "resources" || currentView === "advanced";
   const shouldReadMedia = currentView === "advanced";
   if (settings.captureResources !== false && tabId > 0 && shouldScanPage) {
-    await scanTabForResources(tabId);
+    await scanTabForResources(tabId, Boolean(deepScan));
   }
 
   const resources = resourcesForPopup(tabId);

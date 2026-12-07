@@ -146,7 +146,7 @@ internal sealed partial class ElevatedDirectoryNavigationClient
         var started = Stopwatch.GetTimestamp();
         InputDiagnostic(input.CorrelationId, "paste_started");
         var response = SendRequest(new(input.CorrelationId, "paste_input", null, null,
-            PasteInput: input), TimeSpan.FromSeconds(3), out var dispatched);
+            PasteInput: input), TimeSpan.FromSeconds(3), out var dispatched, waitForRendezvous: true);
         InputDiagnostic(input.CorrelationId,
             response?.Success == true ? "paste_completed" : dispatched ? "paste_failed" : "paste_unavailable",
             Stopwatch.GetElapsedTime(started).TotalMilliseconds, response?.NativeErrorCode);

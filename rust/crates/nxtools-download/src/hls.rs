@@ -1,21 +1,39 @@
 use thiserror::Error;
 use url::Url;
 
-use crate::{DownloadProbe, HlsProbe, HlsVariantProbe};
+use crate::{DownloadProbe, HlsAudioTrackProbe, HlsProbe, HlsVariantProbe};
 
 pub(crate) const MAX_HLS_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_HLS_VARIANTS: usize = 32;
+pub const MAX_HLS_AUDIO_TRACKS: usize = 64;
 pub const MAX_HLS_VARIANT_URL_BYTES: usize = 8 * 1024;
 pub const MAX_HLS_ATTRIBUTE_BYTES: usize = 512;
 pub const MAX_HLS_PROBE_SERIALIZED_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_HLS_MEDIA_SEGMENTS: usize = 10_000;
 pub(crate) const MAX_HLS_MEDIA_URL_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HLS_MAP_BYTE_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HlsMediaPlaylist {
     pub final_url: String,
     pub media_sequence: u64,
     pub segments: Vec<HlsMediaSegment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HlsByteRange {
+    pub length: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HlsMapSegment {
+    pub url: String,
+    pub map_slot: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_range: Option<HlsByteRange>,
+    #[serde(default, skip_serializing_if = "HlsSegmentEncryption::is_none")]
+    pub encryption: HlsSegmentEncryption,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -25,16 +43,25 @@ pub(crate) struct HlsMediaSegment {
     pub url: String,
     pub duration_millis: u64,
     pub encryption: HlsSegmentEncryption,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<HlsMapSegment>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum HlsSegmentEncryption {
+    #[default]
     None,
     Aes128 {
         key_url: String,
         key_slot: u32,
         explicit_iv: Option<[u8; 16]>,
     },
+}
+
+impl HlsSegmentEncryption {
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
 }
 
 pub(crate) fn validate_hls_probe_size(probe: &DownloadProbe) -> Result<(), HlsProbeError> {
@@ -59,6 +86,7 @@ pub(crate) fn parse_hls_probe(playlist_url: &Url, bytes: &[u8]) -> Result<HlsPro
 
     let lines = text.lines().map(str::trim).collect::<Vec<_>>();
     let mut variants = Vec::new();
+    let mut audio_tracks = Vec::new();
     let mut has_media_segment = false;
     let mut index = 0;
     while index < lines.len() {
@@ -92,6 +120,46 @@ pub(crate) fn parse_hls_probe(playlist_url: &Url, bytes: &[u8]) -> Result<HlsPro
                 audio_group: bounded_optional_attribute(&attributes, "AUDIO")?,
                 subtitles_group: bounded_optional_attribute(&attributes, "SUBTITLES")?,
             });
+        } else if let Some(attributes) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let attributes = parse_attributes(attributes)?;
+            let media_type = attribute(&attributes, "TYPE")
+                .ok_or(HlsProbeError::InvalidManifest("media tag TYPE is missing"))?;
+            if media_type.eq_ignore_ascii_case("AUDIO") {
+                if audio_tracks.len() >= MAX_HLS_AUDIO_TRACKS {
+                    return Err(HlsProbeError::TooManyVariants);
+                }
+                let group_id = bounded_attribute(&attributes, "GROUP-ID")?
+                    .filter(|value| !value.is_empty())
+                    .ok_or(HlsProbeError::InvalidManifest("audio GROUP-ID is missing"))?
+                    .to_owned();
+                let name = bounded_attribute(&attributes, "NAME")?
+                    .filter(|value| !value.is_empty())
+                    .ok_or(HlsProbeError::InvalidManifest("audio NAME is missing"))?
+                    .to_owned();
+                let language = bounded_optional_attribute(&attributes, "LANGUAGE")?;
+                let track_url = bounded_optional_attribute(&attributes, "URI")?
+                    .map(|uri| {
+                        let resolved =
+                            resolve_http_url(playlist_url, &uri, "audio media URI is invalid")?;
+                        if resolved.as_str().len() > MAX_HLS_VARIANT_URL_BYTES {
+                            return Err(HlsProbeError::MetadataTooLarge);
+                        }
+                        Ok(resolved.to_string())
+                    })
+                    .transpose()?;
+                let is_default = attribute(&attributes, "DEFAULT")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("YES"));
+                let autoselect = attribute(&attributes, "AUTOSELECT")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("YES"));
+                audio_tracks.push(HlsAudioTrackProbe {
+                    group_id,
+                    name,
+                    language,
+                    playlist_url: track_url,
+                    is_default,
+                    autoselect,
+                });
+            }
         } else if line.starts_with("#EXTINF:") {
             let uri = following_media_uri(&lines, index)?;
             resolve_http_url(playlist_url, uri, "media segment URI is invalid")?;
@@ -113,6 +181,7 @@ pub(crate) fn parse_hls_probe(playlist_url: &Url, bytes: &[u8]) -> Result<HlsPro
     Ok(HlsProbe {
         is_master: !variants.is_empty(),
         variants,
+        audio_tracks,
     })
 }
 
@@ -156,6 +225,8 @@ pub(crate) fn parse_hls_media_playlist(
     let mut resolved_url_bytes = 0_usize;
     let mut encryption = HlsSegmentEncryption::None;
     let mut next_key_slot = 0_u32;
+    let mut current_map: Option<HlsMapSegment> = None;
+    let mut next_map_slot = 0_u32;
     for line in lines.into_iter().skip(1) {
         if line.is_empty() {
             continue;
@@ -222,8 +293,41 @@ pub(crate) fn parse_hls_media_playlist(
             };
             continue;
         }
-        if line.starts_with("#EXT-X-MAP:") {
-            return Err(HlsProbeError::UnsupportedFeature("initialization_map"));
+        if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
+            let attributes = parse_attributes(value)?;
+            let map_uri = bounded_attribute(&attributes, "URI")?
+                .filter(|value| !value.is_empty())
+                .ok_or(HlsProbeError::InvalidManifest(
+                    "initialization map URI is missing",
+                ))?;
+            let map_url =
+                resolve_http_url(playlist_url, map_uri, "initialization map URI is invalid")?;
+            if map_url.as_str().len() > MAX_HLS_VARIANT_URL_BYTES {
+                return Err(HlsProbeError::MetadataTooLarge);
+            }
+            let previous_same_range = current_map
+                .as_ref()
+                .filter(|previous| previous.url == map_url.as_str())
+                .and_then(|previous| previous.byte_range);
+            let byte_range = bounded_attribute(&attributes, "BYTERANGE")?
+                .map(|raw| parse_hls_byte_range(raw, previous_same_range))
+                .transpose()?;
+            if let HlsSegmentEncryption::Aes128 { explicit_iv: None, .. } = &encryption {
+                return Err(HlsProbeError::InvalidManifest(
+                    "encrypted initialization map requires an explicit IV",
+                ));
+            }
+            let map_slot = next_map_slot;
+            next_map_slot = next_map_slot
+                .checked_add(1)
+                .ok_or(HlsProbeError::TooManyMediaSegments)?;
+            current_map = Some(HlsMapSegment {
+                url: map_url.to_string(),
+                map_slot,
+                byte_range,
+                encryption: encryption.clone(),
+            });
+            continue;
         }
         if line.starts_with("#EXT-X-BYTERANGE:") {
             return Err(HlsProbeError::UnsupportedFeature("byte_range"));
@@ -247,6 +351,9 @@ pub(crate) fn parse_hls_media_playlist(
         if let HlsSegmentEncryption::Aes128 { key_url, .. } = &encryption {
             resolved_url_bytes = resolved_url_bytes.saturating_add(key_url.len());
         }
+        if let Some(map) = &current_map {
+            resolved_url_bytes = resolved_url_bytes.saturating_add(map.url.len());
+        }
         if resolved_url_bytes > MAX_HLS_MEDIA_URL_BYTES {
             return Err(HlsProbeError::MetadataTooLarge);
         }
@@ -261,6 +368,7 @@ pub(crate) fn parse_hls_media_playlist(
             url: url.to_string(),
             duration_millis,
             encryption: encryption.clone(),
+            map: current_map.clone(),
         });
     }
     if pending_duration.is_some() {
@@ -423,6 +531,38 @@ fn bounded_optional_attribute(
         .map(str::to_owned))
 }
 
+fn parse_hls_byte_range(
+    raw: &str,
+    previous_same_range: Option<HlsByteRange>,
+) -> Result<HlsByteRange, HlsProbeError> {
+    let (length_str, offset_str) = match raw.split_once('@') {
+        Some((length, offset)) => (length, Some(offset)),
+        None => (raw, None),
+    };
+    let length = length_str
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|length| *length > 0 && *length <= MAX_HLS_MAP_BYTE_RANGE_BYTES)
+        .ok_or(HlsProbeError::InvalidManifest(
+            "initialization map byte range length is invalid",
+        ))?;
+    let offset = match offset_str {
+        Some(offset) => offset.trim().parse::<u64>().map_err(|_| {
+            HlsProbeError::InvalidManifest("initialization map byte range offset is invalid")
+        })?,
+        None => previous_same_range
+            .and_then(|previous| previous.offset.checked_add(previous.length))
+            .unwrap_or(0),
+    };
+    if offset.checked_add(length).is_none() {
+        return Err(HlsProbeError::InvalidManifest(
+            "initialization map byte range overflows u64",
+        ));
+    }
+    Ok(HlsByteRange { length, offset })
+}
+
 fn parse_u64(value: Option<&str>) -> Option<u64> {
     value?.parse().ok()
 }
@@ -507,6 +647,7 @@ high/index.m3u8
             media: Some(crate::DownloadMediaProbe::Hls(HlsProbe {
                 is_master: true,
                 variants: Vec::new(),
+                audio_tracks: Vec::new(),
             })),
             resolution: None,
             server_observation: None,
@@ -623,7 +764,7 @@ d.ts
     #[test]
     fn unsupported_hls_transfer_features_fail_with_typed_reasons() {
         let base = Url::parse("https://example.test/vod/index.m3u8").expect("base URL");
-        let cases: [(&[u8], HlsProbeError); 4] = [
+        let cases: [(&[u8], HlsProbeError); 3] = [
             (
                 b"#EXTM3U\n#EXTINF:4,\na.ts\n",
                 HlsProbeError::UnsupportedFeature("live_playlist"),
@@ -631,10 +772,6 @@ d.ts
             (
                 b"#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key.bin\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n",
                 HlsProbeError::UnsupportedFeature("encryption_method"),
-            ),
-            (
-                b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\na.m4s\n#EXT-X-ENDLIST\n",
-                HlsProbeError::UnsupportedFeature("initialization_map"),
             ),
             (
                 b"#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:100@0\na.ts\n#EXT-X-ENDLIST\n",
@@ -645,5 +782,138 @@ d.ts
         for (manifest, expected) in cases {
             assert_eq!(parse_hls_media_playlist(&base, manifest), Err(expected));
         }
+    }
+
+    #[test]
+    fn ext_x_map_associates_fmp4_init_segments_and_byte_ranges() {
+        let playlist = parse_hls_media_playlist(
+            &Url::parse("https://example.test/vod/index.m3u8").expect("base URL"),
+            br#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"
+#EXTINF:4.0,
+seg0.m4s
+#EXTINF:4.0,
+seg1.m4s
+#EXT-X-MAP:URI="init-2.mp4"
+#EXTINF:4.0,
+seg2.m4s
+#EXT-X-ENDLIST
+"#,
+        )
+        .expect("parse fMP4 media playlist");
+
+        assert_eq!(
+            playlist.segments[0].map,
+            Some(HlsMapSegment {
+                url: "https://example.test/vod/init.mp4".into(),
+                map_slot: 0,
+                byte_range: Some(HlsByteRange {
+                    length: 720,
+                    offset: 0,
+                }),
+                encryption: HlsSegmentEncryption::None,
+            })
+        );
+        assert_eq!(playlist.segments[1].map, playlist.segments[0].map);
+        assert_eq!(
+            playlist.segments[2].map,
+            Some(HlsMapSegment {
+                url: "https://example.test/vod/init-2.mp4".into(),
+                map_slot: 1,
+                byte_range: None,
+                encryption: HlsSegmentEncryption::None,
+            })
+        );
+
+        let missing_uri = parse_hls_media_playlist(
+            &Url::parse("https://example.test/vod/index.m3u8").expect("base URL"),
+            b"#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"10@0\"\n#EXTINF:1,\na.m4s\n#EXT-X-ENDLIST\n",
+        )
+        .expect_err("reject map without URI");
+        assert_eq!(
+            missing_uri,
+            HlsProbeError::InvalidManifest("initialization map URI is missing")
+        );
+
+        let zero_len = parse_hls_media_playlist(
+            &Url::parse("https://example.test/vod/index.m3u8").expect("base URL"),
+            b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"0@0\"\n#EXTINF:1,\na.m4s\n#EXT-X-ENDLIST\n",
+        )
+        .expect_err("reject zero byte range length");
+        assert_eq!(
+            zero_len,
+            HlsProbeError::InvalidManifest("initialization map byte range length is invalid")
+        );
+    }
+
+    #[test]
+    fn ext_x_media_audio_tracks_are_parsed_and_matched_by_group() {
+        let probe = parse_hls_probe(
+            &Url::parse("https://example.test/stream/master.m3u8").expect("base URL"),
+            br#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=YES,URI="audio/en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Main",LANGUAGE="zh",DEFAULT=YES,AUTOSELECT=YES,URI="audio/zh.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Subs",URI="subs/en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.64001f",AUDIO="aac"
+video/720p.m3u8
+"#,
+        )
+        .expect("parse master playlist with EXT-X-MEDIA");
+
+        assert!(probe.is_master);
+        assert_eq!(probe.variants.len(), 1);
+        assert_eq!(probe.audio_tracks.len(), 2);
+        let selected = probe
+            .default_audio_track_for_variant(&probe.variants[0])
+            .expect("select default audio track");
+        assert_eq!(selected.name, "Main");
+        assert_eq!(
+            selected.playlist_url.as_deref(),
+            Some("https://example.test/stream/audio/zh.m3u8")
+        );
+    }
+
+    #[test]
+    fn encrypted_ext_x_map_captures_key_and_requires_explicit_iv() {
+        let base = Url::parse("https://example.test/vod/index.m3u8").expect("base URL");
+        let parsed = parse_hls_media_playlist(
+            &base,
+            br#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x000102030405060708090a0b0c0d0e0f
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+seg0.m4s
+#EXT-X-ENDLIST
+"#,
+        )
+        .expect("parse encrypted EXT-X-MAP with explicit IV");
+        let map = parsed.segments[0].map.as_ref().expect("map segment");
+        assert_eq!(
+            map.encryption,
+            HlsSegmentEncryption::Aes128 {
+                key_url: "https://example.test/vod/key.bin".into(),
+                key_slot: 0,
+                explicit_iv: Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            }
+        );
+
+        let missing_iv = parse_hls_media_playlist(
+            &base,
+            br#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+seg0.m4s
+#EXT-X-ENDLIST
+"#,
+        )
+        .expect_err("reject encrypted EXT-X-MAP without explicit IV per RFC 8216");
+        assert_eq!(
+            missing_iv,
+            HlsProbeError::InvalidManifest("encrypted initialization map requires an explicit IV")
+        );
     }
 }

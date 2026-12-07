@@ -57,7 +57,7 @@ Bad: infer completeness from a contiguous discovered suffix, concatenate `.z01`,
 
 - Protocol `ref18_strict_shapes_identity_and_metadata_bounds`: strict shapes, redacted Debug, native metadata, ordinal/generation rejection.
 - IPC `ref18_original_router_reserves_cancel_and_waits_for_actual_terminal`: full queue, fair/coalesced Cancel, no long timeout, ACK preserves reservation, actual terminal releases, old origin rejects.
-- Desktop `tools::raw_join::tests::ref18_`: actual Archive Browser PopupMenu entry and absent Other Tools tile, default menu semantics, inputs/buttons/Dialog/IME, first Enter and first Space after observed semantic Confirm focus, Escape/back/no-Start, repeat/no-duplicate, stale/deferred reply, picker/focus, minimum viewport/footer, caption close/cleanup/late success and real menu cache-hit/reopen.
+- Desktop `tools::raw_join::tests::ref18_`: actual Archive Browser PopupMenu entry (not listed as an Other Tools card), default menu semantics, inputs/buttons/Dialog/IME, first Enter and first Space after observed semantic Confirm focus, Escape/back/no-Start, repeat/no-duplicate, stale/deferred reply, picker/focus, minimum viewport/footer, caption close/cleanup/late success and real menu cache-hit/reopen.
 - C# exact reviewed `--fixtures "raw numbered join"` LIST then identical RUN: later-part byte-exact readback; family/source/output refusals with zero preflight content IO; >buffer streaming/read-write maxima/one content pass; cancellation/write112/cleanup/handle reopen; original serial reader Ping/clipboard-parse response and physical drain.
 
 Owned TestPlatform/native fixtures do not establish physical IME/DPI/provider, human visual, installed/Release or full-workspace acceptance. Never execute joined output.

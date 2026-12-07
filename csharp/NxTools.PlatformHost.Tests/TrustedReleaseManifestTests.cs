@@ -223,12 +223,17 @@ internal static class TrustedReleaseManifestTests
         }
         fixture.Sign();
         using var verified = fixture.Verify();
-        Require(verified.Files.Count == 14, "All five archive deployment members must be authenticated.");
+        Require(verified.Files.Count == 20, "All five archive deployment members, external font assets, and Win11 shell assets must be authenticated.");
         return Task.CompletedTask;
     }
 
     internal static readonly string[] ArchiveMembers = ["NxTools.ArchiveWorker.exe", "NxTools.ShellSelectionHelper.exe",
         "NxTools.ShellSelectionHelper.dll", "NxTools.ShellSelectionHelper.deps.json", "NxTools.ShellSelectionHelper.runtimeconfig.json"];
+    internal static readonly string[] FontMembers = ["fonts/SarasaUiSC-Regular.ttf", "fonts/OFL-Sarasa-Gothic.txt"];
+    internal static readonly string[] Win11ShellMembers = [
+        "win11-shell/AppxManifest.xml", "win11-shell/NxTools.ShellSparse.msix",
+        "win11-shell/Assets/Square44x44Logo.png", "win11-shell/Assets/Square150x150Logo.png"
+    ];
     private static void Require(bool condition, string message)
     { if (!condition) throw new InvalidOperationException(message); }
     private static void Reject<T>(Action action) where T : Exception
@@ -251,9 +256,11 @@ internal static class TrustedReleaseManifestTests
         internal ReleaseFixture(bool includeArchive = true)
         {
             Directory.CreateDirectory(Path.Combine(Package, "browser_extension", "nxtools-interceptor"));
+            Directory.CreateDirectory(Path.Combine(Package, "fonts"));
+            Directory.CreateDirectory(Path.Combine(Package, "win11-shell", "Assets"));
             File.WriteAllText(Key, rsa.ExportPkcs8PrivateKeyPem());
-            foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" })
-                File.WriteAllBytes(Path.Combine(Package, name), Encoding.UTF8.GetBytes("synthetic release artifact: " + name));
+            foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" }.Concat(FontMembers).Concat(Win11ShellMembers))
+                File.WriteAllBytes(Path.Combine(Package, name.Replace('/', Path.DirectorySeparatorChar)), Encoding.UTF8.GetBytes("synthetic release artifact: " + name));
             if (includeArchive) foreach (var name in ArchiveMembers)
                 File.WriteAllText(Path.Combine(Package, name), "synthetic " + name);
         }

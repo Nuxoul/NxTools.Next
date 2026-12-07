@@ -18,7 +18,7 @@ impl MainWindow {
         }
     }
 
-    fn ensure_extension_manager(
+    pub(super) fn ensure_extension_manager(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -241,14 +241,13 @@ impl MainWindow {
                                 .debug_selector(|| "main-window-controls".into())
                                 .h_full()
                                 .flex()
-                                .child(self.window_control(MainWindowControl::Minimize, theme))
-                                .child(
-                                    self.window_control(
-                                        maximize_control(window.is_maximized()),
-                                        theme,
-                                    ),
-                                )
-                                .child(self.window_control(MainWindowControl::Close, theme)),
+                                .child(self.window_control(MainWindowControl::Minimize, theme, cx))
+                                .child(self.window_control(
+                                    maximize_control(window.is_maximized()),
+                                    theme,
+                                    cx,
+                                ))
+                                .child(self.window_control(MainWindowControl::Close, theme, cx)),
                         ),
                 )
                 .into_any_element(),
@@ -256,12 +255,18 @@ impl MainWindow {
         .into_any_element()
     }
 
-    pub(crate) fn window_control(&self, control: MainWindowControl, theme: Theme) -> AnyElement {
+    pub(crate) fn window_control(
+        &self,
+        control: MainWindowControl,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let platform = self.platform.clone();
         let window_handle = self.native_window_handle;
         let system_settings = Rc::clone(&self.system_settings);
         let detail_owner = self.downloads.clone();
         let detail_scope = self.download_detail_scope.clone();
+        let main_owner = cx.entity().downgrade();
         window_control(control, theme, move |_, window, cx| {
             let correlation_id = uuid::Uuid::new_v4();
             if matches!(control, MainWindowControl::Close) {
@@ -311,6 +316,13 @@ impl MainWindow {
                             .is_err()
                         {
                             cx.quit();
+                        } else {
+                            let main_owner = main_owner.clone();
+                            cx.defer(move |cx| {
+                                let _ = main_owner.update(cx, |main, cx| {
+                                    main.set_window_visible(false, cx);
+                                });
+                            });
                         }
                     } else {
                         cx.quit();

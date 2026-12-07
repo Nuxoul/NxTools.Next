@@ -88,10 +88,11 @@ fn currency_catalog_all_bundled_codes_and_new_runtime_codes_parse_locally() {
     let mut updated = catalog.clone();
     updated.insert("NEWCOIN".into(), "New Coin".into());
     assert_eq!(
-        parse_amounts_in("5newcoin", &updated).expect("runtimecatalog")[0].currency,
+        parse_amounts_in("5 NEWCOIN", &updated).expect("runtimecatalog")[0].currency,
         "NEWCOIN"
     );
-    assert!(parse_amounts("5newcoin").is_none());
+    assert!(parse_amounts_in("5newcoin", &updated).is_none());
+    assert!(parse_amounts("5 NEWCOIN").is_none());
     assert!(choice_label("USD", "US Dollar").contains("美刀"));
     assert!(choice_label("KRW", "South Korean Won").contains("韩元"));
 }
@@ -328,4 +329,108 @@ fn currency_catalog_captured_provider_pair_all_entries_validate_without_network(
     assert_eq!(snapshot.names.len(), 339);
     assert_eq!(snapshot.names.len(), snapshot.rates.len());
     assert!((snapshot.rates["KRW"] - 199.29046727).abs() < 1e-8);
+}
+
+#[test]
+fn currency_thousands_commas_strict_word_boundaries_and_yen_disambiguation() {
+    // Legal thousands-separator commas
+    for (text, expected_val, expected_code) in [
+        ("$1,299.99", 1299.99, "USD"),
+        ("¥12,800", 12800.0, "CNY"),
+        ("1,000,000 USD", 1_000_000.0, "USD"),
+        ("-1,234,567.5 USD", -1_234_567.5, "USD"),
+    ] {
+        let parsed = parse_amounts(text).unwrap_or_else(|| panic!("thousands {text}"));
+        assert_eq!(parsed.len(), 1, "{text}");
+        assert!((parsed[0].value - expected_val).abs() < 1e-9, "{text}");
+        assert_eq!(parsed[0].currency, expected_code, "{text}");
+    }
+
+    // Comma-separated multi-amounts remain intact
+    for (text, expected) in [
+        ("$10, €20", vec![(10.0, "USD"), (20.0, "EUR")]),
+        ("100 USD, 200 EUR", vec![(100.0, "USD"), (200.0, "EUR")]),
+        ("$1,299.99, €20", vec![(1299.99, "USD"), (20.0, "EUR")]),
+        ("$10,$20", vec![(10.0, "USD"), (20.0, "USD")]),
+    ] {
+        let parsed = parse_amounts(text).unwrap_or_else(|| panic!("multi {text}"));
+        let got: Vec<(f64, &str)> = parsed
+            .iter()
+            .map(|a| (a.value, a.currency.as_str()))
+            .collect();
+        assert_eq!(got, expected, "{text}");
+    }
+
+    // Invalid thousands groupings must be rejected
+    for bad in ["$1,23", "$1,2345", "$1234,567", "$0,500", "1,23 USD"] {
+        assert!(parse_amounts(bad).is_none(), "invalid comma grouping {bad}");
+    }
+
+    // Ordinary words / versions / short identifiers must NOT false-trigger 339 catalog codes
+    for false_positive in [
+        "php 8.3",
+        "Php 8.3",
+        "2pi",
+        "2PI",
+        "100 all",
+        "All 100",
+        "val 42",
+        "Val 42",
+        "2 cup",
+        "top 10",
+        "Top 10",
+        "try 3",
+        "Try 3",
+        "usd_10",
+        "100 USD_2",
+        "rmbfoo 10",
+    ] {
+        assert!(
+            parse_amounts(false_positive).is_none(),
+            "false positive must be rejected: {false_positive}"
+        );
+    }
+
+    // Explicit uppercase non-common codes still work with word boundary
+    assert_eq!(parse_amounts("PHP 100").expect("PHP")[0].currency, "PHP");
+    assert_eq!(parse_amounts("TRY 50").expect("TRY")[0].currency, "TRY");
+
+    // Configurable ¥/￥ default currency + explicit context cues override default
+    let catalog = bundled_catalog();
+    assert_eq!(
+        parse_amounts_with_yen("¥12,800", catalog, YenSymbolCurrency::Cny).expect("cny default")[0]
+            .currency,
+        "CNY"
+    );
+    assert_eq!(
+        parse_amounts_with_yen("￥12,800", catalog, YenSymbolCurrency::Jpy).expect("jpy default")[0]
+            .currency,
+        "JPY"
+    );
+    for text in [
+        "¥1,000 日元",
+        "¥1,000円",
+        "日元 ¥1,000",
+        "JP¥1,000",
+        "JP￥1,000",
+        "JPY ¥1,000",
+        "1000円",
+    ] {
+        let parsed = parse_amounts_with_yen(text, catalog, YenSymbolCurrency::Cny)
+            .unwrap_or_else(|| panic!("explicit jpy cue {text}"));
+        assert_eq!(parsed[0].currency, "JPY", "{text}");
+    }
+    for text in [
+        "¥1,000 人民币",
+        "¥1,000元",
+        "人民币 ¥1,000",
+        "CN¥1,000",
+        "CN￥1,000",
+        "¥1,000 RMB",
+        "CNY ¥1,000",
+    ] {
+        let parsed = parse_amounts_with_yen(text, catalog, YenSymbolCurrency::Jpy)
+            .unwrap_or_else(|| panic!("explicit cny cue {text}"));
+        assert_eq!(parsed[0].currency, "CNY", "{text}");
+    }
 }

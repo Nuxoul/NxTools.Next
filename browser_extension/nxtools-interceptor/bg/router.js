@@ -10,6 +10,7 @@
 const CONTENT_MESSAGE_TYPES = new Set([
   "content_media_resource",
   "content_page_context_changed",
+  "content_bypass_hint",
   "content_blob_download_request",
   "content_direct_download_request",
   "content_send_latest_resource",
@@ -86,6 +87,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     });
     return true;
+  }
+
+  if (message.type === "content_bypass_hint") {
+    recordBypassHint(sender.tab?.id || 0);
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (message.type === "content_page_context_changed") {
@@ -169,7 +176,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "content_direct_download_request") {
     void (async () => {
       const settings = await getSettings();
-      const url = String(message.url || "");
+      const url = NxToolsCapturePolicy.resolveDownloadableUrl(message.url);
 
       if (!isHttpUrl(url)) {
         return { ok: false, fallbackToBrowser: true, message: "不是 HTTP/HTTPS 下载链接" };
@@ -258,7 +265,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "drop_target_download") {
     void (async () => {
-      const url = String(message.url || "");
+      const url = NxToolsCapturePolicy.resolveDownloadableUrl(message.url);
       if (!isHttpUrl(url)) {
         return { ok: false, message: "拖放内容不是 HTTP/HTTPS 链接" };
       }
@@ -291,7 +298,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "popup_get_state") {
     const index = Number.isInteger(message.mediaIndex) ? message.mediaIndex : null;
-    void buildPopupState(index, String(message.currentView || "tasks")).then(sendResponse, (error) => {
+    void buildPopupState(index, String(message.currentView || "tasks"), Boolean(message.deepScan)).then(sendResponse, (error) => {
       sendResponse({ ok: false, message: error instanceof Error ? error.message : "读取扩展状态失败" });
     });
     return true;
@@ -320,10 +327,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "popup_save_settings") {
+    const previousContextMenuEnabled = cachedSettings.contextMenuEnabled !== false;
     const next = sanitizeSettings(message.settings);
     void chrome.storage.local.set(next).then(async () => {
       cachedSettings = next;
       settingsLoaded = true;
+      if ((next.contextMenuEnabled !== false) !== previousContextMenuEnabled) {
+        createContextMenus(next.contextMenuEnabled !== false);
+      }
       sendResponse(await buildPopupState(null, String(message.currentView || "settings")));
     }, (error) => {
       sendResponse({

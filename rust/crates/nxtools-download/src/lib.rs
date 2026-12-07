@@ -16,13 +16,16 @@ mod media;
 mod message;
 mod organization;
 mod rate_limit;
+mod remote_zip;
 mod request_policy;
 mod resolution;
 mod storage;
 mod transfer_statistics;
 
 pub use artifact::{ArtifactAllocation, SegmentWriter, SegmentedArtifact, SegmentedArtifactError};
-pub use capacity::{DownloadStorageCapacityError, DownloadStorageRequirement};
+pub use capacity::{
+    DownloadStorageCapacityError, DownloadStorageRequirement, available_storage_bytes,
+};
 pub use dash::{
     MAX_DASH_FIELD_BYTES, MAX_DASH_MANIFEST_BYTES, MAX_DASH_PROBE_SERIALIZED_BYTES,
     MAX_DASH_REPRESENTATIONS, MAX_DASH_SEGMENTS, MAX_DASH_URL_BYTES,
@@ -61,11 +64,16 @@ pub use message::{
     DownloadQueueAction, DownloadQueuePlacement, DownloadRouteKind, DownloadSegmentProgress,
     DownloadServerObservation, DownloadSnapshot, DownloadSubmitMode, DownloadTaskAction,
     DownloadTaskDetail, DownloadTaskSummary, DownloadTaskTimelineEntry, DownloadTaskTimelineEvent,
-    HlsProbe, HlsVariantProbe, MAX_BROWSER_BATCH_ITEMS,
+    DownloadUrlRefreshContext, HlsAudioTrackProbe, HlsProbe, HlsVariantProbe,
+    MAX_BROWSER_BATCH_ITEMS,
 };
 pub use nxtools_network::{NetworkOperationSnapshot, NetworkPolicy, NetworkPolicyError};
 pub use organization::{DownloadOrganizationPolicy, DownloadOrganizationPolicyError};
 pub use rate_limit::{DownloadRateLimitError, DownloadRateLimiter};
+pub use remote_zip::{
+    REMOTE_ZIP_EOCD_WINDOW_BYTES, REMOTE_ZIP_MAX_CENTRAL_DIRECTORY_BYTES, REMOTE_ZIP_MAX_ENTRIES,
+    RemoteZipEntry, RemoteZipError, RemoteZipPreview, sanitize_remote_zip_relative_path,
+};
 pub use request_policy::{
     DownloadHttpPolicy, DownloadHttpPolicyError, MAX_DEFAULT_COOKIE_BYTES,
     MAX_DEFAULT_HEADER_COUNT, MAX_DEFAULT_HEADER_TEXT_BYTES, is_download_transport_owned_header,
@@ -155,11 +163,20 @@ pub struct DownloadAdaptiveSegmentPolicy {
 pub enum DownloadRequestMedia {
     Hls(HlsDownloadRequest),
     Dash(DashDownloadRequest),
+    RemoteZip(RemoteZipDownloadRequest),
+    PairedTracks(PairedTracksDownloadRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteZipDownloadRequest {
+    pub entry_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HlsDownloadRequest {
     pub playlist_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_playlist_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +184,25 @@ pub struct DashDownloadRequest {
     pub manifest_url: String,
     pub video_representation_id: Option<String>,
     pub audio_representation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedTrackSource {
+    pub source_url: String,
+    #[serde(default)]
+    pub headers: Vec<DownloadRequestHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedTracksDownloadRequest {
+    pub video: PairedTrackSource,
+    pub audio: PairedTrackSource,
 }
 
 impl Default for DownloadAdaptiveSegmentPolicy {
@@ -268,6 +304,18 @@ impl DownloadRequest {
             if hls.playlist_url.len() > MAX_HLS_VARIANT_URL_BYTES {
                 return Err(DownloadRequestError::MediaUrlTooLong);
             }
+            if let Some(audio_playlist_url) = hls.audio_playlist_url.as_deref() {
+                let parsed_audio = url::Url::parse(audio_playlist_url)
+                    .map_err(|_| DownloadRequestError::InvalidMediaUrl)?;
+                if !matches!(parsed_audio.scheme(), "http" | "https") {
+                    return Err(DownloadRequestError::UnsupportedMediaScheme(
+                        parsed_audio.scheme().to_owned(),
+                    ));
+                }
+                if audio_playlist_url.len() > MAX_HLS_VARIANT_URL_BYTES {
+                    return Err(DownloadRequestError::MediaUrlTooLong);
+                }
+            }
         }
         if let Some(DownloadRequestMedia::Dash(dash)) = self.media.as_ref() {
             let manifest_url = url::Url::parse(&dash.manifest_url)
@@ -290,6 +338,55 @@ impl DownloadRequest {
                 .any(|identity| identity.is_empty() || identity.len() > MAX_DASH_FIELD_BYTES)
             {
                 return Err(DownloadRequestError::InvalidMediaSelection);
+            }
+        }
+        if let Some(DownloadRequestMedia::RemoteZip(remote_zip)) = self.media.as_ref() {
+            if remote_zip.entry_paths.is_empty() {
+                return Err(DownloadRequestError::MissingMediaSelection);
+            }
+            if remote_zip.entry_paths.len() > REMOTE_ZIP_MAX_ENTRIES
+                || remote_zip
+                    .entry_paths
+                    .iter()
+                    .any(|path| sanitize_remote_zip_relative_path(path).is_err())
+            {
+                return Err(DownloadRequestError::InvalidMediaSelection);
+            }
+        }
+        if let Some(DownloadRequestMedia::PairedTracks(paired)) = self.media.as_ref() {
+            for track in [&paired.video, &paired.audio] {
+                let track_url = url::Url::parse(&track.source_url)
+                    .map_err(|_| DownloadRequestError::InvalidMediaUrl)?;
+                if !matches!(track_url.scheme(), "http" | "https") {
+                    return Err(DownloadRequestError::UnsupportedMediaScheme(
+                        track_url.scheme().to_owned(),
+                    ));
+                }
+                if track.source_url.len() > MAX_DASH_URL_BYTES {
+                    return Err(DownloadRequestError::MediaUrlTooLong);
+                }
+                if track.headers.len() > MAX_DEFAULT_HEADER_COUNT
+                    || track
+                        .headers
+                        .iter()
+                        .map(|header| header.name.len() + header.value.len())
+                        .sum::<usize>()
+                        > MAX_DEFAULT_HEADER_TEXT_BYTES
+                    || track.headers.iter().any(|header| {
+                        request_policy::validate_header(&header.name, &header.value).is_err()
+                    })
+                    || track.cookie.as_deref().is_some_and(|value| {
+                        value.len() > MAX_DEFAULT_COOKIE_BYTES
+                            || value.contains(['\r', '\n'])
+                            || !request_policy::is_valid_header_value(value)
+                    })
+                    || track.referrer.as_deref().is_some_and(|value| {
+                        value.contains(['\r', '\n'])
+                            || !request_policy::is_valid_header_value(value)
+                    })
+                {
+                    return Err(DownloadRequestError::InvalidHeader);
+                }
             }
         }
         if self.headers.len() > MAX_DEFAULT_HEADER_COUNT
@@ -367,6 +464,10 @@ pub enum DownloadRequestError {
     InvalidHeader,
     #[error("download category identity is invalid")]
     InvalidCategory,
+}
+
+pub fn is_valid_windows_file_name(file_name: &str) -> bool {
+    is_safe_windows_file_name(file_name)
 }
 
 pub(crate) fn is_safe_windows_file_name(file_name: &str) -> bool {
@@ -1058,7 +1159,7 @@ impl DownloadStatus {
             Self::Verifying => {
                 matches!(next, Self::Completed | Self::Failed | Self::Cancelled)
             }
-            Self::Failed => matches!(next, Self::Waiting | Self::Cancelled),
+            Self::Failed => matches!(next, Self::Paused | Self::Waiting | Self::Cancelled),
             Self::Completed | Self::Cancelled => false,
         }
     }
@@ -1149,6 +1250,8 @@ pub struct DownloadTask {
     completion_intention: DownloadCompletionIntention,
     #[serde(default, skip_serializing_if = "is_zero")]
     completion_attempt: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    skip_probe: bool,
 }
 
 impl DownloadTask {
@@ -1165,6 +1268,7 @@ impl DownloadTask {
             resolution: None,
             completion_intention: DownloadCompletionIntention::default(),
             completion_attempt: 0,
+            skip_probe: false,
         }
     }
 
@@ -1204,6 +1308,14 @@ impl DownloadTask {
         self.completion_attempt = attempt;
     }
 
+    pub const fn skip_probe(&self) -> bool {
+        self.skip_probe
+    }
+
+    pub(crate) fn set_skip_probe(&mut self, skip_probe: bool) {
+        self.skip_probe = skip_probe;
+    }
+
     pub const fn transfer_statistics(&self) -> Option<DownloadTransferStatistics> {
         self.transfer_statistics
     }
@@ -1223,8 +1335,24 @@ impl DownloadTask {
         &self.request
     }
 
-    pub(crate) fn set_source_url(&mut self, source_url: String, now_unix_ms: i64) {
+    pub(crate) fn apply_refreshed_source(
+        &mut self,
+        source_url: String,
+        context: Option<DownloadUrlRefreshContext>,
+        now_unix_ms: i64,
+    ) {
         self.request.source_url = source_url;
+        if let Some(context) = context {
+            if let Some(headers) = context.headers {
+                self.request.headers = headers;
+            }
+            if let Some(cookie) = context.cookie {
+                self.request.cookie = Some(cookie);
+            }
+            if let Some(referrer) = context.referrer {
+                self.request.referrer = Some(referrer);
+            }
+        }
         self.updated_at_unix_ms = now_unix_ms;
     }
 
@@ -1248,6 +1376,17 @@ impl DownloadTask {
 
     pub(crate) fn set_file_name(&mut self, file_name: String, now_unix_ms: i64) {
         self.request.file_name = Some(file_name);
+        self.updated_at_unix_ms = now_unix_ms;
+    }
+
+    pub(crate) fn set_save_directory(
+        &mut self,
+        save_directory: PathBuf,
+        explicit: bool,
+        now_unix_ms: i64,
+    ) {
+        self.request.save_directory = save_directory;
+        self.request.save_directory_explicit = explicit;
         self.updated_at_unix_ms = now_unix_ms;
     }
 
@@ -1308,6 +1447,7 @@ impl DownloadTask {
             resolution: None,
             completion_intention: DownloadCompletionIntention::default(),
             completion_attempt: 0,
+            skip_probe: false,
         };
         task.validate_invariants()?;
         Ok(task)
@@ -1337,6 +1477,10 @@ impl DownloadTask {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl<'de> Deserialize<'de> for DownloadTask {

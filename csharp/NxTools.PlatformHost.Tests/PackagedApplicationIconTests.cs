@@ -53,10 +53,8 @@ internal static class PackagedApplicationIconTests
                 "Only IShellItemImageFactory ICONONLY on the original STA is allowed.");
             using (var stream = File.OpenRead(first.Data!))
             {
-                var png = new System.Windows.Media.Imaging.PngBitmapDecoder(stream,
-                    System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames[0];
-                Assert(png.PixelWidth == 32 && png.PixelHeight == 32, "Actual HBITMAP pixels survive PNG publication.");
+                using var png = System.Drawing.Image.FromStream(stream, false, true);
+                Assert(png.Width == 32 && png.Height == 32, "Actual HBITMAP pixels survive PNG publication.");
             }
             Assert(Extract(First).Data == first.Data && native.Creates == 1, "Same key reuses original IconCache.");
             var second = Extract(Second);

@@ -1138,3 +1138,278 @@ fn quick_launch_result_tween_waits_for_the_real_viewport_without_a_timer(cx: &mu
         assert!(!panel.result_entrances.is_active());
     });
 }
+
+#[gpui_kit::test]
+fn move_selection_between_previewable_items_keeps_visible_preview_without_hide_flicker(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (directory, application, endpoint) = quick_launch_application_fixture(cx);
+    let first_path = directory.path().join("first.txt");
+    let second_path = directory.path().join("second.txt");
+    std::fs::write(&first_path, "first preview body").expect("first file");
+    std::fs::write(&second_path, "second preview body").expect("second file");
+    let mut first = search_result("first.txt", ApplicationSource::IndexedFile);
+    first.entry.target = first_path.to_string_lossy().into_owned();
+    let mut second = search_result("second.txt", ApplicationSource::IndexedFile);
+    second.entry.target = second_path.to_string_lossy().into_owned();
+
+    let (panel, window) = quick_launch_panel_fixture(cx, vec![first.clone(), second.clone()]);
+    let preview_window = window.window_handle();
+    let preview_view = window.update(|_window, cx| {
+        cx.new(|_cx| {
+            QuickLaunchPreview::new(
+                QuickLaunchPreviewPayload {
+                    entry_id: first.entry.id.clone(),
+                    name: "first.txt".into(),
+                    target: first.entry.target.clone(),
+                    detail: first.entry.target.clone(),
+                    created_at: None,
+                    modified_at: None,
+                    body: QuickLaunchPreviewBody::Text {
+                        text: "first preview body".into(),
+                        truncated: false,
+                    },
+                },
+                application.downgrade(),
+            )
+        })
+    });
+    application.update(window, |app, _| {
+        app.preview.visible = true;
+        app.preview.displayed_entry_id = Some(first.entry.id.clone());
+        app.preview.hovered_entry_id = Some(first.entry.id.clone());
+        app.preview.window = Some(QuickLaunchPreviewWindow {
+            identity: QuickLaunchPreviewWindowIdentity {
+                gpui: preview_window,
+                native: 707,
+            },
+            view: preview_view.downgrade(),
+        });
+    });
+    panel.update_in(window, |panel, window, cx| {
+        panel.application = application.downgrade();
+        panel.move_selection(1, window, cx);
+    });
+    window.run_until_parked();
+
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        assert!(
+            !matches!(
+                envelope.message,
+                nxtools_protocol::Message::PlatformCommand(PlatformCommand::SetWindowVisibility(
+                    SetWindowVisibilityCommand { visible: false, .. }
+                ))
+            ),
+            "switching keyboard selection between previewable items must not emit SetWindowVisibility(false)"
+        );
+    }
+    application.read_with(window, |app, _| {
+        assert!(
+            app.preview.visible,
+            "preview must remain visible for in-place switch instead of hiding first"
+        );
+        assert_eq!(
+            app.preview.hovered_entry_id.as_deref(),
+            Some(second.entry.id.as_str())
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn quick_launch_navigation_supports_page_keys_ctrl_c_and_tab_action_toggle(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (_dir, application, endpoint) = quick_launch_application_fixture(cx);
+    let results = (0..15)
+        .map(|idx| {
+            let mut item = search_result(&format!("file-{idx}.txt"), ApplicationSource::IndexedFile);
+            item.entry.target = format!(r"C:\Work\file-{idx}.txt");
+            item
+        })
+        .collect::<Vec<_>>();
+    let (panel, window) = quick_launch_panel_fixture(cx, results);
+    panel.update_in(window, |panel, window, cx| {
+        panel.application = application.downgrade();
+        panel.visible_result_range = 0..5;
+        panel.focus_search(window, cx);
+        assert!(panel.handle_navigation_key("pagedown", Default::default(), window, cx));
+        assert_eq!(panel.selected, 5, "PageDown advances by visible page size");
+        assert!(panel.handle_navigation_key("pageup", Default::default(), window, cx));
+        assert_eq!(panel.selected, 0, "PageUp moves back by visible page size");
+
+        // Ctrl+K toggles action mode on and back off without hijacking native Tab focus traversal.
+        assert!(
+            !panel.handle_navigation_key("tab", Default::default(), window, cx),
+            "Tab remains available for native GPUI focus traversal"
+        );
+        assert!(panel.handle_navigation_key(
+            "k",
+            gpui_kit::Modifiers::control(),
+            window,
+            cx
+        ));
+        assert!(panel.action_mode.is_some(), "Ctrl+K enters action mode");
+        assert!(panel.handle_navigation_key(
+            "k",
+            gpui_kit::Modifiers::control(),
+            window,
+            cx
+        ));
+        assert!(panel.action_mode.is_none(), "second Ctrl+K exits action mode");
+
+        // Ctrl+C with non-empty text selection inside search input must NOT hijack copy.
+        panel.search_input.update(cx, |input, cx| {
+            input.set_value("hello", window, cx);
+            use gpui_kit::EntityInputHandler as _;
+            input.set_selected_text_range(0..5, window, cx);
+        });
+        assert!(
+            !panel.handle_navigation_key(
+                "c",
+                gpui_kit::Modifiers::control(),
+                window,
+                cx
+            ),
+            "Ctrl+C must leave text copy alone when search input has a selection"
+        );
+
+        // Ctrl+C with collapsed caret copies the selected result's path.
+        panel.search_input.update(cx, |input, cx| {
+            use gpui_kit::EntityInputHandler as _;
+            input.set_selected_text_range(5..5, window, cx);
+        });
+        assert!(panel.handle_navigation_key(
+            "c",
+            gpui_kit::Modifiers::control(),
+            window,
+            cx
+        ));
+    });
+    window.run_until_parked();
+    let mut saw_copy = false;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if matches!(
+            envelope.message,
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::PasteText(ref cmd))
+                if !cmd.paste_after_write && cmd.text == r"C:\Work\file-0.txt"
+        ) {
+            saw_copy = true;
+        }
+    }
+    assert!(
+        saw_copy,
+        "Ctrl+C with no search selection must copy the selected result path"
+    );
+}
+
+#[gpui_kit::test]
+fn request_catalog_refresh_respects_cooldown_window_for_repeated_summons(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (_dir, application, endpoint) = quick_launch_application_fixture(cx);
+    // Drain any initial commands.
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+
+    application.update(cx, |app, cx| {
+        app.request_catalog_refresh(cx);
+    });
+    let mut first_queries = 0usize;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if matches!(
+            envelope.message,
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::QueryInstalledApplications)
+        ) {
+            first_queries += 1;
+        }
+    }
+    assert_eq!(first_queries, 1, "first summon triggers QueryInstalledApplications");
+
+    // Simulate completion of the first refresh and summon again immediately within cooldown.
+    application.update(cx, |app, cx| {
+        app.catalog_refresh_in_progress = false;
+        app.pending_installed_applications = None;
+        app.request_catalog_refresh(cx);
+    });
+    let mut second_queries = 0usize;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if matches!(
+            envelope.message,
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::QueryInstalledApplications)
+        ) {
+            second_queries += 1;
+        }
+    }
+    assert_eq!(
+        second_queries, 0,
+        "summon inside 60s cooldown must not resend QueryInstalledApplications"
+    );
+}
+
+#[gpui_kit::test]
+fn action_mode_page_navigation_skips_disabled_items_and_copy_command_uses_command_copy(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let mut target = search_result("deploy.ps1", ApplicationSource::IndexedFile);
+    target.entry.target = r"C:\Work\deploy.ps1".into();
+    let (panel, window) = quick_launch_panel_fixture(cx, vec![target.clone()]);
+    panel.update_in(window, |panel, window, cx| {
+        let mut mode = QuickLaunchActionMode::enter(target, String::new(), 0);
+        // Replace items with 11 rows where index 8 (the default PageDown target) and
+        // index 9 are disabled, and index 10 is enabled; index 0..=1 are disabled on PageUp.
+        let mut items = Vec::new();
+        for idx in 0..11 {
+            let enabled = !matches!(idx, 0 | 1 | 8 | 9);
+            items.push(QuickLaunchActionItem {
+                action: Some(QuickLaunchAction::Open),
+                label: format!("Action {idx}").into(),
+                icon: None,
+                icon_path: None,
+                enabled,
+                submenu: None,
+                section_label: None,
+                divider_before: false,
+            });
+        }
+        mode.current_level_mut().shell_pending = false;
+        mode.current_level_mut().items = items;
+        mode.current_level_mut().selected = 0;
+        panel.action_mode = Some(mode);
+
+        // From 0, PageDown (+8 -> 8 disabled, 9 disabled) skips forward along paging direction to 10.
+        assert!(panel.handle_navigation_key("pagedown", Default::default(), window, cx));
+        assert_eq!(
+            panel.action_mode.as_ref().expect("mode").selected(),
+            10,
+            "PageDown from 0 targeting disabled index 8 must skip disabled items forward to 10"
+        );
+        // PageUp from 3 (-8 -> 0 disabled, 1 disabled) reverses to nearest enabled index 2.
+        panel.action_mode.as_mut().expect("mode").current_level_mut().selected = 3;
+        assert!(panel.handle_navigation_key("pageup", Default::default(), window, cx));
+        assert_eq!(
+            panel.action_mode.as_ref().expect("mode").selected(),
+            2,
+            "PageUp targeting disabled index 0 must skip disabled items to nearest enabled index 2"
+        );
+        // Disable index 10 as well and test PageDown from 2 -> target 10 and tail 8..=10 disabled -> reverses to 7.
+        panel.action_mode.as_mut().expect("mode").current_level_mut().items[10].enabled = false;
+        assert!(panel.handle_navigation_key("pagedown", Default::default(), window, cx));
+        assert_eq!(
+            panel.action_mode.as_ref().expect("mode").selected(),
+            7,
+            "PageDown when target and tail are disabled must reverse to nearest enabled item 7 instead of getting stuck"
+        );
+    });
+
+    assert_eq!(
+        keep_open_copy_status_message(&QuickLaunchAction::CopyCommand, "git status"),
+        "已复制命令：git status"
+    );
+    assert_eq!(
+        keep_open_copy_status_message(&QuickLaunchAction::CopyPath, r"C:\Work\deploy.ps1"),
+        r"已复制路径：C:\Work\deploy.ps1"
+    );
+}

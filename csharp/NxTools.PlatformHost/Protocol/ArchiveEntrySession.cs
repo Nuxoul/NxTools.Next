@@ -43,7 +43,7 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
     {
         this.cache = cache; this.log = log; this.utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         runner = ArchiveWorkerRunner.ForBrowserEntry(helper, OnRunner, log);
-        authorizationTimer = new System.Threading.Timer(_ => ExpireAuthorizations(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        authorizationTimer = new System.Threading.Timer(_ => ExpireAuthorizations(), null, Timeout.Infinite, Timeout.Infinite);
     }
     internal static ArchiveEntrySession ForOwnedTestPackage(string root, IPlatformLog? log = null, Func<DateTimeOffset>? utcNow = null) => new(ArchiveReadHelper.OwnedPackage(root), ArchiveEntryCache.ForOwnedTestCache(root), log, utcNow);
     internal void ProbeWriteForFixture(Action<int> probe)=>runner.OutputWriteCheckpointProbe=probe;
@@ -195,7 +195,7 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
                 item.Category is "source_changed" or "source_unavailable" ? item.Category : pending.Failure ??
                 (item.Category == "success" && pending.Complete && (pending.Command.Action == "authorize" ? item.FilesCommitted == 0 && pending.Relative is null && pending.Lease is null && pending.SuppliedSecret is not null : item.FilesCommitted == 1 && pending.Relative is not null) ? null : ArchiveReadSession.Map(item.Category));
             if (code == "source_changed" && pending.AuthorizationId is { } changedId && authorizations.Remove(changedId, out var changedGrant)) {
-                changedGrant.Dispose(); AuthorizationDiagnostic("source_changed", changedGrant.Command);
+                changedGrant.Dispose(); SyncAuthorizationTimerLocked(); AuthorizationDiagnostic("source_changed", changedGrant.Command);
             }
             Finish(pending, code, item.CleanupComplete, pending.FailureNative ?? item.NativeErrorCode);
         }
@@ -232,6 +232,7 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
                 if (code is null && cleanup && pending.Complete && pending.SuppliedSecret is { } secret && authorizations.Count < 8) {
                     authorization = pending.Command.OperationId;
                     authorizations.Add(authorization.Value, new(pending.Command, secret, utcNow().AddSeconds(120)));
+                    SyncAuthorizationTimerLocked();
                     pending.SuppliedSecret = null;
                 } else code ??= "authorization_failed";
             }
@@ -265,7 +266,7 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
     internal void Stop() {
         lock (gate) {
             if (stopped) return;
-            stopped = true; externalStop.Cancel(); authorizationTimer.Dispose();
+            stopped = true; authorizationTimerRunning = false; externalStop.Cancel(); authorizationTimer.Dispose();
             foreach (var use in external.Values) use.Done.TrySetResult(OpenResult(use, false, "disconnected"));
             foreach (var grant in authorizations.Values) grant.Dispose(); authorizations.Clear();
             foreach (var item in active.Values) { item.Cancelled = true; item.PasswordTicket = null; ClearSuppliedSecret(item); } runner.Stop();

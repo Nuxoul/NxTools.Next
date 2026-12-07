@@ -53,9 +53,10 @@ internal sealed class FloatingAssistantCoordinator : IDisposable
     private readonly uint _peer;
     private readonly Func<ProtocolEnvelope, bool> _publish;
     private readonly IPlatformLog _log;
-    private readonly Thread _thread;
+    private const int WmWake = 0x8001;
+    private Thread? _thread;
+    private IntPtr _wakeWindow;
     private readonly CancellationTokenSource _pickerStop = new();
-    private readonly ManualResetEventSlim _ready = new();
     private FloatingAssistantCommand? _lease;
     private FloatingAssistantInputSurface? _input;
     // A stopped pipe's failed deletion still consumes the same process-wide image slot.
@@ -89,10 +90,21 @@ internal sealed class FloatingAssistantCoordinator : IDisposable
         _peer = peer;
         _publish = publish;
         _log = log;
-        _thread = new Thread(Loop) { IsBackground = true, Name = "NxTools.FloatingAssistant.OLE" };
-        _thread.SetApartmentState(ApartmentState.STA);
-        _thread.Start();
-        if (!_ready.Wait(TimeSpan.FromSeconds(5))) { _stopping = true; throw new InvalidOperationException("Floating STA failed to start."); }
+    }
+
+    internal bool IsLoopRunningForTest { get { lock (_gate) return _thread is not null; } }
+
+    private void EnsureWorkerLocked()
+    {
+        if (_thread is not null)
+        {
+            if (_wakeWindow != IntPtr.Zero) Native.PostMessageW(_wakeWindow, WmWake, IntPtr.Zero, IntPtr.Zero);
+            return;
+        }
+        var thread = new Thread(Loop) { IsBackground = true, Name = "NxTools.FloatingAssistant.OLE" };
+        thread.SetApartmentState(ApartmentState.STA);
+        _thread = thread;
+        thread.Start();
     }
 
     internal Task<WindowsCommandResult> Dispatch(ProtocolEnvelope envelope)
@@ -137,6 +149,7 @@ internal sealed class FloatingAssistantCoordinator : IDisposable
             var work = new Work(command, id, started, completion);
             if (cleanup && (_queued >= 16 || _cleanupPending is not null)) _cleanupPending = work;
             else { _pending.Enqueue(work); _queued++; }
+            EnsureWorkerLocked();
             result = completion.Task;
         }
         Log("accepted", id, command, started);
@@ -158,70 +171,175 @@ internal sealed class FloatingAssistantCoordinator : IDisposable
             if (_stopping || _queued >= 16) return Task.FromResult(false);
             _queued++;
             _fixtureCallbacks.Enqueue((captured, completion));
+            EnsureWorkerLocked();
         }
         return completion.Task;
     }
+
+    private sealed class WakeWindow : NativeWindow
+    {
+        private readonly Action _wake;
+        internal WakeWindow(Action wake)
+        {
+            _wake = wake;
+            CreateHandle(new CreateParams { Parent = new IntPtr(-3) });
+        }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmWake) { _wake(); return; }
+            base.WndProc(ref m);
+        }
+    }
+
     private void Loop()
     {
+        var currentThread = Thread.CurrentThread;
         _ownerThread = Environment.CurrentManagedThreadId;
         using var context = new ApplicationContext();
-        using var timer = new System.Windows.Forms.Timer { Interval = 25 };
+        using var observationTimer = new System.Windows.Forms.Timer { Interval = 500 };
         var stopCleaned = false;
-        timer.Tick += (_, _) =>
+        var idleExit = false;
+        var draining = false;
+        var wakePending = false;
+        WakeWindow? wake = null;
+
+        void HandleStopTick()
         {
-            if (_stopping)
+            if (!stopCleaned)
             {
-                if (!stopCleaned)
-                {
-                    try { Cleanup(); }
-                    catch (Exception error) when (error is COMException or Win32Exception or InvalidOperationException)
-                    { /* Cleanup's finally retains staged ownership; stopped receipts still drain. */ }
-                    finally { DrainStoppedRequests(); stopCleaned = true; }
-                }
-                if (Environment.TickCount64 - _lastObservation >= 500)
-                {
-                    _lastObservation = Environment.TickCount64;
-                    RetryDropCleanup();
-                }
-                // The original STA remains the cleanup owner after Dispose's bounded join.
-                if (_drops.Count == 0) context.ExitThread();
-                return;
+                try { Cleanup(); }
+                catch (Exception error) when (error is COMException or Win32Exception or InvalidOperationException)
+                { /* Cleanup's finally retains staged ownership; stopped receipts still drain. */ }
+                finally { DrainStoppedRequests(); stopCleaned = true; }
             }
-            // Retire/stop invalidates admission on the reader; only this STA touches native state.
-            Work? work;
-            (FloatingAssistantDropData Data, TaskCompletionSource<bool> Completion)? fixture;
-            lock (_gate)
-            {
-                fixture = _fixtureCallbacks.Count > 0 ? _fixtureCallbacks.Dequeue() : null;
-                work = fixture is null && _pending.Count > 0 ? _pending.Dequeue() : null;
-                if (fixture is not null || work is not null) _queued--;
-                if (_cleanupPending is { } cleanup && _queued < 16)
-                {
-                    _pending.Enqueue(cleanup);
-                    _cleanupPending = null;
-                    _queued++;
-                }
-            }
-            if (fixture is { } request)
-            {
-                try { request.Completion.TrySetResult(ReceiveDrop(request.Data)); }
-                catch (Exception error) { request.Completion.TrySetException(error); }
-            }
-            if (work is not null) Execute(work);
-            // Native observation is bounded at 500ms, independent of hidden/fullscreen input.
             if (Environment.TickCount64 - _lastObservation >= 500)
             {
                 _lastObservation = Environment.TickCount64;
                 RetryDropCleanup();
-                Observe();
             }
+            if (_drops.Count == 0)
+            {
+                observationTimer.Stop();
+                lock (_gate) { if (ReferenceEquals(_thread, currentThread)) _wakeWindow = IntPtr.Zero; }
+                context.ExitThread();
+            }
+            else if (!observationTimer.Enabled)
+            {
+                observationTimer.Start();
+            }
+        }
+
+        void DrainAndTick()
+        {
+            if (draining) { wakePending = true; return; }
+            draining = true;
+            try
+            {
+                do
+                {
+                    wakePending = false;
+                    if (_stopping) { HandleStopTick(); return; }
+                    while (true)
+                    {
+                        Work? work;
+                        (FloatingAssistantDropData Data, TaskCompletionSource<bool> Completion)? fixture;
+                        lock (_gate)
+                        {
+                            if (_stopping) break;
+                            fixture = _fixtureCallbacks.Count > 0 ? _fixtureCallbacks.Dequeue() : null;
+                            work = fixture is null && _pending.Count > 0 ? _pending.Dequeue() : null;
+                            if (fixture is not null || work is not null) _queued--;
+                            if (_cleanupPending is { } cleanup && _queued < 16)
+                            {
+                                _pending.Enqueue(cleanup);
+                                _cleanupPending = null;
+                                _queued++;
+                            }
+                        }
+                        if (_stopping) { HandleStopTick(); return; }
+                        if (fixture is null && work is null) break;
+                        if (fixture is { } request)
+                        {
+                            try { request.Completion.TrySetResult(ReceiveDrop(request.Data)); }
+                            catch (Exception error) { request.Completion.TrySetException(error); }
+                        }
+                        if (work is not null) Execute(work);
+                    }
+                    if (_stopping) { HandleStopTick(); return; }
+                    if ((_lease is not null || _drops.Count > 0) && Environment.TickCount64 - _lastObservation >= 500)
+                    {
+                        _lastObservation = Environment.TickCount64;
+                        RetryDropCleanup();
+                        Observe();
+                    }
+                    if (_stopping) { HandleStopTick(); return; }
+                    if (_lease is not null || _drops.Count > 0)
+                    {
+                        if (!observationTimer.Enabled) observationTimer.Start();
+                    }
+                    else
+                    {
+                        observationTimer.Stop();
+                        var shouldRetire = false;
+                        lock (_gate)
+                        {
+                            if (!_stopping && _lease is null && _pending.Count == 0 && _fixtureCallbacks.Count == 0 && _cleanupPending is null)
+                            {
+                                if (ReferenceEquals(_thread, currentThread))
+                                {
+                                    _thread = null;
+                                    _wakeWindow = IntPtr.Zero;
+                                }
+                                shouldRetire = true;
+                            }
+                        }
+                        if (shouldRetire)
+                        {
+                            idleExit = true;
+                            context.ExitThread();
+                            return;
+                        }
+                    }
+                }
+                while (wakePending);
+            }
+            finally { draining = false; }
+        }
+
+        observationTimer.Tick += (_, _) =>
+        {
+            if (_stopping) { HandleStopTick(); return; }
+            _lastObservation = Environment.TickCount64;
+            RetryDropCleanup();
+            Observe();
+            DrainAndTick();
         };
-        timer.Start();
-        _ready.Set();
+
+        wake = new WakeWindow(DrainAndTick);
+        bool wakeImmediately;
+        lock (_gate)
+        {
+            _wakeWindow = wake.Handle;
+            wakeImmediately = _stopping || _queued > 0 || _cleanupPending is not null || _fixtureCallbacks.Count > 0 || _pending.Count > 0;
+        }
+        if (wakeImmediately) Native.PostMessageW(wake.Handle, WmWake, IntPtr.Zero, IntPtr.Zero);
         Application.Run(context);
-        timer.Stop();
-        try { Cleanup(); } catch (Exception) { /* native teardown must still complete queued requests */ }
-        DrainStoppedRequests();
+        observationTimer.Stop();
+        wake.DestroyHandle();
+        if (!idleExit)
+        {
+            try { Cleanup(); } catch (Exception) { /* native teardown must still complete queued requests */ }
+            DrainStoppedRequests();
+            lock (_gate)
+            {
+                if (ReferenceEquals(_thread, currentThread))
+                {
+                    _thread = null;
+                    _wakeWindow = IntPtr.Zero;
+                }
+            }
+        }
+        _ownerThread = 0;
     }
 
     private void DrainStoppedRequests()
@@ -644,12 +762,23 @@ internal sealed class FloatingAssistantCoordinator : IDisposable
 
     internal void Stop()
     {
-        _stopping = true;
+        lock (_gate)
+        {
+            _stopping = true;
+            if (_wakeWindow != IntPtr.Zero) Native.PostMessageW(_wakeWindow, WmWake, IntPtr.Zero, IntPtr.Zero);
+        }
         _pickerStop.Cancel();
-        // The fixed STA observes stop on its next turn. Never wait for a foreign HWND
+        // The fixed STA observes stop on its wake turn. Never wait for a foreign HWND
         // or OLE callback on the pipe reader; its slot retains ownership until cleanup.
     }
-    public void Dispose() { Stop(); if (Environment.CurrentManagedThreadId != _ownerThread) _thread.Join(TimeSpan.FromSeconds(2)); }
+    public void Dispose()
+    {
+        Stop();
+        Thread? thread;
+        lock (_gate) thread = _thread;
+        if (thread is not null && Environment.CurrentManagedThreadId != _ownerThread)
+            thread.Join(TimeSpan.FromSeconds(2));
+    }
 
     private void Log(string phase, Guid id, FloatingAssistantCommand command, long started,
         WindowsCommandResult? result = null, string? reason = null)
@@ -723,6 +852,7 @@ internal sealed class FloatingAssistantCoordinator : IDisposable
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool ShowWindow(IntPtr window, int show);
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool PostMessageW(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)] internal static extern IntPtr GetWindowLongPtrW(IntPtr window, int index);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] internal static extern IntPtr SetWindowLongPtrW(IntPtr window, int index, IntPtr value);
     }

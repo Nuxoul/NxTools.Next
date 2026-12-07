@@ -1,3 +1,7 @@
+pub mod aria2_rpc;
+
+pub use aria2_rpc::{Aria2RpcRuntimeStatus, Aria2RpcServerHandle};
+
 use anyhow::{Context, Result, bail};
 use nxtools_download::{
     DOWNLOAD_COMMAND_PROTOCOL_VERSION, DownloadCommand, DownloadCommandEnvelope,
@@ -48,6 +52,7 @@ pub struct DownloadHostSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DownloadIpcFrame {
     Hello {
         protocol_version: u16,
@@ -756,6 +761,7 @@ mod tests {
             media: Some(DownloadMediaProbe::Hls(HlsProbe {
                 is_master: true,
                 variants,
+                audio_tracks: Vec::new(),
             })),
         };
         assert!(
@@ -1076,6 +1082,7 @@ mod tests {
             mode: nxtools_download::DownloadSubmitMode::QueueOnly,
             idempotency_key: None,
             resolution: nxtools_download::DownloadResolutionOptions::default(),
+            skip_probe: false,
         }));
         assert!(is_mutating_command(
             &DownloadCommand::BrowserSubmitResolved {
@@ -1175,6 +1182,7 @@ mod tests {
                 expected_revision: 0,
                 expected_source_url: "https://example.test/old".into(),
                 source_url: "https://example.test/new".into(),
+                refreshed_context: None,
             },
         ));
         let correlation = replacement.request_id;

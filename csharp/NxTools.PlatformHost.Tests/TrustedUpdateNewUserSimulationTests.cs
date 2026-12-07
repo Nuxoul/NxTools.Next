@@ -133,8 +133,12 @@ internal static class TrustedUpdateNewUserSimulationTests
         {
             var package = Path.Combine(root, "release-" + sequence);
             Directory.CreateDirectory(Path.Combine(package, "browser_extension", "nxtools-interceptor"));
+            Directory.CreateDirectory(Path.Combine(package, "fonts"));
+            Directory.CreateDirectory(Path.Combine(package, "win11-shell", "Assets"));
             foreach (var file in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe",
-                "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" })
+                "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" }
+                .Concat(TrustedReleaseManifestTests.FontMembers)
+                .Concat(TrustedReleaseManifestTests.Win11ShellMembers))
                 File.WriteAllText(Path.Combine(package, file.Replace('/', Path.DirectorySeparatorChar)), $"synthetic-release-{sequence}:{file}");
             foreach (var file in TrustedReleaseManifestTests.ArchiveMembers)
                 File.WriteAllText(Path.Combine(package, file), $"synthetic-release-{sequence}:{file}");

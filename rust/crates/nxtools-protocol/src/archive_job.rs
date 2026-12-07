@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const ARCHIVE_JOB_VERSION: u32 = 1;
+/// Bounded maximum top-level external source paths for Archive Create and Modify Add.
+pub const MAX_ARCHIVE_SOURCE_PATHS: usize = 4096;
+/// Bounded aggregate UTF-8 byte ceiling for archive job/picker/clipboard source path lists.
+/// Keeps worst-case C# JSON escaping (`\uXXXX` / nested command_result `Data`) comfortably below 1 MiB.
+pub const MAX_ARCHIVE_SOURCE_UTF8_BYTES: usize = 262_144;
 macro_rules! wire_enum { ($name:ident { $($variant:ident),+ $(,)? }) => {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -548,11 +553,16 @@ impl ArchiveJobRequest {
         }) {
             return Err(ArchiveReadError::InvalidRequest);
         }
+        let max_paths = if self.kind == ArchiveJobKind::Modify {
+            MAX_ARCHIVE_SOURCE_PATHS + 1
+        } else {
+            MAX_ARCHIVE_SOURCE_PATHS
+        };
         if !valid_codepage(self.codepage)
             || self.paths.is_empty()
-            || self.paths.len() > 32
+            || self.paths.len() > max_paths
             || self.paths.iter().any(|p| !valid_job_path(p))
-            || self.paths.iter().map(String::len).sum::<usize>() > 131072
+            || self.paths.iter().map(String::len).sum::<usize>() > MAX_ARCHIVE_SOURCE_UTF8_BYTES
         {
             return Err(ArchiveReadError::InvalidRequest);
         }
@@ -2015,4 +2025,127 @@ fn opt07_batch_password_fields_preserve_legacy_and_bind_explicit_consent() {
     retirement.session_id = batch;
     retirement.batch_id = Some(operation);
     assert!(retirement.validate().is_err());
+}
+
+#[test]
+fn archive_job_source_path_ceiling_allows_4096_and_rejects_overflow() {
+    let mut create = ArchiveJobRequest {
+        kind: ArchiveJobKind::Create,
+        paths: (0..MAX_ARCHIVE_SOURCE_PATHS)
+            .map(|i| format!("C:\\s\\{i}"))
+            .collect(),
+        destination: Some("C:\\out".into()),
+        codepage: 0,
+        limits: ArchiveJobLimits::default(),
+        extract: None,
+        create: Some(ArchiveJobCreate {
+            format: ArchiveJobFormat::Zip,
+            level: Some(ArchiveJobLevel::Normal),
+            method: Some(ArchiveJobMethod::Deflate),
+            password: None,
+            solid: None,
+            encrypt_header: None,
+            strip_single_root: false,
+            exclude_patterns: Vec::new(),
+            test_after_create: false,
+            name: "batch.zip".into(),
+            volume_bytes: None,
+            self_extracting: false,
+        }),
+        modify: None,
+        readmission: None,
+    };
+    assert!(create.validate().is_ok());
+    create.paths.push("C:\\s\\overflow".into());
+    assert!(create.validate().is_err());
+    create.paths = (0..9)
+        .map(|i| format!("C:\\{i}\\{}", "a".repeat(32000)))
+        .collect();
+    assert!(
+        create.validate().is_err(),
+        "aggregate UTF-8 bytes above MAX_ARCHIVE_SOURCE_UTF8_BYTES must reject"
+    );
+
+    // Full MAX_ARCHIVE_SOURCE_UTF8_BYTES budget filled with all-Chinese Windows paths plus
+    // worst-case destination and 64 KiB ZIP comment must stay strictly within 1 MiB IPC frame.
+    let chinese_segment = "中文目录资料文件名称测试数据";
+    let mut chinese_paths = Vec::new();
+    let mut chinese_bytes = 0usize;
+    for i in 0..MAX_ARCHIVE_SOURCE_PATHS {
+        let candidate = format!("C:\\{chinese_segment}\\{i:04}\\{chinese_segment}.txt");
+        if chinese_bytes + candidate.len() > MAX_ARCHIVE_SOURCE_UTF8_BYTES {
+            break;
+        }
+        chinese_bytes += candidate.len();
+        chinese_paths.push(candidate);
+    }
+    assert!(chinese_bytes > 250_000 && chinese_bytes <= MAX_ARCHIVE_SOURCE_UTF8_BYTES);
+    let chinese_create = ArchiveJobRequest {
+        kind: ArchiveJobKind::Create,
+        paths: chinese_paths,
+        destination: Some(format!("C:\\{}\\{chinese_segment}", "归档".repeat(500))),
+        codepage: 0,
+        limits: ArchiveJobLimits::default(),
+        extract: None,
+        create: Some(ArchiveJobCreate {
+            format: ArchiveJobFormat::Zip,
+            level: Some(ArchiveJobLevel::Normal),
+            method: Some(ArchiveJobMethod::Deflate),
+            password: None,
+            solid: None,
+            encrypt_header: None,
+            strip_single_root: false,
+            exclude_patterns: Vec::new(),
+            test_after_create: false,
+            name: "中文批量归档.zip".into(),
+            volume_bytes: None,
+            self_extracting: false,
+        }),
+        modify: None,
+        readmission: None,
+    };
+    assert!(chinese_create.validate().is_ok());
+    let encoded_len = serde_json::to_vec(&chinese_create)
+        .expect("serialize chinese job")
+        .len();
+    assert!(
+        encoded_len + 65_535 + 4_096 < crate::MAX_FRAME_BYTES,
+        "256 KiB all-Chinese job payload ({encoded_len} bytes) must leave safe headroom under 1 MiB"
+    );
+
+    let browser = ArchiveBrowserContext {
+        snapshot_id: Uuid::new_v4(),
+        format: "Zip".into(),
+        comment: String::new(),
+        source: crate::archive_browser::ArchiveSourceBinding {
+            native: "v1:fixture".into(),
+            digest: [1; 32],
+            size: 1,
+            modified_unix_ns: 1,
+        },
+        sevenz_edit: None,
+        tar_edit: None,
+    };
+    let mut modify = ArchiveJobRequest {
+        kind: ArchiveJobKind::Modify,
+        paths: std::iter::once("C:\\a.zip".to_owned())
+            .chain((0..MAX_ARCHIVE_SOURCE_PATHS).map(|i| format!("C:\\m\\{i}")))
+            .collect(),
+        destination: None,
+        codepage: 0,
+        limits: ArchiveJobLimits::default(),
+        extract: None,
+        create: None,
+        modify: Some(ArchiveJobModify {
+            browser,
+            action: ArchiveJobModifyAction::Add,
+            ordinals: Vec::new(),
+            value: None,
+            source_prefix: None,
+        }),
+        readmission: None,
+    };
+    assert!(modify.validate().is_ok());
+    modify.paths.push("C:\\m\\overflow".into());
+    assert!(modify.validate().is_err());
 }

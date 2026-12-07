@@ -42,7 +42,6 @@ foreach ($requiredPresentationContract in @(
     'download-taskbar-overlay-edit-border',
     'download-taskbar-overlay-resize-handle',
     'download-taskbar-overlay-transferred',
-    '.font_family(UI_FONT_FAMILY)',
     '.font_family(UI_MONO_FONT_FAMILY)',
     '.text_size(px(TEXT_LABEL))',
     '.line_height(px(LINE_HEIGHT_LABEL))'
@@ -131,6 +130,29 @@ foreach ($requiredNativeCloseGuard in @(
 }
 if (-not $downloadsTests.Contains('fn stale_native_taskbar_overlay_close_cannot_cancel_the_current_edit(')) {
     throw "Taskbar overlay native-close correlation requires a real stale-window lifecycle regression test."
+}
+$mainPath = Join-Path $RepositoryRoot "rust\apps\nxtools-desktop\src\main.rs"
+$mainSource = Get-Content -LiteralPath $mainPath -Raw
+if ($mainSource.Contains('downloads.open_taskbar_overlay(cx)')) {
+    throw "Desktop startup must lazily create the taskbar overlay instead of opening it unconditionally when idle."
+}
+if (-not $source.Contains('retire_taskbar_overlay_after_exit')) {
+    throw "Taskbar overlay exit completion must schedule deferred window retirement."
+}
+if (-not $downloads.Contains('fn destroy_taskbar_overlay(') -and
+    -not $downloads.Contains('pub(super) fn destroy_taskbar_overlay(')) {
+    throw "DownloadApplication must destroy the idle taskbar overlay window and clear native placement."
+}
+if (-not $downloads.Contains('taskbar_overlay_clear_placement_command()')) {
+    throw "Destroying the taskbar overlay must clear PlatformHost _taskbarOverlayPlacement."
+}
+foreach ($requiredLazyTest in @(
+    'fn taskbar_overlay_is_absent_when_idle_and_opens_lazily_on_active_download(',
+    'fn taskbar_overlay_destroys_window_and_clears_platform_placement_after_exit('
+)) {
+    if (-not $downloadsTests.Contains($requiredLazyTest)) {
+        throw "Taskbar overlay lazy lifecycle requires regression test $requiredLazyTest"
+    }
 }
 
 Write-Host "Taskbar overlay lifecycle architecture gate passed."

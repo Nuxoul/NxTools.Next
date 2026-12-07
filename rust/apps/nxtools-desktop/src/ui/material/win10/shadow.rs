@@ -332,6 +332,91 @@ fn blurred(distance: f32, sigma: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_pixels(
+    width: i32,
+    height: i32,
+    margin: i32,
+    radius: i32,
+    scale: f32,
+    dark: bool,
+    draw_rim: bool,
+) -> Option<(i32, i32, Vec<u32>)> {
+    let (total_w, total_h) = (width + 2 * margin, height + 2 * margin);
+    if total_w <= 0 || total_h <= 0 {
+        return None;
+    }
+    let (cx, cy) = (total_w as f32 / 2.0, total_h as f32 / 2.0);
+    let (hx, hy) = (width as f32 / 2.0, height as f32 / 2.0);
+    let radius_f = radius as f32;
+    // Key light below the window and a tight ambient contact shadow.
+    let (key_alpha, ambient_alpha) = if dark { (0.55, 0.35) } else { (0.30, 0.14) };
+    let key_offset = 6.0 * scale;
+    let key_sigma = 9.0 * scale;
+    let ambient_sigma = 1.5 * scale;
+    // The rim covers a GDI region's 1-bit staircase when DirectComposition clipping is unavailable.
+    let (rim_rgb, rim_alpha) = if !draw_rim {
+        (0.0, 0.0)
+    } else if dark {
+        (255.0, 0.14)
+    } else {
+        (0.0, 0.16)
+    };
+    let mut pixels = vec![0u32; (total_w * total_h) as usize];
+    // Pixels inside the rounded body core have body_dist <= -1.5 - radius, where both
+    // outside shadow coverage and rim alpha are identically zero.
+    let inner_x = (margin >= 0 && radius >= 0)
+        .then(|| {
+            let left = margin + radius + 1;
+            let right = total_w - margin - radius - 1;
+            (left < right).then_some(left..right)
+        })
+        .flatten();
+    let inner_y = (margin >= 0 && radius >= 0)
+        .then(|| {
+            let top = margin + radius + 1;
+            let bottom = total_h - margin - radius - 1;
+            (top < bottom).then_some(top..bottom)
+        })
+        .flatten();
+    let shade = |pixels: &mut [u32], row: i32, column: i32| {
+        let py = row as f32 + 0.5;
+        let px = column as f32 + 0.5;
+        let body_dist = rounded_distance(px, py, cx, cy, hx, hy, radius_f);
+        let key = rounded_distance(px, py, cx, cy + key_offset, hx, hy, radius_f);
+        let shadow_alpha = (key_alpha * blurred(key, key_sigma)
+            + ambient_alpha * blurred(body_dist, ambient_sigma))
+        .min(1.0);
+        // Transparent over the body: only what lies outside the rounded shape shows.
+        let outside = (body_dist + 0.5).clamp(0.0, 1.0);
+        let shadow_alpha = shadow_alpha * outside;
+        let rim = rim_alpha * (1.0 - (body_dist - 0.25).abs()).clamp(0.0, 1.0);
+        let alpha = rim + shadow_alpha * (1.0 - rim);
+        if alpha <= 0.0 {
+            return;
+        }
+        let color = (rim * rim_rgb).round().clamp(0.0, 255.0) as u32;
+        let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+        pixels[(row * total_w + column) as usize] =
+            (a << 24) | (color << 16) | (color << 8) | color;
+    };
+    for row in 0..total_h {
+        if let Some(skip_x) = inner_x
+            .as_ref()
+            .filter(|_| inner_y.as_ref().is_some_and(|rows| rows.contains(&row)))
+        {
+            for column in (0..skip_x.start).chain(skip_x.end..total_w) {
+                shade(&mut pixels, row, column);
+            }
+        } else {
+            for column in 0..total_w {
+                shade(&mut pixels, row, column);
+            }
+        }
+    }
+    Some((total_w, total_h, pixels))
+}
+
+#[allow(clippy::too_many_arguments)]
 /// Renders and shows the shadow directly behind `body` for a body of `width` x `height` device
 /// pixels at (`x`, `y`). When `draw_rim` is true (GDI `SetWindowRgn` fallback), paints an
 /// antialiased rim over the 1-bit region staircase; when DirectComposition GPU rounded clipping
@@ -349,50 +434,11 @@ pub(super) fn render(
     dark: bool,
     draw_rim: bool,
 ) -> bool {
-    let (total_w, total_h) = (width + 2 * margin, height + 2 * margin);
-    if total_w <= 0 || total_h <= 0 {
+    let Some((total_w, total_h, pixels)) =
+        render_pixels(width, height, margin, radius, scale, dark, draw_rim)
+    else {
         return false;
-    }
-    let (cx, cy) = (total_w as f32 / 2.0, total_h as f32 / 2.0);
-    let (hx, hy) = (width as f32 / 2.0, height as f32 / 2.0);
-    let radius = radius as f32;
-    // Key light below the window and a tight ambient contact shadow.
-    let (key_alpha, ambient_alpha) = if dark { (0.55, 0.35) } else { (0.30, 0.14) };
-    let key_offset = 6.0 * scale;
-    let key_sigma = 9.0 * scale;
-    let ambient_sigma = 1.5 * scale;
-    // The rim covers a GDI region's 1-bit staircase when DirectComposition clipping is unavailable.
-    let (rim_rgb, rim_alpha) = if !draw_rim {
-        (0.0, 0.0)
-    } else if dark {
-        (255.0, 0.14)
-    } else {
-        (0.0, 0.16)
     };
-    let mut pixels = vec![0u32; (total_w * total_h) as usize];
-    for row in 0..total_h {
-        let py = row as f32 + 0.5;
-        for column in 0..total_w {
-            let px = column as f32 + 0.5;
-            let body_dist = rounded_distance(px, py, cx, cy, hx, hy, radius);
-            let key = rounded_distance(px, py, cx, cy + key_offset, hx, hy, radius);
-            let shadow_alpha = (key_alpha * blurred(key, key_sigma)
-                + ambient_alpha * blurred(body_dist, ambient_sigma))
-            .min(1.0);
-            // Transparent over the body: only what lies outside the rounded shape shows.
-            let outside = (body_dist + 0.5).clamp(0.0, 1.0);
-            let shadow_alpha = shadow_alpha * outside;
-            let rim = rim_alpha * (1.0 - (body_dist - 0.25).abs()).clamp(0.0, 1.0);
-            let alpha = rim + shadow_alpha * (1.0 - rim);
-            if alpha <= 0.0 {
-                continue;
-            }
-            let color = (rim * rim_rgb).round().clamp(0.0, 255.0) as u32;
-            let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-            pixels[(row * total_w + column) as usize] =
-                (a << 24) | (color << 16) | (color << 8) | color;
-        }
-    }
     let _guard = SyncGuard::enter();
     // SAFETY: a top-down 32-bit DIB of the exact size receives the premultiplied pixels and is
     // handed to UpdateLayeredWindow; every GDI object created here is released before return.
@@ -455,6 +501,88 @@ pub(super) fn render(
             true
         } else {
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_render_pixels(
+        width: i32,
+        height: i32,
+        margin: i32,
+        radius: i32,
+        scale: f32,
+        dark: bool,
+        draw_rim: bool,
+    ) -> Vec<u32> {
+        let (total_w, total_h) = (width + 2 * margin, height + 2 * margin);
+        let (cx, cy) = (total_w as f32 / 2.0, total_h as f32 / 2.0);
+        let (hx, hy) = (width as f32 / 2.0, height as f32 / 2.0);
+        let radius = radius as f32;
+        let (key_alpha, ambient_alpha) = if dark { (0.55, 0.35) } else { (0.30, 0.14) };
+        let key_offset = 6.0 * scale;
+        let key_sigma = 9.0 * scale;
+        let ambient_sigma = 1.5 * scale;
+        let (rim_rgb, rim_alpha) = if !draw_rim {
+            (0.0, 0.0)
+        } else if dark {
+            (255.0, 0.14)
+        } else {
+            (0.0, 0.16)
+        };
+        let mut pixels = vec![0u32; (total_w * total_h) as usize];
+        for row in 0..total_h {
+            let py = row as f32 + 0.5;
+            for column in 0..total_w {
+                let px = column as f32 + 0.5;
+                let body_dist = rounded_distance(px, py, cx, cy, hx, hy, radius);
+                let key = rounded_distance(px, py, cx, cy + key_offset, hx, hy, radius);
+                let shadow_alpha = (key_alpha * blurred(key, key_sigma)
+                    + ambient_alpha * blurred(body_dist, ambient_sigma))
+                .min(1.0);
+                let outside = (body_dist + 0.5).clamp(0.0, 1.0);
+                let shadow_alpha = shadow_alpha * outside;
+                let rim = rim_alpha * (1.0 - (body_dist - 0.25).abs()).clamp(0.0, 1.0);
+                let alpha = rim + shadow_alpha * (1.0 - rim);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let color = (rim * rim_rgb).round().clamp(0.0, 255.0) as u32;
+                let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+                pixels[(row * total_w + column) as usize] =
+                    (a << 24) | (color << 16) | (color << 8) | color;
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn inner_skip_is_bit_identical_to_full_scan_across_sizes_radii_and_scales() {
+        let cases = [
+            (12, 12, 6, 0, 1.0),
+            (19, 17, 10, 4, 1.0),
+            (101, 79, 28, 8, 1.25),
+            (240, 160, 28, 12, 1.5),
+            (420, 300, 42, 24, 2.0),
+        ];
+        for (width, height, margin, radius, scale) in cases {
+            for dark in [false, true] {
+                for draw_rim in [false, true] {
+                    let (_, _, actual) =
+                        render_pixels(width, height, margin, radius, scale, dark, draw_rim)
+                            .expect("non-empty shadow bitmap");
+                    let expected = reference_render_pixels(
+                        width, height, margin, radius, scale, dark, draw_rim,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for size=({width}x{height}), margin={margin}, radius={radius}, scale={scale}, dark={dark}, draw_rim={draw_rim}"
+                    );
+                }
+            }
         }
     }
 }

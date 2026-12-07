@@ -94,15 +94,15 @@ pub(super) fn alz(
     spool(set, &ranges, control)
 }
 const END: u32 = 0x08e28222;
-struct Prefix {
-    id: u32,
-    previous: u32,
-    next: u32,
-    split: bool,
-    solid: bool,
-    end: u64,
+pub(super) struct Prefix {
+    pub(super) id: u32,
+    pub(super) previous: u32,
+    pub(super) next: u32,
+    pub(super) split: bool,
+    pub(super) solid: bool,
+    pub(super) end: u64,
 }
-fn egg_prefix(
+pub(super) fn egg_prefix(
     source: &mut File,
     length: u64,
     retained: &mut u64,

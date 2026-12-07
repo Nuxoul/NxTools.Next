@@ -39,6 +39,8 @@ const lastFrameScanByTab = new Map();
 // for resources without a frame of their own. Cleared with the tab resources.
 const pageThumbnailByTab = new Map();
 const disabledSites = new Set();
+const bypassUntilByTab = new Map();
+let lastGlobalBypassUntil = 0;
 let cachedSettings = { ...DEFAULT_SETTINGS };
 let settingsLoaded = false;
 let settingsLoadPromise = null;

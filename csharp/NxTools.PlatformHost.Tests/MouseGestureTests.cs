@@ -1,3 +1,4 @@
+using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
 using NxTools.PlatformHost.Windows;
 using NxTools.PlatformHost.Windows.MouseGestures;
@@ -6,6 +7,16 @@ namespace NxTools.PlatformHost.Tests;
 
 internal static class MouseGestureTests
 {
+    private sealed class NullPlatformLog : IPlatformLog
+    {
+        public void Write(
+            string level,
+            string eventName,
+            Guid? correlationId = null,
+            IReadOnlyDictionary<string, object?>? fields = null)
+        {
+        }
+    }
     private static MouseGesturePointerTarget Target(
         string processName = "chrome",
         uint pid = 1234,
@@ -66,7 +77,79 @@ internal static class MouseGestureTests
         var midUp = sm.OnButtonUp(MouseGestureTriggerButton.Middle, 302, 302, 0);
         Assert(midDown.Swallow && midUp.ReplayTriggerClick && midUp.ReplayButton == MouseGestureTriggerButton.Middle,
             "short middle-click replays Middle button");
+
+        SyntheticMouseMoveDoesNotPolluteSubsequentGesture();
         return Task.CompletedTask;
+    }
+
+    private static void SyntheticMouseMoveDoesNotPolluteSubsequentGesture()
+    {
+        const int wmMouseMove = 0x0200;
+        const int wmRButtonDown = 0x0204;
+        const int wmRButtonUp = 0x0205;
+        var events = new List<MouseGestureEventPayload>();
+        using var monitor = new MouseGestureHookMonitor(
+            desktopProcessId: 999,
+            publish: events.Add,
+            log: new NullPlatformLog(),
+            resolvePointerTarget: (_, _) => Target(),
+            isAnyModifierKeyHeld: () => false);
+        monitor.ConfigureStateMachineForTest(ActiveConfig(thresholdDip: 16, segmentDip: 28, trackTrail: true));
+
+        var down = monitor.HandleMouseMessage(
+            wmRButtonDown,
+            new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 500, Y = 500 },
+                DwExtraInfo = 0
+            });
+        Assert(down.Swallow && monitor.IsGesturePendingOrActiveForTest,
+            "new right-down enters Pending");
+
+        // Late synthetic MOUSEEVENTF_MOVE from a prior async short-click replay must pass through untouched.
+        var syntheticMove = monitor.HandleMouseMessage(
+            wmMouseMove,
+            new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 100, Y = 100 },
+                DwExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+            });
+        Assert(!syntheticMove.Swallow && syntheticMove.Event is null && monitor.CurrentPatternForTest == string.Empty,
+            "synthetic move must not trigger or buffer points into subsequent Pending gesture");
+
+        // Real move right 40 px starts "R" without any polluted (100, 100) trail point.
+        var realStart = monitor.HandleMouseMessage(
+            wmMouseMove,
+            new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 540, Y = 500 },
+                DwExtraInfo = 0
+            });
+        Assert(realStart.Event?.Phase == "started" && realStart.Event.Pattern == "R",
+            "real movement starts R gesture cleanly");
+        Assert(realStart.Event!.Points is not null && !realStart.Event.Points.Any(p => p.X == 100 && p.Y == 100),
+            "started trail must not contain synthetic replay coordinates");
+
+        // Synthetic move while Active must not inject a spurious turn.
+        var syntheticActiveMove = monitor.HandleMouseMessage(
+            wmMouseMove,
+            new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 540, Y = 200 },
+                DwExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+            });
+        Assert(!syntheticActiveMove.Swallow && syntheticActiveMove.Event is null && monitor.CurrentPatternForTest == "R",
+            "synthetic move while Active must not pollute pattern");
+
+        var up = monitor.HandleMouseMessage(
+            wmRButtonUp,
+            new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 540, Y = 500 },
+                DwExtraInfo = 0
+            });
+        Assert(up.Swallow && up.Event?.Phase == "committed" && up.Event.Pattern == "R",
+            "gesture commits cleanly as R");
     }
 
     public static Task MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling()
@@ -302,6 +385,274 @@ internal static class MouseGestureTests
         catch (InvalidDataException) { threw = true; }
         Assert(threw, "out-of-range threshold must reject");
         return Task.CompletedTask;
+    }
+
+    public static async Task VirtualDesktopReplayMappingAsyncContextCacheAndOnDemandKeyboardHook()
+    {
+        // 1. Multi-monitor virtual desktop mapping including negative secondary-monitor coordinates.
+        var (leftDx, leftDy, leftValid) = MouseGestureHookMonitor.MapToVirtualDesktopAbsolute(
+            -1920, -1080, virtualLeft: -1920, virtualTop: -1080, virtualWidth: 3840, virtualHeight: 2160);
+        Assert(leftValid && leftDx == 0 && leftDy == 0, "top-left of negative virtual screen maps to (0, 0)");
+
+        var (rightDx, rightDy, rightValid) = MouseGestureHookMonitor.MapToVirtualDesktopAbsolute(
+            1919, 1079, virtualLeft: -1920, virtualTop: -1080, virtualWidth: 3840, virtualHeight: 2160);
+        Assert(rightValid && rightDx == 65535 && rightDy == 65535, "bottom-right of virtual screen maps to (65535, 65535)");
+
+        var (negMidDx, negMidDy, negMidValid) = MouseGestureHookMonitor.MapToVirtualDesktopAbsolute(
+            -960, 0, virtualLeft: -1920, virtualTop: 0, virtualWidth: 3840, virtualHeight: 1080);
+        Assert(negMidValid && Math.Abs(negMidDx - 16388) <= 2 && negMidDy == 0,
+            $"negative secondary monitor midpoint must map cleanly without clamping to 0, got ({negMidDx}, {negMidDy})");
+
+        var (_, _, zeroValid) = MouseGestureHookMonitor.MapToVirtualDesktopAbsolute(10, 10, 0, 0, 0, 1080);
+        Assert(!zeroValid, "zero virtual screen size reports invalid");
+
+        // 2. Async pointer context cache never blocks hook read path even when fullscreen/process query stalls.
+        using var gate = new ManualResetEventSlim(false);
+        var fullscreenCalls = 0;
+        var processCalls = 0;
+        var cache = new MouseGesturePointerContextCache(
+            queryFullscreen: () =>
+            {
+                Interlocked.Increment(ref fullscreenCalls);
+                gate.Wait(TimeSpan.FromSeconds(5));
+                return true;
+            },
+            queryProcessName: pid =>
+            {
+                Interlocked.Increment(ref processCalls);
+                return pid == 4242 ? "blender" : string.Empty;
+            },
+            queryForegroundPid: () => 0u,
+            refreshInterval: TimeSpan.FromMilliseconds(20));
+
+        using var cts = new CancellationTokenSource();
+        var loop = Task.Run(() => cache.RunRefreshLoopAsync(() => true, cts.Token));
+
+        // Reading cached state while background Shell RPC is blocked must return instantaneously.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var fsImmediate = cache.IsFullscreenCached;
+        var procImmediate = cache.GetCachedProcessNameOrSchedule(4242);
+        sw.Stop();
+        Assert(!fsImmediate && procImmediate == string.Empty && sw.ElapsedMilliseconds < 100,
+            $"hook cache read must stay non-blocking, elapsed={sw.ElapsedMilliseconds}ms");
+
+        gate.Set();
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && (!cache.IsFullscreenCached || cache.GetCachedProcessNameOrSchedule(4242) != "blender"))
+        {
+            await Task.Delay(10);
+        }
+        Assert(cache.IsFullscreenCached, "background refresh publishes fullscreen snapshot");
+        Assert(cache.GetCachedProcessNameOrSchedule(4242) == "blender",
+            "background refresh populates scheduled unknown PID without blocking hook");
+        Assert(Volatile.Read(ref fullscreenCalls) >= 1 && Volatile.Read(ref processCalls) >= 1,
+            "queries executed strictly on background worker");
+        cts.Cancel();
+        await loop;
+
+        // 3. On-demand WH_KEYBOARD_LL controller: zero global keyboard hook when idle,
+        // installed only while Pending/Tracking, uninstalled immediately upon Escape or button-up.
+        var installs = 0;
+        var uninstalls = 0;
+        var nextHandle = 0x1000;
+        var kb = new OnDemandKeyboardHookController(
+            install: () => { installs++; return new IntPtr(nextHandle++); },
+            uninstall: _ => { uninstalls++; });
+        var sm = new MouseGestureStateMachine(desktopProcessId: 999);
+        sm.Configure(ActiveConfig());
+
+        kb.Sync(sm.IsPending || sm.IsActive);
+        Assert(!kb.IsInstalled && installs == 0, "idle state must not install global keyboard hook");
+
+        _ = sm.OnButtonDown(MouseGestureTriggerButton.Right, 300, 300, 0, () => Target());
+        kb.Sync(sm.IsPending || sm.IsActive);
+        Assert(kb.IsInstalled && installs == 1 && uninstalls == 0, "Pending state installs keyboard hook on demand");
+
+        _ = sm.OnMouseMove(260, 300);
+        kb.Sync(sm.IsPending || sm.IsActive);
+        Assert(kb.IsInstalled && installs == 1 && uninstalls == 0, "Tracking keeps the same single keyboard hook");
+
+        var escape = sm.OnCancelKeyOrButton("escape");
+        Assert(escape.Swallow && escape.Event?.Reason == "escape", "Escape cancels active gesture");
+        kb.Sync(sm.IsPending || sm.IsActive);
+        Assert(!kb.IsInstalled && uninstalls == 1, "returning to Idle uninstalls global keyboard hook immediately");
+
+        await ConcurrentCancelRestartTimeoutAndAbnormalUnhookDoNotThrowOrLeak();
+        PidReuseExpiryAndNonForegroundExcludedWindowFirstClickHit();
+    }
+
+    private static async Task ConcurrentCancelRestartTimeoutAndAbnormalUnhookDoNotThrowOrLeak()
+    {
+        // 1. Concurrent Cancel + Dispose + Reset on MouseGesturePointerContextCache never throws ObjectDisposedException
+        //    or violates Channel SingleReader invariants.
+        for (var i = 0; i < 25; i++)
+        {
+            using var queryGate = new ManualResetEventSlim(false);
+            var cache = new MouseGesturePointerContextCache(
+                queryFullscreen: () =>
+                {
+                    queryGate.Wait(TimeSpan.FromMilliseconds(30));
+                    return false;
+                },
+                queryProcessName: pid => $"proc_{pid}",
+                queryForegroundPid: () => 100u,
+                refreshInterval: TimeSpan.FromMilliseconds(5));
+
+            var cts = new CancellationTokenSource();
+            var token = cts.Token;
+            var loopTask = Task.Run(() => cache.RunRefreshLoopAsync(() => true, token));
+            for (var p = 1u; p <= 8; p++)
+            {
+                _ = cache.GetCachedProcessNameOrSchedule(p);
+            }
+            cache.Reset();
+            cts.Cancel();
+            cts.Dispose();
+            queryGate.Set();
+            await loopTask;
+        }
+
+        // 2. Abnormal unhook / install failure in RunHookLoop cancels ContextRefreshCts in finally so 250ms loop stops.
+        var failFullscreenCalls = 0;
+        var failEvents = new List<MouseGestureEventPayload>();
+        using (var failMonitor = new MouseGestureHookMonitor(
+            desktopProcessId: 999,
+            publish: e => { lock (failEvents) failEvents.Add(e); },
+            log: new NullPlatformLog(),
+            resolvePointerTarget: (_, _) => Target(),
+            isAnyModifierKeyHeld: () => false,
+            installMouseHook: () => IntPtr.Zero,
+            uninstallMouseHook: _ => { },
+            queryFullscreen: () => { Interlocked.Increment(ref failFullscreenCalls); return false; },
+            queryProcessName: _ => "chrome",
+            queryForegroundPid: () => 100u,
+            queryWarmPids: Array.Empty<uint>,
+            threadWaitBudget: TimeSpan.FromMilliseconds(400),
+            contextRefreshInterval: TimeSpan.FromMilliseconds(15),
+            refreshWaitBudget: TimeSpan.FromMilliseconds(100)))
+        {
+            var failResult = failMonitor.ApplyConfiguration(ActiveConfig(), Guid.NewGuid());
+            Assert(!failResult.Success, "failed hook install returns failure");
+            var snapshotCount = Volatile.Read(ref failFullscreenCalls);
+            await Task.Delay(120);
+            var countAfterDelay = Volatile.Read(ref failFullscreenCalls);
+            Assert(countAfterDelay - snapshotCount <= 1,
+                $"abnormal hook exit must cancel background polling loop (before={snapshotCount}, after={countAfterDelay})");
+        }
+
+        // 3. Start timeout + restart + stop + dispose with stalled refresh query never throws ObjectDisposedException.
+        using var installGate = new ManualResetEventSlim(false);
+        using var refreshGate = new ManualResetEventSlim(false);
+        var allowInstall = 0;
+        using var timeoutMonitor = new MouseGestureHookMonitor(
+            desktopProcessId: 999,
+            publish: _ => { },
+            log: new NullPlatformLog(),
+            resolvePointerTarget: (_, _) => Target(),
+            isAnyModifierKeyHeld: () => false,
+            installMouseHook: () =>
+            {
+                if (Volatile.Read(ref allowInstall) == 0)
+                {
+                    installGate.Wait(TimeSpan.FromMilliseconds(300));
+                    return IntPtr.Zero;
+                }
+                return new IntPtr(1);
+            },
+            uninstallMouseHook: _ => { },
+            queryFullscreen: () =>
+            {
+                refreshGate.Wait(TimeSpan.FromMilliseconds(250));
+                return false;
+            },
+            queryProcessName: _ => "chrome",
+            queryForegroundPid: () => 100u,
+            queryWarmPids: Array.Empty<uint>,
+            threadWaitBudget: TimeSpan.FromMilliseconds(40),
+            contextRefreshInterval: TimeSpan.FromMilliseconds(10),
+            refreshWaitBudget: TimeSpan.FromMilliseconds(20));
+
+        var timedOut = timeoutMonitor.ApplyConfiguration(ActiveConfig(), Guid.NewGuid());
+        Assert(!timedOut.Success, "timed-out hook start reports failure cleanly");
+
+        // Immediately restart and stop while earlier refresh query is still blocked -> zero ObjectDisposedException.
+        Volatile.Write(ref allowInstall, 1);
+        installGate.Set();
+        refreshGate.Set();
+        var restarted = timeoutMonitor.ApplyConfiguration(ActiveConfig(), Guid.NewGuid());
+        Assert(restarted.Success, "restart after timeout succeeds cleanly");
+        timeoutMonitor.Stop();
+    }
+
+    private static void PidReuseExpiryAndNonForegroundExcludedWindowFirstClickHit()
+    {
+        long nowMs = 1000;
+        var currentNames = new Dictionary<uint, string>
+        {
+            [100] = "chrome",
+            [200] = "blender",
+            [5001] = "chrome"
+        };
+        uint fgPid = 5001;
+        uint[] warmPids = [200];
+
+        var cache = new MouseGesturePointerContextCache(
+            queryFullscreen: () => false,
+            queryProcessName: pid => currentNames.TryGetValue(pid, out var name) ? name : string.Empty,
+            queryForegroundPid: () => fgPid,
+            refreshInterval: TimeSpan.FromMilliseconds(50),
+            queryWarmPids: () => warmPids,
+            processEntryTtl: TimeSpan.FromMilliseconds(500),
+            nowMs: () => Interlocked.Read(ref nowMs));
+
+        // Initial refresh warms both foreground (5001) and non-foreground excluded window (200).
+        cache.RefreshOnce(checkFullscreen: false);
+        Assert(cache.GetCachedProcessNameOrSchedule(5001) == "chrome", "foreground PID cached");
+
+        // First click on non-foreground excluded window (PID 200) hits immediately!
+        var firstNonForegroundHit = cache.GetCachedProcessNameOrSchedule(200);
+        Assert(firstNonForegroundHit == "blender",
+            $"non-foreground excluded window must hit on first click, got '{firstNonForegroundHit}'");
+
+        var sm = new MouseGestureStateMachine(desktopProcessId: 999);
+        sm.Configure(ActiveConfig(excluded: new[] { "blender" }));
+        var down = sm.OnButtonDown(
+            MouseGestureTriggerButton.Right,
+            150,
+            150,
+            0,
+            () => Target(processName: cache.GetCachedProcessNameOrSchedule(200), pid: 200));
+        Assert(!down.Swallow && !sm.IsPending, "first right-click on non-foreground excluded window must pass through");
+
+        // Before TTL expires (t=1400), cached entry stays valid, and proactive refresh before TTL
+        // prevents any 250ms exclusion bypass window for active foreground/warm PIDs.
+        Interlocked.Exchange(ref nowMs, 1400);
+        currentNames[5001] = "blender"; // simulate OS PID reuse
+        Assert(cache.GetCachedProcessNameOrSchedule(5001) == "chrome", "entry remains cached before TTL");
+
+        // Proactive renewal inside the renew margin (t=1450 < 1500 expiry) extends warm PID 200 without gap.
+        Interlocked.Exchange(ref nowMs, 1450);
+        cache.RefreshOnce(checkFullscreen: false);
+        Interlocked.Exchange(ref nowMs, 1550);
+        Assert(cache.GetCachedProcessNameOrSchedule(200) == "blender",
+            "active warm excluded PID must renew proactively before TTL expiry without bypass window");
+        Assert(cache.GetCachedProcessNameOrSchedule(5001) == "blender",
+            "proactive refresh picks up reused PID before expiry");
+
+        // Without refresh after renewed TTL expires (t=2100), stale entry is not trusted.
+        Interlocked.Exchange(ref nowMs, 2100);
+        Assert(cache.GetCachedProcessNameOrSchedule(5001) == string.Empty,
+            "expired PID entry must not return stale process name");
+        cache.RefreshOnce(checkFullscreen: false);
+        Assert(cache.GetCachedProcessNameOrSchedule(5001) == "blender",
+            "refresh after TTL repopulates active PID");
+
+        // If process exits and PID becomes invalid after TTL, entry is evicted.
+        Interlocked.Exchange(ref nowMs, 2700);
+        currentNames.Remove(5001);
+        cache.RefreshOnce(checkFullscreen: false);
+        Assert(cache.GetCachedProcessNameOrSchedule(5001) == string.Empty,
+            "expired dead PID is evicted cleanly");
     }
 
     private static void Assert(bool condition, string message)

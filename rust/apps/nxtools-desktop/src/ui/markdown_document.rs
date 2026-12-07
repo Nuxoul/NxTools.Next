@@ -126,6 +126,10 @@ impl MarkdownDocument {
         &self.parsed_text
     }
     #[cfg(test)]
+    pub(crate) fn mode(&self) -> DocumentMode {
+        self.mode
+    }
+    #[cfg(test)]
     pub(crate) fn language(&self) -> Option<&'static str> {
         match self.mode {
             DocumentMode::Literal(language) => language,

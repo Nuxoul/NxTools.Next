@@ -97,7 +97,9 @@ test("same-resource pending calls coalesce and expose only ephemeral inspecting 
   await bg.settle();
   const resourceId = await addResource(bg);
   let release;
-  const calls = installTabResponder(bg, () => new Promise(resolve => { release = resolve; }));
+  const calls = installTabResponder(bg, ({ message }) => message?.type === "content_inspect_media_resource"
+    ? new Promise(resolve => { release = resolve; })
+    : { ok: true });
   const first = callInspect(bg, resourceId);
   const second = callInspect(bg, resourceId);
   await bg.waitFor(() => calls.length === 1);
@@ -136,7 +138,9 @@ test("navigation and replacement retire delayed inspection without publishing in
   await bg.settle();
   const resourceId = await addResource(bg);
   let release;
-  const calls = installTabResponder(bg, () => new Promise(resolve => { release = resolve; }));
+  const calls = installTabResponder(bg, ({ message }) => message?.type === "content_inspect_media_resource"
+    ? new Promise(resolve => { release = resolve; })
+    : { ok: true });
   const pending = callInspect(bg, resourceId);
   await bg.waitFor(() => calls.length === 1);
   bg.chrome.api.webNavigation.onHistoryStateUpdated.fire({ tabId: 7, frameId: 0, url: "https://example.test/next" });

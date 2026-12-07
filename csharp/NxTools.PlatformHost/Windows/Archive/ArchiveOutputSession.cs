@@ -407,7 +407,12 @@ internal sealed partial class ArchiveOutputSession : IDisposable
         {
             entry.Stream ??= new FileStream(entry.File, FileAccess.ReadWrite, 65536, false);
             var started = Stopwatch.GetTimestamp();
-            try { entry.Stream.Write(chunk.Span); (entry.Digest ??= IncrementalHash.CreateHash(HashAlgorithmName.SHA256)).AppendData(chunk.Span); }
+            try
+            {
+                entry.Stream.Write(chunk.Span);
+                if (entry.Expected is null && Reclamation is null)
+                    (entry.Digest ??= IncrementalHash.CreateHash(HashAlgorithmName.SHA256)).AppendData(chunk.Span);
+            }
             finally { Interlocked.Add(ref nativeWriteTicks, Stopwatch.GetTimestamp() - started); }
             entry.Count += chunk.Length;
             return true;

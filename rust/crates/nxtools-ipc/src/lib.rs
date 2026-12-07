@@ -37,6 +37,10 @@ pub use local_pipe::{
     INDEXER_PIPE_NAME, LocalPipeConnection, PipeRetirement, accept_current_user_pipe,
     accept_local_indexer_pipe, connect_local_indexer_pipe, connect_local_pipe,
 };
+#[cfg(windows)]
+pub mod win32_job;
+#[cfg(windows)]
+pub use win32_job::ChildJob;
 
 const PENDING_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const PENDING_COMMAND_SWEEP: Duration = Duration::from_secs(1);

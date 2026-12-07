@@ -367,3 +367,169 @@ fn workflow_candidate_activation_rejects_a_retired_editor_revision(cx: &mut Test
     settle(&mut window);
     editor.read_with(&window, |editor, _| assert!(!editor.running()));
 }
+
+#[gpui_kit::test]
+fn workflow_starters_gallery_renders_ten_templates_filters_and_clones_into_standalone_editor(
+    cx: &mut TestAppContext,
+) {
+    let starters = super::workflow_starters::load_starters();
+    assert_eq!(starters.len(), 10);
+    assert_eq!(
+        super::workflow_starters::filter_starters(
+            &starters,
+            super::workflow_starters::StarterCategory::Clipboard,
+            ""
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        super::workflow_starters::filter_starters(
+            &starters,
+            super::workflow_starters::StarterCategory::All,
+            "resolve-link"
+        )
+        .len(),
+        1
+    );
+
+    cx.update(gpui_kit::init);
+    let application = cx.new(|_| {
+        ExtensionApplication::new(
+            AppConfig::default(),
+            Default::default(),
+            None,
+            WeakEntity::new_invalid(),
+        )
+    });
+    let (_, main) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| ExtensionManagerView::new(application, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    main.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(680.0)));
+    settle(main);
+    let open_btn = main
+        .debug_bounds("extension-workflow-starters-open")
+        .expect("starters toolbar button");
+    main.simulate_click(open_btn.center(), gpui_kit::Modifiers::default());
+    settle(main);
+    assert!(main.debug_bounds("workflow-starters-dialog").is_some());
+    assert!(main.debug_bounds("extension-starters-import").is_some());
+
+    let clone_btn = main
+        .debug_bounds("extension-starter-clone-clipboard-clean")
+        .expect("clone clipboard-clean starter button");
+    main.simulate_click(clone_btn.center(), gpui_kit::Modifiers::default());
+    settle(main);
+    assert_eq!(
+        main.read(|cx| cx.windows().len()),
+        2,
+        "cloning a starter template must open the standalone workflow editor window"
+    );
+    let editor_handle = main.read(|cx| cx.windows()[1]);
+    let editor =
+        main.update(|_, cx| super::workflow_window::editor(editor_handle, cx).expect("editor"));
+    editor.read_with(main, |editor, _| {
+        assert!(editor.expected_hash().is_none());
+        assert!(!editor.package_id().is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn workflow_starters_explicit_enable_keeps_event_triggers_disabled(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = nxtools_core::AppPaths {
+        config_dir: temp.path().to_path_buf(),
+        data_dir: temp.path().join("data"),
+        cache_dir: temp.path().join("cache"),
+        log_dir: temp.path().join("logs"),
+    };
+    let config = AppConfig::load_or_create(&paths).expect("bundled seed");
+    let application = cx.new(|_| {
+        ExtensionApplication::new(config, paths.config_file(), None, WeakEntity::new_invalid())
+    });
+    let app_read = application.clone();
+    let (_, main) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| ExtensionManagerView::new(application, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    main.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(680.0)));
+    settle(main);
+    let open_btn = main
+        .debug_bounds("extension-workflow-starters-open")
+        .expect("starters toolbar button");
+    main.simulate_click(open_btn.center(), gpui_kit::Modifiers::default());
+    settle(main);
+    let enable_btn = main
+        .debug_bounds("extension-starters-enable")
+        .expect("explicit enable button when starter package disabled");
+    main.simulate_click(enable_btn.center(), gpui_kit::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        settle(main);
+        let ready = main.read(|cx| {
+            let app = app_read.read(cx);
+            !app.busy
+                && app
+                    .packages
+                    .packages
+                    .iter()
+                    .find(|p| p.manifest.id == nxtools_extensions::WORKFLOW_STARTERS_PACKAGE_ID)
+                    .is_some_and(|p| p.enabled)
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "explicit enable should commit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    main.read(|cx| {
+        let pkg = app_read
+            .read(cx)
+            .packages
+            .packages
+            .iter()
+            .find(|p| p.manifest.id == nxtools_extensions::WORKFLOW_STARTERS_PACKAGE_ID)
+            .expect("starter package");
+        assert!(pkg.enabled);
+        assert!(
+            pkg.enabled_events.is_empty(),
+            "enabling the starter package must never auto-enable event triggers"
+        );
+        assert!(
+            pkg.enabled_providers.is_empty(),
+            "enabling the starter package must never auto-enable providers"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn workflow_editor_starter_picker_applies_template_in_place(cx: &mut TestAppContext) {
+    let (_, editor, mut window) = open_editor(cx);
+    let picker_btn = window
+        .debug_bounds("workflow-starter-templates")
+        .expect("editor templates button");
+    window.simulate_click(picker_btn.center(), gpui_kit::Modifiers::default());
+    settle(&mut window);
+    assert!(
+        window
+            .debug_bounds("workflow-editor-starter-picker")
+            .is_some()
+    );
+    let apply_btn = window
+        .debug_bounds("workflow-starter-apply-clipboard-clean")
+        .expect("apply starter template button");
+    window.simulate_click(apply_btn.center(), gpui_kit::Modifiers::default());
+    settle(&mut window);
+    editor.read_with(&window, |editor, _| {
+        assert!(editor.authoring_revision() > 0);
+        assert!(
+            editor.handler_id().starts_with("starter-"),
+            "applying starter onto blank draft assigns a fresh handler id"
+        );
+    });
+}

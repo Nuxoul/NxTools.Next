@@ -129,6 +129,7 @@ fn bulk_records_preserve_true_write_identity_and_cache_work() {
             parent_reference: 5,
             name: "fixture".into(),
             is_directory: false,
+            size_bytes: None,
             modified_at_unix_ms: None,
         })
         .collect::<Vec<_>>();
@@ -239,6 +240,7 @@ fn growth_refresh_is_bounded_and_io_failure_is_not_successful_unknown() {
         parent_reference: 5,
         name: "fixture".into(),
         is_directory: false,
+        size_bytes: None,
         modified_at_unix_ms: None,
     }];
     assert!(

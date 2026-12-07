@@ -268,7 +268,8 @@ fn audit06_pages_global_real_apply_failure_keeps_long_draft_and_section_merge(
     let saved = AppConfig::load_from(&path).expect("original transaction");
     assert_eq!(saved.network.proxy.host, "synthetic-proxy.invalid");
     assert_eq!(saved.clipboard.max_items, 3210);
-    assert!(app.read_with(&surface, |app, _| app.window.is_none()));
+    assert!(app.read_with(&surface, |app, _| app.window.is_some()));
+    app.update(&mut surface, |app, cx| app.close_window(cx));
     cx.update(|cx| ComponentTheme::update(cx, |theme| *theme = original));
     std::fs::remove_dir_all(directory).expect("remove owned fixture");
 }

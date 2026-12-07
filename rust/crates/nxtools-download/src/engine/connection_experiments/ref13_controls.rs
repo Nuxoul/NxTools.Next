@@ -103,7 +103,9 @@ fn probe_statuses_without_assigned_peers_never_prove_a_connection_ceiling() {
         );
     }
     let stats = server.finish();
-    assert_eq!(stats["requests"], 21);
+    // 6 non-403 statuses × 3 probe attempts (HEAD, Range GET, fallback GET)
+    // plus HTTP 403 × 6 attempts (3 initial + 1-shot browser-header fallback each).
+    assert_eq!(stats["requests"], 24);
     let failure = runtime
         .block_on(client.probe(&request))
         .expect_err("closed listener");

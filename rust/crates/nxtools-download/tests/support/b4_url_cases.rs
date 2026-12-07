@@ -71,7 +71,7 @@ async fn b4_ref08_identity_and_probe_refusals_preserve_original_resume() {
         .expect("plan")
         .expect("written plan");
     let bytes = std::fs::read(paused.temporary_path.as_ref().expect("artifact")).expect("bytes");
-    for path in ["/changed", "/missing", "/weak", "/no-range", "/failed"] {
+    for path in ["/changed", "/wrong-length", "/no-range", "/failed"] {
         let result = replacement(&engine, task_id, &old, &server.url(path), Uuid::new_v4());
         assert!(
             matches!(result.outcome, DownloadCommandOutcome::Rejected { .. }),
@@ -107,7 +107,7 @@ async fn b4_ref08_identity_and_probe_refusals_preserve_original_resume() {
                 .contains(" /old ")
         })
         .collect();
-    assert!(candidates.len() >= 5);
+    assert!(candidates.len() >= 4);
     for request in candidates {
         let lower = request.to_ascii_lowercase();
         assert!(lower.contains("user-agent: retained-agent/1\r\n"));
@@ -117,8 +117,14 @@ async fn b4_ref08_identity_and_probe_refusals_preserve_original_resume() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn b4_ref08_equal_empty_or_weak_validators_do_not_prove_identity() {
-    for (old_path, new_path) in [("/old-missing", "/missing"), ("/old-weak", "/weak")] {
+async fn b4_3c3_weak_missing_and_mirror_etag_replace_when_content_matches() {
+    for (old_path, new_path) in [
+        ("/old-missing", "/missing"),
+        ("/old-weak", "/weak"),
+        ("/old", "/weak"),
+        ("/old", "/missing"),
+        ("/old", "/mirror-etag"),
+    ] {
         let server = url_server::UrlServer::start().await;
         let directory = tempfile::tempdir().expect("owned output");
         let database = directory.path().join("downloads.sqlite3");
@@ -127,14 +133,7 @@ async fn b4_ref08_equal_empty_or_weak_validators_do_not_prove_identity() {
         let task_id = engine
             .submit(request(old.clone(), directory.path()), RequestOrigin::Ui)
             .expect("submit");
-        let paused = pause_written(&engine, task_id).await;
-        let store = SqliteDownloadStore::open(&database).expect("store");
-        let plan = store
-            .load_transfer_plan(task_id)
-            .expect("plan")
-            .expect("written plan");
-        let bytes =
-            std::fs::read(paused.temporary_path.as_ref().expect("artifact")).expect("bytes");
+        let _paused = pause_written(&engine, task_id).await;
         let result = replacement(
             &engine,
             task_id,
@@ -143,11 +142,25 @@ async fn b4_ref08_equal_empty_or_weak_validators_do_not_prove_identity() {
             Uuid::new_v4(),
         );
         assert!(
-            matches!(result.outcome, DownloadCommandOutcome::Rejected { .. }),
-            "equal non-identity validator must be refused"
+            matches!(result.outcome, DownloadCommandOutcome::Accepted { .. }),
+            "continuity-verified replacement {old_path} -> {new_path} must succeed: {:?}",
+            result.outcome
         );
-        assert_retained(&engine, &store, &paused, &plan, &bytes);
-        drop(store);
+        engine.resume(task_id).expect("resume replaced mirror");
+        let completed = engine
+            .wait_for_terminal(task_id, Duration::from_secs(5))
+            .await
+            .expect("terminal");
+        assert_eq!(
+            completed.task.status(),
+            DownloadStatus::Completed,
+            "{old_path} -> {new_path}: {:?}",
+            completed.error
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("retained.bin")).expect("bytes"),
+            url_server::CONTENT
+        );
         drop(engine);
         server.close().await;
     }
@@ -403,6 +416,7 @@ async fn b4_ref08_precancel_deadline_and_stale_generation_keep_original() {
             .expect("current attempt revision"),
         expected_source_url: old.clone(),
         source_url: server.url("/held"),
+        refreshed_context: None,
     };
     let before = server.requests.lock().expect("requests").len();
     let control = nxtools_download::DownloadResolutionControl::default();
@@ -681,6 +695,7 @@ async fn b4_repair02_retired_attempt_cannot_replay_after_another_failure() {
                     .expect("A revision frozen in envelope"),
                 expected_source_url: old.clone(),
                 source_url: server.url("/held"),
+                refreshed_context: None,
             },
         ),
     };

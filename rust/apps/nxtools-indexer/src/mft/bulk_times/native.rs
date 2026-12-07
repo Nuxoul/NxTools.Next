@@ -127,9 +127,13 @@ pub(super) fn open(volume: HANDLE, mount_point: &str) -> Result<(Geometry, Volum
 
 impl Source for Volume {
     fn current_time(&mut self, reference: u64) -> Option<i64> {
+        self.current_metadata(reference).modified_at_unix_ms
+    }
+
+    fn current_metadata(&mut self, reference: u64) -> crate::mft::FileMetadata {
         #[cfg(test)]
         super::FALLBACK_READS.with(|count| count.set(count.get() + 1));
-        crate::mft::read_last_write_by_id(self.borrowed_volume, reference)
+        crate::mft::read_metadata_by_id(self.borrowed_volume, reference)
     }
 
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()> {

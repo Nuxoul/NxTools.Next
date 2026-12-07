@@ -1,14 +1,14 @@
-use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{IndexPath, Sizable, Size};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, SharedString, Subscription, Window,
+    div, prelude::*, px,
 };
 use nxtools_core::{MaterialStyle, MaterialTuning};
 
 #[derive(Clone)]
-struct MaterialChoice {
+pub(super) struct MaterialChoice {
     style: MaterialStyle,
     label: &'static str,
 }
@@ -27,7 +27,7 @@ impl SelectItem for MaterialChoice {
 
 /// Original window-local draft; only the parent Save publishes durable intent.
 pub(super) struct MaterialSettingsDraft {
-    selector: Entity<SelectState<SearchableVec<MaterialChoice>>>,
+    pub(super) selector: Entity<SelectState<SearchableVec<MaterialChoice>>>,
     content: Entity<SliderState>,
 }
 
@@ -68,6 +68,32 @@ impl MaterialSettingsDraft {
             }),
             content,
         }
+    }
+
+    pub(super) fn subscribe_changes<T: 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        on_change: fn(&mut T, &mut Context<T>),
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe_in(
+                &self.selector,
+                window,
+                move |this, _, _: &SelectEvent<SearchableVec<MaterialChoice>>, _, cx| {
+                    on_change(this, cx);
+                },
+            ),
+            cx.observe(&self.selector, move |this, _, cx| {
+                on_change(this, cx);
+            }),
+            cx.subscribe(&self.content, move |this, _, _: &SliderEvent, cx| {
+                on_change(this, cx);
+            }),
+            cx.observe(&self.content, move |this, _, cx| {
+                on_change(this, cx);
+            }),
+        ]
     }
 
     pub(super) fn selected(&self, cx: &App) -> MaterialStyle {
@@ -254,7 +280,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("draft not saved"), original);
         assert_eq!(
             surface.read(|cx| cx.global::<crate::theme::UiThemeState>().material_style),
-            MaterialStyle::Solid
+            MaterialStyle::Acrylic,
+            "live preview applies selected material style immediately without saving to disk"
         );
         view.update(&mut surface, |view, cx| {
             view.saving = true;
@@ -285,6 +312,11 @@ mod tests {
         surface.simulate_click(cancel.center(), Default::default());
         surface.run_until_parked();
         assert_eq!(std::fs::read(&path).expect("Cancel"), original);
+        assert_eq!(
+            surface.read(|cx| cx.global::<crate::theme::UiThemeState>().material_style),
+            MaterialStyle::Solid,
+            "Cancel rolls back live preview to saved baseline"
+        );
         app.update(&mut surface, |app, cx| app.open_window(cx));
         surface.run_until_parked();
         let (handle, view) = app.read_with(&surface, |app, _| {
@@ -317,20 +349,26 @@ mod tests {
             surface.read(|cx| cx.global::<crate::theme::UiThemeState>().material_style),
             MaterialStyle::Acrylic
         );
+        while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+            assert!(
+                !matches!(
+                    envelope.message,
+                    nxtools_protocol::Message::PlatformCommand(
+                        nxtools_protocol::PlatformCommand::ConfigureDesktopShell(_)
+                    )
+                ),
+                "style-only save must not reconfigure shell, got {:?}",
+                envelope.message
+            );
+        }
         assert!(
-            endpoint.try_receive_command_for_contract_test().is_err(),
-            "style-only save must not reconfigure shell"
+            app.read_with(&surface, |app, _| app.window.is_some()),
+            "Apply keeps Global Settings window open"
         );
-        app.update(&mut surface, |app, cx| app.open_window(cx));
-        surface.run_until_parked();
-        let (handle, view) = app.read_with(&surface, |app, _| {
-            (
-                app.window.expect("retry"),
-                app.settings_view.clone().expect("draft"),
-            )
-        });
-        let mut surface = VisualTestContext::from_window(handle, cx);
-        surface.simulate_resize(gpui_kit::size(gpui_kit::px(720.0), gpui_kit::px(480.0)));
+        assert!(
+            !view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+            "Apply updates baseline so draft is no longer dirty"
+        );
         select_page(&mut surface, 3);
         choose(&mut surface, MaterialStyle::Solid);
         std::fs::write(&path, b"{broken").expect("owned persistence failure");
@@ -343,13 +381,15 @@ mod tests {
             assert!(!view.saving);
             assert_eq!(view.material.selected(cx), MaterialStyle::Solid);
         });
-        assert_eq!(
-            surface.read(|cx| cx.global::<crate::theme::UiThemeState>().material_style),
-            MaterialStyle::Acrylic
-        );
         assert_eq!(std::fs::read(&path).expect("failure bytes"), b"{broken");
         assert!(endpoint.try_receive_command_for_contract_test().is_err());
         app.update(&mut surface, |app, cx| app.close_window(cx));
+        surface.run_until_parked();
+        assert_eq!(
+            surface.read(|cx| cx.global::<crate::theme::UiThemeState>().material_style),
+            MaterialStyle::Acrylic,
+            "closing after failed save rolls back live preview to last saved baseline"
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -461,8 +501,9 @@ mod tests {
                     let (sx, sy) = ((x as f32 + 6.0) * scale, (y as f32 + 6.0) * scale);
                     let mut covered = 0.0f32;
                     for quad in &quads {
-                        let bounds = quad.bounds;
-                        if sx >= bounds.left().as_f32()
+                        let bounds = quad.bounds.intersect(&quad.content_mask.bounds);
+                        if !bounds.is_empty()
+                            && sx >= bounds.left().as_f32()
                             && sx < bounds.right().as_f32()
                             && sy >= bounds.top().as_f32()
                             && sy < bounds.bottom().as_f32()

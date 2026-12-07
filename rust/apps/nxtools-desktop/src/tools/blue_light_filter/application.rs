@@ -407,6 +407,23 @@ impl BlueLightFilterApplication {
                 self.error = None;
             }
         }
+        if event.reason.as_deref() == Some("power_resume") {
+            tracing::info!(
+                event = "blue_light.power_resume.reevaluate",
+                enabled = self.settings.enabled,
+                "re-evaluating blue-light schedule after system power resume"
+            );
+            if self.settings.enabled {
+                let expired = self.check_pause_expired(Instant::now());
+                let transition_ms = if expired {
+                    self.default_transition_ms(cx)
+                } else {
+                    0
+                };
+                self.sync_native_state(transition_ms, true, cx);
+                self.refresh_tick_loop(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -771,5 +788,53 @@ mod tests {
         });
         let st_err = owner.read_with(cx, |app, _| app.status());
         assert!(st_err.error.as_deref().is_some_and(|e| e.contains('5')));
+    }
+
+    #[gpui::test]
+    fn power_resume_event_immediately_reevaluates_schedule_without_waiting_for_poll(
+        cx: &mut TestAppContext,
+    ) {
+        let initial = BlueLightFilterSettings {
+            enabled: true,
+            mode: BlueLightFilterMode::Scheduled,
+            day_kelvin: 6500,
+            night_kelvin: 3200,
+            night_start_minutes: 22 * 60,
+            night_end_minutes: 7 * 60,
+            transition_minutes: 30,
+            suppress_in_fullscreen: true,
+            ..Default::default()
+        };
+        let (_dir, _path, endpoint, owner) = harness(cx, initial);
+
+        // Sleep starts at 23:00 -> night temperature 3200 K.
+        owner.update(cx, |app, cx| {
+            app.set_clock_for_test(23.0 * 60.0);
+            app.start(cx);
+        });
+        let night_cmds = drain_apply_commands(&endpoint);
+        assert_eq!(night_cmds.len(), 1);
+        assert_eq!(night_cmds[0].1.kelvin, 3200);
+
+        // Machine wakes next morning at 09:00 and PlatformHost emits power_resume.
+        owner.update(cx, |app, cx| {
+            app.set_clock_for_test(9.0 * 60.0);
+            app.handle(
+                PlatformNotification::Event(PlatformEvent::BlueLightFilter(BlueLightFilterEvent {
+                    state: BlueLightFilterNativeState::Applied,
+                    backend: BlueLightFilterBackendKind::GdiGamma,
+                    applied_kelvin: 3200,
+                    fullscreen_suppressed: false,
+                    reason: Some("power_resume".into()),
+                    native_error_code: None,
+                })),
+                cx,
+            );
+        });
+        let resume_cmds = drain_apply_commands(&endpoint);
+        assert_eq!(resume_cmds.len(), 1);
+        assert!(resume_cmds[0].1.active);
+        assert_eq!(resume_cmds[0].1.kelvin, 6500);
+        assert_eq!(resume_cmds[0].1.transition_ms, 0);
     }
 }

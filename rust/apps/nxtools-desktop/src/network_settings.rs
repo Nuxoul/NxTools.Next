@@ -17,8 +17,9 @@ use gpui_kit::{
     prelude::*, px, size,
 };
 use nxtools_core::{
-    AppConfig, NetworkProxyMode, NetworkProxySettings, NetworkSettings, ProcessBlacklistRule,
-    ProcessBlacklistSettings, SystemSettings,
+    AppConfig, NetworkProxyMode, NetworkProxySettings, NetworkSettings, NetworkSiteProxyAction,
+    NetworkSiteProxyRule, ProcessBlacklistRule, ProcessBlacklistSettings, SystemSettings,
+    normalize_site_proxy_pattern, valid_site_proxy_pattern,
 };
 use nxtools_ipc::{PlatformBridge, PlatformNotification};
 use nxtools_network::{NetworkPolicy, proxy_mode_name};
@@ -35,7 +36,9 @@ use crate::ui::components::titlebar::client_titlebar;
 use gpui_kit::component::Icon;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::group_box::GroupBoxVariant;
-use gpui_kit::component::setting::{SelectIndex, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_kit::component::setting::{
+    SelectIndex, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
+};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 
@@ -110,7 +113,9 @@ struct PendingGlobalSettingsApply {
     mode: &'static str,
     started_at: Instant,
     desired_system: SystemSettings,
+    network_changed: bool,
     view: Option<WeakEntity<NetworkSettingsView>>,
+    #[allow(dead_code)]
     source_window: Option<AnyWindowHandle>,
     user_operation: bool,
 }
@@ -147,6 +152,21 @@ impl NetworkSettingsApplication {
     #[cfg(test)]
     pub(crate) fn window_is_open(&self) -> bool {
         self.window.is_some()
+    }
+
+    pub(crate) fn network_policy(&self) -> NetworkPolicy {
+        self.policy.clone()
+    }
+
+    fn restore_saved_appearance(&self, cx: &mut Context<Self>) {
+        let theme = self.config.system.theme;
+        let style = self.config.system.material_style;
+        let tuning = self.config.system.material_tuning;
+        let font = self.config.system.ui_font_family.clone();
+        cx.defer(move |cx| {
+            crate::theme::set_appearance(theme, style, tuning, cx);
+            crate::theme::set_ui_font_family(&font, cx);
+        });
     }
 
     pub(crate) fn new(
@@ -289,7 +309,7 @@ impl NetworkSettingsApplication {
                 show: self.platform.is_none(),
                 kind: WindowKind::Normal,
                 is_movable: true,
-                is_resizable: false,
+                is_resizable: true,
                 is_minimizable: false,
                 display_id: None,
                 window_background: WindowBackgroundAppearance::Transparent,
@@ -316,6 +336,7 @@ impl NetworkSettingsApplication {
                             {
                                 application.cancel_process_window_pick(id, "closed", cx);
                             }
+                            application.restore_saved_appearance(cx);
                             application.window = None;
                             application.active_view = None;
                             #[cfg(test)]
@@ -337,12 +358,7 @@ impl NetworkSettingsApplication {
                         cx,
                     );
                     if target_page != 0 {
-                        view.initial_page = Some(target_page);
-                        view.tab = match target_page {
-                            1 => GlobalSettingsTab::Network,
-                            2 => GlobalSettingsTab::Blacklist,
-                            _ => GlobalSettingsTab::General,
-                        };
+                        view.select_initial_page(target_page, cx);
                     }
                     view
                 });
@@ -375,7 +391,7 @@ impl NetworkSettingsApplication {
         }
     }
 
-    fn close_window(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_window(&mut self, cx: &mut Context<Self>) {
         if self.pending_apply.is_some() || self.draft_busy.get() {
             return;
         }
@@ -389,6 +405,7 @@ impl NetworkSettingsApplication {
         let Some(window) = self.window.take() else {
             return;
         };
+        self.restore_saved_appearance(cx);
         self.active_view = None;
         #[cfg(test)]
         {
@@ -490,6 +507,7 @@ impl NetworkSettingsApplication {
             });
         }
         let system = next_config.system.clone();
+        let network_changed = self.config.network != next_config.network;
         let font_changed = self.config.system.ui_font_family != system.ui_font_family;
         info!(event = "global.settings.persisted", %correlation_id, rule_count = next_config.process_blacklist.entries().len(), elapsed_ms = started_at.elapsed().as_millis(), "global settings durably saved");
         let shell_changed = self.config.system.start_on_login_silently
@@ -514,10 +532,12 @@ impl NetworkSettingsApplication {
         let notification_center = self.notifications.clone();
         let notification_position = system.notification_position;
         let notification_duration = system.notification_duration_seconds;
+        let suppress_in_fullscreen = next_config.suppress_panel_in_fullscreen();
         cx.defer(move |cx| {
             notification_center.update(cx, |center, cx| {
                 center.set_position(notification_position, cx);
                 center.set_duration_seconds(notification_duration, cx);
+                center.set_suppress_in_fullscreen(suppress_in_fullscreen, cx);
             })
         });
         self.config = next_config.clone();
@@ -543,6 +563,8 @@ impl NetworkSettingsApplication {
                 PlatformCommand::ConfigureDesktopShell(ConfigureDesktopShellCommand {
                     start_on_login_silently: system.start_on_login_silently,
                     tray_icon_visible: system.close_to_tray || system.start_on_login_silently,
+                    download_menu_state: None,
+                    use_custom_context_menu: true,
                 }),
                 correlation_id,
             ) {
@@ -569,6 +591,7 @@ impl NetworkSettingsApplication {
                     mode,
                     started_at,
                     desired_system: system,
+                    network_changed,
                     view: Some(view),
                     source_window: Some(source_window),
                     user_operation: true,
@@ -578,7 +601,15 @@ impl NetworkSettingsApplication {
             }
         }
         *self.system_settings.borrow_mut() = system;
-        self.finish_apply_success(correlation_id, mode, started_at, cx);
+        let completion_view = completion.map(|(view, _)| view);
+        self.finish_apply_success(
+            correlation_id,
+            mode,
+            started_at,
+            network_changed,
+            completion_view,
+            cx,
+        );
         Ok(true)
     }
 
@@ -587,19 +618,38 @@ impl NetworkSettingsApplication {
         correlation_id: uuid::Uuid,
         mode: &'static str,
         started_at: Instant,
+        network_changed: bool,
+        view: Option<WeakEntity<NetworkSettingsView>>,
         cx: &mut Context<Self>,
     ) {
         self.draft_busy.set(false);
-        self.window = None;
-        #[cfg(test)]
-        {
-            self.settings_view = None;
+        if let Some(view) = view.or_else(|| self.active_view.clone()) {
+            let saved_network = self.config.network.clone();
+            let saved_system = self.config.system.clone();
+            let saved_rules = self.config.process_blacklist.entries();
+            let saved_suppress_in_fullscreen = self.config.suppress_panel_in_fullscreen();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.commit_applied_baselines(
+                        saved_network,
+                        saved_system,
+                        saved_rules,
+                        saved_suppress_in_fullscreen,
+                        cx,
+                    );
+                });
+            });
         }
+        let message = if network_changed {
+            "全局设置已保存并生效；后续联网操作将使用已保存的代理策略。"
+        } else {
+            "全局设置已保存并生效。"
+        };
         self.notifications.update(cx, |notifications, cx| {
             notifications.show_success(
                 format!("network-settings-saved-{correlation_id}"),
                 "全局设置已保存",
-                "应用规则已更新；后续联网操作将使用保存的代理策略。",
+                message,
                 cx,
             );
         });
@@ -607,6 +657,7 @@ impl NetworkSettingsApplication {
             event = "network.settings.apply_succeeded",
             %correlation_id,
             mode,
+            network_changed,
             elapsed_ms = started_at.elapsed().as_millis(),
             "product network settings applied"
         );
@@ -664,6 +715,8 @@ impl NetworkSettingsApplication {
                         start_on_login_silently: settings.start_on_login_silently,
                         tray_icon_visible: settings.close_to_tray
                             || settings.start_on_login_silently,
+                        download_menu_state: None,
+                        use_custom_context_menu: true,
                     });
                 if let Some(pending) = self.pending_apply.as_mut() {
                     let queued = self
@@ -708,6 +761,7 @@ impl NetworkSettingsApplication {
                             mode: proxy_mode_name(self.config.network.proxy.mode),
                             started_at,
                             desired_system: settings,
+                            network_changed: false,
                             view: None,
                             source_window: None,
                             user_operation: false,
@@ -774,13 +828,12 @@ impl NetworkSettingsApplication {
                 if result.success {
                     *self.system_settings.borrow_mut() = pending.desired_system;
                     if pending.user_operation {
-                        if let Some(source_window) = pending.source_window {
-                            let _ = source_window.update(cx, |_, window, _| window.remove_window());
-                        }
                         self.finish_apply_success(
                             pending.correlation_id,
                             pending.mode,
                             pending.started_at,
+                            pending.network_changed,
+                            pending.view,
                             cx,
                         );
                     } else {
@@ -911,11 +964,22 @@ struct NetworkSettingsView {
     baseline_system: SystemSettings,
     material: material_settings::MaterialSettingsDraft,
     ui_font: font_settings::FontSettingsDraft,
+    last_previewed_appearance: (
+        nxtools_core::ThemePreference,
+        nxtools_core::MaterialStyle,
+        nxtools_core::MaterialTuning,
+        String,
+    ),
     notification_position: nxtools_core::NotificationPosition,
     notification_duration: Entity<InputState>,
     _duration_step: gpui_kit::Subscription,
+    _draft_subscriptions: Vec<gpui_kit::Subscription>,
     host: Entity<InputState>,
     port: Entity<InputState>,
+    site_rules: Vec<NetworkSiteProxyRule>,
+    site_rule_input: Entity<InputState>,
+    _site_rule_enter: gpui_kit::Subscription,
+    new_site_rule_action: NetworkSiteProxyAction,
     proxy_snapshot: Option<nxtools_protocol::system_proxy::SystemProxySnapshot>,
     proxy_rows: Vec<(String, Entity<InputState>, Entity<InputState>)>,
     proxy_generation: u64,
@@ -924,6 +988,7 @@ struct NetworkSettingsView {
     tab: GlobalSettingsTab,
     initial_page: Option<usize>,
     page_revision: u64,
+    settings_state: Entity<SettingsState>,
     baseline_network: NetworkSettings,
     baseline_rules: Vec<ProcessBlacklistRule>,
     baseline_suppress_in_fullscreen: bool,
@@ -970,6 +1035,19 @@ impl NetworkSettingsView {
                 .default_value(settings.proxy.port.to_string())
                 .placeholder("8080")
         });
+        let site_rule_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 github.com 或 *.mirrors.tuna.tsinghua.edu.cn")
+        });
+        let site_rule_enter = cx.subscribe_in(
+            &site_rule_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && !this.saving {
+                    this.add_site_rule(window, cx);
+                }
+            },
+        );
         let process_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("应用进程名，例如 notepad.exe"));
         let process_enter = cx.subscribe_in(
@@ -1023,6 +1101,7 @@ impl NetworkSettingsView {
                     this.notification_duration.update(cx, |input, cx| {
                         input.set_value(next.to_string(), window, cx)
                     });
+                    cx.notify();
                 });
             },
         );
@@ -1040,6 +1119,41 @@ impl NetworkSettingsView {
             window,
             cx,
         );
+        let mut draft_subscriptions = Vec::new();
+        for input in [
+            &host,
+            &port,
+            &site_rule_input,
+            &process_input,
+            &notification_duration,
+        ] {
+            draft_subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        draft_subscriptions.extend(material.subscribe_changes(
+            window,
+            cx,
+            Self::on_appearance_control_changed,
+        ));
+        draft_subscriptions.extend(ui_font.subscribe_changes(
+            window,
+            cx,
+            Self::on_appearance_control_changed,
+        ));
+        let last_previewed_appearance = (
+            system.theme,
+            system.material_style,
+            system.material_tuning,
+            system.ui_font_family.clone(),
+        );
+        let settings_state = cx.new(|cx| SettingsState::new(window, cx));
         Self {
             theme: Theme::zed_dark(),
             application,
@@ -1050,11 +1164,17 @@ impl NetworkSettingsView {
             baseline_system: system.clone(),
             material,
             ui_font,
+            last_previewed_appearance,
             notification_position: system.notification_position,
             notification_duration,
             _duration_step: duration_step,
+            _draft_subscriptions: draft_subscriptions,
             host,
             port,
+            site_rules: settings.site_rules,
+            site_rule_input,
+            _site_rule_enter: site_rule_enter,
+            new_site_rule_action: NetworkSiteProxyAction::Direct,
             proxy_snapshot: None,
             proxy_rows: Vec::new(),
             proxy_generation: 0,
@@ -1063,6 +1183,7 @@ impl NetworkSettingsView {
             tab: GlobalSettingsTab::General,
             initial_page: None,
             page_revision: 0,
+            settings_state,
             baseline_network,
             baseline_rules: baseline_rules.clone(),
             baseline_suppress_in_fullscreen,
@@ -1083,15 +1204,333 @@ impl NetworkSettingsView {
         }
     }
 
+    fn on_appearance_control_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_appearance_preview(cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_appearance_preview(&mut self, cx: &mut Context<Self>) {
+        let current = (
+            self.theme_preference,
+            self.material.selected(cx),
+            self.material.tuning(cx),
+            self.ui_font.selected_or_baseline(cx),
+        );
+        if current == self.last_previewed_appearance {
+            return;
+        }
+        let font_changed = current.3 != self.last_previewed_appearance.3;
+        self.last_previewed_appearance = current.clone();
+        let (theme, style, tuning, _) = current;
+        let valid_font = font_changed
+            .then(|| self.ui_font.validated_family(cx).ok())
+            .flatten();
+        cx.defer(move |cx| {
+            crate::theme::set_appearance(theme, style, tuning, cx);
+            if let Some(font) = valid_font {
+                crate::theme::set_ui_font_family(&font, cx);
+            }
+        });
+    }
+
+    fn commit_applied_baselines(
+        &mut self,
+        network: NetworkSettings,
+        system: SystemSettings,
+        rules: Vec<ProcessBlacklistRule>,
+        suppress_in_fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        self.error = None;
+        self.baseline_network = network;
+        self.ui_font.set_baseline(&system.ui_font_family);
+        self.last_previewed_appearance = (
+            system.theme,
+            system.material_style,
+            system.material_tuning,
+            system.ui_font_family.clone(),
+        );
+        self.baseline_system = system;
+        self.baseline_rules = rules;
+        self.baseline_suppress_in_fullscreen = suppress_in_fullscreen;
+        cx.notify();
+    }
+
     fn select_initial_page(&mut self, page_ix: usize, cx: &mut Context<Self>) {
-        self.initial_page = Some(page_ix.min(4));
+        let page_ix = page_ix.min(4);
+        self.initial_page = Some(page_ix);
         self.tab = match page_ix {
             1 => GlobalSettingsTab::Network,
             2 => GlobalSettingsTab::Blacklist,
             _ => GlobalSettingsTab::General,
         };
         self.page_revision = self.page_revision.wrapping_add(1);
+        self.settings_state.update(cx, |state, cx| {
+            state.set_selected_index(
+                SelectIndex {
+                    page_ix,
+                    group_ix: None,
+                },
+                cx,
+            );
+        });
         cx.notify();
+    }
+
+    fn notify_validation_error(
+        &mut self,
+        title: &'static str,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        let message = message.into();
+        let application = self.application.clone();
+        let correlation_id = uuid::Uuid::new_v4();
+        cx.defer(move |cx| {
+            let center = application.read(cx).notifications.clone();
+            center.update(cx, |center, cx| {
+                center.show_error(
+                    format!("network-settings-validation-{correlation_id}"),
+                    title,
+                    message,
+                    cx,
+                )
+            });
+        });
+        cx.notify();
+    }
+
+    fn site_rules_require_manual_proxy(&self) -> bool {
+        self.site_rules
+            .iter()
+            .any(|rule| rule.enabled && rule.action == NetworkSiteProxyAction::UseProxy)
+    }
+
+    fn add_site_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.site_rule_input.read(cx).value().to_string();
+        let pattern = normalize_site_proxy_pattern(&raw);
+        if !valid_site_proxy_pattern(&pattern) {
+            self.notify_validation_error(
+                "站点代理规则无效",
+                "请使用精确域名（example.com）或通配符（*.example.com）",
+                cx,
+            );
+            return;
+        }
+        if self
+            .site_rules
+            .iter()
+            .any(|rule| normalize_site_proxy_pattern(&rule.pattern) == pattern)
+        {
+            self.notify_validation_error(
+                "站点代理规则已存在",
+                "该域名规则已存在，可直接修改或删除原规则",
+                cx,
+            );
+            return;
+        }
+        self.site_rules.push(NetworkSiteProxyRule {
+            pattern,
+            action: self.new_site_rule_action,
+            enabled: true,
+        });
+        self.error = None;
+        let input = self.site_rule_input.clone();
+        window.defer(cx, move |window, cx| {
+            input.update(cx, |input, cx| input.replace_all("", window, cx));
+        });
+        cx.notify();
+    }
+
+    fn render_site_rules_editor(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = self.theme;
+        let saving = self.saving;
+        let selected_action = self.new_site_rule_action;
+        let view_for_new = cx.entity().downgrade();
+        let action_picker = action_button("network-site-rule-action-new", selected_action.label())
+            .outline()
+            .dropdown_caret(true)
+            .small()
+            .disabled(saving)
+            .dropdown_menu(move |menu, _, _| {
+                NetworkSiteProxyAction::ALL
+                    .into_iter()
+                    .fold(menu, |menu, action| {
+                        let view = view_for_new.clone();
+                        menu.item(
+                            PopupMenuItem::new(action.label())
+                                .checked(action == selected_action)
+                                .on_click(move |_, _, cx| {
+                                    let view = view.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            if !this.saving {
+                                                this.new_site_rule_action = action;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }),
+                        )
+                    })
+            });
+
+        let add_row = div()
+            .debug_selector(|| "network-site-rule-add-row".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "network-site-rule-input".into())
+                    .child(
+                        Input::new(&self.site_rule_input)
+                            .small()
+                            .aria_label("站点规则域名")
+                            .disabled(saving),
+                    ),
+            )
+            .child(action_picker)
+            .child(
+                action_button("network-site-rule-add-button", "添加")
+                    .debug_selector(|| "network-site-rule-add-button".into())
+                    .outline()
+                    .small()
+                    .disabled(saving)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.saving {
+                            this.add_site_rule(window, cx);
+                        }
+                    })),
+            );
+
+        let mut list = div()
+            .debug_selector(|| "network-site-rules-list".into())
+            .flex()
+            .flex_col()
+            .gap_1();
+        if self.site_rules.is_empty() {
+            list = list.child(
+                div()
+                    .py_1()
+                    .text_size(px(crate::ui::typography::TEXT_META))
+                    .text_color(theme.text_muted)
+                    .child("暂无按站点分流规则；所有请求遵循上方全局代理模式。"),
+            );
+        } else {
+            for (index, rule) in self.site_rules.iter().enumerate() {
+                let rule_action = rule.action;
+                let rule_enabled = rule.enabled;
+                let view_for_action = cx.entity().downgrade();
+                let action_btn =
+                    gpui_kit::component::button::Button::new(("network-site-rule-action", index))
+                        .label(rule_action.label())
+                        .outline()
+                        .dropdown_caret(true)
+                        .xsmall()
+                        .disabled(saving)
+                        .dropdown_menu(move |menu, _, _| {
+                            NetworkSiteProxyAction::ALL
+                                .into_iter()
+                                .fold(menu, |menu, action| {
+                                    let view = view_for_action.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(action.label())
+                                            .checked(action == rule_action)
+                                            .on_click(move |_, _, cx| {
+                                                let view = view.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        if !this.saving
+                                                            && let Some(item) =
+                                                                this.site_rules.get_mut(index)
+                                                        {
+                                                            item.action = action;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                })
+                        });
+
+                list = list.child(
+                    div()
+                        .debug_selector(move || format!("network-site-rule-row-{index}"))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            Switch::new(gpui_kit::SharedString::from(format!(
+                                "network-site-rule-toggle-{index}"
+                            )))
+                            .small()
+                            .checked(rule_enabled)
+                            .disabled(saving)
+                            .accessibility_label("启用此站点规则")
+                            .on_change(cx.listener(
+                                move |this, requested: &bool, _, cx| {
+                                    if !this.saving
+                                        && let Some(item) = this.site_rules.get_mut(index)
+                                    {
+                                        item.enabled = *requested;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(crate::ui::typography::UI_MONO_FONT_FAMILY)
+                                .text_size(px(crate::ui::typography::TEXT_META))
+                                .text_color(if rule_enabled {
+                                    theme.text
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(rule.pattern.clone()),
+                        )
+                        .child(action_btn)
+                        .child(
+                            gpui_kit::component::button::Button::new((
+                                "network-site-rule-remove",
+                                index,
+                            ))
+                            .label("删除")
+                            .outline()
+                            .xsmall()
+                            .disabled(saving)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if !this.saving && index < this.site_rules.len() {
+                                        this.site_rules.remove(index);
+                                        this.error = None;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(add_row)
+            .child(list)
+            .into_any_element()
     }
 
     fn is_dirty(&self, cx: &gpui_kit::App) -> bool {
@@ -1103,8 +1542,11 @@ impl NetworkSettingsView {
             .parse::<u32>()
             .ok()
             != Some(self.baseline_system.notification_duration_seconds);
+        let manual_active = self.mode.is_manual() || self.site_rules_require_manual_proxy();
         let proxy_changed = self.mode != self.baseline_network.proxy.mode
-            || (self.mode == NetworkProxyMode::ManualHttp
+            || self.site_rules != self.baseline_network.site_rules
+            || !self.site_rule_input.read(cx).value().trim().is_empty()
+            || (manual_active
                 && (self.host.read(cx).value().trim() != self.baseline_network.proxy.host
                     || self.port.read(cx).value().trim()
                         != self.baseline_network.proxy.port.to_string()));
@@ -1131,25 +1573,33 @@ impl NetworkSettingsView {
         let Ok(notification_duration_seconds) =
             self.notification_duration.read(cx).value().parse::<u32>()
         else {
-            self.error = Some("通知停留时间请输入 1–60 秒".into());
-            cx.notify();
+            self.notify_validation_error("检查通知设置", "通知停留时间请输入 1–60 秒", cx);
             return;
         };
         if !(1..=60).contains(&notification_duration_seconds) {
-            self.error = Some("通知停留时间请输入 1–60 秒".into());
-            cx.notify();
+            self.notify_validation_error("检查通知设置", "通知停留时间请输入 1–60 秒", cx);
             return;
         }
         if !self.process_input.read(cx).value().trim().is_empty() || self.editing_rule.is_some() {
-            self.error = Some("请先添加或更新正在编辑的应用规则，再应用设置。".into());
-            cx.notify();
+            self.notify_validation_error(
+                "存在未添加的应用规则",
+                "请先添加或更新正在编辑的应用规则，再应用设置。",
+                cx,
+            );
+            return;
+        }
+        if !self.site_rule_input.read(cx).value().trim().is_empty() {
+            self.notify_validation_error(
+                "存在未添加的站点规则",
+                "请先点击「添加」将站点代理规则加入列表，再应用设置。",
+                cx,
+            );
             return;
         }
         let ui_font_family = match self.ui_font.validated_family(cx) {
             Ok(family) => family,
             Err(message) => {
-                self.error = Some(message);
-                cx.notify();
+                self.notify_validation_error("字体设置无效", message, cx);
                 return;
             }
         };
@@ -1159,6 +1609,7 @@ impl NetworkSettingsView {
             self.mode,
             &self.host.read(cx).value(),
             &self.port.read(cx).value(),
+            self.site_rules.clone(),
         ) {
             Ok(settings) => settings,
             Err(error) => {
@@ -1177,8 +1628,7 @@ impl NetworkSettingsView {
                     elapsed_ms = started_at.elapsed().as_millis(),
                     "product network settings validation failed"
                 );
-                self.error = Some(error);
-                cx.notify();
+                self.notify_validation_error("代理设置无效", error, cx);
                 return;
             }
         };
@@ -1215,10 +1665,7 @@ impl NetworkSettingsView {
                 )
             });
             match result {
-                Ok(true) => {
-                    let _ = source_window.update(cx, |_, window, _| window.remove_window());
-                }
-                Ok(false) => {}
+                Ok(true) | Ok(false) => {}
                 Err(error) => {
                     let _ = view.update(cx, |view, cx| {
                         view.saving = false;
@@ -1280,6 +1727,7 @@ impl NetworkSettingsView {
                     NetworkProxyMode::Direct => "network-settings-proxy-mode-direct",
                     NetworkProxyMode::System => "network-settings-proxy-mode-system",
                     NetworkProxyMode::ManualHttp => "network-settings-proxy-mode-manual",
+                    NetworkProxyMode::ManualSocks5 => "network-settings-proxy-mode-socks5",
                 };
                 crate::ui::components::action::input_segmented_control(
                     self.theme,
@@ -1299,7 +1747,12 @@ impl NetworkSettingsView {
                         (
                             "network-settings-proxy-mode-manual",
                             NetworkProxyMode::ManualHttp,
-                            "手动 HTTP",
+                            "HTTP",
+                        ),
+                        (
+                            "network-settings-proxy-mode-socks5",
+                            NetworkProxyMode::ManualSocks5,
+                            "SOCKS5",
                         ),
                     ]
                     .into_iter()
@@ -1320,11 +1773,12 @@ impl NetworkSettingsView {
                 .into_any_element()
             }
             3 => {
-                if self.mode == NetworkProxyMode::System {
+                let manual_needed = self.mode.is_manual() || self.site_rules_require_manual_proxy();
+                if self.mode == NetworkProxyMode::System && !manual_needed {
                     return self.render_system_proxy(cx);
                 }
-                let disabled = self.mode != NetworkProxyMode::ManualHttp || self.saving;
-                Form::vertical()
+                let disabled = !manual_needed || self.saving;
+                let form = Form::vertical()
                     .small()
                     .columns(4)
                     .child(
@@ -1350,8 +1804,18 @@ impl NetworkSettingsView {
                                         .disabled(disabled),
                                 ),
                         ),
-                    )
-                    .into_any_element()
+                    );
+                if self.mode == NetworkProxyMode::System {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.render_system_proxy(cx))
+                        .child(form)
+                        .into_any_element()
+                } else {
+                    form.into_any_element()
+                }
             }
             4 => self.render_blacklist_table(window, cx),
             5 => self.render_blacklist_editor(cx),
@@ -1407,6 +1871,7 @@ impl NetworkSettingsView {
             10 => self.ui_font.render(self.saving),
             11 => self.material.render(self.saving),
             13 => self.material.render_content(self.saving, cx),
+            14 => self.render_site_rules_editor(cx),
             _ => div().into_any_element(),
         }
     }
@@ -1420,6 +1885,17 @@ impl Render for NetworkSettingsView {
         let owner = cx.entity().downgrade();
         let ordinary = |slot: usize, title: &'static str, help: &'static str| {
             let owner = owner.clone();
+            let bilingual = match slot {
+                0 => "startup autostart login silent general",
+                1 => "tray close hide background general",
+                2 => "network proxy http socks5 direct system",
+                7 => "notification toast position",
+                8 => "notification duration timeout",
+                10 => "appearance font ui_font family typeface",
+                11 => "appearance material acrylic matte mica style theme",
+                13 => "appearance material acrylic opacity transparency",
+                _ => "",
+            };
             SettingItem::render(move |options, window, app| {
                 let control = owner
                     .update(app, |view, cx| {
@@ -1436,7 +1912,7 @@ impl Render for NetworkSettingsView {
                     control,
                 )
             })
-            .keywords([title, help])
+            .keywords([title, help, bilingual])
         };
         let complex = |slot: usize, keywords: &'static str| {
             let owner = owner.clone();
@@ -1495,12 +1971,20 @@ impl Render for NetworkSettingsView {
                                 "代理模式",
                                 "下载、剪贴板和速启中的实际联网操作共享；本地 IPC 与索引不使用",
                             ),
-                            complex(3, "代理服务器 地址 端口 HTTP"),
+                            complex(3, "代理服务器 地址 端口 HTTP SOCKS5 network proxy host port"),
                         ])
                         .footer(|_, _| {
                             div()
                                 .debug_selector(|| "network-settings-policy-note".into())
-                                .child("仅支持 HTTP 代理；修改只影响新开始或重新继续的操作。不支持 PAC 或代理密码，敏感凭据不会写入配置。")
+                                .child("支持 HTTP 与 SOCKS5（远端 DNS）代理；修改只影响新开始或重新继续的操作。不支持 PAC 或代理密码，敏感凭据不会写入配置。")
+                        }),
+                )
+                .group(
+                    SettingGroup::new()
+                        .title("按站点分流规则")
+                        .items([complex(14, "站点代理 分流规则 域名 通配符 直连 代理 系统代理 site proxy rule")])
+                        .footer(|_, _| {
+                            div().child("精确域名优先于 *.域名 通配符，长后缀优先；未命中时回退全局代理模式。")
                         }),
                 ),
             SettingPage::new("应用黑名单")
@@ -1510,10 +1994,10 @@ impl Render for NetworkSettingsView {
                     SettingGroup::new()
                         .variant(GroupBoxVariant::Normal)
                         .items([
-                            complex(5, "添加应用 编辑应用 进程名 更新"),
+                            complex(5, "添加应用 编辑应用 进程名 更新 blacklist add process"),
                             complex(
                                 4,
-                                "应用黑名单 进程 禁用剪贴板 禁用速启 应用规则 全屏 独占全屏 无边框全屏 呼出",
+                                "应用黑名单 进程 禁用剪贴板 禁用速启 应用规则 全屏 独占全屏 无边框全屏 呼出 blacklist process fullscreen clipboard quick_launch",
                             ),
                         ]),
                 ),
@@ -1527,7 +2011,7 @@ impl Render for NetworkSettingsView {
                             ordinary(
                                 11,
                                 "主题风格",
-                                "实底或亚克力（Windows 10 为“磨砂”）；所有窗口与弹出面板统一使用该材质。配色、深浅色和字体独立，应用后生效。",
+                                "实底或亚克力（Windows 10 为“磨砂”）；所有窗口与弹出面板统一使用该材质。选择可实时预览，点击「应用」后保存生效。",
                             ),
                             ordinary(
                                 13,
@@ -1536,12 +2020,12 @@ impl Render for NetworkSettingsView {
                             ),
                             complex(
                                 6,
-                                "主题 浅色 深色 石墨 雾蓝 松石 暖砂 Latte Frappe Catppuccin Gruvbox Solarized 跟随系统",
+                                "主题 浅色 深色 石墨 雾蓝 松石 暖砂 Latte Frappe Catppuccin Gruvbox Solarized 跟随系统 appearance theme dark light",
                             ),
                             ordinary(
                                 10,
                                 "界面字体",
-                                "搜索并选择已安装的中文或英文字体；应用后生效。不支持的字形使用系统回退，等宽诊断字体不变。",
+                                "搜索并选择已安装的中文或英文字体，选择可实时预览，点击「应用」后保存生效。不支持的字形使用系统回退，等宽诊断字体不变。",
                             ),
                         ]),
                 ),
@@ -1550,7 +2034,7 @@ impl Render for NetworkSettingsView {
                 .resettable(false)
                 .group(SettingGroup::new().title("软件数据目录").items([complex(
                     9,
-                    "软件数据目录 存储位置 迁移 重启",
+                    "软件数据目录 存储位置 迁移 重启 data storage directory migration path",
                 )])),
         ];
         let application = self.application.clone();
@@ -1566,33 +2050,13 @@ impl Render for NetworkSettingsView {
                 });
             },
         );
-        let page_seed = self.initial_page.unwrap_or_else(|| {
-            [
-                GlobalSettingsTab::General,
-                GlobalSettingsTab::Network,
-                GlobalSettingsTab::Blacklist,
-            ]
-            .iter()
-            .position(|tab| *tab == self.tab)
-            .unwrap_or(0)
-        });
-        let settings = if self.page_revision == 0 {
-            Settings::new("global-official-settings")
-        } else {
-            Settings::new(gpui_kit::SharedString::from(format!(
-                "global-official-settings-{}",
-                self.page_revision
-            )))
-        }
-        .small()
-        .sidebar_width(px(164.0))
-        .sidebar_size_range(px(148.0)..px(200.0))
-        .with_group_variant(GroupBoxVariant::Outline)
-        .default_selected_index(SelectIndex {
-            page_ix: page_seed,
-            ..Default::default()
-        })
-        .pages(pages);
+        let settings = Settings::new("global-official-settings")
+            .state(&self.settings_state)
+            .small()
+            .sidebar_width(px(164.0))
+            .sidebar_size_range(px(148.0)..px(200.0))
+            .with_group_variant(GroupBoxVariant::Outline)
+            .pages(pages);
         let content =
             div()
                 .debug_selector(|| "global-settings-workspace".into())
@@ -1634,9 +2098,15 @@ impl Render for NetworkSettingsView {
             .items_center()
             .justify_between()
             .gap_2()
-            .child(div().flex().items_center().gap_2().when(dirty, |row| {
-                row.child(Tag::warning().small().child("有未应用的更改"))
-            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(dirty, |row| {
+                        row.child(Tag::warning().small().child("有未应用的更改"))
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -1697,13 +2167,18 @@ fn parse_network_settings(
     mode: NetworkProxyMode,
     host: &str,
     port: &str,
+    site_rules: Vec<NetworkSiteProxyRule>,
 ) -> Result<NetworkSettings, String> {
-    let port = if mode == NetworkProxyMode::ManualHttp {
+    let needs_manual = mode.is_manual()
+        || site_rules
+            .iter()
+            .any(|rule| rule.enabled && rule.action == NetworkSiteProxyAction::UseProxy);
+    let port = if needs_manual {
         port.trim()
             .parse::<u16>()
             .map_err(|_| "手动代理端口必须在 1–65535 之间".to_owned())?
     } else {
-        8080
+        port.trim().parse::<u16>().unwrap_or(8080)
     };
     let mut settings = NetworkSettings {
         proxy: NetworkProxySettings {
@@ -1711,6 +2186,7 @@ fn parse_network_settings(
             host: host.into(),
             port,
         },
+        site_rules,
     };
     settings.normalize();
     settings.validate()?;
@@ -2062,7 +2538,15 @@ mod tests {
                 .expect("saved fullscreen policy")
                 .suppress_panel_in_fullscreen()
         );
-        assert!(cx.read(|cx| application.read(cx).window.is_none()));
+        assert!(
+            cx.read(|cx| application.read(cx).window.is_some()),
+            "Apply keeps Global Settings window open"
+        );
+        assert!(
+            !view.read_with(&window, |view, cx| view.is_dirty(cx)),
+            "Apply clears dirty state after updating baselines"
+        );
+        cx.update(|cx| application.update(cx, |owner, cx| owner.close_window(cx)));
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2278,12 +2762,48 @@ mod tests {
 
     #[test]
     fn parser_rejects_invalid_manual_proxy() {
-        assert!(parse_network_settings(NetworkProxyMode::Direct, "", "").is_ok());
-        assert!(parse_network_settings(NetworkProxyMode::System, "", "").is_ok());
-        assert!(parse_network_settings(NetworkProxyMode::ManualHttp, "", "8080").is_err());
+        assert!(parse_network_settings(NetworkProxyMode::Direct, "", "", Vec::new()).is_ok());
+        assert!(parse_network_settings(NetworkProxyMode::System, "", "", Vec::new()).is_ok());
         assert!(
-            parse_network_settings(NetworkProxyMode::ManualHttp, "proxy.example.test", "0")
-                .is_err()
+            parse_network_settings(NetworkProxyMode::ManualHttp, "", "8080", Vec::new()).is_err()
+        );
+        assert!(
+            parse_network_settings(NetworkProxyMode::ManualSocks5, "", "1080", Vec::new()).is_err()
+        );
+        assert!(
+            parse_network_settings(
+                NetworkProxyMode::ManualHttp,
+                "proxy.example.test",
+                "0",
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_network_settings(
+                NetworkProxyMode::ManualSocks5,
+                "127.0.0.1",
+                "1080",
+                vec![NetworkSiteProxyRule {
+                    pattern: "*.cn".into(),
+                    action: NetworkSiteProxyAction::Direct,
+                    enabled: true,
+                }],
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_network_settings(
+                NetworkProxyMode::Direct,
+                "",
+                "7890",
+                vec![NetworkSiteProxyRule {
+                    pattern: "github.com".into(),
+                    action: NetworkSiteProxyAction::UseProxy,
+                    enabled: true,
+                }],
+            )
+            .is_err()
         );
     }
 
@@ -2451,24 +2971,29 @@ mod tests {
             .expect("settings save action");
         window.simulate_click(save.center(), Modifiers::default());
         window.run_until_parked();
-        window.refresh().expect("render inline validation error");
+        window
+            .refresh()
+            .expect("render after validation error notification");
 
-        let content = window
-            .debug_bounds("network-settings-content")
-            .expect("settings content");
-        let inline_error = window
-            .debug_bounds("network-settings-inline-error")
-            .expect("shared inline error");
-        let footer = window
-            .debug_bounds("network-settings-footer")
-            .expect("fixed settings footer");
-        assert!(inline_error.left() >= content.left());
-        assert!(inline_error.right() <= content.right());
         assert!(
-            inline_error.bottom() <= footer.top(),
-            "inline_error={inline_error:?}, footer={footer:?}"
+            window
+                .debug_bounds("network-settings-inline-error")
+                .is_none(),
+            "validation errors should use NotificationCenter instead of a bottom inline banner"
         );
-        window.update(|_, cx| assert!(view.read(cx).error.is_some()));
+        window.update(|_, cx| {
+            assert!(view.read(cx).error.is_none());
+            assert!(
+                application
+                    .read(cx)
+                    .notifications
+                    .read(cx)
+                    .items()
+                    .iter()
+                    .any(|notice| notice.level == crate::notifications::NotificationLevel::Error),
+                "invalid proxy validation must emit an error notification"
+            );
+        });
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2485,6 +3010,7 @@ mod tests {
                             host: "127.0.0.1".into(),
                             port: 3128,
                         },
+                        site_rules: Vec::new(),
                     },
                     SystemSettings::default(),
                     uuid::Uuid::new_v4(),
@@ -2516,6 +3042,7 @@ mod tests {
                     view: None,
                     source_window: None,
                     user_operation: false,
+                    network_changed: false,
                 });
             });
         });
@@ -2572,6 +3099,7 @@ mod tests {
                 view: None,
                 source_window: None,
                 user_operation: false,
+                network_changed: false,
             });
             application.handle_platform_notification(
                 PlatformNotification::CommandResult {
@@ -2685,6 +3213,7 @@ mod tests {
                     view: Some(view.downgrade()),
                     source_window: Some(window_handle),
                     user_operation: true,
+                    network_changed: false,
                 });
                 application.handle_platform_notification(
                     PlatformNotification::CommandResult {
@@ -2760,6 +3289,7 @@ mod tests {
                     view: Some(view.downgrade()),
                     source_window: Some(window_handle),
                     user_operation: true,
+                    network_changed: false,
                 });
                 application.handle_platform_notification(
                     PlatformNotification::CommandResult {

@@ -48,4 +48,7 @@ internal sealed record ClipboardCaptureOperations(
     Func<ForegroundContext> Source,
     Action<ForegroundContext, uint> Read,
     Action StopRetry,
-    Action StartRetry);
+    Action StartRetry)
+{
+    internal Func<string?> ClipboardOwnerProcessName { get; init; } = static () => null;
+}

@@ -974,8 +974,24 @@ async fn probe_latency_slow_range_does_not_delay_head_or_claim_unverified_ranges
     );
     assert_eq!(probe.total_bytes, Some(16));
     assert!(
-        !probe.supports_ranges,
-        "cancelled Range cannot certify range support"
+        probe.supports_ranges,
+        "explicit HEAD Accept-Ranges: bytes + Content-Length preserves range support when Range GET times out"
+    );
+
+    let started = std::time::Instant::now();
+    let unadvertised = client
+        .probe(&request(&server, "/range-slow-no-accept-ranges"))
+        .await
+        .expect("HEAD metadata without Accept-Ranges");
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "slow range blocked usable HEAD without Accept-Ranges: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(unadvertised.total_bytes, Some(16));
+    assert!(
+        !unadvertised.supports_ranges,
+        "cancelled Range without Accept-Ranges: bytes cannot certify range support"
     );
 }
 #[tokio::test]
@@ -990,4 +1006,226 @@ async fn probe_latency_bounded_companion_wait_preserves_delayed_head_filename() 
     assert_eq!(probe.file_name.as_deref(), Some("delayed-head.bin"));
     assert!(probe.supports_ranges);
     assert_eq!(probe.total_bytes, Some(16));
+}
+
+#[tokio::test]
+async fn p0_403_browser_header_fallback_recovers_probe_and_range_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _contract = HTTP_CONTRACT_GATE.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local 403 fixture");
+    let address = listener.local_addr().expect("fixture addr");
+    let body = b"0123456789abcdef";
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        while !raw.ends_with(b"\r\n\r\n") {
+                            let mut byte = [0_u8; 1];
+                            if stream.read_exact(&mut byte).await.is_err() { return; }
+                            raw.push(byte[0]);
+                        }
+                        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                        let head = text.starts_with("head ");
+                        let has_sec_fetch = text.contains("sec-fetch-mode:")
+                            && text.contains("sec-fetch-dest: video")
+                            && text.contains("referer: https://video.example.test/watch");
+                        if !has_sec_fetch {
+                            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                        let range_header = text.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                        });
+                        if let Some(range) = range_header.and_then(|v| v.strip_prefix("bytes=").map(str::to_owned)) {
+                            let (s, e) = range.split_once('-').expect("range bounds");
+                            let start: usize = s.parse().expect("start");
+                            let end: usize = e.parse().expect("end");
+                            let slice = &body[start..=end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len(),
+                                slice.len()
+                            );
+                            if stream.write_all(header.as_bytes()).await.is_ok() && !head {
+                                let _ = stream.write_all(slice).await;
+                            }
+                        } else {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            if stream.write_all(header.as_bytes()).await.is_ok() && !head {
+                                let _ = stream.write_all(body).await;
+                            }
+                        }
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let request = DownloadRequest {
+        source_url: format!("http://{address}/clip.mp4"),
+        save_directory: directory.path().to_path_buf(),
+        save_directory_explicit: false,
+        file_name: Some("clip.mp4".into()),
+        headers: Vec::new(),
+        cookie: None,
+        referrer: None,
+        source_page: Some(nxtools_download::DownloadSourcePage {
+            url: "https://video.example.test/watch#top".into(),
+            title: "Watch".into(),
+        }),
+        certificate_policy: Default::default(),
+        connection_limit: Some(1),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: None,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: None,
+        media: None,
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    let client = HttpDownloadClient::new().expect("client");
+    let probe = client
+        .probe(&request)
+        .await
+        .expect("probe must succeed via 403 browser-header fallback");
+    assert_eq!(probe.total_bytes, Some(16));
+    assert!(probe.supports_ranges);
+
+    let artifact = SegmentedArtifact::create(directory.path().join(".clip.part"), 16)
+        .await
+        .expect("artifact");
+    let segment = DownloadSegment::new(0, 0, 15, 0, DownloadSegmentState::Active).expect("segment");
+    let outcome = client
+        .download_segment(
+            DownloadSegmentTransferRequest::new(
+                DownloadTransferContext::new(DownloadTaskId::new(), uuid::Uuid::new_v4()),
+                &request,
+                &probe,
+                &segment,
+                &artifact,
+                &DownloadSegmentTransferControl::new(DownloadTransferControl::new()),
+            ),
+            |_| {},
+        )
+        .await
+        .expect("range transfer must also recover via 403 browser-header fallback");
+    assert!(matches!(
+        outcome,
+        DownloadSegmentTransferOutcome::Completed {
+            downloaded_bytes: 16
+        }
+    ));
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn p1_site_proxy_rules_bypass_global_proxy_for_direct_and_route_matching_hosts_to_proxy() {
+    let _contract = HTTP_CONTRACT_GATE.lock().await;
+    let proxy_server = DeterministicHttpServer::start_concurrent();
+    let direct_server = DeterministicHttpServer::start_concurrent();
+
+    // 1. Global ManualHttp proxy + site rule `127.0.0.1 -> Direct`:
+    //    - Request to direct_server (127.0.0.1) bypasses the proxy and reports Direct.
+    //    - Request to remote.invalid goes through proxy_server and reports ManualProxy.
+    let global_proxy_policy = nxtools_network::NetworkPolicy::new(nxtools_core::NetworkSettings {
+        proxy: nxtools_core::NetworkProxySettings {
+            mode: nxtools_core::NetworkProxyMode::ManualHttp,
+            host: proxy_server.address().ip().to_string(),
+            port: proxy_server.address().port(),
+        },
+        site_rules: vec![nxtools_core::NetworkSiteProxyRule {
+            pattern: "127.0.0.1".into(),
+            action: nxtools_core::NetworkSiteProxyAction::Direct,
+            enabled: true,
+        }],
+    })
+    .expect("global proxy with direct override");
+    let client = HttpDownloadClient::with_stall_timeout_and_network(
+        Duration::from_secs(3),
+        &global_proxy_policy.snapshot().expect("snapshot"),
+    )
+    .expect("routed client");
+
+    let direct_probe = client
+        .probe(&request(&direct_server, "/head-rejected"))
+        .await
+        .expect("direct rule probe");
+    assert_eq!(
+        direct_probe
+            .server_observation
+            .as_ref()
+            .map(|obs| obs.route_kind),
+        Some(nxtools_download::DownloadRouteKind::Direct)
+    );
+    assert_eq!(direct_probe.total_bytes, Some(16));
+
+    let mut proxied_req = request(&direct_server, "/head-rejected");
+    proxied_req.source_url = "http://proxied.example.invalid/head-rejected".into();
+    let proxied_probe = client
+        .probe(&proxied_req)
+        .await
+        .expect("fallback manual proxy probe");
+    assert_eq!(
+        proxied_probe
+            .server_observation
+            .as_ref()
+            .map(|obs| obs.route_kind),
+        Some(nxtools_download::DownloadRouteKind::ManualProxy)
+    );
+    assert_eq!(proxied_probe.total_bytes, Some(16));
+
+    // 2. Global Direct + site rule `*.github.invalid -> UseProxy`:
+    //    - Request to release.github.invalid routes through proxy_server.
+    let global_direct_policy = nxtools_network::NetworkPolicy::new(nxtools_core::NetworkSettings {
+        proxy: nxtools_core::NetworkProxySettings {
+            mode: nxtools_core::NetworkProxyMode::Direct,
+            host: proxy_server.address().ip().to_string(),
+            port: proxy_server.address().port(),
+        },
+        site_rules: vec![nxtools_core::NetworkSiteProxyRule {
+            pattern: "*.github.invalid".into(),
+            action: nxtools_core::NetworkSiteProxyAction::UseProxy,
+            enabled: true,
+        }],
+    })
+    .expect("global direct with use_proxy rule");
+    let client = HttpDownloadClient::with_stall_timeout_and_network(
+        Duration::from_secs(3),
+        &global_direct_policy.snapshot().expect("snapshot"),
+    )
+    .expect("routed direct client");
+
+    let mut gh_req = request(&direct_server, "/head-rejected");
+    gh_req.source_url = "http://release.github.invalid/head-rejected".into();
+    let gh_probe = client
+        .probe(&gh_req)
+        .await
+        .expect("wildcard UseProxy rule probe");
+    assert_eq!(
+        gh_probe
+            .server_observation
+            .as_ref()
+            .map(|obs| obs.route_kind),
+        Some(nxtools_download::DownloadRouteKind::ManualProxy)
+    );
+    assert_eq!(gh_probe.total_bytes, Some(16));
 }

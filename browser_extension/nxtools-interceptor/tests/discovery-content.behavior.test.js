@@ -41,20 +41,18 @@ test("source elements obtain DOM facts from the original media parent", () => {
   assert.equal(resources(f)[0].mediaElement.controls, true);
 });
 
-test("visible polling, hidden events, navigation, explicit deep CSS and performance/page-hook fallbacks remain", () => {
+test("demand-driven discovery, hidden events, navigation, explicit deep CSS and performance/page-hook fallbacks remain without global polling", () => {
   const f = loadContent();
+  assert.equal(f.intervals.length, 0, "non-media page must register zero unconditional global intervals");
   const audio = new f.HTMLAudioElement({ src: "https://cdn.test/short.mp3" });
   Object.assign(audio, { src: "https://cdn.test/short.mp3", duration: 1, controls: true });
   const image = new f.Element("div"); image.backgroundImage = "url(https://cdn.test/background.png)";
   f.elements.push(audio, image);
-  const scan = f.intervals.find(timer => timer.ms === 7000);
   f.realm.document.visibilityState = "hidden";
-  scan.fn();
-  assert.equal(resources(f).length, 0);
   f.fire("loadedmetadata", { target: audio });
   assert.equal(resources(f).length, 1, "event discovery still works while hidden");
   f.realm.document.visibilityState = "visible";
-  scan.fn();
+  f.fire("loadedmetadata", { target: audio });
   assert.equal(resources(f).length, 1, "same facts stay deduplicated");
   f.entries.push({ name: "https://cdn.test/performance.mp4", initiatorType: "video", startTime: 0, transferSize: 100 });
   f.performanceObservers[0].fn({ getEntries: () => f.entries });
@@ -69,7 +67,7 @@ test("visible polling, hidden events, navigation, explicit deep CSS and performa
   const before = resources(f).length;
   f.fire("loadedmetadata", { target: audio });
   assert.equal(resources(f).length, before + 1, "new page is not deduplicated against retired page");
-  assert.deepEqual(f.intervals.map(timer => timer.ms), [7000, 1000, 1000]);
+  assert.equal(f.intervals.length, 0, "no global setInterval polling added");
 });
 
 test("original chooser merge respects background exclusions and retires delayed page replies", async () => {

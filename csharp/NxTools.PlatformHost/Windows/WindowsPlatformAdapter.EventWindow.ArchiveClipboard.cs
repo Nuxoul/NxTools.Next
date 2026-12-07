@@ -53,9 +53,14 @@ internal sealed partial class WindowsPlatformAdapter
                 try
                 {
                     var paths = ClipboardFileDropReader.ReadClipboard(Handle);
-                    var result = cancellation.IsCancellationRequested || Volatile.Read(ref _fileDropReadsStopped) != 0 ? FileDropResult(command, "cancelled") :
-                        new WindowsCommandResult(true, Data: JsonSerializer.Serialize(new ArchiveClipboardResult(1,
-                            command.OperationId, command.SessionId, command.Generation, paths), JsonDefaults.Options));
+                    WindowsCommandResult result;
+                    if (cancellation.IsCancellationRequested || Volatile.Read(ref _fileDropReadsStopped) != 0)
+                        result = FileDropResult(command, "cancelled");
+                    else if (!ClipboardFileDropReader.FitsCommandResultFrame(paths, out var serializedData,
+                        command.OperationId, command.SessionId, command.Generation))
+                        result = FileDropResult(command, "clipboard_limit");
+                    else
+                        result = new WindowsCommandResult(true, Data: serializedData);
                     completion.TrySetResult(result);
                     FileDropDiagnostic(command, result.Success ? "finished" : "failed", result.Error, result.NativeErrorCode, started);
                 }

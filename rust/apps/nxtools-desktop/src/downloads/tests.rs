@@ -1200,6 +1200,187 @@ fn stale_native_taskbar_overlay_close_cannot_cancel_the_current_edit(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn taskbar_overlay_is_absent_when_idle_and_opens_lazily_on_active_download(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (application, directory, _endpoint) =
+        download_application_for_window_test_with_platform(cx, "taskbar-overlay-lazy");
+    cx.run_until_parked();
+    application.read_with(cx, |app, _| {
+        assert!(
+            app.taskbar_overlay_window.is_none(),
+            "idle tray must not pre-create a hidden taskbar overlay window"
+        );
+    });
+
+    let mut active_task = nxtools_download::DownloadTask::new(
+        DownloadRequest {
+            source_url: "https://example.test/lazy.bin".into(),
+            save_directory: directory.clone(),
+            save_directory_explicit: false,
+            file_name: Some("lazy.bin".into()),
+            headers: Vec::new(),
+            cookie: None,
+            referrer: None,
+            source_page: None,
+            certificate_policy: Default::default(),
+            connection_limit: Some(1),
+            speed_limit_bytes_per_second: None,
+            expected_total_bytes: None,
+            scheduled_at_unix_ms: None,
+            adaptive_segment_policy: None,
+            media: None,
+            category_id: None,
+            category_name: None,
+            duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+        },
+        RequestOrigin::Internal,
+        0,
+    );
+    for status in [
+        DownloadStatus::Probing,
+        DownloadStatus::Waiting,
+        DownloadStatus::Downloading,
+    ] {
+        active_task
+            .transition_to(status, 1)
+            .expect("transition lazy task to active");
+    }
+    let active_entry = DownloadEngineTask {
+        task: active_task,
+        probe: None,
+        downloaded_bytes: 25,
+        total_bytes: Some(100),
+        error: None,
+        final_path: None,
+        temporary_path: None,
+        queue_eligible: true,
+        has_final_artifact: false,
+        scheduled: false,
+    };
+
+    application.update(cx, |app, cx| {
+        app.tasks = Rc::new(vec![active_entry]);
+        app.sync_taskbar_overlay_lifecycle(cx);
+    });
+    cx.run_until_parked();
+    application.read_with(cx, |app, cx| {
+        let window = app
+            .taskbar_overlay_window
+            .expect("active download lazily opens taskbar overlay");
+        assert!(cx.windows().contains(&window));
+    });
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn taskbar_overlay_destroys_window_and_clears_platform_placement_after_exit(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (application, directory, endpoint) =
+        download_application_for_window_test_with_platform(cx, "taskbar-overlay-destroy");
+    endpoint.set_connected_for_contract_test(true);
+
+    let mut active_task = nxtools_download::DownloadTask::new(
+        DownloadRequest {
+            source_url: "https://example.test/active.bin".into(),
+            save_directory: directory.clone(),
+            save_directory_explicit: false,
+            file_name: Some("active.bin".into()),
+            headers: Vec::new(),
+            cookie: None,
+            referrer: None,
+            source_page: None,
+            certificate_policy: Default::default(),
+            connection_limit: Some(1),
+            speed_limit_bytes_per_second: None,
+            expected_total_bytes: None,
+            scheduled_at_unix_ms: None,
+            adaptive_segment_policy: None,
+            media: None,
+            category_id: None,
+            category_name: None,
+            duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+        },
+        RequestOrigin::Internal,
+        0,
+    );
+    for status in [
+        DownloadStatus::Probing,
+        DownloadStatus::Waiting,
+        DownloadStatus::Downloading,
+    ] {
+        active_task
+            .transition_to(status, 1)
+            .expect("downloading state");
+    }
+    let active_entry = DownloadEngineTask {
+        task: active_task,
+        probe: None,
+        downloaded_bytes: 50,
+        total_bytes: Some(100),
+        error: None,
+        final_path: None,
+        temporary_path: None,
+        queue_eligible: true,
+        has_final_artifact: false,
+        scheduled: false,
+    };
+
+    application.update(cx, |app, cx| {
+        app.tasks = Rc::new(vec![active_entry]);
+        app.sync_taskbar_overlay_lifecycle(cx);
+        app.taskbar_overlay_native_window_handle = 703;
+    });
+    cx.run_until_parked();
+    let overlay_window = application.read_with(cx, |app, _| {
+        assert!(app.taskbar_overlay_material_ready);
+        assert!(app.taskbar_overlay_model().is_visible());
+        app.taskbar_overlay_window
+            .expect("active taskbar overlay window")
+    });
+    while endpoint.try_receive_command_for_contract_test().is_ok() {}
+
+    application.update(cx, |app, cx| {
+        app.tasks = Rc::new(vec![completed_icon_fixture(&directory, "active.bin")]);
+        app.sync_taskbar_overlay_lifecycle(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+
+    application.read_with(cx, |app, cx| {
+        assert!(
+            app.taskbar_overlay_window.is_none(),
+            "taskbar overlay window handle must be cleared after exit"
+        );
+        assert_eq!(app.taskbar_overlay_native_window_handle, 0);
+        assert!(!app.taskbar_overlay_material_ready);
+        assert!(!cx.windows().contains(&overlay_window));
+    });
+    let mut cleared_placement = false;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(
+            PlatformCommand::PlaceTaskbarProgressOverlay(command),
+        ) = envelope.message
+            && command.window_handle == 0
+            && !command.visible
+            && !command.enabled
+        {
+            cleared_placement = true;
+        }
+    }
+    assert!(
+        cleared_placement,
+        "retiring the taskbar overlay must clear PlatformHost _taskbarOverlayPlacement"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
 fn production_taskbar_overlay_keeps_information_geometry_stable_in_edit_mode(
     cx: &mut TestAppContext,
 ) {
@@ -3211,6 +3392,7 @@ fn confirmed_hls_master_submits_the_selected_quality_as_typed_media(cx: &mut Tes
                                 subtitles_group: None,
                             },
                         ],
+                        audio_tracks: Vec::new(),
                     },
                 )),
             });
@@ -3287,6 +3469,7 @@ fn confirmed_hls_master_submits_the_selected_quality_as_typed_media(cx: &mut Tes
         Some(nxtools_download::DownloadRequestMedia::Hls(
             nxtools_download::HlsDownloadRequest {
                 playlist_url: "https://example.test/low.m3u8".into(),
+                audio_playlist_url: None,
             }
         ))
     );
@@ -3382,6 +3565,7 @@ fn media_probe_window_height_tracks_the_visible_choice_rows() {
             nxtools_download::HlsProbe {
                 is_master: true,
                 variants: vec![hls_variant; 5],
+                audio_tracks: Vec::new(),
             },
         )),
     };
@@ -7056,6 +7240,7 @@ fn settings_persistence_failure_rolls_back_engine_values(cx: &mut TestAppContext
                     double_click_action: DownloadRowDoubleClickActionSettings::OpenFile,
                     task_list_sort: None,
                     task_list_sort_descending: None,
+                    task_list_visible_columns: None,
                     ffmpeg_executable_path: String::new(),
                     default_request_headers: "X-NxTools-Policy: tentative".into(),
                     default_cookie: "tentative=1".into(),
@@ -7068,8 +7253,10 @@ fn settings_persistence_failure_rolls_back_engine_values(cx: &mut TestAppContext
                     show_completion_window: false,
                     completion_sound_enabled: true,
                     open_directory_on_completion: false,
+                    auto_extract_archives_on_completion: false,
                     task_removal_deletes_file: true,
                     taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings::default(),
+                    aria2_rpc: DownloadAria2RpcSettings::default(),
                 },
                 uuid::Uuid::new_v4(),
                 cx,
@@ -7428,22 +7615,22 @@ fn task_windows_use_compact_content_driven_phase_sizes() {
 
     assert_eq!(
         (progress.width.as_f32(), progress.height.as_f32()),
-        (440.0, 184.0)
+        (TASK_WINDOW_WIDTH, TASK_WINDOW_PROGRESS_HEIGHT)
     );
     assert_eq!(
         (failed.width.as_f32(), failed.height.as_f32()),
-        (440.0, 196.0)
+        (TASK_WINDOW_WIDTH, TASK_WINDOW_FAILED_HEIGHT)
     );
     assert_eq!(
         (completed.width.as_f32(), completed.height.as_f32()),
-        (440.0, 184.0)
+        (TASK_WINDOW_WIDTH, TASK_WINDOW_COMPLETED_HEIGHT)
     );
     let collapsed = download_task_window_size_for_details(DownloadWindowPhase::Progress, false);
     let expanded = download_task_window_size_for_details(DownloadWindowPhase::Progress, true);
     assert_eq!(collapsed, progress);
     assert_eq!(
         (expanded.width.as_f32(), expanded.height.as_f32()),
-        (440.0, TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT)
+        (TASK_WINDOW_WIDTH, TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT)
     );
     assert_eq!(
         download_task_window_size_for_details(DownloadWindowPhase::Failed, true),
@@ -7835,6 +8022,7 @@ fn hls_probe_resolves_manifest_name_to_transport_stream_artifact() {
             nxtools_download::HlsProbe {
                 is_master: false,
                 variants: Vec::new(),
+                audio_tracks: Vec::new(),
             },
         )),
     };
@@ -8317,6 +8505,7 @@ fn media_submit_error_preserves_all_probe_rows_and_native_target(cx: &mut TestAp
                     nxtools_download::HlsProbe {
                         is_master: true,
                         variants: vec![variant; 5],
+                        audio_tracks: Vec::new(),
                     },
                 )),
             });
@@ -9157,4 +9346,1247 @@ pub(super) fn b5_complete_original_action_for_test(
     }));
     runtime.block_on(server.wait_drained());
     runtime.block_on(server.close());
+}
+
+#[gpui_kit::test]
+fn p0_failed_task_url_refresh_captures_clipboard_and_browser_handoff(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let (application, directory) = download_application_for_window_test(cx, "p0-url-refresh");
+    let fixture_engine = DownloadEngine::open_in_memory().expect("fixture engine");
+    let task_id = fixture_engine
+        .enqueue(
+            DownloadRequest {
+                source_url: "https://cdn.example.test/expired.bin".into(),
+                save_directory: directory.clone(),
+                save_directory_explicit: false,
+                file_name: Some("expired.bin".into()),
+                headers: Vec::new(),
+                cookie: None,
+                referrer: Some("https://portal.example.test/files".into()),
+                source_page: Some(nxtools_download::DownloadSourcePage {
+                    url: "https://portal.example.test/download/42".into(),
+                    title: "Download Page".into(),
+                }),
+                certificate_policy: Default::default(),
+                connection_limit: Some(1),
+                speed_limit_bytes_per_second: None,
+                expected_total_bytes: None,
+                scheduled_at_unix_ms: None,
+                adaptive_segment_policy: None,
+                media: None,
+                category_id: None,
+                category_name: None,
+                duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+            },
+            RequestOrigin::Internal,
+        )
+        .expect("enqueue failed refresh task");
+    let mut failed = fixture_engine
+        .tasks()
+        .expect("load task")
+        .into_iter()
+        .find(|task| task.task.id() == task_id)
+        .expect("task present");
+    failed
+        .task
+        .transition_to(DownloadStatus::Probing, 1)
+        .expect("probing");
+    failed
+        .task
+        .transition_to(DownloadStatus::Failed, 2)
+        .expect("failed");
+    failed.queue_eligible = false;
+    application.update(cx, |app, _| {
+        app.replace_tasks_for_test(vec![failed]);
+    });
+
+    application.update(cx, |app, cx| {
+        app.request_task_url_refresh(task_id, cx);
+    });
+    cx.run_until_parked();
+
+    let (handle, view) = cx.read(|cx| {
+        let app = application.read(cx);
+        let entry = app
+            .task_windows
+            .get(&task_id)
+            .expect("task window opened for URL refresh");
+        (entry.window, entry.view.clone())
+    });
+    let mut surface = VisualTestContext::from_window(handle, cx);
+    surface.refresh().expect("render failed task refresh dialog");
+    surface.run_until_parked();
+
+    let root = surface
+        .debug_bounds("download-task-window-shell")
+        .expect("task window root");
+    let replace_btn = surface
+        .debug_bounds("download-window-replace-url")
+        .expect("failed task window must expose refresh URL button");
+    assert!(
+        replace_btn.right() <= root.right() && replace_btn.bottom() <= root.bottom(),
+        "refresh URL button must fit within fixed task window bounds"
+    );
+    assert!(
+        surface.debug_bounds("download-replace-url-open-source").is_some(),
+        "URL refresh dialog must show open-source-page button"
+    );
+    assert!(
+        application.read_with(&surface, |app, _| app.active_url_refresh.is_some()),
+        "active URL refresh target must be registered"
+    );
+
+    // Clipboard URL auto-fills the open refresh dialog.
+    application.update(&mut surface, |app, cx| {
+        app.handle_platform_notification(
+            PlatformNotification::Event(nxtools_protocol::PlatformEvent::ClipboardCaptured(
+                nxtools_protocol::ClipboardCapture {
+                    text: Some("https://cdn.example.test/from-clipboard.bin?token=1".into()),
+                    image: None,
+                    paths: Vec::new(),
+                    native_formats: Vec::new(),
+                    source_icon_staging_path: None,
+                    source: nxtools_protocol::ForegroundContext {
+                        window_handle: 101,
+                        focus_window_handle: 101,
+                        process_id: 202,
+                        process_name: "chrome.exe".into(),
+                        window_title: "Download Page".into(),
+                    },
+                    captured_at_unix_ms: 1,
+                },
+            )),
+            cx,
+        );
+    });
+    surface.run_until_parked();
+    let after_clipboard = view.read_with(&surface, |view, cx| {
+        view.source_draft
+            .as_ref()
+            .expect("source draft open")
+            .input
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(
+        after_clipboard,
+        "https://cdn.example.test/from-clipboard.bin?token=1"
+    );
+
+    // Browser handoff intercepts into the active refresh dialog without opening NewDownloadView.
+    let browser_request = DownloadRequest {
+        source_url: "https://cdn.example.test/from-browser.bin?token=2".into(),
+        save_directory: directory.clone(),
+        save_directory_explicit: false,
+        file_name: Some("expired.bin".into()),
+        headers: vec![nxtools_download::DownloadRequestHeader {
+            name: "Authorization".into(),
+            value: "Bearer fresh".into(),
+        }],
+        cookie: Some("sid=fresh".into()),
+        referrer: Some("https://portal.example.test/download/42".into()),
+        source_page: None,
+        certificate_policy: Default::default(),
+        connection_limit: Some(1),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: None,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: None,
+        media: None,
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    let (completion_tx, _completion_rx) = std::sync::mpsc::sync_channel(1);
+    application.update(&mut surface, |app, cx| {
+        app.open_browser_download_dialog(
+            nxtools_download::BrowserDownloadDialogRequest {
+                correlation_id: uuid::Uuid::new_v4(),
+                handoff_id: uuid::Uuid::new_v4(),
+                source: nxtools_download::BrowserDownloadDialogSource::Download(Box::new(
+                    browser_request,
+                )),
+                completion: completion_tx,
+            },
+            cx,
+        );
+    });
+    surface.run_until_parked();
+    assert!(
+        application.read_with(&surface, |app, _| app.new_download_window.is_none()),
+        "browser handoff while refresh dialog is open must not open a second NewDownloadView"
+    );
+    let after_browser = view.read_with(&surface, |view, cx| {
+        view.source_draft
+            .as_ref()
+            .expect("source draft still open")
+            .input
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(
+        after_browser,
+        "https://cdn.example.test/from-browser.bin?token=2"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn p0_fullscreen_quiet_mode_defers_download_feedback_and_coalesces_on_exit(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (application, directory) = download_application_for_window_test(cx, "p0-fullscreen");
+    application.update(cx, |app, cx| {
+        app.notifications
+            .update(cx, |center, cx| center.set_suppress_in_fullscreen(true, cx));
+        app.handle_platform_notification(
+            PlatformNotification::Event(nxtools_protocol::PlatformEvent::FullscreenStateChanged(
+                nxtools_protocol::FullscreenStateChanged {
+                    is_fullscreen: true,
+                    reason: "exclusive_d3d_fullscreen".into(),
+                    process_id: 9001,
+                },
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(application.read_with(cx, |app, cx| app.is_fullscreen_quiet_active(cx)));
+
+    let before_count =
+        application.read_with(cx, |app, cx| app.notifications.read(cx).items().len());
+    application.update(cx, |app, cx| {
+        app.dispatch_completion_feedback_batch(
+            CompletionFeedbackBatch {
+                completed_count: 1,
+                failed_count: 0,
+                directories: vec![directory.clone()],
+                suppressed_directory_count: 0,
+                single_display_name: Some("first.iso".into()),
+                single_error_message: None,
+            },
+            None,
+            cx,
+        );
+        app.dispatch_completion_feedback_batch(
+            CompletionFeedbackBatch {
+                completed_count: 1,
+                failed_count: 0,
+                directories: vec![directory.clone()],
+                suppressed_directory_count: 0,
+                single_display_name: Some("second.iso".into()),
+                single_error_message: None,
+            },
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        application.read_with(cx, |app, cx| app.notifications.read(cx).items().len()),
+        before_count,
+        "completion notifications must be deferred while fullscreen quiet mode is active"
+    );
+    assert_eq!(
+        application.read_with(cx, |app, _| app.deferred_fullscreen_feedback.len()),
+        2
+    );
+
+    // Exiting fullscreen coalesces deferred batches into one summary notification.
+    application.update(cx, |app, cx| {
+        app.handle_platform_notification(
+            PlatformNotification::Event(nxtools_protocol::PlatformEvent::FullscreenStateChanged(
+                nxtools_protocol::FullscreenStateChanged {
+                    is_fullscreen: false,
+                    reason: "normal".into(),
+                    process_id: 0,
+                },
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(application.read_with(cx, |app, _| app.deferred_fullscreen_feedback.is_empty()));
+    let after_notices = application.read_with(cx, |app, cx| {
+        app.notifications
+            .read(cx)
+            .items()
+            .iter()
+            .map(|item| (item.title.clone(), item.message.clone()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        after_notices.len(),
+        before_count + 1,
+        "deferred completion batches must coalesce into one notification on fullscreen exit"
+    );
+    let last = after_notices.last().expect("coalesced completion notice");
+    assert!(
+        last.1.contains("2 个下载任务"),
+        "coalesced notice must summarize both completed tasks: {last:?}"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn p0_new_download_probe_inspector_displays_directory_free_space_and_insufficient_warning(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let (ok_label, ok_insufficient) = new_download_view::directory_space_indicator(
+        Some(10 * 1024 * 1024 * 1024),
+        Some(1024 * 1024),
+    )
+    .expect("sufficient space label");
+    assert!(!ok_insufficient);
+    assert!(ok_label.starts_with("可用 "), "got {ok_label}");
+
+    let (warn_label, warn_insufficient) = new_download_view::directory_space_indicator(
+        Some(32 * 1024 * 1024),
+        Some(1024 * 1024 * 1024),
+    )
+    .expect("insufficient space label");
+    assert!(warn_insufficient);
+    assert!(warn_label.starts_with("不足 · "), "got {warn_label}");
+
+    let (application, directory) = download_application_for_window_test(cx, "p0-free-space");
+    application.update(cx, |app, cx| app.open_new_download_window(cx));
+    cx.run_until_parked();
+    let (handle, view) = cx.read(|cx| {
+        let app = application.read(cx);
+        (
+            app.new_download_window.expect("window"),
+            app.new_download_view.clone().expect("view"),
+        )
+    });
+    let mut surface = VisualTestContext::from_window(handle, cx);
+    surface.simulate_resize(new_download_window_size(true));
+    view.update_in(&mut surface, |view, window, cx| {
+        view.url.update(cx, |input, cx| {
+            input.set_value("https://synthetic.invalid/archive.iso", window, cx)
+        });
+        view.file_name
+            .update(cx, |input, cx| input.set_value("archive.iso", window, cx));
+        view.confirmed_request = Some(view.request(cx).expect("synthetic request"));
+        view.probe = Some(DownloadProbe {
+            resolution: None,
+            server_observation: None,
+            final_url: "https://synthetic.invalid/archive.iso".into(),
+            file_name: Some("archive.iso".into()),
+            total_bytes: Some(2 * 1024 * 1024),
+            supports_ranges: true,
+            content_type: None,
+            validator: Default::default(),
+            media: None,
+        });
+        view.directory_available_bytes = Some(8 * 1024 * 1024 * 1024);
+        cx.notify();
+    });
+    surface.refresh().expect("render free space row");
+    surface.run_until_parked();
+    let inspector = surface
+        .debug_bounds("download-new-probe-inspector")
+        .expect("probe inspector bounds");
+    let free_space = surface
+        .debug_bounds("download-new-probe-free-space")
+        .expect("free space row bounds");
+    assert!(
+        free_space.left() >= inspector.left()
+            && free_space.right() <= inspector.right()
+            && free_space.top() >= inspector.top()
+            && free_space.bottom() <= inspector.bottom(),
+        "free space row must stay inside narrow probe inspector: {free_space:?} vs {inspector:?}"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    cx.update(gpui_kit::init);
+    let (application, directory) = download_application_for_window_test(cx, "aria2-rpc-desktop");
+    let config_path = cx.read(|cx| application.read(cx).config_path.clone());
+    AppConfig::default()
+        .save_to(&config_path)
+        .expect("seed config.json for aria2 RPC apply test");
+    assert_eq!(
+        cx.read(|cx| application.read(cx).aria2_rpc_status().clone()),
+        Aria2RpcRuntimeStatus::Stopped
+    );
+
+    // Reserve two free ephemeral ports for clean listen & conflict tests.
+    let free_port = {
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe free port");
+        probe.local_addr().expect("addr").port()
+    };
+    let occupied_listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied port");
+    let occupied_port = occupied_listener.local_addr().expect("occupied addr").port();
+
+    // 1. Open DownloadSettingsView on narrow width, navigate to Request page,
+    //    verify toggling aria2 RPC on auto-generates >= 24-char secret & no control clips.
+    application.update(cx, |app, cx| app.open_settings_window(cx));
+    cx.run_until_parked();
+    let (handle, view) = cx.read(|cx| {
+        let app = application.read(cx);
+        (
+            app.settings_window.expect("settings window"),
+            app.settings_view.clone().expect("settings view"),
+        )
+    });
+    let mut surface = VisualTestContext::from_window(handle, cx);
+    surface.simulate_resize(size(px(640.0), px(980.0)));
+    view.update_in(&mut surface, |view, window, cx| {
+        assert!(!view.aria2_rpc_enabled);
+        assert!(view.aria2_rpc_secret.read(cx).value().is_empty());
+        view.set_aria2_rpc_enabled(true, window, cx);
+        let generated = view.aria2_rpc_secret.read(cx).value().to_string();
+        assert!(generated.len() >= 24, "auto-generated secret too short");
+        view.aria2_rpc_port.update(cx, |input, cx| {
+            input.set_value(free_port.to_string(), window, cx);
+        });
+        cx.notify();
+    });
+    surface.refresh().expect("render settings view");
+    surface.run_until_parked();
+
+    select_official_download_page(&mut surface, DownloadSettingsPage::Request);
+
+    let shell = surface
+        .debug_bounds("download-settings-shell-content")
+        .expect("settings content bounds");
+    for selector in [
+        "download-settings-aria2-rpc-enabled",
+        "download-settings-aria2-rpc-status",
+        "download-settings-aria2-rpc-port-field",
+        "download-settings-aria2-rpc-secret-row",
+        "download-settings-aria2-rpc-allow-origin-all",
+    ] {
+        let bounds = surface
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing selector {selector}"));
+        assert!(
+            bounds.left() >= shell.left() - px(1.0) && bounds.right() <= shell.right() + px(1.0),
+            "{selector} overflowed narrow settings viewport: {bounds:?} vs {shell:?}"
+        );
+    }
+
+    // 2. Apply draft -> starts listening on 127.0.0.1:<free_port> and answers aria2.getVersion.
+    let enabled_draft = view.read_with(&surface, |view, cx| {
+        view.current_draft(cx).expect("valid aria2 RPC draft")
+    });
+    let secret = enabled_draft.aria2_rpc.secret.clone();
+    assert!(enabled_draft.aria2_rpc.enabled);
+    assert_eq!(enabled_draft.aria2_rpc.port, free_port);
+
+    let apply_ok = surface.update(|_, cx| {
+        application.update(cx, |app, cx| {
+            app.apply_settings(enabled_draft.clone(), uuid::Uuid::new_v4(), cx)
+        })
+    });
+    assert!(apply_ok.is_ok(), "apply failed: {apply_ok:?}");
+    assert_eq!(
+        surface.read(|cx| application.read(cx).aria2_rpc_status().clone()),
+        Aria2RpcRuntimeStatus::Listening { port: free_port }
+    );
+
+    let rpc_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "desktop-smoke",
+        "method": "aria2.getVersion",
+        "params": [format!("token:{secret}")],
+    })
+    .to_string();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, free_port)).expect("connect rpc");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    let raw = format!(
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:{free_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+        rpc_body.len()
+    );
+    stream.write_all(raw.as_bytes()).expect("send rpc");
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.contains("1.37.0"), "unexpected RPC reply: {reply}");
+
+    // 3. Port conflict surfaces a clear error status without crashing.
+    let mut conflict_draft = surface.read(|cx| application.read(cx).settings_draft());
+    conflict_draft.aria2_rpc.enabled = true;
+    conflict_draft.aria2_rpc.port = occupied_port;
+    conflict_draft.aria2_rpc.secret = secret.clone();
+    let conflict_apply = surface.update(|_, cx| {
+        application.update(cx, |app, cx| {
+            app.apply_settings(conflict_draft, uuid::Uuid::new_v4(), cx)
+        })
+    });
+    assert!(conflict_apply.is_ok());
+    let conflict_status = surface.read(|cx| application.read(cx).aria2_rpc_status().clone());
+    match conflict_status {
+        Aria2RpcRuntimeStatus::Failed { reason } => {
+            assert!(
+                reason.contains(&occupied_port.to_string()) && reason.contains("已被其他程序占用"),
+                "unexpected conflict reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed status for occupied port, got {other:?}"),
+    }
+
+    // 4. Disable aria2 RPC -> stops cleanly and releases port.
+    let mut disable_draft = surface.read(|cx| application.read(cx).settings_draft());
+    disable_draft.aria2_rpc.enabled = false;
+    let disable_apply = surface.update(|_, cx| {
+        application.update(cx, |app, cx| {
+            app.apply_settings(disable_draft, uuid::Uuid::new_v4(), cx)
+        })
+    });
+    assert!(disable_apply.is_ok());
+    assert_eq!(
+        surface.read(|cx| application.read(cx).aria2_rpc_status().clone()),
+        Aria2RpcRuntimeStatus::Stopped
+    );
+    let rebind = TcpListener::bind((Ipv4Addr::LOCALHOST, free_port));
+    assert!(rebind.is_ok(), "free_port should be released after disable");
+    drop(rebind);
+    drop(occupied_listener);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn audit3_second_browser_handoff_queues_and_opens_after_first_window_closes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let (application, directory) =
+        download_application_for_window_test(cx, "audit3-browser-handoff-queue");
+    let make_blob_dialog = |name: &str| {
+        let (completion, completed) = std::sync::mpsc::sync_channel(1);
+        let request = BrowserDownloadDialogRequest {
+            correlation_id: uuid::Uuid::new_v4(),
+            handoff_id: uuid::Uuid::new_v4(),
+            source: BrowserDownloadDialogSource::Blob {
+                blob: BrowserBlob {
+                    id: uuid::Uuid::new_v4(),
+                    file_name: name.into(),
+                    media_type: Some("application/octet-stream".into()),
+                    size: 1024,
+                },
+                save_directory: directory.clone(),
+            },
+            completion,
+        };
+        (request, completed)
+    };
+
+    let (first_dialog, first_completed) = make_blob_dialog("first.bin");
+    let (second_dialog, second_completed) = make_blob_dialog("second.bin");
+    cx.update(|cx| {
+        application.update(cx, |app, cx| {
+            app.open_browser_download_dialog(first_dialog, cx);
+            app.open_browser_download_dialog(second_dialog, cx);
+        });
+    });
+    assert_eq!(first_completed.recv().expect("first result"), Ok(()));
+    assert_eq!(
+        second_completed.recv().expect("second queued result"),
+        Ok(()),
+        "second browser download must be queued instead of rejected"
+    );
+    cx.run_until_parked();
+
+    let (first_window, first_name, queued_len) = cx.read(|cx| {
+        let app = application.read(cx);
+        let view = app.new_download_view.as_ref().expect("first view");
+        (
+            app.new_download_window.expect("first window"),
+            view.read(cx).file_name.read(cx).value().to_string(),
+            app.queued_browser_dialogs.len(),
+        )
+    });
+    assert_eq!(first_name, "first.bin");
+    assert_eq!(queued_len, 1);
+
+    // Closing the first window must automatically pop and open the queued second download.
+    cx.update(|cx| {
+        let _ = first_window.update(cx, |_, window, _| window.remove_window());
+    });
+    cx.run_until_parked();
+
+    let (second_window, second_name, remaining_queued) = cx.read(|cx| {
+        let app = application.read(cx);
+        let view = app.new_download_view.as_ref().expect("dequeued second view");
+        (
+            app.new_download_window.expect("dequeued second window"),
+            view.read(cx).file_name.read(cx).value().to_string(),
+            app.queued_browser_dialogs.len(),
+        )
+    });
+    assert_ne!(second_window, first_window);
+    assert_eq!(second_name, "second.bin");
+    assert_eq!(remaining_queued, 0);
+
+    // Closing the second window leaves no active window or leaked queue items.
+    cx.update(|cx| {
+        let _ = second_window.update(cx, |_, window, _| window.remove_window());
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| {
+        let app = application.read(cx);
+        app.new_download_window.is_none() && app.queued_browser_dialogs.is_empty()
+    }));
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn audit3_probe_failure_keeps_bypass_and_skip_probe_direct_download_working(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let (application, directory) =
+        download_application_for_window_test(cx, "audit3-probe-failure-recovery");
+    application.update(cx, |app, cx| app.open_new_download_window(cx));
+    cx.run_until_parked();
+
+    let (handle, view) = cx.read(|cx| {
+        let app = application.read(cx);
+        (
+            app.new_download_window.expect("window"),
+            app.new_download_view.clone().expect("view"),
+        )
+    });
+    let mut surface = VisualTestContext::from_window(handle, cx);
+    surface.simulate_resize(new_download_window_size(false));
+    view.update_in(&mut surface, |view, window, cx| {
+        view.url.update(cx, |input, cx| {
+            input.set_value(
+                "https://synthetic.invalid/releases/nxtools-bundle.zip?token=1",
+                window,
+                cx,
+            );
+        });
+        view.finish_probe_failure("HTTP status 403".into(), cx);
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("render compact footer after probe failure");
+
+    let footer = surface
+        .debug_bounds("download-new-footer")
+        .expect("compact footer");
+    let bypass = surface
+        .debug_bounds("download-extension-bypass")
+        .expect("跳过扩展 button must remain visible after finish_probe_failure");
+    let skip_probe = surface
+        .debug_bounds("download-skip-probe-submit")
+        .expect("跳过探测直接下载 button must be visible after probe failure");
+    assert!(
+        bypass.left() >= footer.left() && bypass.right() <= footer.right(),
+        "bypass button must fit within footer bounds"
+    );
+    assert!(
+        skip_probe.left() >= footer.left() && skip_probe.right() <= footer.right(),
+        "skip-probe button must fit within footer bounds"
+    );
+
+    // Invoking skip-probe direct submission must create a real queued task without requiring confirmed_request.
+    view.update_in(&mut surface, |view, window, cx| {
+        view.submit_skipping_probe(DownloadSubmitMode::QueueOnly, window, cx);
+    });
+    surface.run_until_parked();
+
+    let tasks = application.read_with(&surface, |app, _| app.tasks().to_vec());
+    assert_eq!(tasks.len(), 1, "skip-probe submit must create one download task");
+    assert_eq!(
+        tasks[0].task.request().source_url,
+        "https://synthetic.invalid/releases/nxtools-bundle.zip?token=1"
+    );
+    assert_eq!(
+        tasks[0].task.request().file_name.as_deref(),
+        Some("nxtools-bundle.zip")
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn audit3_controlled_handoff_probe_failure_skip_probe_downloads_via_single_stream_get(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+
+    let payload = b"controlled-handoff-skip-probe-payload-0123456789".to_vec();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind test server");
+    let addr = listener.local_addr().expect("local addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let allow_plain_get = Arc::new(AtomicBool::new(false));
+    let head_hits = Arc::new(AtomicUsize::new(0));
+    let range_hits = Arc::new(AtomicUsize::new(0));
+    let plain_get_hits = Arc::new(AtomicUsize::new(0));
+
+    let stop_srv = Arc::clone(&stop);
+    let allow_get_srv = Arc::clone(&allow_plain_get);
+    let head_srv = Arc::clone(&head_hits);
+    let range_srv = Arc::clone(&range_hits);
+    let get_srv = Arc::clone(&plain_get_hits);
+    let payload_srv = payload.clone();
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let header_text = String::from_utf8_lossy(&raw);
+            let first_line = header_text.lines().next().unwrap_or_default();
+            let has_range = header_text
+                .lines()
+                .skip(1)
+                .any(|line| line.to_ascii_lowercase().starts_with("range:"));
+            if first_line.starts_with("HEAD ") {
+                head_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if has_range {
+                range_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if first_line.starts_with("GET ") {
+                if !allow_get_srv.load(Ordering::SeqCst) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    get_srv.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&payload_srv);
+                }
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let (application, directory) =
+        download_application_for_window_test(cx, "audit3-controlled-skip-probe");
+    let source_url = format!("http://127.0.0.1:{}/direct-only.bin", addr.port());
+    let request = DownloadRequest {
+        source_url: source_url.clone(),
+        save_directory: directory.clone(),
+        save_directory_explicit: true,
+        file_name: Some("direct-only.bin".into()),
+        headers: Vec::new(),
+        cookie: None,
+        referrer: None,
+        source_page: None,
+        certificate_policy: Default::default(),
+        connection_limit: Some(4),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: None,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: None,
+        media: None,
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    let handoff_id = uuid::Uuid::new_v4();
+    let engine_for_handoff = cx.read(|cx| application.read(cx).engine.clone());
+    let req_for_handoff = request.clone();
+    let handoff_thread = std::thread::spawn(move || {
+        engine_for_handoff.handle_command(DownloadCommandEnvelope {
+            protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4(),
+            origin: RequestOrigin::Browser,
+            command: DownloadCommand::BrowserPrepareHandoff {
+                handoff_id,
+                request: req_for_handoff,
+                open_dialog: true,
+                mode: DownloadSubmitMode::StartNow,
+            },
+        })
+    });
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if handoff_thread.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let prepared = handoff_thread.join().expect("prepare handoff thread");
+    assert!(
+        matches!(
+            prepared.outcome,
+            DownloadCommandOutcome::BrowserHandoff {
+                state: BrowserHandoffState::Pending,
+                ..
+            }
+        ),
+        "controlled handoff must start Pending: {:?}",
+        prepared.outcome
+    );
+
+    let (handle, view) = {
+        let mut ready = None;
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let pair = cx.read(|cx| {
+                let app = application.read(cx);
+                app.new_download_window
+                    .zip(app.new_download_view.clone())
+            });
+            if let Some(pair) = pair {
+                ready = Some(pair);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ready.expect("controlled handoff NewDownloadView opened")
+    };
+    let mut surface = VisualTestContext::from_window(handle, cx);
+
+    // Wait for the real auto-probe against our 405 HEAD/Range server to fail.
+    let probe_failed = {
+        let mut ok = false;
+        for _ in 0..400 {
+            surface.run_until_parked();
+            let done = view.read_with(&surface, |view, _| {
+                !view.probing && view.last_probe_failure.is_some()
+            });
+            if done {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ok
+    };
+    assert!(
+        probe_failed,
+        "auto-probe against 405 server must populate last_probe_failure"
+    );
+    assert!(
+        view.read_with(&surface, |view, _| view.controlled_handoff.is_some()),
+        "controlled handoff remains active until user skips probe"
+    );
+    let head_after_probe = head_hits.load(Ordering::SeqCst);
+    let range_after_probe = range_hits.load(Ordering::SeqCst);
+    assert_eq!(plain_get_hits.load(Ordering::SeqCst), 0);
+    // Allow plain single-stream GET (still rejecting HEAD/Range with 405) for the skip-probe download.
+    allow_plain_get.store(true, Ordering::SeqCst);
+
+    // Clicking "跳过探测直接下载" must abort controlled handoff, clear controlled_handoff,
+    // and execute a direct single-stream GET download without issuing another HEAD/Range probe.
+    view.update_in(&mut surface, |view, window, cx| {
+        view.submit_skipping_probe(DownloadSubmitMode::StartNow, window, cx);
+    });
+    surface.run_until_parked();
+
+    assert!(
+        view.read_with(&surface, |view, _| view.controlled_handoff.is_none()),
+        "submit_skipping_probe must clear controlled_handoff after aborting it"
+    );
+    let handoff_status = surface.read(|cx| {
+        application
+            .read(cx)
+            .engine
+            .handle_command(DownloadCommandEnvelope {
+                protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4(),
+                origin: RequestOrigin::Internal,
+                command: DownloadCommand::BrowserHandoffStatus { handoff_id },
+            })
+    });
+    assert!(
+        matches!(
+            handoff_status.outcome,
+            DownloadCommandOutcome::BrowserHandoff {
+                state: BrowserHandoffState::Aborted,
+                ..
+            }
+        ),
+        "controlled handoff must be Aborted once bypassed: {:?}",
+        handoff_status.outcome
+    );
+
+    let mut completed_path = None;
+    for _ in 0..400 {
+        surface.run_until_parked();
+        let tasks = surface.read(|cx| {
+            application
+                .read(cx)
+                .engine
+                .tasks()
+                .expect("read engine tasks")
+        });
+        if let Some(task) = tasks.into_iter().find(|t| t.task.request().source_url == source_url) {
+            if task.task.status() == DownloadStatus::Completed {
+                completed_path = task.final_path;
+                break;
+            }
+            if task.task.status() == DownloadStatus::Failed {
+                panic!(
+                    "skip-probe download unexpectedly failed: {:?}",
+                    task.error
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let final_path = completed_path.expect("skip-probe download must complete via single-stream GET");
+    assert_eq!(std::fs::read(&final_path).expect("read downloaded file"), payload);
+    assert_eq!(
+        head_hits.load(Ordering::SeqCst),
+        head_after_probe,
+        "engine must not issue HEAD during skip_probe download"
+    );
+    assert_eq!(
+        range_hits.load(Ordering::SeqCst),
+        range_after_probe,
+        "engine must not issue Range during skip_probe download"
+    );
+    assert_eq!(
+        plain_get_hits.load(Ordering::SeqCst),
+        1,
+        "engine must complete via one plain single-stream GET"
+    );
+
+    // Editing URL after a probe failure must clear both last_probe_failure and error.
+    drop(surface);
+    cx.update(|cx| {
+        application.update(cx, |app, cx| app.open_new_download_window(cx));
+    });
+    cx.run_until_parked();
+    let (edit_handle, edit_view) = cx.read(|cx| {
+        let app = application.read(cx);
+        (
+            app.new_download_window.expect("second window"),
+            app.new_download_view.clone().expect("second view"),
+        )
+    });
+    let mut edit_surface = VisualTestContext::from_window(edit_handle, cx);
+    edit_view.update_in(&mut edit_surface, |view, _window, cx| {
+        view.finish_probe_failure("HTTP status 403".into(), cx);
+        view.error = Some("stale inline error".into());
+        assert!(view.last_probe_failure.is_some());
+        assert!(view.error.is_some());
+    });
+    let url_input = edit_view.read_with(&edit_surface, |view, _| view.url.clone());
+    edit_surface.update(|window, cx| {
+        url_input.update(cx, |input, cx| {
+            input.replace_all("https://synthetic.invalid/edited.bin", window, cx);
+        });
+    });
+    edit_surface.run_until_parked();
+    edit_view.read_with(&edit_surface, |view, _| {
+        assert!(
+            view.last_probe_failure.is_none(),
+            "editing URL must clear last_probe_failure"
+        );
+        assert!(
+            view.error.is_none(),
+            "editing URL must also clear stale probe error"
+        );
+    });
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn audit3_material_failure_and_app_quit_clean_handoff_and_advance_queue(cx: &mut TestAppContext) {
+    use nxtools_protocol::window_material::{
+        AppliedWindowMaterial, EffectiveWindowMaterial, MaterialFallbackReason, MaterialSurface,
+        SystemMaterialCapabilitiesChanged, WindowMaterialStyle,
+    };
+
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+
+    let directory = unique_download_settings_test_directory("audit3-material-fail-queue");
+    std::fs::create_dir_all(&directory).expect("create test directory");
+    let engine = DownloadEngine::open_in_memory().expect("open engine");
+    let (platform, endpoint) = nxtools_ipc::platform_bridge(16);
+    endpoint.set_connected_for_contract_test(true);
+    let platform = Rc::new(platform);
+
+    // Seed material capabilities and selectively confirm only the 2nd NewDownloadView window:
+    // Window 1 gets a native handle but no receipt so it stays waiting until DOWNLOAD_MATERIAL_TIMEOUT
+    // (allowing dialog 2 to queue behind it), then fails first_show material readiness.
+    let platform_for_observer = Rc::clone(&platform);
+    cx.update(|cx| {
+        let mut facts = crate::ui::material::UiMaterialCapabilities::default();
+        facts.connected();
+        assert!(facts.apply(SystemMaterialCapabilitiesChanged {
+            correlation_id: uuid::Uuid::new_v4(),
+            session_id: uuid::Uuid::new_v4(),
+            revision: 1,
+            supported: true,
+            transparency_enabled: true,
+            high_contrast: false,
+            energy_saver: false,
+            remote_session: false,
+            native_error_code: 0,
+            system_backdrop: true,
+            rounded_corners: true,
+        }));
+        cx.set_global(facts);
+
+        let seen = Cell::new(0_usize);
+        let next_hwnd = Cell::new(9100_i64);
+        cx.observe_new::<Root>(move |root, window, cx| {
+            if root.view().clone().downcast::<NewDownloadView>().is_err() {
+                return;
+            }
+            let Some(window) = window else {
+                return;
+            };
+            let handle = window.window_handle();
+            let hwnd = next_hwnd.get();
+            next_hwnd.set(hwnd + 1);
+            crate::ui::material::runtime::set_test_window_handle(handle, hwnd, cx);
+            let count = seen.get() + 1;
+            seen.set(count);
+            if count == 1 {
+                // Leave window 1 unconfirmed so it waits for receipt and times out on first_show.
+                return;
+            }
+            let command =
+                crate::ui::material::command(hwnd, MaterialSurface::Backdrop, cx).expect("cmd");
+            let receipt = AppliedWindowMaterial {
+                session_id: command.session_id,
+                facts_revision: command.facts_revision,
+                window_handle: command.window_handle,
+                generation: command.generation,
+                style: command.style,
+                surface: command.surface,
+                dark: command.dark,
+                effective: if command.style == WindowMaterialStyle::Solid {
+                    EffectiveWindowMaterial::Solid
+                } else {
+                    EffectiveWindowMaterial::Acrylic
+                },
+                fallback_reason: MaterialFallbackReason::None,
+                native_error_code: 0,
+            };
+            let preparation = crate::ui::material::Preparation::confirmed(
+                uuid::Uuid::new_v4(),
+                command,
+                receipt,
+                cx,
+            )
+            .expect("confirmed preparation");
+            assert!(crate::ui::material::runtime::track_prepared(
+                handle,
+                Rc::clone(&platform_for_observer),
+                preparation,
+                cx,
+            ));
+        })
+        .detach();
+    });
+
+    let notifications = cx.update(|cx| cx.new(|_| NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            DownloadApplication::new(
+                engine,
+                platform,
+                notifications,
+                DownloadRuntimeContext {
+                    fallback_default_directory: directory.clone(),
+                    config: AppConfig::default(),
+                    config_path: directory.join("config.json"),
+                    log_directory: directory.clone(),
+                    database_path: directory.join("downloads.sqlite3"),
+                    ffmpeg_install_directory: directory.join("tools").join("ffmpeg"),
+                },
+                cx,
+            )
+        })
+    });
+
+    // 1. Missing handoff must be treated as inactive so stale queued items do not open zombie dialogs.
+    assert!(
+        cx.read(|cx| application
+            .read(cx)
+            .is_controlled_handoff_inactive(uuid::Uuid::new_v4())),
+        "BrowserHandoffState::Missing must be treated as inactive"
+    );
+
+    let submit_controlled = |cx: &mut TestAppContext, name: &str| {
+        let handoff_id = uuid::Uuid::new_v4();
+        let req = DownloadRequest {
+            source_url: format!("https://synthetic.invalid/{name}"),
+            save_directory: directory.clone(),
+            save_directory_explicit: true,
+            file_name: Some(name.into()),
+            headers: Vec::new(),
+            cookie: None,
+            referrer: None,
+            source_page: None,
+            certificate_policy: Default::default(),
+            connection_limit: Some(1),
+            speed_limit_bytes_per_second: None,
+            expected_total_bytes: None,
+            scheduled_at_unix_ms: None,
+            adaptive_segment_policy: None,
+            media: None,
+            category_id: None,
+            category_name: None,
+            duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+        };
+        let engine_clone = cx.read(|cx| application.read(cx).engine.clone());
+        let handle = std::thread::spawn(move || {
+            engine_clone.handle_command(DownloadCommandEnvelope {
+                protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4(),
+                origin: RequestOrigin::Browser,
+                command: DownloadCommand::BrowserPrepareHandoff {
+                    handoff_id,
+                    request: req,
+                    open_dialog: true,
+                    mode: DownloadSubmitMode::StartNow,
+                },
+            })
+        });
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = handle.join().expect("controlled handoff prepare thread");
+        assert!(
+            matches!(
+                result.outcome,
+                DownloadCommandOutcome::BrowserHandoff {
+                    state: BrowserHandoffState::Pending,
+                    ..
+                }
+            ),
+            "dialog handoff {name} must stay Pending: {:?}",
+            result.outcome
+        );
+        handoff_id
+    };
+
+    let handoff_1 = submit_controlled(cx, "first_fail.bin");
+    let handoff_2 = submit_controlled(cx, "second_ok.bin");
+    assert_eq!(
+        cx.read(|cx| application.read(cx).queued_browser_dialogs.len()),
+        1,
+        "second dialog must be queued behind window 1"
+    );
+
+    // 2. Expire window 1 material wait -> must abort handoff_1 and automatically pop & open dialog_2.
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    let status_1 = cx.read(|cx| {
+        application
+            .read(cx)
+            .engine
+            .handle_command(DownloadCommandEnvelope {
+                protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4(),
+                origin: RequestOrigin::Internal,
+                command: DownloadCommand::BrowserHandoffStatus {
+                    handoff_id: handoff_1,
+                },
+            })
+    });
+    assert!(
+        matches!(
+            status_1.outcome,
+            DownloadCommandOutcome::BrowserHandoff {
+                state: BrowserHandoffState::Aborted,
+                ..
+            }
+        ),
+        "first_show material failure must abort window 1 handoff: {:?}",
+        status_1.outcome
+    );
+    let (active_name, queued_len) = cx.read(|cx| {
+        let app = application.read(cx);
+        let view = app
+            .new_download_view
+            .as_ref()
+            .expect("queued dialog 2 must open after window 1 material failure");
+        (
+            view.read(cx).file_name.read(cx).value().to_string(),
+            app.queued_browser_dialogs.len(),
+        )
+    });
+    assert_eq!(active_name, "second_ok.bin");
+    assert_eq!(queued_len, 0);
+
+    // 3. App quit cleanup must abort active window's controlled handoff cleanly.
+    cx.update(|cx| {
+        application.update(cx, |app, cx| {
+            app.cleanup_active_new_download_window("app_quit", cx);
+        });
+    });
+    cx.run_until_parked();
+    let status_2 = cx.read(|cx| {
+        application
+            .read(cx)
+            .engine
+            .handle_command(DownloadCommandEnvelope {
+                protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4(),
+                origin: RequestOrigin::Internal,
+                command: DownloadCommand::BrowserHandoffStatus {
+                    handoff_id: handoff_2,
+                },
+            })
+    });
+    assert!(
+        matches!(
+            status_2.outcome,
+            DownloadCommandOutcome::BrowserHandoff {
+                state: BrowserHandoffState::Aborted,
+                ..
+            }
+        ),
+        "app quit cleanup must abort active controlled handoff: {:?}",
+        status_2.outcome
+    );
+    assert!(cx.read(|cx| application.read(cx).new_download_window.is_none()));
+    let _ = std::fs::remove_dir_all(directory);
 }

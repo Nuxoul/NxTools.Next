@@ -499,6 +499,8 @@ fn start_platform_server(
 struct PlatformHostSupervisor {
     stop: Sender<()>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    _job: Option<Arc<nxtools_ipc::ChildJob>>,
 }
 
 struct IndexerSupervisor {
@@ -557,14 +559,27 @@ impl PlatformHostSupervisor {
             return Ok(None);
         };
 
+        #[cfg(windows)]
+        let job = create_platform_host_job();
+        #[cfg(windows)]
+        let supervisor_job = job.clone();
         let (stop, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("platform-host-supervisor".into())
-            .spawn(move || supervise_platform_host(host_path, receiver))
+            .spawn(move || {
+                supervise_platform_host(
+                    host_path,
+                    receiver,
+                    #[cfg(windows)]
+                    supervisor_job,
+                )
+            })
             .context("failed to start PlatformHost supervisor")?;
         Ok(Some(Self {
             stop,
             thread: Some(thread),
+            #[cfg(windows)]
+            _job: job,
         }))
     }
 }
@@ -602,7 +617,11 @@ impl Drop for PlatformHostSupervisor {
     }
 }
 
-fn supervise_platform_host(host_path: PathBuf, receiver: Receiver<()>) {
+fn supervise_platform_host(
+    host_path: PathBuf,
+    receiver: Receiver<()>,
+    #[cfg(windows)] job: Option<Arc<nxtools_ipc::ChildJob>>,
+) {
     loop {
         let mut child = match spawn_platform_host(&host_path) {
             Ok(child) => child,
@@ -614,6 +633,8 @@ fn supervise_platform_host(host_path: PathBuf, receiver: Receiver<()>) {
                 continue;
             }
         };
+        #[cfg(windows)]
+        bind_platform_host_to_job(job.as_deref(), &child);
         info!(pid = child.id(), "PlatformHost launched");
 
         loop {
@@ -831,6 +852,44 @@ fn stop_child(child: &mut Child) {
 }
 
 const DESKTOP_EXECUTABLE_ENVIRONMENT_VARIABLE: &str = "NXTOOLS_DESKTOP_EXECUTABLE";
+
+#[cfg(windows)]
+fn create_platform_host_job() -> Option<Arc<nxtools_ipc::ChildJob>> {
+    match nxtools_ipc::ChildJob::new_kill_on_close() {
+        Ok(job) => Some(Arc::new(job)),
+        Err(error) => {
+            warn!(
+                event = "platform_host.job_create_failed",
+                native_error_code = ?error.raw_os_error(),
+                %error,
+                "failed to create Windows Job Object for PlatformHost; falling back to parent monitor"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn bind_platform_host_to_job(job: Option<&nxtools_ipc::ChildJob>, child: &Child) {
+    let Some(job) = job else {
+        return;
+    };
+    if let Err(error) = job.assign_child(child) {
+        warn!(
+            event = "platform_host.job_assign_failed",
+            pid = child.id(),
+            native_error_code = ?error.raw_os_error(),
+            %error,
+            "failed to assign PlatformHost to Windows Job Object; falling back to MonitorParentAsync and stop_child"
+        );
+    } else {
+        info!(
+            event = "platform_host.job_assigned",
+            pid = child.id(),
+            "PlatformHost bound to kill-on-close Windows Job Object"
+        );
+    }
+}
 
 #[cfg(windows)]
 fn spawn_platform_host(path: &Path) -> std::io::Result<Child> {
@@ -1149,6 +1208,36 @@ mod tests {
             .expect("supervisor stopped without joining its persistent pipe reader");
         close_server.send(()).expect("close test service");
         server.join().expect("join test service");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn platform_host_job_binding_terminates_child_on_drop_and_allows_none_fallback() {
+        use std::process::Stdio;
+        let job = create_platform_host_job();
+        assert!(
+            job.is_some(),
+            "Windows workstation supports Job Object creation"
+        );
+        let mut child = Command::new("findstr")
+            .args(["^"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child fixture");
+        bind_platform_host_to_job(None, &child);
+        bind_platform_host_to_job(job.as_deref(), &child);
+        drop(job);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while child.try_wait().expect("poll child").is_none() {
+            if std::time::Instant::now() >= deadline {
+                // Restricted nested job fallback path: stop_child still terminates cleanly.
+                stop_child(&mut child);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

@@ -41,7 +41,10 @@ mod strict_json;
 mod trust;
 pub mod workflow;
 pub use broker::{BrokerClient, BrokerError, BrokerEvent, BrokerRun, BrokerStart};
-pub use bundled::bundled_previews;
+pub use bundled::{
+    WORKFLOW_STARTERS_PACKAGE_ID, bundled_previews, bundled_workflow_starter_preview,
+    bundled_workflow_starter_readme,
+};
 pub use credential_transport::BrokerSecretStore;
 pub use events::{Causality, EventAdmissionError, EventGuard};
 pub use invocation::{

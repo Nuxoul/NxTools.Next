@@ -23,7 +23,7 @@ internal sealed partial class ElevatedDirectoryNavigationClient
         var started = Stopwatch.GetTimestamp();
         InputDiagnostic(input.CorrelationId, "activation_started");
         var response = SendRequest(new(input.CorrelationId, "activate_window", null, null,
-            WindowActivation: input), TimeSpan.FromSeconds(2), out var dispatched);
+            WindowActivation: input), TimeSpan.FromSeconds(2), out var dispatched, waitForRendezvous: true);
         InputDiagnostic(input.CorrelationId,
             response?.Success == true ? "activation_completed" : dispatched ? "activation_failed" : "activation_unavailable",
             Stopwatch.GetElapsedTime(started).TotalMilliseconds, response?.NativeErrorCode);

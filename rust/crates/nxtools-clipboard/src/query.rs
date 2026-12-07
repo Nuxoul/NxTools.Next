@@ -26,6 +26,7 @@ const FILTER: &str = "deleted_at_unix_ms = 0
     AND (?7 IS NULL OR captured_at_unix_ms >= ?7)
     AND (?8 IS NULL OR captured_at_unix_ms < ?8)
     AND (?4 = '' OR instr(lower(text), lower(?4)) > 0
+        OR (content_type = 'files' AND instr(lower(file_paths_json), lower(?4)) > 0)
         OR (?5 = 1 AND (instr(lower(image_path), lower(?4)) > 0
             OR instr(lower(file_paths_json), lower(?4)) > 0
             OR instr(lower(source_process_name), lower(?4)) > 0
@@ -1206,5 +1207,84 @@ mod summary_seam_tests {
             history.summary_page_containing_item(i64::MAX, 3),
             Err(ClipboardHistoryError::ItemNotFound(_))
         ));
+    }
+
+    #[test]
+    fn content_search_matches_copied_file_paths_without_widening_to_metadata() {
+        let directory = tempfile::tempdir().expect("history directory");
+        let mut history =
+            ClipboardHistory::open(directory.path().join("history.db")).expect("history");
+        let file_item = match history
+            .capture_files(super::super::FilesCapture {
+                paths: vec![
+                    "D:\\Projects\\QuarterReport_2026.pdf".into(),
+                    "D:\\Projects\\预算表.xlsx".into(),
+                ],
+                native_formats: Vec::new(),
+                source: CaptureSource {
+                    window_handle: 1,
+                    process_id: 2,
+                    process_name: "ExplorerUnique.exe".into(),
+                    process_icon_path: String::new(),
+                    window_title: "ArchiveWindowTitle".into(),
+                },
+                captured_at_unix_ms: 100,
+            })
+            .expect("record files")
+        {
+            CaptureOutcome::Inserted(item) => item,
+            other => panic!("expected inserted file row: {other:?}"),
+        };
+
+        let by_english = history
+            .summary_category_page_with_total(
+                "quarterreport",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("content file path search");
+        assert_eq!(by_english.total, 1);
+        assert_eq!(by_english.items[0].item.id, file_item.id);
+
+        let by_cjk = history
+            .summary_category_page_with_total(
+                "预算表",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("content cjk file path search");
+        assert_eq!(by_cjk.total, 1);
+        assert_eq!(by_cjk.items[0].item.id, file_item.id);
+
+        let by_source_in_content = history
+            .summary_category_page_with_total(
+                "ExplorerUnique",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("content scope must not match process metadata");
+        assert_eq!(by_source_in_content.total, 0);
+
+        let by_source_in_extended = history
+            .summary_category_page_with_total(
+                "ExplorerUnique",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Extended,
+                0,
+                10,
+                None,
+            )
+            .expect("extended scope matches process metadata");
+        assert_eq!(by_source_in_extended.total, 1);
+        assert_eq!(by_source_in_extended.items[0].item.id, file_item.id);
     }
 }

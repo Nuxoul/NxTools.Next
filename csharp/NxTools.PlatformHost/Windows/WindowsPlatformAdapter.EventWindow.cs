@@ -39,6 +39,9 @@ internal sealed partial class WindowsPlatformAdapter
         private const int WmFlushContextMenuPointer = 0x800F;
         private const int WmClipboardPause = 0x8010;
         private const int WmReadClipboardFileDrop = 0x8011;
+        private const int WmSyncOptionalHooks = 0x8020;
+        private const int WmSyncPointerMonitor = 0x8021;
+        private const int WmSyncDesktopDestroyHook = 0x8022;
         private const uint EventSystemForeground = 0x0003;
         private const uint EventSystemMoveSizeEnd = 0x000B;
         private const uint EventObjectCreate = 0x8000;
@@ -112,6 +115,8 @@ internal sealed partial class WindowsPlatformAdapter
         private readonly QuickLaunchSummonDiagnosticGate _quickLaunchSummonDiagnosticGate = new();
         private bool _quickLaunchSuppressInExclusiveFullscreen = true;
         private bool _clipboardSuppressInFullscreen = true;
+        private readonly uint _consumerProcessId;
+        private bool _lastNotificationFullscreenQuiet;
         private readonly ConcurrentQueue<DesktopShellConfigurationRequest> _desktopShellConfigurationRequests = new();
         // Event-thread owned: one physical capture and one coalesced source/return intent.
         // A logical cancellation never frees the occupied native runner slot early.
@@ -132,7 +137,10 @@ internal sealed partial class WindowsPlatformAdapter
             NativeMethods.IsForegroundWindowForTarget(new IntPtr(window));
         private readonly NativeMethods.WinEventDelegate _foregroundCallback;
         private readonly NativeMethods.WinEventDelegate _fileDialogWindowCallback;
+        private readonly NativeMethods.WinEventDelegate _desktopWindowDestroyCallback;
         private IntPtr _foregroundHook;
+        private IntPtr _desktopWindowDestroyHook;
+        private uint _desktopProcessId;
         private IntPtr _fileDialogCreateHook;
         private IntPtr _fileDialogDestroyHook;
         private IntPtr _fileDialogShowHook;
@@ -142,6 +150,19 @@ internal sealed partial class WindowsPlatformAdapter
         private IntPtr _directoryOpusSelectionHook;
         private IntPtr _directoryOpusFocusHook;
         private IntPtr _taskbarOverlayMoveSizeEndHook;
+        private bool _optionalHooksStopped;
+        private bool _pointerMonitorStopped;
+        private bool _pointerMonitorTimerActive;
+        private readonly object _pointerMonitorGate = new();
+        private readonly HashSet<long> _pointerMonitoredSurfaces = new();
+        private readonly HashSet<long> _nonPointerMonitoredWindows = new();
+        private readonly HashSet<Guid> _pointerMonitorContextMenuSessions = new();
+        private Func<uint, IntPtr>? _installOptionalHookForTest;
+        private Action<IntPtr>? _uninstallOptionalHookForTest;
+        private Func<uint, uint, bool>? _setTimerForTest;
+        private Func<uint, bool>? _killTimerForTest;
+        private Func<long, bool>? _isWindowVisibleForTest;
+        private Action? _elevatedDemandForTest;
         private ForegroundContext? _pendingClipboardSource;
         private readonly CenteredResizeRecovery _centeredResizeRecovery = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<(IntPtr Root, CenteredResizeReplayResult Replay)> _resizeCompletions = new();
@@ -208,6 +229,7 @@ internal sealed partial class WindowsPlatformAdapter
 
         private readonly NativeContextMenuCoordinator? _contextMenus;
         private readonly Func<IntPtr, bool>? _queueWindowGeometry;
+        private readonly int _threadId;
 
         public EventWindow(
             ChannelWriter<WindowsPlatformEvent> events,
@@ -219,6 +241,7 @@ internal sealed partial class WindowsPlatformAdapter
             WindowMaterialOwner? windowMaterials = null,
             Func<IntPtr, bool>? queueWindowGeometry = null)
         {
+            _threadId = Environment.CurrentManagedThreadId;
             _events = events;
             _foregroundContextProvider = foregroundContextProvider;
             _elevatedDirectoryNavigation = elevatedDirectoryNavigation;
@@ -226,9 +249,12 @@ internal sealed partial class WindowsPlatformAdapter
             _clipboardCaptureDropDiagnosticGate = clipboardCaptureDropDiagnosticGate;
             _contextMenus = contextMenus;
             _windowMaterials = windowMaterials;
+            _consumerProcessId = clipboardConsumerProcessId is > 0 ? (uint)clipboardConsumerProcessId.Value : 0;
             _foregroundCallback = OnForegroundChanged;
             _queueWindowGeometry = queueWindowGeometry;
             _fileDialogWindowCallback = OnFileDialogWindowChanged;
+            _desktopWindowDestroyCallback = OnDesktopWindowDestroyed;
+            _desktopProcessId = _consumerProcessId;
             _clipboardCapture = CreateClipboardCaptureOperations();
             _clipboardContent = ClipboardContentOperations.Windows(foregroundContextProvider);
             _clipboardStaging = new(() => ClipboardStagingDirectory.Create(ClipboardStagingDirectory.DefaultRoot, clipboardConsumerProcessId));
@@ -259,15 +285,6 @@ internal sealed partial class WindowsPlatformAdapter
                 _ = NativeMethods.RemoveClipboardFormatListener(Handle);
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             }
-            _fileDialogCreateHook = InstallOptionalWindowEventHook(EventObjectCreate);
-            _fileDialogDestroyHook = InstallOptionalWindowEventHook(EventObjectDestroy);
-            _fileDialogShowHook = InstallOptionalWindowEventHook(EventObjectShow);
-            _fileDialogHideHook = InstallOptionalWindowEventHook(EventObjectHide);
-            _fileDialogLocationHook = InstallOptionalWindowEventHook(EventObjectLocationChange);
-            _directoryOpusSelectionHook = InstallOptionalWindowEventHook(EventObjectSelection);
-            _fileDialogNameHook = InstallOptionalWindowEventHook(EventObjectNameChange);
-            _directoryOpusFocusHook = InstallOptionalWindowEventHook(EventObjectFocus);
-            _taskbarOverlayMoveSizeEndHook = InstallOptionalWindowEventHook(EventSystemMoveSizeEnd);
             _desktopEnvironment = new((value, token) => _events.WriteAsync(value, token), _log);
             _desktopShortcuts = new((value, token) => _events.WriteAsync(value, token), _log);
             SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
@@ -296,12 +313,7 @@ internal sealed partial class WindowsPlatformAdapter
                 OnGlobalKeyUp,
                 healthChanged: health => _events.TryWrite(health),
                 log: _log);
-
-            _ = NativeMethods.SetTimer(
-                Handle,
-                (UIntPtr)PointerMonitorTimerId,
-                PointerMonitorIntervalMs,
-                IntPtr.Zero);
+            SyncDesktopDestroyHook();
 
             ProcessForeground(_foregroundContextProvider.Capture());
         }
@@ -325,6 +337,7 @@ internal sealed partial class WindowsPlatformAdapter
             _clipboardCaptureDropDiagnosticGate = new();
             _foregroundCallback = OnForegroundChanged;
             _fileDialogWindowCallback = OnFileDialogWindowChanged;
+            _desktopWindowDestroyCallback = OnDesktopWindowDestroyed;
             _captureExplorerDirectory = captureExplorerDirectory;
             _runExplorerWork = runExplorerWork;
             _deferExplorerDelivery = deferExplorerDelivery;
@@ -472,6 +485,7 @@ internal sealed partial class WindowsPlatformAdapter
             PlaceFileDialogSearchWindowCommand command)
         {
             Volatile.Write(ref _fileDialogSearchPlacement, command);
+            RegisterNonPointerMonitoredWindow(command.WindowHandle);
         }
 
         public void TrackTaskbarOverlayPlacement(
@@ -482,6 +496,8 @@ internal sealed partial class WindowsPlatformAdapter
             Volatile.Write(ref _taskbarOverlayPlacement, command);
             _taskbarOverlayCorrelationId = correlationId;
             _taskbarOverlayAppliedBounds = appliedBounds;
+            RegisterNonPointerMonitoredWindow(command.WindowHandle);
+            RequestSyncOptionalWindowEventHooks();
         }
 
         public void TrackTaskbarOverlayVisibility(
@@ -508,6 +524,267 @@ internal sealed partial class WindowsPlatformAdapter
             }
             _taskbarOverlayCorrelationId = null;
             _taskbarOverlayAppliedBounds = null;
+            RetirePointerMonitorWindow(windowHandle);
+            RequestSyncOptionalWindowEventHooks();
+        }
+
+        public void ForgetAllTaskbarOverlayPlacements()
+        {
+            var placement = Interlocked.Exchange(ref _taskbarOverlayPlacement, null);
+            if (placement is null)
+            {
+                return;
+            }
+            _taskbarOverlayCorrelationId = null;
+            _taskbarOverlayAppliedBounds = null;
+            RetirePointerMonitorWindow(placement.WindowHandle);
+            RequestSyncOptionalWindowEventHooks();
+        }
+
+        public void SetDesktopProcessId(uint processId)
+        {
+            if (Volatile.Read(ref _desktopProcessId) == processId)
+            {
+                return;
+            }
+            Volatile.Write(ref _desktopProcessId, processId);
+            if (_optionalHooksStopped || Handle == IntPtr.Zero)
+            {
+                return;
+            }
+            if (Environment.CurrentManagedThreadId == _threadId)
+            {
+                SyncDesktopDestroyHook();
+            }
+            else
+            {
+                _ = NativeMethods.PostMessage(Handle, WmSyncDesktopDestroyHook, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        private void SyncDesktopDestroyHook()
+        {
+            if (_desktopWindowDestroyHook != IntPtr.Zero)
+            {
+                _ = NativeMethods.UnhookWinEvent(_desktopWindowDestroyHook);
+                _desktopWindowDestroyHook = IntPtr.Zero;
+            }
+            if (_optionalHooksStopped || Handle == IntPtr.Zero)
+            {
+                return;
+            }
+            var desktopProcessId = Volatile.Read(ref _desktopProcessId);
+            if (desktopProcessId == 0)
+            {
+                return;
+            }
+            // Process-scoped hook receives only our own desktop process window destruction events,
+            // guaranteeing deterministic HWND retirement with zero system-wide idle wakeups.
+            _desktopWindowDestroyHook = NativeMethods.SetWinEventHook(
+                EventObjectDestroy,
+                EventObjectDestroy,
+                IntPtr.Zero,
+                _desktopWindowDestroyCallback,
+                desktopProcessId,
+                0,
+                WineventOutOfContext);
+        }
+
+        private void OnDesktopWindowDestroyed(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr window,
+            int objectId,
+            int childId,
+            uint threadId,
+            uint eventTime)
+        {
+            if (eventType != EventObjectDestroy || objectId != ObjIdWindow || childId != 0 || window == IntPtr.Zero)
+            {
+                return;
+            }
+            var handle = window.ToInt64();
+            _windowMaterials?.RetireWindow(handle);
+            RetirePointerMonitorWindow(handle);
+        }
+
+        internal void ConfigureOnDemandSeamsForTest(
+            Func<uint, IntPtr>? installHook = null,
+            Action<IntPtr>? uninstallHook = null,
+            Func<uint, uint, bool>? setTimer = null,
+            Func<uint, bool>? killTimer = null,
+            Func<long, bool>? isWindowVisible = null,
+            Action? elevatedDemand = null,
+            bool fileDialogSearchEnabled = false,
+            bool autoQuickSwitchEnabled = false)
+        {
+            _installOptionalHookForTest = installHook;
+            _uninstallOptionalHookForTest = uninstallHook;
+            _setTimerForTest = setTimer;
+            _killTimerForTest = killTimer;
+            _isWindowVisibleForTest = isWindowVisible;
+            _elevatedDemandForTest = elevatedDemand;
+            _fileDialogSearchEnabled = fileDialogSearchEnabled;
+            _autoQuickSwitchEnabled = autoQuickSwitchEnabled;
+            SyncOptionalWindowEventHooks();
+            SyncPointerMonitor();
+        }
+
+        internal int ActiveOptionalWindowHookCountForTest
+        {
+            get
+            {
+                var count = 0;
+                if (_fileDialogCreateHook != IntPtr.Zero) count++;
+                if (_fileDialogDestroyHook != IntPtr.Zero) count++;
+                if (_fileDialogShowHook != IntPtr.Zero) count++;
+                if (_fileDialogHideHook != IntPtr.Zero) count++;
+                if (_fileDialogLocationHook != IntPtr.Zero) count++;
+                if (_directoryOpusSelectionHook != IntPtr.Zero) count++;
+                if (_fileDialogNameHook != IntPtr.Zero) count++;
+                if (_directoryOpusFocusHook != IntPtr.Zero) count++;
+                if (_taskbarOverlayMoveSizeEndHook != IntPtr.Zero) count++;
+                return count;
+            }
+        }
+
+        internal bool IsPointerMonitorTimerActiveForTest => _pointerMonitorTimerActive;
+
+        internal void SetFileDialogAndSwitchEnabledForTest(bool fileDialogSearchEnabled, bool autoQuickSwitchEnabled)
+        {
+            _fileDialogSearchEnabled = fileDialogSearchEnabled;
+            _autoQuickSwitchEnabled = autoQuickSwitchEnabled;
+            SyncOptionalWindowEventHooks();
+        }
+
+        internal void RegisterNonPointerMonitoredWindow(long windowHandle)
+        {
+            if (windowHandle == 0) return;
+            lock (_pointerMonitorGate)
+            {
+                _nonPointerMonitoredWindows.Add(windowHandle);
+                _pointerMonitoredSurfaces.Remove(windowHandle);
+            }
+            RequestSyncPointerMonitor();
+        }
+
+        internal void SetPointerMonitorSurface(long windowHandle, bool visible)
+        {
+            if (windowHandle == 0) return;
+            lock (_pointerMonitorGate)
+            {
+                if (!visible)
+                {
+                    _pointerMonitoredSurfaces.Remove(windowHandle);
+                }
+                else if (!_nonPointerMonitoredWindows.Contains(windowHandle))
+                {
+                    _pointerMonitoredSurfaces.Add(windowHandle);
+                }
+            }
+            RequestSyncPointerMonitor();
+        }
+
+        internal void SetContextMenuPointerMonitor(Guid sessionId, bool active)
+        {
+            lock (_pointerMonitorGate)
+            {
+                if (active) _pointerMonitorContextMenuSessions.Add(sessionId);
+                else _pointerMonitorContextMenuSessions.Remove(sessionId);
+            }
+            RequestSyncPointerMonitor();
+        }
+
+        internal void ResetPointerMonitorForNewSession()
+        {
+            lock (_pointerMonitorGate)
+            {
+                _pointerMonitoredSurfaces.Clear();
+                _pointerMonitorContextMenuSessions.Clear();
+                _nonPointerMonitoredWindows.Clear();
+            }
+            RequestSyncPointerMonitor();
+        }
+
+        internal void RetirePointerMonitorWindow(long windowHandle)
+        {
+            if (windowHandle == 0) return;
+            var changed = false;
+            lock (_pointerMonitorGate)
+            {
+                changed |= _pointerMonitoredSurfaces.Remove(windowHandle);
+                _nonPointerMonitoredWindows.Remove(windowHandle);
+            }
+            if (changed) SyncPointerMonitor();
+        }
+
+        private void RequestSyncOptionalWindowEventHooks()
+        {
+            if (_optionalHooksStopped) return;
+            if (Handle != IntPtr.Zero && Environment.CurrentManagedThreadId == _threadId)
+            {
+                SyncOptionalWindowEventHooks();
+                return;
+            }
+            if (Handle == IntPtr.Zero)
+            {
+                if (_installOptionalHookForTest is not null) SyncOptionalWindowEventHooks();
+                return;
+            }
+            _ = NativeMethods.PostMessage(Handle, WmSyncOptionalHooks, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private void RequestSyncPointerMonitor()
+        {
+            if (_pointerMonitorStopped) return;
+            if (Handle != IntPtr.Zero && Environment.CurrentManagedThreadId == _threadId)
+            {
+                SyncPointerMonitor();
+                return;
+            }
+            if (Handle == IntPtr.Zero)
+            {
+                if (_setTimerForTest is not null) SyncPointerMonitor();
+                return;
+            }
+            _ = NativeMethods.PostMessage(Handle, WmSyncPointerMonitor, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private void SyncPointerMonitor()
+        {
+            if (_pointerMonitorStopped) return;
+            if (Handle == IntPtr.Zero && _setTimerForTest is null) return;
+            bool needTimer;
+            lock (_pointerMonitorGate)
+            {
+                needTimer = _pointerMonitoredSurfaces.Count > 0 || _pointerMonitorContextMenuSessions.Count > 0;
+            }
+            if (needTimer && !_pointerMonitorTimerActive)
+            {
+                var started = _setTimerForTest is not null
+                    ? _setTimerForTest(PointerMonitorTimerId, PointerMonitorIntervalMs)
+                    : NativeMethods.SetTimer(
+                        Handle,
+                        (UIntPtr)PointerMonitorTimerId,
+                        PointerMonitorIntervalMs,
+                        IntPtr.Zero) != UIntPtr.Zero;
+                if (started)
+                {
+                    _pointerMonitorTimerActive = true;
+                    _primaryPointerDown = NativeMethods.IsPointerButtonDown(0x01);
+                    _secondaryPointerDown = NativeMethods.IsPointerButtonDown(0x02);
+                    MaybeEnsureElevatedDemand(_foregroundContextProvider.Capture());
+                }
+            }
+            else if (!needTimer && _pointerMonitorTimerActive)
+            {
+                _ = _killTimerForTest is not null
+                    ? _killTimerForTest(PointerMonitorTimerId)
+                    : NativeMethods.KillTimer(Handle, (UIntPtr)PointerMonitorTimerId);
+                _pointerMonitorTimerActive = false;
+                _primaryPointerDown = false;
+                _secondaryPointerDown = false;
+            }
         }
 
         protected override void WndProc(ref Message message)
@@ -591,6 +868,15 @@ internal sealed partial class WindowsPlatformAdapter
                     return;
                 case WmReadClipboardFileDrop:
                     DrainFileDropReads();
+                    return;
+                case WmSyncOptionalHooks:
+                    SyncOptionalWindowEventHooks();
+                    return;
+                case WmSyncPointerMonitor:
+                    SyncPointerMonitor();
+                    return;
+                case WmSyncDesktopDestroyHook:
+                    SyncDesktopDestroyHook();
                     return;
                 case WmClipboardPause:
                     DrainClipboardPauseRequests();
@@ -770,6 +1056,7 @@ internal sealed partial class WindowsPlatformAdapter
             {
                 NativeMethods.CancelPendingCenteredResize(rootWindow, snapshot.CorrelationId, snapshot.Generation);
                 _centeredResizeRecovery.Cancel(rootWindow);
+                ScheduleCenteredResizeRecoveryTimer();
                 LogCenteredResizeRecoveryTerminal(new(true, snapshot.CorrelationId, snapshot.WindowHandle,
                     snapshot.StartedAtTimestamp, snapshot.AttemptCount, false, false, null) { Generation = snapshot.Generation },
                     CenteredResizeRecoveryDecision.Exhausted);
@@ -819,6 +1106,7 @@ internal sealed partial class WindowsPlatformAdapter
 
         private void ScheduleCenteredResizeRecoveryTimer()
         {
+            SyncOptionalWindowEventHooks();
             if (!_centeredResizeRecovery.HasPending)
             {
                 _ = NativeMethods.KillTimer(Handle, (UIntPtr)CenteredResizeRecoveryTimerId);
@@ -916,7 +1204,27 @@ internal sealed partial class WindowsPlatformAdapter
             using var files = new ClipboardCaptureFiles(_log);
             using var buffers = new ClipboardNativeBuffers();
             var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var nativeFormats = _clipboardContent.Formats(Handle, buffers).ToList();
+            var nativeCapture = _clipboardContent.CaptureFormats is not null
+                ? _clipboardContent.CaptureFormats(Handle, buffers)
+                : ClipboardNativeCaptureResult.Allowed(_clipboardContent.Formats(Handle, buffers));
+            if (nativeCapture.IsPrivacyExcluded)
+            {
+                try
+                {
+                    _log.Write("info", "clipboard.capture_privacy_excluded", null,
+                        new Dictionary<string, object?>
+                        {
+                            ["rule"] = nativeCapture.PrivacyExclusionRule,
+                            ["sequence_before"] = sequenceBefore
+                        });
+                }
+                catch
+                {
+                    // Diagnostics cannot change privacy exclusion.
+                }
+                return;
+            }
+            var nativeFormats = nativeCapture.Formats.ToList();
             var paths = _clipboardContent.Files();
             ClipboardImageData? imageData = null;
             string? pendingImagePath = null;
@@ -984,6 +1292,26 @@ internal sealed partial class WindowsPlatformAdapter
                     LogCaptureLimitSkip("text", "max_text_bytes", textBytes, _captureLimits.MaxTextBytes);
                     text = null;
                 }
+            }
+
+            var sequenceAfterRead = _clipboardCapture.Sequence();
+            if (sequenceAfterRead != sequenceBefore)
+            {
+                try
+                {
+                    _log.Write("info", "clipboard.capture_skipped", null,
+                        new Dictionary<string, object?>
+                        {
+                            ["reason"] = "sequence_changed",
+                            ["sequence_before"] = sequenceBefore,
+                            ["sequence_after"] = sequenceAfterRead
+                        });
+                }
+                catch
+                {
+                    // Diagnostics cannot prevent discarding a torn snapshot.
+                }
+                return;
             }
 
             if (HasUserClipboardContent(text, imageData, paths))
@@ -1299,8 +1627,26 @@ internal sealed partial class WindowsPlatformAdapter
             }
         }
 
+        private void MaybeEnsureElevatedDemand(ForegroundContext context)
+        {
+            if (context.ProcessId == 0 ||
+                !ElevatedDirectoryHelperPeerVerifier.IsProcessElevated(context.ProcessId))
+            {
+                return;
+            }
+            if (_elevatedDemandForTest is not null)
+            {
+                _elevatedDemandForTest();
+                return;
+            }
+            (_elevatedDirectoryNavigation as ElevatedDirectoryNavigationClient)?.EnsureElevatedDemand();
+        }
+
+        internal void ProcessForegroundForTest(ForegroundContext context) => ProcessForeground(context);
+
         private void ProcessForeground(ForegroundContext context)
         {
+            MaybeEnsureElevatedDemand(context);
             var observeOneCommander = _fileDialogSearchEnabled || _autoQuickSwitchEnabled;
             ThirdPartyFileManagerAdapter.ObserveForeground(observeOneCommander ? context : EmptyClipboardCaptureSource);
             if (_explorerReturn is { } pendingReturn && context.WindowHandle != pendingReturn.Candidate.Target.WindowHandle)
@@ -2146,8 +2492,61 @@ internal sealed partial class WindowsPlatformAdapter
                 (UIntPtr)FileDialogRecognitionTimerId);
         }
 
+        private void SyncOptionalWindowEventHooks()
+        {
+            if (_optionalHooksStopped) return;
+            if (Handle == IntPtr.Zero && _installOptionalHookForTest is null) return;
+            var dialogOrSwitch = _fileDialogSearchEnabled || _autoQuickSwitchEnabled;
+            var taskbarOverlay = Volatile.Read(ref _taskbarOverlayPlacement) is not null;
+            var resizeRecovery = _centeredResizeRecovery.HasPending;
+            var needWindowHooks = dialogOrSwitch || taskbarOverlay;
+            var needDirectoryOpusHooks = dialogOrSwitch;
+            var needMoveSizeEndHook = taskbarOverlay || resizeRecovery;
+            SyncOptionalHook(ref _fileDialogCreateHook, needWindowHooks, EventObjectCreate);
+            SyncOptionalHook(ref _fileDialogDestroyHook, needWindowHooks, EventObjectDestroy);
+            SyncOptionalHook(ref _fileDialogShowHook, needWindowHooks, EventObjectShow);
+            SyncOptionalHook(ref _fileDialogHideHook, needWindowHooks, EventObjectHide);
+            SyncOptionalHook(ref _fileDialogLocationHook, needWindowHooks, EventObjectLocationChange);
+            SyncOptionalHook(ref _directoryOpusSelectionHook, needDirectoryOpusHooks, EventObjectSelection);
+            SyncOptionalHook(ref _fileDialogNameHook, needWindowHooks, EventObjectNameChange);
+            SyncOptionalHook(ref _directoryOpusFocusHook, needDirectoryOpusHooks, EventObjectFocus);
+            SyncOptionalHook(ref _taskbarOverlayMoveSizeEndHook, needMoveSizeEndHook, EventSystemMoveSizeEnd);
+        }
+
+        private void SyncOptionalHook(ref IntPtr hook, bool needed, uint eventType)
+        {
+            if (needed)
+            {
+                if (hook == IntPtr.Zero)
+                {
+                    hook = InstallOptionalWindowEventHook(eventType);
+                }
+                return;
+            }
+            if (hook != IntPtr.Zero)
+            {
+                UninstallOptionalWindowEventHook(hook);
+                hook = IntPtr.Zero;
+            }
+        }
+
+        private void UninstallOptionalWindowEventHook(IntPtr hook)
+        {
+            if (hook == IntPtr.Zero) return;
+            if (_uninstallOptionalHookForTest is not null)
+            {
+                _uninstallOptionalHookForTest(hook);
+                return;
+            }
+            _ = NativeMethods.UnhookWinEvent(hook);
+        }
+
         private IntPtr InstallOptionalWindowEventHook(uint eventType)
         {
+            if (_installOptionalHookForTest is not null)
+            {
+                return _installOptionalHookForTest(eventType);
+            }
             var hook = NativeMethods.SetWinEventHook(
                 eventType,
                 eventType,
@@ -2331,6 +2730,7 @@ internal sealed partial class WindowsPlatformAdapter
             {
                 ThirdPartyFileManagerAdapter.RetireWindow(window.ToInt64());
                 _windowMaterials?.RetireWindow(window.ToInt64());
+                RetirePointerMonitorWindow(window.ToInt64());
             }
 
             var rootWindowHandle = NativeMethods.GetRootWindowHandle(window);
@@ -2682,6 +3082,16 @@ internal sealed partial class WindowsPlatformAdapter
         private void PublishForeground(ForegroundContext context)
         {
             _events.TryWrite(new ForegroundChangedEvent(context));
+            var (quiet, reason) = context.ProcessId != 0 &&
+                (context.ProcessId == _consumerProcessId || context.ProcessId == (uint)Environment.ProcessId)
+                    ? (false, "own_process")
+                    : QuickLaunchSummonGate.EvaluateNotificationQuietMode(
+                        QuickLaunchSummonGate.QueryWindowsFullscreenState());
+            if (quiet != _lastNotificationFullscreenQuiet)
+            {
+                _lastNotificationFullscreenQuiet = quiet;
+                _events.TryWrite(new FullscreenStateChangedEvent(quiet, reason, context.ProcessId));
+            }
         }
 
         internal void FlushContextMenuPointerPress()
@@ -2697,6 +3107,7 @@ internal sealed partial class WindowsPlatformAdapter
 
         private void MonitorPointerPress()
         {
+            PruneHiddenPointerMonitorSurfaces();
             var primaryDown = NativeMethods.IsPointerButtonDown(0x01);
             var secondaryDown = NativeMethods.IsPointerButtonDown(0x02);
             var pressed = (primaryDown && !_primaryPointerDown) ||
@@ -2711,6 +3122,33 @@ internal sealed partial class WindowsPlatformAdapter
             var sampledAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var target = NativeMethods.GetPointerTarget();
             PublishPointerPress(target.WindowHandle, target.RootWindowHandle, target.ProcessId, sampledAtUnixMs);
+        }
+
+        internal void MonitorPointerPressForTest() => MonitorPointerPress();
+
+        private void PruneHiddenPointerMonitorSurfaces()
+        {
+            var removed = false;
+            lock (_pointerMonitorGate)
+            {
+                if (_pointerMonitoredSurfaces.Count > 0)
+                {
+                    var isVisible = _isWindowVisibleForTest ?? (Func<long, bool>)(static handle =>
+                        NativeMethods.IsWindowVisibleForSurface(new IntPtr(handle)));
+                    foreach (var surface in _pointerMonitoredSurfaces.ToArray())
+                    {
+                        if (!isVisible(surface))
+                        {
+                            _pointerMonitoredSurfaces.Remove(surface);
+                            removed = true;
+                        }
+                    }
+                }
+            }
+            if (removed)
+            {
+                SyncPointerMonitor();
+            }
         }
 
         private void PublishPanelRequest()
@@ -2829,7 +3267,7 @@ internal sealed partial class WindowsPlatformAdapter
                 directoryNavigationContext,
                 correlationId, cursor.Monitor));
             if (directoryNavigationContext is null && !oneCommander &&
-                DirectoryNavigationAdapter.IsPotentialElevatedHost(target))
+                deferDirectoryCapture)
             {
                 _ = Task.Run(() =>
                 {
@@ -3146,7 +3584,9 @@ internal sealed partial class WindowsPlatformAdapter
                 failureStage = "tray_icon";
                 var tray = ConfigureTrayIcon(
                     command.TrayIconVisible,
-                    desktopExecutable ?? string.Empty);
+                    desktopExecutable ?? string.Empty,
+                    command.DownloadMenuState,
+                    command.UseCustomContextMenu);
                 WriteDesktopShellDiagnostic(tray.Success ? "info" : "error",
                     tray.Success ? "desktop_shell.tray_icon_applied" : "desktop_shell.tray_icon_failed",
                     correlationId,
@@ -3174,13 +3614,41 @@ internal sealed partial class WindowsPlatformAdapter
             }
         }
 
-        private WindowsCommandResult ConfigureTrayIcon(bool visible, string desktopExecutable)
+        private WindowsCommandResult ConfigureTrayIcon(
+            bool visible,
+            string desktopExecutable,
+            TrayDownloadMenuState? downloadMenuState = null,
+            bool useCustomContextMenu = false)
         {
             return _desktopTray.Configure(
                 visible,
                 desktopExecutable,
-                () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "open")),
-                () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "exit")));
+                new DesktopTrayActions(
+                    Open: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "open")),
+                    PauseAllDownloads: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "pause_all_downloads")),
+                    ResumeAllDownloads: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "resume_all_downloads")),
+                    ToggleDownloadSpeedLimit: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "toggle_download_speed_limit")),
+                    OpenNewDownload: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "open_new_download")),
+                    Exit: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "exit")),
+                    ContextMenuRequested: () =>
+                    {
+                        var cursor = NativeMethods.GetCursorLocation();
+                        var workLeft = cursor.Monitor?.WorkLeft ?? 0;
+                        var workTop = cursor.Monitor?.WorkTop ?? 0;
+                        var workRight = cursor.Monitor is { } m ? m.WorkLeft + (int)m.WorkWidth : 1920;
+                        var workBottom = cursor.Monitor is { } m2 ? m2.WorkTop + (int)m2.WorkHeight : 1040;
+                        _events.TryWrite(new TrayContextMenuRequestedEvent(
+                            Guid.NewGuid(),
+                            cursor.Position.X,
+                            cursor.Position.Y,
+                            workLeft,
+                            workTop,
+                            workRight,
+                            workBottom,
+                            cursor.Dpi));
+                    }),
+                downloadMenuState,
+                useCustomContextMenu);
         }
 
         private WindowsCommandResult ApplyQuickLaunchConfiguration(ConfigureQuickLaunchCommand command, Guid correlationId)
@@ -3212,10 +3680,12 @@ internal sealed partial class WindowsPlatformAdapter
                 _quickLaunchTriggerEnabled = false;
                 _quickLaunchRecording = false;
                 ResetQuickLaunchGesture();
+                SyncOptionalWindowEventHooks();
                 return new WindowsCommandResult(true);
             }
             if (!QuickLaunchTriggerBinding.TryCreate(command, out var binding, out var error))
             {
+                SyncOptionalWindowEventHooks();
                 return new WindowsCommandResult(false, error);
             }
 
@@ -3227,6 +3697,7 @@ internal sealed partial class WindowsPlatformAdapter
                 ResetQuickLaunchGesture();
                 if (_quickLaunchKeyboardMonitor?.TryInstall(correlationId) != true)
                 {
+                    SyncOptionalWindowEventHooks();
                     return new WindowsCommandResult(
                         false,
                         "The global keyboard monitor required by double Ctrl is unavailable.",
@@ -3240,6 +3711,7 @@ internal sealed partial class WindowsPlatformAdapter
                 _quickLaunchTriggerEnabled = true;
                 _quickLaunchRecording = false;
                 ResetQuickLaunchGesture();
+                MaybeEnsureElevatedDemand(_foregroundContextProvider.Capture());
                 registration = new WindowsCommandResult(true);
             }
             else
@@ -3260,6 +3732,7 @@ internal sealed partial class WindowsPlatformAdapter
                 }
             }
             ResetQuickLaunchGesture();
+            SyncOptionalWindowEventHooks();
             return registration;
         }
 
@@ -3430,6 +3903,9 @@ internal sealed partial class WindowsPlatformAdapter
             _desktopEnvironment?.Dispose();
             _desktopShortcuts?.Dispose();
             _systemMotionStopped = true;
+            _optionalHooksStopped = true;
+            _pointerMonitorStopped = true;
+            _pointerMonitorTimerActive = false;
             _pendingMotion.Stop();
             _pendingTheme.Stop();
             _pendingMaterial.Stop();
@@ -3438,7 +3914,9 @@ internal sealed partial class WindowsPlatformAdapter
             SystemEvents.UserPreferenceChanged -= OnSystemUserPreferenceChanged;
             SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
             SystemEvents.SessionSwitch -= OnSystemSessionSwitch;
-            _ = NativeMethods.KillTimer(Handle, (UIntPtr)PointerMonitorTimerId);
+            _ = _killTimerForTest is not null
+                ? _killTimerForTest(PointerMonitorTimerId)
+                : NativeMethods.KillTimer(Handle, (UIntPtr)PointerMonitorTimerId);
             _ = NativeMethods.KillTimer(
                 Handle,
                 (UIntPtr)FileDialogRecognitionTimerId);
@@ -3459,6 +3937,11 @@ internal sealed partial class WindowsPlatformAdapter
                 _ = NativeMethods.UnhookWinEvent(_foregroundHook);
                 _foregroundHook = IntPtr.Zero;
             }
+            if (_desktopWindowDestroyHook != IntPtr.Zero)
+            {
+                _ = NativeMethods.UnhookWinEvent(_desktopWindowDestroyHook);
+                _desktopWindowDestroyHook = IntPtr.Zero;
+            }
             CancelFileDialogRecognition();
             foreach (var hook in new[]
                      {
@@ -3473,10 +3956,7 @@ internal sealed partial class WindowsPlatformAdapter
                         _taskbarOverlayMoveSizeEndHook
                      })
             {
-                if (hook != IntPtr.Zero)
-                {
-                    _ = NativeMethods.UnhookWinEvent(hook);
-                }
+                UninstallOptionalWindowEventHook(hook);
             }
             _fileDialogCreateHook = IntPtr.Zero;
             _fileDialogDestroyHook = IntPtr.Zero;

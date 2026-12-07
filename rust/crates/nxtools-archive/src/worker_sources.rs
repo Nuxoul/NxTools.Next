@@ -25,6 +25,19 @@ struct SourceDto {
     size: u64,
     dos_modified: Option<(u16, u16)>,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceRootsPage {
+    items: Vec<SourceDto>,
+    #[serde(default)]
+    next_offset: Option<u64>,
+}
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SourceRootsPayload {
+    List(Vec<SourceDto>),
+    Page(SourceRootsPage),
+}
 impl From<SourceDto> for SourceEntry {
     fn from(value: SourceDto) -> Self {
         Self {
@@ -60,11 +73,40 @@ impl<'b, 'a, 'n, W: Write + Send> Sources<'b, 'a, 'n, W> {
 }
 impl<W: Write + Send> CreationSource for Sources<'_, '_, '_, W> {
     fn roots(&mut self) -> Result<Vec<SourceEntry>> {
-        let values: Vec<SourceDto> =
-            serde_json::from_str(&self.metadata("source_roots", None, None)?)
-                .map_err(|_| ArchiveError::IoFailure)?;
-        if values.len() > 32 {
-            return Err(ArchiveError::ResourceLimit);
+        let mut values = Vec::new();
+        let mut offset = None;
+        loop {
+            let payload: SourceRootsPayload =
+                serde_json::from_str(&self.metadata("source_roots", None, offset)?)
+                    .map_err(|_| ArchiveError::IoFailure)?;
+            match payload {
+                SourceRootsPayload::List(items) => {
+                    if offset.is_some() {
+                        return Err(ArchiveError::IoFailure);
+                    }
+                    values = items;
+                    if values.len() > crate::creation::MAX_SOURCE_ROOTS {
+                        return Err(ArchiveError::ResourceLimit);
+                    }
+                    break;
+                }
+                SourceRootsPayload::Page(page) => {
+                    if page.items.is_empty() && page.next_offset.is_some() {
+                        return Err(ArchiveError::IoFailure);
+                    }
+                    if values.len().saturating_add(page.items.len())
+                        > crate::creation::MAX_SOURCE_ROOTS
+                    {
+                        return Err(ArchiveError::ResourceLimit);
+                    }
+                    values.extend(page.items);
+                    match page.next_offset {
+                        Some(next) if next == values.len() as u64 => offset = Some(next),
+                        Some(_) => return Err(ArchiveError::IoFailure),
+                        None => break,
+                    }
+                }
+            }
         }
         self.observed.extend(values.iter().map(|value| value.id));
         Ok(values.into_iter().map(Into::into).collect())

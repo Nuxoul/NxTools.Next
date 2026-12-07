@@ -263,7 +263,7 @@ fn extraction_preflight<W: Write + Send>(
     interaction: &crate::interaction::InteractionPort,
 ) -> Result<()> {
     if plan.is_some_and(|plan| {
-        plan.files().len() > 4096
+        plan.files().len() as u64 > request.output_file_limit()
             || (plan.files().len() as u64).saturating_mul(64) > request.limits.max_metadata_bytes
     }) {
         return Err(ArchiveError::ResourceLimit);
@@ -626,7 +626,7 @@ fn run_sevenz<W: Write + Send>(
         }
         let extracting = request.operation == "extract";
         if extracting && selected.is_none() {
-            validate_extraction(&entries, job_plan.is_some())?;
+            validate_extraction(&entries, job_plan.is_some(), request.output_file_limit())?;
         }
         if extracting {
             set.verify(control)?;
@@ -655,7 +655,8 @@ fn run_sevenz<W: Write + Send>(
         let mut bytes = 0u64;
         let mut files = 0u64;
         let mut written_bytes = 0u64;
-        let encrypted = entries.iter().any(|value| value.encrypted);
+        let stream_commit = request.job_large_count == Some(true);
+        let mut any_encrypted_verified = false;
         // The locked reader visits block spans first, then all files without a block.
         // Names cannot identify a callback: distinct 7z ordinals may share one name.
         let callback_bytes = (entries.len() as u64)
@@ -758,8 +759,12 @@ fn run_sevenz<W: Write + Send>(
                     loop {
                         control.checkpoint()?;
                         let read = input.read(&mut buffer[..]).map_err(|_| {
-                            if encrypted {
-                                ArchiveError::AuthenticationOrDataError
+                            if metadata.encrypted {
+                                if any_encrypted_verified {
+                                    ArchiveError::AuthenticationOrDataError
+                                } else {
+                                    ArchiveError::WrongPassword
+                                }
                             } else {
                                 ArchiveError::CorruptArchive
                             }
@@ -795,11 +800,26 @@ fn run_sevenz<W: Write + Send>(
                             .crc32
                             .is_some_and(|expected| crc.finalize() != expected)
                     {
-                        return Err(if encrypted {
-                            ArchiveError::AuthenticationOrDataError
+                        return Err(if metadata.encrypted {
+                            if any_encrypted_verified {
+                                ArchiveError::AuthenticationOrDataError
+                            } else {
+                                ArchiveError::WrongPassword
+                            }
                         } else {
                             ArchiveError::CorruptArchive
                         });
+                    }
+                    if metadata.encrypted && count > 0 && metadata.crc32.is_some() {
+                        any_encrypted_verified = true;
+                    }
+                    if stream_commit
+                        && let (Some(native), Some(token)) = (&mut native, token)
+                    {
+                        control.checkpoint()?;
+                        native.set_file_metadata(token, metadata.metadata)?;
+                        native.commit_file(token)?;
+                        pending.pop();
                     }
                     if metadata.kind == EntryKind::File && (!extracting || token.is_some()) {
                         files += 1;
@@ -818,7 +838,15 @@ fn run_sevenz<W: Write + Send>(
             if let Some(error) = domain_error {
                 return Err(error);
             }
-            decoded.map_err(sevenz_error)?;
+            decoded.map_err(|error| {
+                if any_encrypted_verified
+                    && matches!(error, sevenz_rust2::Error::MaybeBadPassword(_))
+                {
+                    ArchiveError::AuthenticationOrDataError
+                } else {
+                    sevenz_error(error)
+                }
+            })?;
             if callback_ordinals.next().is_some() {
                 return Err(ArchiveError::CorruptArchive);
             }
@@ -872,7 +900,7 @@ pub(crate) fn sevenz_error(error: sevenz_rust2::Error) -> ArchiveError {
     use sevenz_rust2::Error;
     match error {
         Error::PasswordRequired => ArchiveError::PasswordRequired,
-        Error::MaybeBadPassword(_) => ArchiveError::AuthenticationOrDataError,
+        Error::MaybeBadPassword(_) => ArchiveError::WrongPassword,
         Error::MaxMemLimited { .. } => ArchiveError::ResourceLimit,
         Error::UnsupportedCompressionMethod(_)
         | Error::ExternalUnsupported
@@ -914,8 +942,73 @@ fn finalize_directories(
     Ok(())
 }
 
-fn validate_extraction(entries: &[ArchiveEntry], job_planned: bool) -> Result<()> {
-    let mut files = 0;
+/// Header-only 7z encryption probe without payload decoding, spooling, or full-file hashing.
+pub(crate) fn sevenz_requires_password(
+    request: &WorkerRequest,
+    control: &OperationControl,
+) -> Result<bool> {
+    let check = (|| -> Result<bool> {
+        let paths: Vec<std::path::PathBuf> = if request.volume_paths.is_empty() {
+            vec![request.path.clone().into()]
+        } else {
+            if request.volume_paths.len() > 1024 || request.volume_paths[0] != request.path {
+                return Ok(false);
+            }
+            request.volume_paths.iter().map(Into::into).collect()
+        };
+        let limits = crate::worker_browser::decode_limits(request);
+        let mut reader = volumes::ConcatVolumeReader::open(&paths)?;
+        let len = reader.len();
+        control.checkpoint()?;
+        let mut header = [0u8; 32];
+        reader
+            .read_exact(&mut header)
+            .map_err(|_| ArchiveError::CorruptArchive)?;
+        let next_size =
+            u64::from_le_bytes(header[20..28].try_into().expect("fixed signature header"));
+        let next_offset =
+            u64::from_le_bytes(header[12..20].try_into().expect("fixed signature header"));
+        if crc32fast::hash(&header[12..32])
+            != u32::from_le_bytes(header[8..12].try_into().expect("fixed CRC"))
+            || next_offset
+                .checked_add(next_size)
+                .and_then(|value| value.checked_add(32))
+                .is_none_or(|value| value > len)
+            || next_size > limits.max_metadata_bytes
+        {
+            return Ok(false);
+        }
+        sevenz_budget::encoded_header(&mut reader, &header, &limits)?;
+        reader.rewind()?;
+        match sevenz_rust2::Archive::read(&mut reader, &sevenz_rust2::Password::default()) {
+            Ok(archive) => Ok(archive.blocks.iter().any(|block| {
+                block.coders.iter().any(|coder| {
+                    coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256
+                })
+            })),
+            Err(
+                sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_),
+            ) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    })();
+    match check {
+        Ok(encrypted) => Ok(encrypted),
+        Err(ArchiveError::Cancelled) => Err(ArchiveError::Cancelled),
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn rar_requires_password(
+    request: &WorkerRequest,
+    control: &OperationControl,
+) -> Result<bool> {
+    rar::requires_password(request, control)
+}
+
+fn validate_extraction(entries: &[ArchiveEntry], job_planned: bool, max_files: u64) -> Result<()> {
+    let mut files = 0u64;
     for entry in entries {
         if matches!(entry.kind, EntryKind::File | EntryKind::Directory) {
             entry.metadata.validate()?;
@@ -931,7 +1024,7 @@ fn validate_extraction(entries: &[ArchiveEntry], job_planned: bool) -> Result<()
         }
         if entry.kind == EntryKind::File {
             files += 1;
-            if files > 4096 {
+            if files > max_files {
                 return Err(ArchiveError::ResourceLimit);
             }
         }
@@ -987,7 +1080,7 @@ fn run_rar<W: Write + Send>(
     let mut skipped = 0;
     if request.operation == "extract" {
         if selected.is_none() {
-            validate_extraction(&entries, job_plan.is_some())?;
+            validate_extraction(&entries, job_plan.is_some(), request.output_file_limit())?;
         }
         set.verify(control)?;
         extraction_preflight(
@@ -1238,17 +1331,19 @@ mod selected_validation_tests {
         let mut entries = vec![file(0), file(1)];
         entries[1].warnings.push(EntryWarning::UnsafePath);
         assert!(matches!(
-            validate_extraction(&entries, false),
+            validate_extraction(&entries, false, 4096),
             Err(ArchiveError::UnsafePath)
         ));
-        validate_extraction(&entries, true)
+        validate_extraction(&entries, true, 4096)
             .expect("selected plan already validates its original output members");
         let large = (0..5000).map(file).collect::<Vec<_>>();
         assert!(matches!(
-            validate_extraction(&large, false),
+            validate_extraction(&large, false, 4096),
             Err(ArchiveError::ResourceLimit)
         ));
-        validate_extraction(&large, true)
+        validate_extraction(&large, false, 5000)
+            .expect("raised job_large_count output_file_limit admits >4096 files");
+        validate_extraction(&large, true, 4096)
             .expect("ordinary job plan and native output budget own file count");
     }
 }

@@ -9,7 +9,7 @@
   // Stateless helpers live in content/*.js (loaded first by the manifest and
   // injectContentBridge); this file owns all shared page state.
   const { OVERLAY_GAP, MEDIA_CANDIDATE_TTL_MS, DIRECT_DOWNLOAD_EXTENSIONS, MEDIA_SELECTOR, MEDIA_CONTAINER_SELECTOR } = NxToolsContent.constants;
-  const { safeRuntimeSendMessage } = NxToolsContent.runtime;
+  const { safeRuntimeSendMessage, normalizeMediaOverlayScale, isDocumentFullscreen, matchesBypassShortcut, inspectTrackElement, isLikelyWebBrowseRoute, parseExcludedSites, isSiteBlockedByPolicy, syncPageHookSiteBlocked, removedMediaElementUrls } = NxToolsContent.runtime;
   const { extensionOf, isInterestingUrl, isOverlayMediaResourceUrl, mediaElementKind, isUsableGoogleVideoUrl, filenameFromUrl, firstSrcsetUrl, mediaMimeFromElement, mediaDimensions, mediaResolutionText, mediaCandidateKey, currentPageKey, performanceEntryCapturedAt, candidateMediaInfo, mediaKindIcon } = NxToolsContent.media;
   const { observedMediaElement, sameMediaElementFacts } = NxToolsContent.media;
   const { normalizeChoiceKey, rankResourceChoice, backgroundResourceChoiceCandidates, resourceChoiceLabel, resourceChoiceQuality, resourceChoiceTypeText, resourceChoiceSizeText, resourceChoiceFileText, resourceChoiceMetaText } = NxToolsContent.choices;
@@ -19,9 +19,8 @@
   const sent = new Map();
   const mediaCandidates = new Map();
   let detectedCount = 0;
-  let overlayHost = null;
-  let overlayEnabled = true;
-  let overlayDismissed = false;
+  let overlayHost = null, overlayEnabled = true, overlayDismissed = false;
+  let mediaOverlayHideInFullscreen = true, mediaOverlayScale = 100, overlayIdleTimer = 0, overlayHovered = false, bypassShortcut = "alt";
   let captureResourcesEnabled = false;
   let dropTargetHost = null;
   let dropTargetVisible = false;
@@ -33,33 +32,31 @@
     width: 188,
     height: 86
   };
-  let interceptDownloadsEnabled = true;
-  let updateQueued = false;
-  let selectedMediaIndex = 0;
-  let resetTimer = 0;
-  let lastPageKey = "";
-  let pageHookInjected = false;
+  let interceptDownloadsEnabled = true, updateQueued = false, selectedMediaIndex = 0, resetTimer = 0;
+  let lastPageKey = "", pageHookInjected = false, lastOverlayWakeAt = 0, viewportUpdateTimer = 0, mutationFlushTimer = 0;
+  const STORAGE_DISABLED_SITES_KEY = "nxtools_disabled_sites";
+  let disabledSites = new Set(), excludedSitePatterns = [], settingsHydrated = false;
+  const settingsReadyWaiters = [], pendingMutationNodes = new Set();
   const isHtmlDocument = () => !document.contentType || /html/i.test(document.contentType);
+  const updateDisabledSites = (list) => { disabledSites = new Set((Array.isArray(list) ? list : []).map((host) => String(host || "").trim().toLowerCase()).filter(Boolean)); };
+  const updateExcludedSites = (value) => { excludedSitePatterns = parseExcludedSites(value); };
+  const isCurrentSiteDisabled = () => isSiteBlockedByPolicy(location.hostname, disabledSites, excludedSitePatterns);
+  const applySitePolicy = () => { const blocked = isCurrentSiteDisabled(); syncPageHookSiteBlocked(blocked); if (blocked) hideOverlayNow(); return blocked; };
+  const whenSettingsHydrated = (fn) => { if (settingsHydrated) fn(); else settingsReadyWaiters.push(fn); };
+  const hasPotentialOverlayMedia = () => mediaCandidates.size > 0 || mediaElements().length > 0 || Boolean(overlayHost && overlayHost.style.display !== "none");
+  const hideOverlayNow = () => { clearTimeout(overlayIdleTimer); if (overlayHost) { closeOverlayPanel(false); overlayHost.style.display = "none"; } };
 
-  function resetMediaCandidatesForNavigation(reason = "navigation") {
+  function resetMediaCandidatesForNavigation(reason = "navigation", notifyBackground = true, force = false) {
     const nextKey = currentPageKey();
-    if (lastPageKey === nextKey) {
-      return false;
-    }
-
+    if (!force && lastPageKey === nextKey) return false;
     lastPageKey = nextKey;
     mediaCandidates.clear();
     sent.clear();
     detectedCount = 0;
     overlayDismissed = false;
     scheduleOverlayUpdate();
-    if (!window.top || window === window.top) {
-      safeRuntimeSendMessage({
-        type: "content_page_context_changed",
-        href: location.href,
-        pageKey: nextKey,
-        reason
-      });
+    if (notifyBackground && (!window.top || window === window.top)) {
+      safeRuntimeSendMessage({ type: "content_page_context_changed", href: location.href, pageKey: nextKey, reason });
     }
     return true;
   }
@@ -267,6 +264,7 @@
         capturedAt: Number(extra.capturedAt || Date.now()),
         source: extra.source || "content",
         blobUrl: absoluteUrl.startsWith("blob:") ? absoluteUrl : "",
+        trackKind: extra.trackKind || "", trackLang: extra.trackLang || "", trackLabel: extra.trackLabel || "",
         poster: videoPosterUrl(element)
       }
     });
@@ -279,22 +277,20 @@
     script.id = "nxToolsPageHookScript";
     script.src = chrome.runtime.getURL("page-hook.js");
     script.async = false;
-    script.onload = () => script.remove();
+    script.onload = () => { syncPageHookSiteBlocked(isCurrentSiteDisabled()); script.remove(); };
     script.onerror = () => { pageHookInjected = false; script.remove(); };
     (document.documentElement || document.head || document.body).appendChild(script);
   }
 
   function scanElement(element) {
     const tag = element.tagName.toLowerCase();
-    const url = tag === "a"
-      ? element.getAttribute("href")
-      : element.currentSrc || element.getAttribute("src") || firstSrcsetUrl(element.getAttribute("srcset"));
-    if (url) {
-      sendResource(url, element, {
-        elementKind: mediaElementKind(element),
-        source: String(url).startsWith("blob:") ? "content-blob-media" : "content"
-      });
+    if (tag === "track") {
+      const trackInfo = inspectTrackElement(element);
+      if (trackInfo) sendResource(trackInfo.url, element, trackInfo);
+      return;
     }
+    const url = tag === "a" ? element.getAttribute("href") : element.currentSrc || element.getAttribute("src") || firstSrcsetUrl(element.getAttribute("srcset"));
+    if (url) sendResource(url, element, { elementKind: mediaElementKind(element), source: String(url).startsWith("blob:") ? "content-blob-media" : "content" });
   }
 
   function scanMediaElementSources() {
@@ -362,7 +358,7 @@
   }
 
   function scanPage(deep = false) {
-    if (!captureResourcesEnabled && !overlayEnabled) {
+    if (isCurrentSiteDisabled() || (!captureResourcesEnabled && !overlayEnabled)) {
       return;
     }
     document.querySelectorAll(MEDIA_SELECTOR).forEach(scanElement);
@@ -553,8 +549,10 @@
   }
 
   function handleOverlayViewportChange() {
+    if (isCurrentSiteDisabled() || !overlayEnabled || overlayDismissed || !hasPotentialOverlayMedia()) return;
     closeOverlayPanel(false);
-    scheduleOverlayUpdate();
+    if (viewportUpdateTimer) return;
+    viewportUpdateTimer = setTimeout(() => { viewportUpdateTimer = 0; scheduleOverlayUpdate(); }, 100);
   }
 
   function ensureOverlay() {
@@ -786,31 +784,60 @@
       overlayHost.style.display = "none";
     });
 
+    const clearIdle = () => { clearTimeout(overlayIdleTimer); overlayHost?.removeAttribute("data-idle"); };
+    overlayHost.addEventListener("mouseenter", () => { overlayHovered = true; clearIdle(); });
+    overlayHost.addEventListener("mouseleave", () => { overlayHovered = false; scheduleOverlayIdleFade(); });
+    overlayHost.addEventListener("focusin", clearIdle);
+    overlayHost.addEventListener("focusout", scheduleOverlayIdleFade);
     document.documentElement.appendChild(overlayHost);
     return overlayHost;
   }
 
+  function scheduleOverlayIdleFade() {
+    clearTimeout(overlayIdleTimer);
+    if (!overlayHost || overlayHost.style.display === "none") return;
+    const panel = overlayHost.shadowRoot?.querySelector(".panel");
+    if (overlayHovered || (panel && panel.hidden === false)) { overlayHost.removeAttribute("data-idle"); return; }
+    overlayIdleTimer = setTimeout(() => {
+      if (!overlayHost || overlayHovered || overlayHost.shadowRoot?.activeElement) return;
+      if (overlayHost.shadowRoot?.querySelector(".panel")?.hidden === false) return;
+      overlayHost.dataset.idle = "1";
+    }, 1500);
+  }
+
+  function wakeOverlay() {
+    if (!overlayHost || overlayHost.style.display === "none") return;
+    const now = Date.now();
+    if (now - lastOverlayWakeAt < 150) return;
+    lastOverlayWakeAt = now;
+    overlayHost.removeAttribute("data-idle");
+    scheduleOverlayIdleFade();
+  }
+
+  function handleBypassPointerDown(event) {
+    if (event.isTrusted && event.button === 0 && bypassShortcut !== "none" && matchesBypassShortcut(event, bypassShortcut)) {
+      safeRuntimeSendMessage({ type: "content_bypass_hint" });
+    }
+  }
+
   function updateOverlayPosition() {
     updateQueued = false;
-    if (!overlayEnabled || overlayDismissed) {
-      if (overlayHost) {
-        closeOverlayPanel(false);
-        overlayHost.style.display = "none";
-      }
+    if (isCurrentSiteDisabled() || !overlayEnabled || overlayDismissed || (mediaOverlayHideInFullscreen && isDocumentFullscreen(document))) {
+      hideOverlayNow();
       return;
     }
+    if (!hasPotentialOverlayMedia()) { hideOverlayNow(); return; }
     const selected = findActiveMedia();
     if (!selected) {
-      if (overlayHost) {
-        closeOverlayPanel(false);
-        overlayHost.style.display = "none";
-      }
+      hideOverlayNow();
       return;
     }
     const host = ensureOverlay();
     if (!host) return;
-
+    const wasHidden = host.style.display === "none" || !host.style.display;
     host.style.display = "block";
+    host.dataset.scale = String(normalizeMediaOverlayScale(mediaOverlayScale));
+    if (wasHidden) scheduleOverlayIdleFade();
     const shadowRoot = host.shadowRoot;
     const label = shadowRoot?.querySelector(".label");
     const button = shadowRoot?.querySelector(".trigger");
@@ -866,9 +893,8 @@
   }
 
   function scheduleOverlayUpdate() {
-    if (updateQueued) {
-      return;
-    }
+    if (isCurrentSiteDisabled() || !overlayEnabled || overlayDismissed) { hideOverlayNow(); return; }
+    if (!hasPotentialOverlayMedia() || updateQueued) return;
     updateQueued = true;
     requestAnimationFrame(updateOverlayPosition);
   }
@@ -1203,19 +1229,15 @@
   }
 
   function shouldInterceptDirectDownload(anchor, url) {
-    if (!interceptDownloadsEnabled ||
+    if (!interceptDownloadsEnabled || isCurrentSiteDisabled() ||
         !(anchor instanceof HTMLAnchorElement) ||
         anchor.getAttribute("data-nxtools-pass-through") === "1" ||
         !/^https?:\/\//i.test(String(url || ""))) {
       return false;
     }
-
-    if (anchor.hasAttribute("download")) {
-      return true;
-    }
-
-    const extension = extensionOf(url);
-    return DIRECT_DOWNLOAD_EXTENSIONS.has(extension);
+    if (anchor.hasAttribute("download")) return true;
+    if (isLikelyWebBrowseRoute(url, anchor)) return false;
+    return DIRECT_DOWNLOAD_EXTENSIONS.has(extensionOf(url));
   }
 
   function replayBrowserDownload(anchor) {
@@ -1239,125 +1261,105 @@
   }
 
   function handleDirectDownloadClick(event) {
-    if (!event.isTrusted) return;
-    if (event.defaultPrevented ||
-        event.button !== 0 ||
-        event.altKey ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey) {
-      return;
-    }
-
+    if (!event.isTrusted || event.defaultPrevented || event.button !== 0 ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const anchor = closestDownloadAnchor(event.target);
-    if (!anchor) {
-      return;
-    }
-
+    if (!anchor) return;
     let absoluteUrl = "";
-    try {
-      absoluteUrl = new URL(anchor.href || anchor.getAttribute("href") || "", location.href).toString();
-    } catch {
-      return;
-    }
-
-    if (!shouldInterceptDirectDownload(anchor, absoluteUrl)) {
-      return;
-    }
-
+    try { absoluteUrl = new URL(anchor.href || anchor.getAttribute("href") || "", location.href).toString(); } catch { return; }
+    if (!shouldInterceptDirectDownload(anchor, absoluteUrl)) return;
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation?.();
-
     safeRuntimeSendMessage({
       type: "content_direct_download_request",
       url: absoluteUrl,
       href: location.href,
       filename: anchor.getAttribute("download") || filenameFromUrl(absoluteUrl) || anchor.getAttribute("title") || anchor.textContent
     }, (result, lastError) => {
-      if (!lastError && result?.ok !== false) {
-        return;
-      }
-
+      if (!lastError && result?.ok !== false) return;
       replayBrowserDownload(anchor);
     });
   }
 
-  const observer = new MutationObserver((mutations) => {
-    if (!captureResourcesEnabled && !overlayEnabled) {
-      return;
+  const isExtensionOverlayNode = (node) =>
+    node === overlayHost || node === dropTargetHost || node?.id === "nxToolsMediaDownload" || node?.id === "nxToolsDropTarget" || Boolean(node?.closest?.("#nxToolsMediaDownload, #nxToolsDropTarget"));
+  function flushPendingMutationNodes() {
+    mutationFlushTimer = 0;
+    if (isCurrentSiteDisabled() || (!captureResourcesEnabled && !overlayEnabled)) { pendingMutationNodes.clear(); return; }
+    const batch = [...pendingMutationNodes].slice(0, 64);
+    pendingMutationNodes.clear();
+    let sawMedia = false;
+    for (const node of batch) {
+      if (node.isConnected === false) continue;
+      if (node.matches?.(MEDIA_SELECTOR)) { scanElement(node); sawMedia = true; }
+      node.querySelectorAll?.(MEDIA_SELECTOR).forEach((child) => { scanElement(child); sawMedia = true; });
     }
+    if (sawMedia || hasPotentialOverlayMedia()) scheduleOverlayUpdate();
+  }
+  const observer = new MutationObserver((mutations) => {
+    if (isCurrentSiteDisabled() || (!captureResourcesEnabled && !overlayEnabled)) return;
+    let sawDirectMedia = false;
     for (const mutation of mutations) {
       if (mutation.type === "attributes" && mutation.target instanceof Element) {
-        scanElement(mutation.target);
-        mutation.target.querySelectorAll?.("audio,video,source,img").forEach(scanElement);
+        if (isExtensionOverlayNode(mutation.target)) continue;
+        const tag = mutation.target.tagName.toLowerCase();
+        if (tag === "audio" || tag === "video" || tag === "source" || tag === "track" || tag === "img" || tag === "a") {
+          scanElement(mutation.target);
+          if (tag === "audio" || tag === "video" || tag === "source") sawDirectMedia = true;
+        }
         continue;
       }
-      mutation.addedNodes.forEach((node) => {
-        if (!(node instanceof Element)) {
-          return;
+      for (const node of mutation.addedNodes || []) {
+        if (!(node instanceof Element) || isExtensionOverlayNode(node)) continue;
+        if (node.matches?.(MEDIA_SELECTOR)) { scanElement(node); sawDirectMedia = true; continue; }
+        if (pendingMutationNodes.size < 128) pendingMutationNodes.add(node);
+      }
+      for (const node of mutation.removedNodes || []) {
+        if (!(node instanceof Element) || isExtensionOverlayNode(node)) continue;
+        const removedUrls = removedMediaElementUrls(node);
+        if (!removedUrls) continue;
+        sawDirectMedia = true;
+        for (const rawUrl of removedUrls) {
+          try { mediaCandidates.delete(mediaCandidateKey(new URL(rawUrl, location.href).toString())); } catch {}
         }
-        if (node.matches?.(MEDIA_SELECTOR)) {
-          scanElement(node);
-        }
-        node.querySelectorAll?.(MEDIA_SELECTOR).forEach(scanElement);
-      });
+      }
     }
-    scheduleOverlayUpdate();
+    if (sawDirectMedia) scheduleOverlayUpdate();
+    if (pendingMutationNodes.size > 0 && !mutationFlushTimer) mutationFlushTimer = setTimeout(flushPendingMutationNodes, 200);
   });
 
   document.addEventListener("loadedmetadata", (event) => {
-    if (event.target instanceof Element) {
-      scanElement(event.target);
-    }
+    if (event.target instanceof Element) scanElement(event.target);
     scheduleOverlayUpdate();
   }, true);
 
   window.addEventListener("nxtools-media-candidate", (event) => {
+    if (isCurrentSiteDisabled()) return;
     const detail = event.detail || {};
     sendResource(detail.url, null, {
-      mime: detail.mime || "",
-      ext: detail.ext || extensionOf(detail.url || ""),
-      size: Number(detail.size || 0),
-      width: Number(detail.width || 0),
-      height: Number(detail.height || 0),
-      sourceUrl: detail.sourceUrl || "",
-      sourceMime: detail.sourceMime || "",
-      sourceSize: Number(detail.sourceSize || 0),
-      filename: detail.filename || "",
-      capturedAt: Number(detail.capturedAt || Date.now()),
-      source: detail.source || "page-hook"
+      mime: detail.mime || "", ext: detail.ext || extensionOf(detail.url || ""),
+      size: Number(detail.size || 0), width: Number(detail.width || 0), height: Number(detail.height || 0),
+      sourceUrl: detail.sourceUrl || "", sourceMime: detail.sourceMime || "", sourceSize: Number(detail.sourceSize || 0),
+      filename: detail.filename || "", capturedAt: Number(detail.capturedAt || Date.now()), source: detail.source || "page-hook"
     });
   }, true);
 
   window.addEventListener("nxtools-blob-download-request", (event) => {
+    if (isCurrentSiteDisabled()) return;
     const detail = event.detail || {};
-    if (!String(detail.url || "").startsWith("blob:")) {
-      return;
-    }
-
+    if (!String(detail.url || "").startsWith("blob:")) return;
     safeRuntimeSendMessage({
       type: "content_blob_download_request",
       payload: {
-        url: detail.url,
-        href: detail.href || location.href,
-        filename: detail.filename || document.title || "",
-        mime: detail.mime || "",
-        ext: detail.ext || extensionOf(detail.url || ""),
-        size: Number(detail.size || 0),
-        width: Number(detail.width || 0),
-        height: Number(detail.height || 0),
-        sourceUrl: detail.sourceUrl || "",
-        sourceMime: detail.sourceMime || "",
-        sourceSize: Number(detail.sourceSize || 0),
-        capturedAt: Number(detail.capturedAt || Date.now()),
-        source: detail.source || "blob-download-click"
+        url: detail.url, href: detail.href || location.href, filename: detail.filename || document.title || "",
+        mime: detail.mime || "", ext: detail.ext || extensionOf(detail.url || ""),
+        size: Number(detail.size || 0), width: Number(detail.width || 0), height: Number(detail.height || 0),
+        sourceUrl: detail.sourceUrl || "", sourceMime: detail.sourceMime || "", sourceSize: Number(detail.sourceSize || 0),
+        capturedAt: Number(detail.capturedAt || Date.now()), source: detail.source || "blob-download-click"
       }
     }, (result, lastError) => {
-      if (NxToolsBlobTransferPolicy.handoffAccepted(result, lastError)) {
-        return;
-      }
-
+      if (NxToolsBlobTransferPolicy.handoffAccepted(result, lastError)) return;
       void downloadBlobInPage(detail.url, detail.filename || document.title || "");
     });
   }, true);
@@ -1378,7 +1380,11 @@
   document.addEventListener("drop", handleDrop, true);
   document.addEventListener("dragend", hideDropTargetNow, true);
   document.addEventListener("click", handleDirectDownloadClick, true);
+  document.addEventListener("pointerdown", handleBypassPointerDown, true);
   document.addEventListener("pointerdown", handleOverlayOutsidePointer, true);
+  document.addEventListener("pointermove", wakeOverlay, { passive: true });
+  document.addEventListener("fullscreenchange", scheduleOverlayUpdate, { passive: true });
+  document.addEventListener("webkitfullscreenchange", scheduleOverlayUpdate, { passive: true });
   document.addEventListener("keydown", handleOverlayKeydown, true);
   addEventListener("blur", () => closeOverlayPanel(false), true);
   addEventListener("resize", handleOverlayViewportChange, { passive: true });
@@ -1392,7 +1398,7 @@
   if (typeof PerformanceObserver !== "undefined") {
     try {
       const performanceObserver = new PerformanceObserver((list) => {
-        if (!captureResourcesEnabled && !overlayEnabled) {
+        if (isCurrentSiteDisabled() || (!captureResourcesEnabled && !overlayEnabled)) {
           return;
         }
         for (const entry of list.getEntries()) {
@@ -1420,9 +1426,17 @@
       return true;
     }
 
+    if (message?.type === "background_page_navigated") {
+      resetMediaCandidatesForNavigation("background-history-state", false, true);
+      sendResponse({ ok: true });
+      return true;
+    }
+
     if (message?.type === "content_scan_now") {
-      scanPage(true);
-      sendResponse({ ok: true, count: detectedCount, pageThumbnail: pageThumbnailUrl() });
+      whenSettingsHydrated(() => {
+        scanPage(true);
+        sendResponse({ ok: true, count: detectedCount, pageThumbnail: pageThumbnailUrl() });
+      });
       return true;
     }
 
@@ -1499,49 +1513,41 @@
   });
 
   chrome.storage.local.get({
-    interceptDownloads: true,
-    captureResources: true,
-    mediaOverlayEnabled: true,
-    dropTargetEnabled: true,
-    dropTargetPosition: "right-bottom",
-    dropTargetWidth: 188,
-    dropTargetHeight: 86
+    interceptDownloads: true, bypassShortcut: "alt", captureResources: true, captureExcludedSites: "",
+    mediaOverlayEnabled: true, mediaOverlayHideInFullscreen: true, mediaOverlayScale: 100,
+    dropTargetEnabled: true, dropTargetPosition: "right-bottom", dropTargetWidth: 188, dropTargetHeight: 86,
+    [STORAGE_DISABLED_SITES_KEY]: []
   }, (settings) => {
     interceptDownloadsEnabled = settings.interceptDownloads !== false;
+    bypassShortcut = String(settings.bypassShortcut || "alt").toLowerCase();
     captureResourcesEnabled = settings.captureResources !== false;
     overlayEnabled = settings.mediaOverlayEnabled !== false;
+    mediaOverlayHideInFullscreen = settings.mediaOverlayHideInFullscreen !== false;
+    mediaOverlayScale = normalizeMediaOverlayScale(settings.mediaOverlayScale);
     dropTargetSettings = normalizeDropTargetSettings(settings);
-    if (captureResourcesEnabled) {
-      sent.clear();
-      scanPage(false);
-    }
+    updateDisabledSites(settings[STORAGE_DISABLED_SITES_KEY]);
+    updateExcludedSites(settings.captureExcludedSites);
+    const blocked = applySitePolicy();
+    settingsHydrated = true;
+    while (settingsReadyWaiters.length) settingsReadyWaiters.shift()();
+    if (blocked) return;
+    if (captureResourcesEnabled || overlayEnabled) { sent.clear(); scanPage(false); }
     scheduleOverlayUpdate();
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local") {
-      return;
+    if (areaName !== "local") return;
+    if (changes[STORAGE_DISABLED_SITES_KEY] || changes.captureExcludedSites) {
+      if (changes[STORAGE_DISABLED_SITES_KEY]) updateDisabledSites(changes[STORAGE_DISABLED_SITES_KEY].newValue);
+      if (changes.captureExcludedSites) updateExcludedSites(changes.captureExcludedSites.newValue);
+      if (!applySitePolicy()) { if (captureResourcesEnabled || overlayEnabled) { sent.clear(); scanPage(false); } scheduleOverlayUpdate(); }
     }
-
-    if (changes.mediaOverlayEnabled) {
-      overlayEnabled = changes.mediaOverlayEnabled.newValue !== false;
-      if (overlayEnabled) {
-        overlayDismissed = false;
-      }
-      scheduleOverlayUpdate();
-    }
-
-    if (changes.interceptDownloads) {
-      interceptDownloadsEnabled = changes.interceptDownloads.newValue !== false;
-    }
-
-    if (changes.captureResources) {
-      captureResourcesEnabled = changes.captureResources.newValue !== false;
-      if (captureResourcesEnabled) {
-        sent.clear();
-        scanPage(true);
-      }
-    }
+    if (changes.mediaOverlayEnabled) { overlayEnabled = changes.mediaOverlayEnabled.newValue !== false; if (overlayEnabled) overlayDismissed = false; scheduleOverlayUpdate(); }
+    if (changes.mediaOverlayHideInFullscreen) { mediaOverlayHideInFullscreen = changes.mediaOverlayHideInFullscreen.newValue !== false; scheduleOverlayUpdate(); }
+    if (changes.mediaOverlayScale) { mediaOverlayScale = normalizeMediaOverlayScale(changes.mediaOverlayScale.newValue); scheduleOverlayUpdate(); }
+    if (changes.bypassShortcut) bypassShortcut = String(changes.bypassShortcut.newValue || "alt").toLowerCase();
+    if (changes.interceptDownloads) interceptDownloadsEnabled = changes.interceptDownloads.newValue !== false;
+    if (changes.captureResources) { captureResourcesEnabled = changes.captureResources.newValue !== false; if (captureResourcesEnabled && !isCurrentSiteDisabled()) { sent.clear(); scanPage(true); } }
 
     if (changes.dropTargetEnabled || changes.dropTargetPosition || changes.dropTargetWidth || changes.dropTargetHeight) {
       dropTargetSettings = normalizeDropTargetSettings({
@@ -1563,18 +1569,10 @@
     document.addEventListener("DOMContentLoaded", installPageHook, { once: true });
   }
   ensurePageContext();
-  scanPage(false);
   observer.observe(document.documentElement || document, {
     childList: true,
     subtree: true,
     attributes: true,
     attributeFilter: ["src", "href", "srcset", "type", "controls", "autoplay", "loop", "role"]
   });
-  setInterval(() => {
-    if (document.visibilityState === "visible") {
-      scanPage(false);
-    }
-  }, 7000);
-  setInterval(() => ensurePageContext(), 1000);
-  setInterval(scheduleOverlayUpdate, 1000);
 })();

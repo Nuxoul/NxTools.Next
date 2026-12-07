@@ -7,6 +7,7 @@ use std::io::SeekFrom;
 pub(crate) struct SourceSet {
     paths: Vec<std::path::PathBuf>,
     revisions: Vec<([u8; 32], u64)>,
+    modified: Vec<Option<std::time::SystemTime>>,
     digest: [u8; 32],
     length: u64,
 }
@@ -82,6 +83,7 @@ impl SourceSet {
                 .collect::<Vec<_>>()
         };
         let mut revisions = Vec::with_capacity(paths.len());
+        let mut modified = Vec::with_capacity(paths.len());
         let mut total = 0u64;
         // Declared-output readmission must reach the original header/plan preflight even
         // when the deficient output allowance is smaller than the encoded source itself.
@@ -90,6 +92,7 @@ impl SourceSet {
         let mut digest = Sha256::new();
         for path in &paths {
             control.checkpoint()?;
+            let mtime = std::fs::metadata(path)?.modified().ok();
             let part = fingerprint(path, control)?;
             if part.1 == 0 {
                 return Err(ArchiveError::CorruptArchive);
@@ -103,6 +106,7 @@ impl SourceSet {
             digest.update(part.1.to_le_bytes());
             digest.update(part.0);
             revisions.push(part);
+            modified.push(mtime);
         }
         let combined = if revisions.len() == 1 {
             revisions[0].0
@@ -112,6 +116,7 @@ impl SourceSet {
         Ok(Self {
             paths,
             revisions,
+            modified,
             digest: combined,
             length: total,
         })
@@ -126,6 +131,17 @@ impl SourceSet {
         &self.paths[0]
     }
     pub(crate) fn verify(&self, control: &OperationControl) -> Result<()> {
+        if self.paths.len() == 1 && control.source_protected(&self.paths[0]) {
+            control.checkpoint()?;
+            let metadata = std::fs::metadata(&self.paths[0])?;
+            if !metadata.is_file()
+                || metadata.len() != self.revisions[0].1
+                || metadata.modified().ok() != self.modified[0]
+            {
+                return Err(ArchiveError::SourceChanged);
+            }
+            return Ok(());
+        }
         for (path, revision) in self.paths.iter().zip(&self.revisions) {
             if fingerprint(path, control)? != *revision {
                 return Err(ArchiveError::SourceChanged);
@@ -174,5 +190,74 @@ impl SourceSet {
         self.verify(control)?;
         spool.seek(SeekFrom::Start(0))?;
         Ok(spool)
+    }
+}
+
+/// Zero-spool read-only concatenation over held volume paths for lightweight header inspection.
+pub(crate) struct ConcatVolumeReader {
+    parts: Vec<(File, u64, u64)>, // (file, start_offset, len)
+    total: u64,
+    pos: u64,
+}
+impl ConcatVolumeReader {
+    pub(crate) fn open(paths: &[std::path::PathBuf]) -> Result<Self> {
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut total = 0u64;
+        for path in paths {
+            let file = File::open(path)?;
+            let len = file.metadata()?.len();
+            if len == 0 {
+                return Err(ArchiveError::CorruptArchive);
+            }
+            let start = total;
+            total = total.checked_add(len).ok_or(ArchiveError::ResourceLimit)?;
+            parts.push((file, start, len));
+        }
+        Ok(Self {
+            parts,
+            total,
+            pos: 0,
+        })
+    }
+    pub(crate) fn len(&self) -> u64 {
+        self.total
+    }
+}
+impl Read for ConcatVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total {
+            return Ok(0);
+        }
+        let idx = self
+            .parts
+            .partition_point(|&(_, start, len)| start + len <= self.pos);
+        let Some((file, start, len)) = self.parts.get_mut(idx) else {
+            return Ok(0);
+        };
+        let local = self.pos - *start;
+        let remaining = (*len - local).min(buf.len() as u64) as usize;
+        file.seek(SeekFrom::Start(local))?;
+        let count = file.read(&mut buf[..remaining])?;
+        self.pos += count as u64;
+        Ok(count)
+    }
+}
+impl Seek for ConcatVolumeReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::End(offset) => self.total as i128 + offset as i128,
+            SeekFrom::Current(offset) => self.pos as i128 + offset as i128,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek",
+            ));
+        }
+        self.pos = u64::try_from(next).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+        })?;
+        Ok(self.pos)
     }
 }

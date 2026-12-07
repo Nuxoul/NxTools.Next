@@ -11,6 +11,7 @@ internal sealed partial class ArchiveEntrySession
     private readonly Dictionary<Guid, Authorization> authorizations = [];
     private readonly Func<DateTimeOffset> utcNow;
     private readonly System.Threading.Timer authorizationTimer;
+    private bool authorizationTimerRunning;
     private int expiryRunning;
 
     // Narrow SAME_PROCESS Windows protected-memory owner; never a record/string/debug payload.
@@ -129,7 +130,7 @@ internal sealed partial class ArchiveEntrySession
             pending.Cancelled = true; pending.PasswordTicket = null; ClearSuppliedSecret(pending); runner.Cancel(command.OperationId); matched = true;
         }
         if (authorizations.TryGetValue(command.OperationId, out var grant) && grant.Command.SessionId == command.SessionId && grant.Command.Generation == command.Generation) {
-            authorizations.Remove(command.OperationId); grant.Dispose(); matched = true;
+            authorizations.Remove(command.OperationId); grant.Dispose(); SyncAuthorizationTimerLocked(); matched = true;
         }
         AuthorizationDiagnostic(matched ? "revoked" : "revoke_rejected", command);
         return ArchiveEntryWire.Result(new(1, command.OperationId, command.SessionId, command.Generation, matched, null, null, matched ? null : "authorization_invalid"));
@@ -143,9 +144,19 @@ internal sealed partial class ArchiveEntrySession
     private void ExpireAuthorizationsLocked()
     {
         var now = utcNow();
+        var removedAny = false;
         foreach (var pair in authorizations.Where(pair => pair.Value.Expires <= now).ToArray()) {
-            authorizations.Remove(pair.Key); pair.Value.Dispose(); AuthorizationDiagnostic("expired", pair.Value.Command);
+            authorizations.Remove(pair.Key); pair.Value.Dispose(); removedAny = true; AuthorizationDiagnostic("expired", pair.Value.Command);
         }
+        if (removedAny) SyncAuthorizationTimerLocked();
+    }
+    private void SyncAuthorizationTimerLocked()
+    {
+        if (stopped) return;
+        var shouldRun = authorizations.Count > 0;
+        if (shouldRun == authorizationTimerRunning) return;
+        authorizationTimerRunning = shouldRun;
+        authorizationTimer.Change(shouldRun ? 1000 : Timeout.Infinite, shouldRun ? 1000 : Timeout.Infinite);
     }
     private void AuthorizationDiagnostic(string phase, ArchiveEntryCommand command)
     {
@@ -153,6 +164,33 @@ internal sealed partial class ArchiveEntrySession
             new Dictionary<string, object?> { ["generation"] = command.Generation, ["live_count"] = authorizations.Count }); } catch { }
     }
     internal int AuthorizationCountForFixture { get { lock (gate) return authorizations.Count; } }
+    internal bool IsAuthorizationTimerRunningForFixture { get { lock (gate) return authorizationTimerRunning; } }
+    internal void GrantAuthorizationForFixture(ArchiveEntryCommand command, byte[] passwordBytes, TimeSpan lifetime)
+    {
+        lock (gate)
+        {
+            if (stopped) return;
+            authorizations[command.OperationId] = new(command, new(passwordBytes), utcNow().Add(lifetime));
+            SyncAuthorizationTimerLocked();
+        }
+    }
+    internal bool RevokeAuthorizationForFixture(ArchiveEntryCommand command)
+    {
+        lock (gate)
+        {
+            if (authorizations.TryGetValue(command.OperationId, out var grant) &&
+                grant.Command.SessionId == command.SessionId &&
+                grant.Command.Generation == command.Generation)
+            {
+                authorizations.Remove(command.OperationId);
+                grant.Dispose();
+                SyncAuthorizationTimerLocked();
+                return true;
+            }
+            return false;
+        }
+    }
+    internal void ExpireAuthorizationsForFixture() { lock (gate) { if (!stopped) ExpireAuthorizationsLocked(); } }
     internal int ActiveWorkerCountForFixture => runner.ActiveCount;
     internal void CleanupCheckpointForFixture(Action probe) => runner.CleanupCheckpointProbe = probe;
 }

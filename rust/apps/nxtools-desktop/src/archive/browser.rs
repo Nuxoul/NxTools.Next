@@ -1255,6 +1255,66 @@ impl ArchiveBrowser {
         };
         Some((model.snapshot, ordinals.into_iter().collect(), target))
     }
+    fn selected_edit_warning_reason(&self, action: ArchiveJobModifyAction) -> Option<&'static str> {
+        if !matches!(
+            action,
+            ArchiveJobModifyAction::Delete
+                | ArchiveJobModifyAction::Rename
+                | ArchiveJobModifyAction::ReplaceContent
+        ) {
+            return None;
+        }
+        let model = self.model.as_ref()?;
+        let mut saw_warning = false;
+        let mut saw_uncertain_encoding = false;
+        for row in model
+            .visible()
+            .iter()
+            .filter(|row| model.selected.contains(&row.id) && !row.parent)
+        {
+            if row.warning {
+                saw_warning = true;
+            }
+            if let Some(ordinal) = row.ordinal
+                && let Some(entry) = model.entries.iter().find(|entry| entry.ordinal == ordinal)
+                && !entry.warning_codes.is_empty()
+            {
+                saw_warning = true;
+                if entry
+                    .warning_codes
+                    .iter()
+                    .any(|code| code == "UncertainEncoding")
+                {
+                    saw_uncertain_encoding = true;
+                }
+            }
+            if row.directory {
+                let prefix = format!("{}/", row.path.trim_end_matches('/'));
+                for entry in model.entries.iter().filter(|entry| {
+                    !entry.warning_codes.is_empty()
+                        && super::model::member_path(&entry.name).starts_with(&prefix)
+                }) {
+                    saw_warning = true;
+                    if entry
+                        .warning_codes
+                        .iter()
+                        .any(|code| code == "UncertainEncoding")
+                    {
+                        saw_uncertain_encoding = true;
+                    }
+                }
+            }
+        }
+        if saw_uncertain_encoding {
+            Some(
+                "所选条目存在编码不确定警告（自动推测编码），请先在工具栏“查看”菜单中的文件名编码选项选择正确编码后再执行编辑。",
+            )
+        } else if saw_warning {
+            Some("所选条目存在路径或安全警告，无法直接编辑。")
+        } else {
+            None
+        }
+    }
     fn selected_ordinals(&self) -> Option<Vec<u64>> {
         self.selected_ordinals_observed(&mut SelectionWork::default())
     }
@@ -1360,6 +1420,30 @@ impl ArchiveBrowser {
                         self.edit_reason()
                             .unwrap_or_else(|| refusal.message().into())
                     };
+                    window.open_dialog(cx, move |dialog, _, cx| {
+                        let dialog = dialog.bg(crate::theme::overlay_background(cx));
+                        dialog.title("无法修改压缩包").child(
+                            div()
+                                .id("archive-modification-reason")
+                                .role(Role::Label)
+                                .aria_label(reason.clone())
+                                .test_support()
+                                .child(
+                                    gpui_kit::component::label::Label::new(reason.clone())
+                                        .whitespace_normal(),
+                                ),
+                        )
+                    });
+                    return;
+                }
+                if let Some(reason) = self.selected_edit_warning_reason(action) {
+                    let reason = reason.to_owned();
+                    tracing::info!(
+                        event = "archive.browser.edit_warning_refused",
+                        window_id = %self.window_id,
+                        generation = self.generation,
+                        "archive browser refused edit on warning entry"
+                    );
                     window.open_dialog(cx, move |dialog, _, cx| {
                         let dialog = dialog.bg(crate::theme::overlay_background(cx));
                         dialog.title("无法修改压缩包").child(

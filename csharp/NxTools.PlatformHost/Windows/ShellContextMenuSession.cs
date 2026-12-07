@@ -1034,16 +1034,9 @@ internal static class ShellMenuIconStager
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var bitmap = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
-                bitmapHandle,
-                IntPtr.Zero,
-                System.Windows.Int32Rect.Empty,
-                System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
-            bitmap.Freeze();
+            using var bitmap = NativeBitmapPng.FromHBitmap(bitmapHandle, allowPremultiplied: true);
             using var encoded = new MemoryStream();
-            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-            encoder.Save(encoded);
+            bitmap.Save(encoded, System.Drawing.Imaging.ImageFormat.Png);
             cancellationToken.ThrowIfCancellationRequested();
             var bytes = encoded.ToArray();
             var fingerprint = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();

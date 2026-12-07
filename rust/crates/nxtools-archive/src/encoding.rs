@@ -18,47 +18,117 @@ pub(crate) fn decode_zip(
     if (raw.len() as u64) * 6 > candidate_budget {
         return Err(ArchiveError::ResourceLimit);
     }
+    let gbk_gb2312_only = is_gb2312_auto_bytes(raw);
     let mut candidate = None;
     for (page, decoder) in [
         (NameEncoding::Utf8, encoding_rs::UTF_8),
         (NameEncoding::Gbk, encoding_rs::GBK),
         (NameEncoding::ShiftJis, encoding_rs::SHIFT_JIS),
     ] {
+        if page == NameEncoding::Gbk && !gbk_gb2312_only {
+            continue;
+        }
         let Some(name) = decoder.decode_without_bom_handling_and_without_replacement(raw) else {
             continue;
         };
-        let mut letters = 0;
-        let mut kana = 0;
+        let mut letters = 0usize;
+        let mut latin_non_ascii = 0usize;
+        let mut han_count = 0usize;
+        let mut fullwidth_kana = 0usize;
         let plausible = name.chars().filter(|c| !c.is_ascii()).all(|c| {
-            letters += 1;
-            let han = matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}');
-            let is_kana = matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{ff66}'..='\u{ff9d}');
-            kana += usize::from(matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'));
+            let han = is_han(c);
+            let fw_kana = is_fullwidth_kana(c);
+            let hw_kana = is_halfwidth_kana(c);
+            let cjk_punct = is_cjk_punctuation(c);
+            let latin_ext = is_latin_non_ascii(c);
+            letters += usize::from(c.is_alphabetic());
+            latin_non_ascii += usize::from(latin_ext);
+            han_count += usize::from(han);
+            fullwidth_kana += usize::from(fw_kana);
             match page {
-                NameEncoding::Utf8 => c.is_alphabetic(),
-                NameEncoding::Gbk => han,
-                NameEncoding::ShiftJis => han || is_kana,
+                NameEncoding::Utf8 => c.is_alphabetic() || cjk_punct,
+                NameEncoding::Gbk => han || cjk_punct,
+                NameEncoding::ShiftJis => han || fw_kana || hw_kana || cjk_punct,
                 _ => unreachable!("three fixed candidates"),
             }
         });
-        // Decode success alone is insufficient. Short names and Japanese all-Han names
-        // have no distinguishing evidence; competing plausible scripts are not ranked.
-        if !plausible || letters < 4 {
+        // Each candidate must satisfy its own script evidence before entering contention.
+        // - GBK auto detection is restricted to GB2312 double-high-byte pairs (Hanzi 0xB0..=0xF7
+        //   or CJK punctuation 0xA1..=0xA9 with trail 0xA1..=0xFE), preventing CP437 European
+        //   single-byte+ASCII names and Shift-JIS 0x81..=0x9F Kanji from matching GBK.
+        // - Valid multi-byte UTF-8 with Latin diacritics (e.g. café/über/résumé/naïve) always
+        //   enters contention so GBK cannot hijack unflagged short European UTF-8 names.
+        // - Shift-JIS requires genuine full-width kana evidence (>= 2).
+        let evidenced = match page {
+            NameEncoding::Utf8 => latin_non_ascii >= 1 || letters >= 4 || han_count >= 1,
+            NameEncoding::Gbk => han_count >= 1,
+            NameEncoding::ShiftJis => fullwidth_kana >= 2,
+            _ => unreachable!("three fixed candidates"),
+        };
+        if !plausible || !evidenced {
             continue;
         }
         if candidate.is_some() {
             return Ok(decoded);
         }
-        candidate = Some((
-            name.into_owned(),
-            page,
-            page != NameEncoding::ShiftJis || kana >= 2,
-        ));
+        candidate = Some((name.into_owned(), page));
     }
     Ok(candidate
-        .filter(|value| value.2)
-        .map(|(name, page, _)| (name, NameProvenance::Heuristic(page)))
+        .map(|(name, page)| (name, NameProvenance::Heuristic(page)))
         .unwrap_or(decoded))
+}
+
+fn is_gb2312_auto_bytes(raw: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < raw.len() {
+        let lead = raw[index];
+        if lead < 0x80 {
+            index += 1;
+            continue;
+        }
+        let Some(&trail) = raw.get(index + 1) else {
+            return false;
+        };
+        let valid_pair = (matches!(lead, 0xB0..=0xF7) || matches!(lead, 0xA1..=0xA9))
+            && matches!(trail, 0xA1..=0xFE);
+        if !valid_pair {
+            return false;
+        }
+        index += 2;
+    }
+    true
+}
+
+fn is_latin_non_ascii(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00c0}'..='\u{00d6}' | '\u{00d8}'..='\u{00f6}' | '\u{00f8}'..='\u{017f}'
+    )
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+fn is_fullwidth_kana(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{30fc}')
+}
+
+fn is_halfwidth_kana(c: char) -> bool {
+    matches!(c, '\u{ff66}'..='\u{ff9d}')
+}
+
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303f}'
+            | '\u{ff01}'..='\u{ff5e}'
+            | '\u{2014}'
+            | '\u{2018}'..='\u{2019}'
+            | '\u{201c}'..='\u{201d}'
+            | '\u{2026}'
+            | '\u{00b7}'
+    )
 }
 
 pub(crate) fn decode(

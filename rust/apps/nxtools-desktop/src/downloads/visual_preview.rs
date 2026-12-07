@@ -277,24 +277,27 @@ pub(crate) fn open_gallery(
         ] {
             let owner = application.clone();
             let platform = application.read(cx).platform.clone();
-            cx.open_window(options(440.0, 184.0), move |window, cx| {
-                let view = cx.new(|_| {
-                    DownloadTaskWindowView::new(
-                        owner,
-                        platform,
-                        id,
-                        TaskWindowIdentity {
-                            native_window_handle: 0,
-                            generation: uuid::Uuid::new_v4(),
-                        },
-                        snapshot,
-                        None,
-                        false,
-                    )
-                });
-                ready(mode, 440.0, 184.0, window);
-                cx.new(|cx| Root::new(view, window, cx))
-            })?;
+            cx.open_window(
+                options(TASK_WINDOW_WIDTH, TASK_WINDOW_PROGRESS_HEIGHT),
+                move |window, cx| {
+                    let view = cx.new(|_| {
+                        DownloadTaskWindowView::new(
+                            owner,
+                            platform,
+                            id,
+                            TaskWindowIdentity {
+                                native_window_handle: 0,
+                                generation: uuid::Uuid::new_v4(),
+                            },
+                            snapshot,
+                            None,
+                            false,
+                        )
+                    });
+                    ready(mode, TASK_WINDOW_WIDTH, TASK_WINDOW_PROGRESS_HEIGHT, window);
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )?;
         }
     }
     Ok(())

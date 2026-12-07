@@ -79,7 +79,7 @@ impl<R: Read + Seek> Classic<R> {
             .map_err(super::zip::payload_error)?;
         decrypt(&mut keys, &mut *header);
         if header[11] != check {
-            return Err(ArchiveError::AuthenticationOrDataError);
+            return Err(ArchiveError::WrongPassword);
         }
         let initial = Zeroizing::new(*keys);
         Ok(Self {

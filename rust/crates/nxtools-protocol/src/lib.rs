@@ -144,10 +144,12 @@ pub enum PlatformEvent {
     BlueLightFilter(blue_light_filter::BlueLightFilterEvent),
     ProcessWindowPickChanged(process_window_pick::ProcessWindowPickChanged),
     TrayActionRequested(TrayActionRequest),
+    TrayContextMenuRequested(TrayContextMenuRequest),
     SystemMotionPreferenceChanged(SystemMotionPreferenceChanged),
     SystemThemePreferenceChanged(SystemThemePreferenceChanged),
     SystemMaterialCapabilitiesChanged(window_material::SystemMaterialCapabilitiesChanged),
     ForegroundChanged(ForegroundContext),
+    FullscreenStateChanged(FullscreenStateChanged),
     GlobalPointerPressed(PointerPressContext),
     ClipboardCaptured(ClipboardCapture),
     ClipboardPanelRequested(ClipboardPanelRequest),
@@ -181,10 +183,31 @@ pub struct TrayActionRequest {
     pub action: TrayAction,
 }
 
+const fn default_tray_context_menu_dpi() -> u32 {
+    96
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayContextMenuRequest {
+    pub correlation_id: uuid::Uuid,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub work_area_left: i32,
+    pub work_area_top: i32,
+    pub work_area_right: i32,
+    pub work_area_bottom: i32,
+    #[serde(default = "default_tray_context_menu_dpi")]
+    pub dpi: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrayAction {
     Open,
+    PauseAllDownloads,
+    ResumeAllDownloads,
+    ToggleDownloadSpeedLimit,
+    OpenNewDownload,
     Exit,
 }
 
@@ -200,6 +223,15 @@ pub struct ForegroundContext {
     pub process_id: u32,
     pub process_name: String,
     pub window_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FullscreenStateChanged {
+    pub is_fullscreen: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub process_id: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +566,7 @@ pub enum PlatformCommand {
     },
     QueryCursorMonitor,
     QueryInstalledApplications,
+    QuerySwitchableWindows,
     ProcessWindowPick(process_window_pick::ProcessWindowPickCommand),
     PasteText(PasteTextCommand),
     PasteFiles(PasteFilesCommand),
@@ -565,6 +598,7 @@ pub enum PlatformCommand {
     SetWindowPosition(SetWindowPositionCommand),
     QueryWindowGeometry(QueryWindowGeometryCommand),
     ActivateWindow(ActivateWindowCommand),
+    SwitchToWindow(SwitchToWindowCommand),
     BeginWindowResize(BeginWindowResizeCommand),
     BeginWindowMove(BeginWindowMoveCommand),
     BeginFileDrag(BeginFileDragCommand),
@@ -586,6 +620,7 @@ pub enum PlatformCommand {
     InvokeShellAction(InvokeShellActionCommand),
     ExtractShellIcon(ExtractShellIconCommand),
     PickClipboardArchivePath(PickClipboardArchivePathCommand),
+    PickClipboardImageSavePath(PickClipboardImageSavePathCommand),
     PickArchivePath(PickArchivePathCommand),
     PickClipboardStorageDirectory(PickClipboardStorageDirectoryCommand),
     PickDirectory(PickDirectoryCommand),
@@ -679,10 +714,26 @@ pub struct StyledMenuPlacement {
     pub anchor_y: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayDownloadMenuState {
+    #[serde(default)]
+    pub active_count: u32,
+    #[serde(default)]
+    pub paused_count: u32,
+    #[serde(default)]
+    pub speed_limit_enabled: bool,
+    #[serde(default)]
+    pub speed_limit_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigureDesktopShellCommand {
     pub start_on_login_silently: bool,
     pub tray_icon_visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_menu_state: Option<TrayDownloadMenuState>,
+    #[serde(default)]
+    pub use_custom_context_menu: bool,
 }
 
 /// Runtime capture gate, independent from hotkey registration and persistent enabled state.
@@ -1166,6 +1217,35 @@ pub struct ActivateWindowCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchToWindowCommand {
+    pub window_handle: i64,
+    #[serde(default)]
+    pub restore_minimized: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchableWindowEntry {
+    pub window_handle: i64,
+    pub process_id: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub process_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub is_minimized: bool,
+    #[serde(default)]
+    pub is_foreground: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchableWindowList {
+    #[serde(default)]
+    pub items: Vec<SwitchableWindowEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeginWindowResizeCommand {
     pub window_handle: i64,
 }
@@ -1293,6 +1373,14 @@ pub struct PickClipboardArchivePathCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickClipboardImageSavePathCommand {
+    pub source_window_handle: i64,
+    pub source_process_id: u32,
+    #[serde(default)]
+    pub suggested_file_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PickArchivePathCommand {
     pub source_hwnd: i64,
@@ -1381,6 +1469,51 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<PlatformCommand>(wire).expect("decode"),
             command
+        );
+    }
+
+    #[test]
+    fn window_switcher_commands_and_entries_round_trip() {
+        let query = serde_json::to_value(PlatformCommand::QuerySwitchableWindows)
+            .expect("encode query_switchable_windows");
+        assert_eq!(query, serde_json::json!({"command": "query_switchable_windows"}));
+        assert_eq!(
+            serde_json::from_value::<PlatformCommand>(query).expect("decode query"),
+            PlatformCommand::QuerySwitchableWindows
+        );
+
+        let switch_cmd = PlatformCommand::SwitchToWindow(SwitchToWindowCommand {
+            window_handle: 0x1234_5678,
+            restore_minimized: true,
+        });
+        let encoded_switch = serde_json::to_value(&switch_cmd).expect("encode switch_to_window");
+        assert_eq!(encoded_switch["command"], "switch_to_window");
+        assert_eq!(
+            serde_json::from_value::<PlatformCommand>(encoded_switch).expect("decode switch"),
+            switch_cmd
+        );
+
+        let partial_switch: SwitchToWindowCommand =
+            serde_json::from_str(r#"{"window_handle":99}"#).expect("serde default restore_minimized");
+        assert!(!partial_switch.restore_minimized);
+
+        let list: SwitchableWindowList =
+            serde_json::from_str(r#"{"items":[{"window_handle":42,"process_id":1001}]}"#)
+                .expect("serde defaults for SwitchableWindowEntry");
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].title, "");
+        assert!(!list.items[0].is_minimized);
+
+        let pick_img = PlatformCommand::PickClipboardImageSavePath(PickClipboardImageSavePathCommand {
+            source_window_handle: 77,
+            source_process_id: 88,
+            suggested_file_name: "clip.png".into(),
+        });
+        let encoded_pick = serde_json::to_value(&pick_img).expect("encode pick image save path");
+        assert_eq!(encoded_pick["command"], "pick_clipboard_image_save_path");
+        assert_eq!(
+            serde_json::from_value::<PlatformCommand>(encoded_pick).expect("decode pick"),
+            pick_img
         );
     }
 
@@ -1855,6 +1988,13 @@ mod tests {
             PlatformCommand::ConfigureDesktopShell(ConfigureDesktopShellCommand {
                 start_on_login_silently: true,
                 tray_icon_visible: true,
+                download_menu_state: Some(TrayDownloadMenuState {
+                    active_count: 2,
+                    paused_count: 1,
+                    speed_limit_enabled: true,
+                    speed_limit_label: "2.0 MB/s".into(),
+                }),
+                use_custom_context_menu: true,
             }),
         ));
         assert_eq!(
@@ -1863,7 +2003,39 @@ mod tests {
             command
         );
 
-        for action in [TrayAction::Open, TrayAction::Exit] {
+        let legacy: ConfigureDesktopShellCommand = serde_json::from_str(
+            r#"{"start_on_login_silently":false,"tray_icon_visible":true}"#,
+        )
+        .expect("legacy shell command without download_menu_state must decode");
+        assert_eq!(legacy.download_menu_state, None);
+        assert!(!legacy.use_custom_context_menu);
+
+        let context_menu = Envelope::new(Message::PlatformEvent(
+            PlatformEvent::TrayContextMenuRequested(TrayContextMenuRequest {
+                correlation_id: uuid::Uuid::new_v4(),
+                cursor_x: 1820,
+                cursor_y: 1052,
+                work_area_left: 0,
+                work_area_top: 0,
+                work_area_right: 1920,
+                work_area_bottom: 1040,
+                dpi: 120,
+            }),
+        ));
+        assert_eq!(
+            Envelope::decode_line(&context_menu.encode_line().expect("encode tray menu"))
+                .expect("decode tray menu"),
+            context_menu
+        );
+
+        for action in [
+            TrayAction::Open,
+            TrayAction::PauseAllDownloads,
+            TrayAction::ResumeAllDownloads,
+            TrayAction::ToggleDownloadSpeedLimit,
+            TrayAction::OpenNewDownload,
+            TrayAction::Exit,
+        ] {
             let event = Envelope::new(Message::PlatformEvent(PlatformEvent::TrayActionRequested(
                 TrayActionRequest {
                     correlation_id: uuid::Uuid::new_v4(),
@@ -2954,6 +3126,46 @@ mod b5_completion_tests {
                 serde_json::json!({"command":"suspend_system","data":{}})
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn p0_fullscreen_state_changed_event_roundtrip() {
+        let event = PlatformEvent::FullscreenStateChanged(FullscreenStateChanged {
+            is_fullscreen: true,
+            reason: "presentation_mode".into(),
+            process_id: 4242,
+        });
+        let wire = serde_json::to_value(&event).expect("serialize fullscreen event");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "event": "fullscreen_state_changed",
+                "data": {
+                    "is_fullscreen": true,
+                    "reason": "presentation_mode",
+                    "process_id": 4242
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<PlatformEvent>(wire).expect("roundtrip fullscreen event"),
+            event
+        );
+        let exited = serde_json::json!({
+            "event": "fullscreen_state_changed",
+            "data": {
+                "is_fullscreen": false,
+                "reason": "normal"
+            }
+        });
+        assert_eq!(
+            serde_json::from_value::<PlatformEvent>(exited).expect("optional process_id default"),
+            PlatformEvent::FullscreenStateChanged(FullscreenStateChanged {
+                is_fullscreen: false,
+                reason: "normal".into(),
+                process_id: 0,
+            })
         );
     }
 }

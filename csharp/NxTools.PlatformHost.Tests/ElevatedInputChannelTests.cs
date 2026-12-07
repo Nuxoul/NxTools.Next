@@ -18,6 +18,8 @@ internal static class ElevatedInputChannelTests
         using var client = new ElevatedDirectoryNavigationClient(requests.Add, NullPlatformLog.Instance, platform);
         client.ConfigureInput(Config(7));
         client.ConfigureInput(Config(8));
+        Assert(!requests.TryTake(out _, 50), "idle initialization and input configuration must not launch elevated helper prematurely");
+        client.EnsureElevatedDemand();
         using var first = await Peer.Connect(NextRendezvous(requests), 1001);
         var configuration = await first.Next();
         Assert(configuration is { Operation: "configure_input", InputConfiguration.Keyboard.ResetGeneration: 8 },
@@ -57,6 +59,7 @@ internal static class ElevatedInputChannelTests
         var log = new ConfigurationLog();
         using var client = new ElevatedDirectoryNavigationClient(requests.Add, log, platform);
         client.ConfigureInput(Config(1));
+        client.EnsureElevatedDemand();
         for (var attempt = 0; attempt < 4; attempt++)
         {
             using var peer = await Peer.Connect(NextRendezvous(requests), 4001 + attempt);
@@ -75,6 +78,7 @@ internal static class ElevatedInputChannelTests
         using var requests = new BlockingCollection<ElevatedDirectoryHelperRequestedEvent>();
         using var client = new ElevatedDirectoryNavigationClient(requests.Add, log, platform);
         client.ConfigureInput(Config(1));
+        client.EnsureElevatedDemand();
         using var peer = await Peer.Connect(NextRendezvous(requests), 3001);
         var request = await peer.Next();
         client.InputUnavailable(3001, 1);
@@ -106,6 +110,7 @@ internal static class ElevatedInputChannelTests
         using var requests = new BlockingCollection<ElevatedDirectoryHelperRequestedEvent>();
         using var client = new ElevatedDirectoryNavigationClient(requests.Add, NullPlatformLog.Instance, platform);
         client.ConfigureInput(Config(1));
+        client.EnsureElevatedDemand();
         using var peer = await Peer.Connect(NextRendezvous(requests), 2001);
         var request = await peer.Next();
         await peer.Reply(request, true);
@@ -153,6 +158,7 @@ internal static class ElevatedInputChannelTests
         using var client = new ElevatedDirectoryNavigationClient(requests.Add, log, platform);
         client.BindDesktopInputPeer(55);
         client.ConfigureInput(Config(1));
+        client.EnsureElevatedDemand();
         using var peer = await Peer.Connect(NextRendezvous(requests), 5001);
         var request = await peer.Next();
         Assert(request.InputConfiguration?.DesktopProcessId == 55,
@@ -223,6 +229,7 @@ internal static class ElevatedInputChannelTests
         using var requests = new BlockingCollection<ElevatedDirectoryHelperRequestedEvent>();
         using var client = new ElevatedDirectoryNavigationClient(requests.Add, log, new Platform(), () => clock);
         client.ConfigureInput(Config(1));
+        client.EnsureElevatedDemand();
         using var peer = await Peer.Connect(NextRendezvous(requests), 6001);
         var request = await peer.Next();
         await peer.Reply(request, true);

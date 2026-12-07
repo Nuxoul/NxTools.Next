@@ -4,6 +4,9 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
+/// Bounded maximum top-level external source roots for archive creation and add operations.
+pub const MAX_SOURCE_ROOTS: usize = 4096;
+
 #[derive(Clone)]
 pub struct SourceEntry {
     pub id: Uuid,
@@ -142,7 +145,7 @@ impl CreationPlan {
         let filters = Filters::new(options, limits)?;
         control.checkpoint()?;
         let roots = source.roots()?;
-        if roots.is_empty() || roots.len() > 32 {
+        if roots.is_empty() || roots.len() > MAX_SOURCE_ROOTS {
             return Err(ArchiveError::ResourceLimit);
         }
         let strip = options.strip_single_root && roots.len() == 1 && roots[0].directory;

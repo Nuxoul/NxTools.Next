@@ -32,8 +32,8 @@ The user-approved current graph is Kit/Base/Component/Assets 0.12.0 with default
 Read [the current release/API delta](docs/reference-code/gpui-kit-0120.md) before the historical
 0.7.1 catalog. Approved framework patches are Component notification duration/header-action in
 `notification.rs`, Base large-table chunking/virtualization in `format/markdown.rs` and `node.rs`,
-core `app.rs`/`elements/list.rs`/`scene.rs`/`style.rs`, `gpui-pre-macros` `derive_inspector_reflection.rs`,
-and Windows `directx_renderer.rs`/`events.rs`/`shaders.hlsl`/`window.rs`.
+core `Cargo.toml`/`app.rs`/`elements/list.rs`/`scene.rs`/`style.rs`, `gpui-pre-macros` `derive_inspector_reflection.rs`,
+and Windows `Cargo.toml`/`directx_devices.rs`/`directx_renderer.rs`/`events.rs`/`platform.rs`/`shaders.hlsl`/`window.rs`.
 The approved 2026-11-21 whole-app material integration retains UnderBorder, source-over alpha
 and actual client/frame/cache consistency; see [material plan](.trellis/tasks/11-21-desktop-motion-acrylic-style/implement.md).
 Windows 10 window shape (region corners plus companion shadow window) and the host-backdrop

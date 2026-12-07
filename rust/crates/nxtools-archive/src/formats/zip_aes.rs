@@ -133,7 +133,7 @@ impl<R: Read + Seek> Aes<R> {
         );
         control.checkpoint()?;
         if !bool::from(verifier[..].ct_eq(&derived[2 * key_length..2 * key_length + 2])) {
-            return Err(ArchiveError::AuthenticationOrDataError);
+            return Err(ArchiveError::WrongPassword);
         }
         let mut mac =
             <hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(&derived[key_length..2 * key_length])

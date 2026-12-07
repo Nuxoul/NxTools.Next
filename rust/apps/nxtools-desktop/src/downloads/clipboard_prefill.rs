@@ -1,3 +1,5 @@
+use base64::Engine as _;
+
 use super::*;
 
 pub(super) struct PendingDownloadClipboard {
@@ -7,22 +9,121 @@ pub(super) struct PendingDownloadClipboard {
     started_at: Instant,
 }
 
+const MAX_LEGACY_SCHEME_BYTES: usize = 16 * 1024;
+
+pub(crate) fn is_legacy_download_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("thunder://"))
+        || trimmed
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("flashget://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qqdl://"))
+}
+
+fn decode_base64_tolerant_utf8(encoded: &str) -> Option<String> {
+    let cleaned: String = encoded
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '\t' | '\r' | '\n'))
+        .collect();
+    if cleaned.is_empty() || cleaned.len() > MAX_LEGACY_SCHEME_BYTES {
+        return None;
+    }
+    let normalized = cleaned.replace('-', "+").replace('_', "/");
+    let stripped = normalized.trim_end_matches('=');
+    let pad_len = normalized.len() - stripped.len();
+    if pad_len > 2 || stripped.contains('=') {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(stripped)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+pub(crate) fn decode_legacy_download_scheme(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LEGACY_SCHEME_BYTES {
+        return None;
+    }
+    let unpacked = if trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("thunder://"))
+    {
+        let decoded = decode_base64_tolerant_utf8(&trimmed[10..])?;
+        decoded
+            .strip_prefix("AA")
+            .and_then(|rest| rest.strip_suffix("ZZ"))?
+            .to_owned()
+    } else if trimmed
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("flashget://"))
+    {
+        let body = trimmed[11..].split('&').next().unwrap_or_default();
+        let decoded = decode_base64_tolerant_utf8(body)?;
+        decoded
+            .strip_prefix("[FLASHGET]")
+            .and_then(|rest| rest.strip_suffix("[FLASHGET]"))?
+            .to_owned()
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qqdl://"))
+    {
+        decode_base64_tolerant_utf8(&trimmed[7..])?
+    } else {
+        return None;
+    };
+
+    let candidate = unpacked.trim();
+    if !valid_download_url(candidate) {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
 pub(super) fn valid_download_url(value: &str) -> bool {
     !value.chars().any(char::is_whitespace)
         && url::Url::parse(value)
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
-fn single_download_url(text: &str) -> Option<String> {
+fn resolve_candidate_download_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if valid_download_url(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    decode_legacy_download_scheme(trimmed)
+}
+
+fn extract_inline_legacy_urls(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter_map(|token| {
+            let trimmed = token.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '。' | '，' | '；' | '！'
+                        | '？' | '、' | '】' | '》' | '」' | '』' | '）' | ',' | ';' | '.'
+                )
+            });
+            decode_legacy_download_scheme(trimmed)
+        })
+        .collect()
+}
+
+pub(super) fn single_download_url(text: &str) -> Option<String> {
     let lines: Vec<_> = text
         .lines()
-        .map(str::trim)
-        .filter(|line| valid_download_url(line))
+        .filter_map(resolve_candidate_download_url)
         .collect();
     let candidates = if lines.is_empty() {
-        nxtools_clipboard::extract_web_urls(text)
+        let mut extracted = nxtools_clipboard::extract_web_urls(text);
+        extracted.extend(extract_inline_legacy_urls(text));
+        extracted
     } else {
-        lines.into_iter().map(str::to_owned).collect()
+        lines
     };
     let mut links = candidates
         .into_iter()
@@ -163,6 +264,53 @@ mod tests {
                 single_download_url(text).is_none(),
                 "unsupported or ambiguous input"
             );
+        }
+    }
+
+    #[test]
+    fn p1_decode_legacy_download_schemes_and_reject_unsafe_targets() {
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let target = "https://releases.example.test/pack-v2.zip?id=42";
+        let thunder = format!("thunder://{}", b64(&format!("AA{target}ZZ")));
+        let thunder_no_pad = format!(
+            "THUNDER://{}",
+            b64(&format!("AA{target}ZZ")).trim_end_matches('=')
+        );
+        let flashget = format!("flashget://{}&19269", b64(&format!("[FLASHGET]{target}[FLASHGET]")));
+        let qqdl = format!("qqdl://{}", b64(target));
+
+        assert_eq!(decode_legacy_download_scheme(&thunder).as_deref(), Some(target));
+        assert_eq!(
+            decode_legacy_download_scheme(&thunder_no_pad).as_deref(),
+            Some(target)
+        );
+        assert_eq!(
+            decode_legacy_download_scheme(&flashget).as_deref(),
+            Some(target)
+        );
+        assert_eq!(decode_legacy_download_scheme(&qqdl).as_deref(), Some(target));
+        assert_eq!(single_download_url(&thunder).as_deref(), Some(target));
+        assert_eq!(
+            single_download_url(&format!("迅雷链接： {flashget}")).as_deref(),
+            Some(target)
+        );
+
+        let rejected = [
+            format!("thunder://{}", b64("AAjavascript:alert(1)ZZ")),
+            format!("thunder://{}", b64("AAfile:///C:/Windows/win.iniZZ")),
+            format!("flashget://{}&1", b64("[FLASHGET]file:///etc/passwd[FLASHGET]")),
+            format!("qqdl://{}", b64("ftp://example.test/file.bin")),
+            format!("thunder://{}", b64("https://example.test/no-markers")),
+            "thunder://***bad-base64***".to_owned(),
+            "qqdl://////".to_owned(),
+        ];
+        for raw in rejected {
+            assert_eq!(
+                decode_legacy_download_scheme(&raw),
+                None,
+                "must reject unsafe or malformed legacy link: {raw}"
+            );
+            assert_eq!(single_download_url(&raw), None);
         }
     }
 }

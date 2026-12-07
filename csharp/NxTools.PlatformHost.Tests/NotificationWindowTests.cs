@@ -93,6 +93,54 @@ internal static class NotificationWindowTests
         return Task.CompletedTask;
     }
 
+    public static Task FullscreenQuietModeAndEventWire()
+    {
+        var normalWindow = new FullscreenForegroundSnapshot(
+            Valid: true,
+            Visible: true,
+            Minimized: false,
+            Desktop: false,
+            Style: 0x00CF0000,
+            WindowBounds: new FullscreenRect(100, 100, 1200, 800),
+            MonitorBounds: new FullscreenRect(0, 0, 1920, 1080));
+        foreach (var (state, expectedReason) in new (int State, string Reason)[]
+        {
+            (1, "not_present_locked"),
+            (2, "fullscreen_busy"),
+            (3, "exclusive_d3d_fullscreen"),
+            (4, "presentation_mode"),
+            (6, "quiet_time")
+        })
+        {
+            var quiet = QuickLaunchSummonGate.EvaluateNotificationQuietMode(
+                new FullscreenSummonObservation(new FullscreenNotificationStateResult(true, state, 0), true, normalWindow));
+            Assert(quiet.Quiet && quiet.Reason == expectedReason, $"QUNS state {state} must trigger quiet mode ({expectedReason})");
+        }
+
+        var normalAccepts = QuickLaunchSummonGate.EvaluateNotificationQuietMode(
+            new FullscreenSummonObservation(new FullscreenNotificationStateResult(true, 5, 0), true, normalWindow));
+        Assert(!normalAccepts.Quiet, "QUNS_ACCEPTS_NOTIFICATIONS with windowed foreground must not suppress");
+
+        var borderlessWindow = normalWindow with
+        {
+            Style = unchecked((long)0x80000000),
+            WindowBounds = new FullscreenRect(0, 0, 1920, 1080)
+        };
+        var borderless = QuickLaunchSummonGate.EvaluateNotificationQuietMode(
+            new FullscreenSummonObservation(new FullscreenNotificationStateResult(true, 5, 0), true, borderlessWindow));
+        Assert(borderless.Quiet, "borderless fullscreen window covering monitor must trigger quiet mode");
+
+        var envelope = PlatformEventEnvelopeFactory.Create(
+            new FullscreenStateChangedEvent(true, "presentation_mode", 4242));
+        Assert(envelope.Type == "platform_event", "fullscreen event envelope type");
+        Assert(envelope.Payload.GetProperty("event").GetString() == "fullscreen_state_changed", "fullscreen event tag");
+        var data = envelope.Payload.GetProperty("data");
+        Assert(data.GetProperty("is_fullscreen").GetBoolean(), "is_fullscreen wire value");
+        Assert(data.GetProperty("reason").GetString() == "presentation_mode", "reason wire value");
+        Assert(data.GetProperty("process_id").GetUInt32() == 4242, "process_id wire value");
+        return Task.CompletedTask;
+    }
+
     public static async Task BoundedDetachedAndDiagnostics()
     {
         using var entered = new ManualResetEventSlim();

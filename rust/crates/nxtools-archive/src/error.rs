@@ -58,7 +58,7 @@ impl From<zip::result::ZipError> for ArchiveError {
         use zip::result::ZipError;
         match value {
             ZipError::InvalidArchive(_) | ZipError::FileNotFound => Self::CorruptArchive,
-            ZipError::InvalidPassword => Self::AuthenticationOrDataError,
+            ZipError::InvalidPassword => Self::WrongPassword,
             ZipError::CompressionMethodNotSupported(_) | ZipError::UnsupportedArchive(_) => {
                 Self::UnsupportedMethod
             }

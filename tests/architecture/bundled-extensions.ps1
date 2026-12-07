@@ -5,9 +5,10 @@ $core=Get-Content (Join-Path $root 'rust\crates\nxtools-core\src\lib.rs') -Raw
 $bootstrap=Get-Content (Join-Path $root 'rust\crates\nxtools-core\src\bundled_extensions.rs') -Raw
 $resources=Get-Content (Join-Path $root 'rust\crates\nxtools-extensions\src\bundled.rs') -Raw
 if($core -notmatch 'pub fn load_or_create\(paths: &AppPaths\)[\s\S]*?bundled_extensions::load_or_create\(paths\)'){throw 'Production configuration initialization bypasses bundled extensions'}
-foreach($required in @('lock_exclusive','bundled_defaults_initialized','bundled_previews','stage_into','extension.bundled.terminal')){if(-not $bootstrap.Contains($required)){throw "Missing bootstrap boundary: $required"}}
+foreach($required in @('lock_exclusive','bundled_defaults_initialized','bundled_workflow_starters_initialized','bundled_previews','bundled_workflow_starter_preview','stage_into','extension.bundled.terminal')){if(-not $bootstrap.Contains($required)){throw "Missing bootstrap boundary: $required"}}
 foreach($name in @('github-public-proxy','download-link-list','clipboard-text-tools')){if(-not $resources.Contains('package!("'+$name+'")')){throw "Missing embedded package: $name"}}
-Write-Output 'PASS production first-run bootstrap and three compiled resource declarations (source boundary only)'
+foreach($required in @('workflow-starters/extension.json','workflow-starters/README.md')){if(-not $resources.Contains($required)){throw "Missing embedded workflow starter resource: $required"}}
+Write-Output 'PASS production first-run bootstrap and four compiled resource declarations (source boundary only)'
 if(-not $DesktopExecutable){return}
 Add-Type @'
 public static class BundledResourceBytes {
@@ -33,4 +34,10 @@ foreach($name in @('github-public-proxy','download-link-list','clipboard-text-to
   $checked++
  }
 }
-Write-Output "PASS packaged production Desktop contains all $checked exact manifest/source resources for three built-in extensions; first-run behavior is separately tested"
+foreach($relative in @('extension.json','README.md')) {
+ $source=Join-Path $root ('docs\extensions\examples\workflow-starters\'+$relative)
+ $bytes=[IO.File]::ReadAllBytes($source)
+ if(-not [BundledResourceBytes]::Contains($binary,$bytes)){throw "Packaged Desktop lacks exact embedded resource: workflow-starters/$relative"}
+ $checked++
+}
+Write-Output "PASS packaged production Desktop contains all $checked exact manifest/source resources for four built-in extensions; first-run behavior is separately tested"

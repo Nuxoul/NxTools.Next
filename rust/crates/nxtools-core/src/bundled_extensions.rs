@@ -26,7 +26,9 @@ pub(super) fn load_or_create(paths: &AppPaths) -> Result<AppConfig> {
         } else {
             AppConfig::default()
         };
-        if config.extensions.bundled_defaults_initialized {
+        if config.extensions.bundled_defaults_initialized
+            && config.extensions.bundled_workflow_starters_initialized
+        {
             return Ok(config);
         }
         let started = Instant::now();
@@ -39,7 +41,11 @@ pub(super) fn load_or_create(paths: &AppPaths) -> Result<AppConfig> {
         );
         tracing::info!(event="extension.bundled.accepted",correlation_id=%correlation_id,"bundled extension initialization accepted");
         let seeded = (|| -> Result<usize> {
-            let previews = nxtools_extensions::bundled_previews()?;
+            let previews = if !config.extensions.bundled_defaults_initialized {
+                nxtools_extensions::bundled_previews()?
+            } else {
+                vec![nxtools_extensions::bundled_workflow_starter_preview()?]
+            };
             let packages_root = paths.config_dir.join("extensions");
             let mut added = 0;
             for preview in previews {
@@ -59,6 +65,7 @@ pub(super) fn load_or_create(paths: &AppPaths) -> Result<AppConfig> {
             }
             tracing::info!(event="extension.bundled.staged",correlation_id=%correlation_id,added,"bundled snapshots staged");
             config.extensions.bundled_defaults_initialized = true;
+            config.extensions.bundled_workflow_starters_initialized = true;
             config.normalize();
             config.save_to(&path)?;
             Ok(added)

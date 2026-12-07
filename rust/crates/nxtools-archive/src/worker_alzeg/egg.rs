@@ -470,3 +470,84 @@ impl Egg {
         Ok(member.expanded)
     }
 }
+
+/// Header-only EGG encryption inspection without payload decoding or full-file hashing.
+pub(crate) fn egg_requires_password(
+    request: &WorkerRequest,
+    control: &OperationControl,
+) -> Result<bool> {
+    let check = (|| -> Result<bool> {
+        let limits = crate::worker_browser::decode_limits(request);
+        if request.volume_paths.len() > 1 {
+            let sources = crate::worker_codecs::volumes::SourceSet::open_formats(request, control)?;
+            let (_, entries) = Egg::open(request, control, &sources)?;
+            return Ok(entries.iter().any(|entry| entry.encrypted));
+        }
+        let mut input = File::open(&request.path)?;
+        let length = input.metadata()?.len();
+        let mut retained = 0u64;
+        let prefix = volumes::egg_prefix(&mut input, length, &mut retained, &limits, control)?;
+        if prefix.split {
+            return Ok(false);
+        }
+        input.seek(SeekFrom::Start(prefix.end))?;
+        let mut count = 0u64;
+        loop {
+            control.checkpoint()?;
+            match tag(&mut input)? {
+                END => break,
+                COMMENT | DUMMY => {
+                    let (_, _, end) = extra(&mut input, length, &mut retained, &limits, false)?;
+                    input.seek(SeekFrom::Start(end))?;
+                    continue;
+                }
+                FILE => {}
+                _ => return Ok(false),
+            }
+            if count >= limits.max_entries {
+                return Ok(false);
+            }
+            count += 1;
+            let _ = exact::<12>(&mut input)?; // id (4) + expanded (8)
+            loop {
+                control.checkpoint()?;
+                let field = tag(&mut input)?;
+                if field == END {
+                    break;
+                }
+                if field == ENCRYPT {
+                    return Ok(true);
+                }
+                let (_, _, end) = extra(&mut input, length, &mut retained, &limits, false)?;
+                input.seek(SeekFrom::Start(end))?;
+            }
+            loop {
+                control.checkpoint()?;
+                let position = input.stream_position()?;
+                if tag(&mut input)? != BLOCK {
+                    input.seek(SeekFrom::Start(position))?;
+                    break;
+                }
+                let header = exact::<14>(&mut input)?;
+                if tag(&mut input)? != END {
+                    return Ok(false);
+                }
+                let packed = u64::from(u32::from_le_bytes(
+                    header[6..10].try_into().expect("packed"),
+                ));
+                let next = input
+                    .stream_position()?
+                    .checked_add(packed)
+                    .filter(|end| *end <= length)
+                    .ok_or(ArchiveError::CorruptArchive)?;
+                input.seek(SeekFrom::Start(next))?;
+            }
+        }
+        Ok(false)
+    })();
+    match check {
+        Ok(encrypted) => Ok(encrypted),
+        Err(ArchiveError::Cancelled) => Err(ArchiveError::Cancelled),
+        Err(_) => Ok(false),
+    }
+}

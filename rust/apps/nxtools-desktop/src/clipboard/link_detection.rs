@@ -38,26 +38,82 @@ struct DetectionRequest {
     text: String,
 }
 
+type BoxedLinkResolver = Box<dyn FnOnce(&str) -> Vec<DetectedLink> + Send + 'static>;
+
+struct LinkDetectionJob {
+    text: String,
+    resolve: BoxedLinkResolver,
+    reply: async_channel::Sender<Vec<DetectedLink>>,
+}
+
+struct LinkDetectionWorker {
+    sender: std::sync::mpsc::SyncSender<LinkDetectionJob>,
+}
+
+impl LinkDetectionWorker {
+    fn spawn() -> std::io::Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<LinkDetectionJob>(2);
+        std::thread::Builder::new()
+            .name("link-detector".into())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let links = (job.resolve)(&job.text);
+                    let _ = job.reply.send_blocking(links);
+                }
+            })?;
+        Ok(Self { sender })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LinkDetectionState {
     generation: u64,
     active: Option<DetectionTicket>,
     queued: Option<DetectionRequest>,
+    worker: Option<LinkDetectionWorker>,
     #[cfg(test)]
     resolver: Option<DetectionResolver>,
 }
 
 impl LinkDetectionState {
-    fn resolver(&self) -> impl FnOnce(&str) -> Vec<DetectedLink> + Send + 'static {
+    fn resolver(&self) -> BoxedLinkResolver {
         #[cfg(test)]
         let injected = self.resolver.clone();
-        move |text| {
+        Box::new(move |text| {
             #[cfg(test)]
             if let Some(resolver) = injected {
                 return resolver(text);
             }
             detect_links(text)
+        })
+    }
+
+    fn dispatch_job(&mut self, mut job: LinkDetectionJob) -> Result<(), DetectionFailure> {
+        if let Some(worker) = self.worker.as_ref() {
+            match worker.sender.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    match worker.sender.send(returned) {
+                        Ok(()) => return Ok(()),
+                        Err(std::sync::mpsc::SendError(returned)) => {
+                            job = returned;
+                            self.worker = None;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(returned)) => {
+                    job = returned;
+                    self.worker = None;
+                }
+            }
         }
+        let worker = LinkDetectionWorker::spawn().map_err(DetectionFailure::Spawn)?;
+        let result = worker
+            .sender
+            .send(job)
+            .map_err(|_| DetectionFailure::WorkerClosed);
+        self.worker = Some(worker);
+        result
     }
 }
 
@@ -144,14 +200,13 @@ impl ClipboardApplication {
             correlation_id = %ticket.id,
             "background link detection started"
         );
-        let worker = std::thread::Builder::new()
-            .name("link-detector".into())
-            .spawn(move || {
-                let links = resolve(&request.text);
-                let _ = sender.send_blocking(links);
-            });
-        if let Err(error) = worker {
-            self.finish_link_detection(ticket, Err(DetectionFailure::Spawn(error)), cx);
+        let job = LinkDetectionJob {
+            text: request.text,
+            resolve,
+            reply: sender,
+        };
+        if let Err(failure) = self.link_detection.dispatch_job(job) {
+            self.finish_link_detection(ticket, Err(failure), cx);
             return;
         }
         cx.spawn(async move |owner, cx| {

@@ -70,10 +70,14 @@
     "avif", "bmp",
     "3gp", "aac", "avi", "cmfa", "cmfv", "flac", "flv", "gif", "m3u", "m3u8", "m4a", "m4s", "m4v", "mkv", "mov", "mp2t", "mp3",
     "jpeg", "jpg", "mp4", "mpd", "ogg", "opus", "png", "svg", "ts", "wav", "weba", "webm", "webp", "wmv",
-    "7z", "apk", "app", "bat", "bin", "bz2", "csv", "deb", "dmg", "doc", "docx", "exe",
-    "gz", "iso", "jar", "msi", "pdf", "pkg", "ppt", "pptx", "rar", "rpm", "sh", "tar",
-    "tgz", "txt", "xls", "xlsx", "xz", "zip"
+    "7z", "apk", "app", "ass", "bat", "bin", "bz2", "csv", "deb", "dmg", "doc", "docx", "exe",
+    "gz", "iso", "jar", "msi", "pdf", "pkg", "ppt", "pptx", "rar", "rpm", "sh", "srt", "ssa", "tar",
+    "tgz", "ttml", "txt", "vtt", "xls", "xlsx", "xz", "zip"
   ]);
+
+  const SUBTITLE_EXTENSIONS = new Set(["ass", "srt", "ssa", "ttml", "vtt"]);
+
+  const EXCLUDED_TRACK_KINDS = new Set(["metadata", "chapters"]);
 
   const DIRECT_DOWNLOAD_EXTENSIONS = new Set([
     "7z", "apk", "app", "appimage", "appx", "appxbundle", "ar", "bin", "bz", "bz2",
@@ -130,6 +134,8 @@
     GOOGLEVIDEO_MAX_FUTURE_MS,
     YOUTUBE_ITAG_INFO,
     INTERESTING_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    EXCLUDED_TRACK_KINDS,
     DIRECT_DOWNLOAD_EXTENSIONS,
     OVERLAY_MEDIA_EXTENSIONS,
     MEDIA_SELECTOR,

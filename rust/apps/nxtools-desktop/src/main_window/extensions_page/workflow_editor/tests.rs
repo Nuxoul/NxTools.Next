@@ -1225,3 +1225,256 @@ fn quicker_block_fold_alt_click_toggle_and_ctrl_i_wrap(cx: &mut TestAppContext) 
     );
     assert!(window.debug_bounds("workflow-step-2").is_none());
 }
+
+#[gpui_kit::test]
+fn switching_registration_role_resets_incompatible_result_without_error(cx: &mut TestAppContext) {
+    use nxtools_extensions::workflow::WorkflowResultBinding;
+    let (editor, window) = mount(cx);
+    editor.update(window, |editor, cx| {
+        assert_eq!(editor.definition().result, WorkflowResultBinding::Action);
+        assert!(editor.validation_error.is_none());
+
+        // Switch from ClipboardAction (Action) to DownloadResolve -> resets to NotHandled.
+        let mut resolve_handler = editor.current_handler();
+        resolve_handler.feature = "downloads".into();
+        resolve_handler.entry = "resolve".into();
+        resolve_handler.accepts = None;
+        resolve_handler.keywords.clear();
+        resolve_handler.url_matches = vec![nxtools_extensions::UrlMatch {
+            host: "example.com".into(),
+            include_subdomains: false,
+            path: "*".into(),
+            priority: 0,
+        }];
+        editor.apply_registration(resolve_handler, cx);
+        assert_eq!(
+            editor.definition().result,
+            WorkflowResultBinding::NotHandled,
+            "switching to DownloadResolve must reset incompatible Action result"
+        );
+        assert_eq!(
+            editor.validation_error, None,
+            "switching entry role must not immediately fail with IncompatibleResult"
+        );
+
+        // Switch to QuickLaunchCommand -> resets to Candidates.
+        let mut ql_handler = editor.current_handler();
+        ql_handler.feature = "quick_launch".into();
+        ql_handler.entry = "command".into();
+        ql_handler.url_matches.clear();
+        ql_handler.keywords = vec!["wf".into()];
+        editor.apply_registration(ql_handler, cx);
+        assert_eq!(
+            editor.definition().result,
+            WorkflowResultBinding::Candidates { items: Vec::new() }
+        );
+        assert_eq!(editor.validation_error, None);
+
+        // Switch back to ToolsAction -> resets to Action.
+        let mut tools_handler = editor.current_handler();
+        tools_handler.feature = "tools".into();
+        tools_handler.entry = "action".into();
+        tools_handler.keywords.clear();
+        editor.apply_registration(tools_handler, cx);
+        assert_eq!(editor.definition().result, WorkflowResultBinding::Action);
+        assert_eq!(editor.validation_error, None);
+    });
+}
+
+#[gpui_kit::test]
+fn variable_referenced_only_by_result_survives_clear_unused_variables(cx: &mut TestAppContext) {
+    use nxtools_extensions::workflow::{
+        TextBinding, ValueBinding, WorkflowResultBinding, WorkflowValue, WorkflowVariable,
+    };
+    let (editor, window) = mount(cx);
+    editor.update(window, |editor, cx| {
+        let mut resolve_handler = editor.current_handler();
+        resolve_handler.feature = "downloads".into();
+        resolve_handler.entry = "resolve".into();
+        resolve_handler.accepts = None;
+        resolve_handler.url_matches = vec![nxtools_extensions::UrlMatch {
+            host: "example.com".into(),
+            include_subdomains: false,
+            path: "*".into(),
+            priority: 0,
+        }];
+        editor.apply_registration(resolve_handler, cx);
+
+        let url_var = WorkflowVariable {
+            id: uuid::Uuid::new_v4(),
+            name: "result_url".into(),
+            default: WorkflowValue::Text("https://example.com/file.bin".into()),
+        };
+        let handled_var = WorkflowVariable {
+            id: uuid::Uuid::new_v4(),
+            name: "result_handled".into(),
+            default: WorkflowValue::Boolean(true),
+        };
+        let unused_var = WorkflowVariable {
+            id: uuid::Uuid::new_v4(),
+            name: "truly_unused".into(),
+            default: WorkflowValue::Text("discard".into()),
+        };
+        editor
+            .draft
+            .upsert_variable(url_var.clone())
+            .expect("add url var");
+        editor
+            .draft
+            .upsert_variable(handled_var.clone())
+            .expect("add handled var");
+        editor
+            .draft
+            .upsert_variable(unused_var.clone())
+            .expect("add unused var");
+        editor.draft.set_result(WorkflowResultBinding::Resolve {
+            url: TextBinding::Variable {
+                variable_id: url_var.id,
+            },
+            handled: Some(ValueBinding::Variable {
+                variable_id: handled_var.id,
+            }),
+            file_name: None,
+            context: None,
+            valid_for_ms: None,
+        });
+
+        assert!(
+            editor.variable_usage_counts(url_var.id).0 >= 1,
+            "variable bound in result text binding must have reads >= 1"
+        );
+        assert!(
+            editor.variable_usage_counts(handled_var.id).0 >= 1,
+            "variable bound in result value binding must have reads >= 1"
+        );
+        assert_eq!(editor.variable_usage_counts(unused_var.id), (0, 0));
+
+        editor.clear_unused_variables(cx);
+        let remaining: Vec<uuid::Uuid> =
+            editor.definition().variables.iter().map(|v| v.id).collect();
+        assert!(remaining.contains(&url_var.id));
+        assert!(remaining.contains(&handled_var.id));
+        assert!(!remaining.contains(&unused_var.id));
+    });
+}
+
+#[gpui_kit::test]
+fn palette_info_button_click_does_not_insert_step(cx: &mut TestAppContext) {
+    let (editor, window) = mount(cx);
+    assert!(
+        editor.read_with(window, |editor, _| editor.definition().steps.is_empty()),
+        "starts with zero steps"
+    );
+    let info_bounds = window
+        .debug_bounds("workflow-palette-help-trim")
+        .expect("step palette info icon button");
+    window.simulate_click(info_bounds.center(), Modifiers::default());
+    settle(window);
+    assert!(
+        editor.read_with(window, |editor, _| editor.definition().steps.is_empty()),
+        "clicking palette (i) help button must not insert a workflow step"
+    );
+}
+
+#[test]
+fn workflow_effect_and_context_errors_map_to_chinese_without_raw_english() {
+    use nxtools_extensions::workflow::{
+        WorkflowDefinition, WorkflowEffectErrorCode as Effect, WorkflowError, WorkflowErrorCode,
+        WorkflowRole,
+    };
+    let definition = WorkflowDefinition::default();
+    let all_effects = [
+        Effect::Unavailable,
+        Effect::Busy,
+        Effect::TimedOut,
+        Effect::Cancelled,
+        Effect::SourceUnavailable,
+        Effect::EmptySelection,
+        Effect::Rejected,
+        Effect::NativeFailed,
+        Effect::StorageFailed,
+        Effect::Failed,
+    ];
+    for code in all_effects {
+        let rendered = super::error_message(
+            &definition,
+            WorkflowError {
+                code: WorkflowErrorCode::Effect(code),
+                step_id: None,
+                field: Some("action"),
+                native_code: None,
+            },
+        );
+        assert!(
+            !rendered.contains("effect is unavailable") && !rendered.contains("effect "),
+            "raw English effect error leaked for {code:?}: {rendered}"
+        );
+        assert!(
+            rendered
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "effect error must be localized in Chinese: {rendered}"
+        );
+    }
+
+    // Invalid context sample should map cleanly to Chinese instead of Rust Debug {:?}.
+    let err = super::context_trial::input_from_fields(
+        WorkflowRole::DownloadResolve,
+        &std::collections::BTreeMap::new(),
+    )
+    .expect_err("empty DownloadResolve fields must fail");
+    assert!(
+        !err.contains("InvalidResult")
+            && !err.contains("MissingContext")
+            && !err.contains("IncompatibleContext"),
+        "context trial error must not expose raw Rust enum Debug format: {err}"
+    );
+
+    // Trial step Output::ErrorMessage maps raw English code string to localized Chinese via
+    // matching step failure while keeping underlying nxtools-extensions Display contract intact.
+    let step_id = uuid::Uuid::new_v4();
+    let raw_code = WorkflowErrorCode::Effect(Effect::TimedOut);
+    let failure = WorkflowError {
+        code: raw_code,
+        step_id: Some(step_id),
+        field: Some("action"),
+        native_code: None,
+    };
+    let run_result = nxtools_extensions::workflow::WorkflowRunResult {
+        status: nxtools_extensions::workflow::WorkflowRunStatus::Completed,
+        outputs: std::collections::BTreeMap::new(),
+        variables: std::collections::BTreeMap::new(),
+        receipts: Vec::new(),
+        steps: std::collections::BTreeMap::new(),
+        error: None,
+        failures: vec![failure],
+        field_outputs: std::collections::BTreeMap::new(),
+        outcome: None,
+    };
+    let localized = super::trial::trial_field_value_summary(
+        step_id,
+        nxtools_extensions::workflow::WorkflowOutput::ErrorMessage,
+        &nxtools_extensions::workflow::WorkflowValue::Text(raw_code.to_string()),
+        &run_result,
+    );
+    assert_eq!(localized, super::error_code_message(raw_code).as_ref());
+    assert!(
+        localized
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        "Output::ErrorMessage trial summary must render in Chinese: {localized}"
+    );
+    let empty_summary = super::trial::trial_field_value_summary(
+        step_id,
+        nxtools_extensions::workflow::WorkflowOutput::ErrorMessage,
+        &nxtools_extensions::workflow::WorkflowValue::Text(String::new()),
+        &run_result,
+    );
+    assert_eq!(
+        empty_summary,
+        super::variables::value_summary(&nxtools_extensions::workflow::WorkflowValue::Text(
+            String::new()
+        )),
+        "empty ErrorMessage on a successful step must not be replaced with failure text"
+    );
+}

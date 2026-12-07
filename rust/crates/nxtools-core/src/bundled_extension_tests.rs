@@ -33,14 +33,15 @@ impl Drop for UserDirectory {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-const IDS: [&str; 3] = [
+const IDS: [&str; 4] = [
     "example.github-public-proxy",
     "example.download-link-list",
     "example.clipboard-text-tools",
+    nxtools_extensions::WORKFLOW_STARTERS_PACKAGE_ID,
 ];
 
 #[test]
-fn new_computer_load_or_create_contains_three_built_in_extensions_without_import() {
+fn new_computer_load_or_create_contains_all_built_in_extensions_without_import() {
     let directory = UserDirectory::new();
     let paths = directory.paths();
     assert!(
@@ -51,8 +52,8 @@ fn new_computer_load_or_create_contains_three_built_in_extensions_without_import
         AppConfig::load_or_create(&paths).expect("first-run production config initialization");
     assert_eq!(
         config.extensions.packages.len(),
-        3,
-        "a new installation must expose all three built-in extensions without manual ZIP import"
+        IDS.len(),
+        "a new installation must expose all four built-in extensions without manual ZIP import"
     );
     for id in IDS {
         let package = config
@@ -127,7 +128,7 @@ fn legacy_config_gets_bundles_once_preserving_existing_package_and_sections() {
     )
     .expect("old registry schema");
     let migrated = AppConfig::load_or_create(&paths).expect("legacy bootstrap");
-    assert_eq!(migrated.extensions.packages.len(), 3);
+    assert_eq!(migrated.extensions.packages.len(), IDS.len());
     assert_eq!(
         migrated
             .extensions
@@ -139,6 +140,44 @@ fn legacy_config_gets_bundles_once_preserving_existing_package_and_sections() {
     assert_eq!(migrated.download.default_connection_limit, 24);
     assert_eq!(migrated.theme, crate::ThemePreference::Light);
     assert!(migrated.extensions.bundled_defaults_initialized);
+    assert!(migrated.extensions.bundled_workflow_starters_initialized);
+}
+
+#[test]
+fn upgraded_config_seeds_workflow_starters_disabled_once_without_reseeding_removed_defaults() {
+    let directory = UserDirectory::new();
+    let paths = directory.paths();
+    let mut existing = AppConfig::default();
+    existing.extensions.bundled_defaults_initialized = true;
+    existing
+        .save_to(&paths.config_file())
+        .expect("upgraded user config without workflow starters flag");
+
+    let upgraded = AppConfig::load_or_create(&paths).expect("upgrade bootstrap");
+    assert_eq!(
+        upgraded.extensions.packages.len(),
+        1,
+        "upgraded user with empty python catalog must receive only workflow-starters"
+    );
+    let starters = upgraded
+        .extensions
+        .packages
+        .iter()
+        .find(|package| package.manifest.id == nxtools_extensions::WORKFLOW_STARTERS_PACKAGE_ID)
+        .expect("workflow starters seeded");
+    assert!(!starters.enabled);
+    assert!(starters.enabled_events.is_empty());
+    assert!(starters.enabled_providers.is_empty());
+    assert!(upgraded.extensions.bundled_workflow_starters_initialized);
+
+    AppConfig::remove_extension(
+        &paths.config_file(),
+        nxtools_extensions::WORKFLOW_STARTERS_PACKAGE_ID,
+    )
+    .expect("user removes workflow starters");
+    let reopened = AppConfig::load_or_create(&paths).expect("reopen after starter removal");
+    assert!(reopened.extensions.packages.is_empty());
+    assert!(reopened.extensions.bundled_workflow_starters_initialized);
 }
 
 #[test]
@@ -153,6 +192,7 @@ fn removing_every_bundle_is_authoritative_and_does_not_reseed() {
     let config = AppConfig::load_or_create(&paths).expect("reopen empty catalog");
     assert!(config.extensions.packages.is_empty());
     assert!(config.extensions.bundled_defaults_initialized);
+    assert!(config.extensions.bundled_workflow_starters_initialized);
     assert_eq!(bytes, fs::read(paths.config_file()).expect("no rewrite"));
 }
 
@@ -190,7 +230,7 @@ fn corrupt_config_and_failed_stage_leave_existing_configuration_bytes_untouched(
             .extensions
             .packages
             .len(),
-        3
+        IDS.len()
     );
 }
 
@@ -220,7 +260,7 @@ fn concurrent_new_user_initialization_commits_one_identical_catalog() {
             .extensions
             .packages
             .len(),
-        3
+        IDS.len()
     );
 }
 

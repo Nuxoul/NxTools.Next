@@ -12,20 +12,28 @@ OWNERS = {
     "archive/forms.rs": (2, 0),
     "archive/entry.rs": (3, 0),
     "archive/browser_find.rs": (1, 0),
-    "archive/browser.rs": (2, 0),
+    "archive/browser.rs": (3, 0),
     "downloads/new_download_view/template.rs": (1, 0),
     "downloads/paused_url.rs": (1, 0),
+    "downloads/task_mutation_ui.rs": (1, 0),
     "main_window/extensions_page.rs": (0, 1),
     "main_window/extensions_page/import_confirmation.rs": (1, 0),
     "main_window/extensions_page/trust_confirmation.rs": (1, 0),
     "main_window/extensions_page/storage.rs": (1, 0),
     "main_window/extensions_page/removal.rs": (1, 0),
+    "main_window/extensions_page/workflow_editor/dialogs.rs": (1, 0),
+    "main_window/extensions_page/workflow_host.rs": (1, 0),
+    "main_window/extensions_page/workflow_starters.rs": (2, 0),
+    "main_window/extensions_page/workspace.rs": (1, 0),
     "extensions/manual_actions.rs": (1, 0),
+    "network_settings/data_directory.rs": (1, 0),
+    "tools/desktop_management/management.rs": (1, 0),
     "tools/raw_join.rs": (1, 0),
     "tools/markdown_reader/history.rs": (1, 0),
-    "tools/markdown_reader/edit.rs": (1, 0),
+    "tools/markdown_reader/edit.rs": (2, 0),
+    "tools/mouse_gestures/management/dialog.rs": (1, 0),
 }
-CALL = re.compile(r"\.open_(dialog|sheet)\s*\(")
+CALL = re.compile(r"(?<!self)\.open_(dialog|sheet)\s*\(")
 CLOSURE = re.compile(
     r"\bwindow\.open_(dialog|sheet)\s*\(\s*cx\s*,\s*(?:move\s*)?"
     r"\|\s*(dialog|sheet)\s*,\s*(?:window|_)\s*,\s*cx\s*\|\s*\{\s*"
@@ -66,7 +74,7 @@ class OverlaySurfaces(unittest.TestCase):
             actual[relative] = (calls.count('dialog'), calls.count('sheet'))
             self.assertTrue(covered(text), f"{relative}: set the outer Styled background at every closure entry")
         self.assertEqual(actual, OWNERS, "production overlay ownership changed; review the inventory")
-        self.assertEqual(tuple(map(sum, zip(*actual.values()))), (24, 1))
+        self.assertEqual(tuple(map(sum, zip(*actual.values()))), (35, 1))
 
     def test_released_components_refine_actual_outer_background(self):
         for component, path in [

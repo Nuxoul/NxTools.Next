@@ -25,10 +25,12 @@ use gpui_kit::{
 };
 use nxtools_core::DownloadRowDoubleClickActionSettings;
 use nxtools_core::{
-    AppConfig, DownloadCategorySettings, DownloadDuplicateStrategySettings, DownloadSettings,
-    DownloadTaskbarOverlayAnchor, DownloadTaskbarProgressMode,
-    DownloadTaskbarProgressOverlaySettings, NetworkProxyMode,
+    AppConfig, DownloadAria2RpcSettings, DownloadCategorySettings,
+    DownloadDuplicateStrategySettings, DownloadSettings, DownloadTaskbarOverlayAnchor,
+    DownloadTaskbarProgressMode, DownloadTaskbarProgressOverlaySettings, MIN_ARIA2_RPC_PORT,
+    NetworkProxyMode, generate_aria2_rpc_secret,
 };
+use nxtools_download_ipc::{Aria2RpcRuntimeStatus, Aria2RpcServerHandle};
 use nxtools_download::{
     BrowserBlob, BrowserDownloadDialogRequest, BrowserDownloadDialogSource, BrowserHandoffState,
     DOWNLOAD_COMMAND_PROTOCOL_VERSION, DownloadBatchAction, DownloadCommand,
@@ -112,6 +114,7 @@ pub(crate) fn protocol_restart_summary(
     }
 }
 
+pub(crate) mod archive_handoff;
 mod artifact_actions;
 mod batch;
 #[cfg(test)]
@@ -138,6 +141,7 @@ mod directory_picker;
 mod directory_picker_tests;
 #[cfg(test)]
 mod event_projection_tests;
+pub(crate) mod file_hash;
 #[cfg(debug_assertions)]
 pub(crate) mod fixed_transition_preview;
 mod floating_assistant;
@@ -155,12 +159,14 @@ mod paused_url;
 mod polish_tests;
 mod progress_display;
 mod range_coverage;
+mod remote_zip_dialog;
 mod schedule_view;
 #[cfg(test)]
 mod server_information_tests;
 mod settings_view;
 mod shutdown_window;
 mod speed_limit_edit;
+pub(crate) mod task_mutation_ui;
 mod task_window;
 mod task_windows_impl;
 #[cfg(debug_assertions)]
@@ -184,6 +190,9 @@ pub(crate) enum DownloadApplicationEvent {
     SelectBatchFailures {
         task_ids: Vec<DownloadTaskId>,
     },
+    TaskProgressUpdated {
+        task_id: DownloadTaskId,
+    },
     FfmpegExecutablePicked {
         path: PathBuf,
         picker_origin: Option<FfmpegPickerOrigin>,
@@ -193,6 +202,9 @@ pub(crate) enum DownloadApplicationEvent {
     },
     TaskbarOverlayEditChanged {
         settings: DownloadTaskbarProgressOverlaySettings,
+    },
+    Aria2RpcStatusChanged {
+        status: Aria2RpcRuntimeStatus,
     },
 }
 
@@ -255,6 +267,7 @@ struct FfmpegInstallOperationOverride {
 pub(crate) enum DownloadDirectoryTarget {
     NewTask,
     Settings,
+    MoveTask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +281,7 @@ struct DownloadSettingsDraft {
     double_click_action: DownloadRowDoubleClickActionSettings,
     task_list_sort: Option<String>,
     task_list_sort_descending: Option<bool>,
+    task_list_visible_columns: Option<Vec<String>>,
     ffmpeg_executable_path: String,
     default_request_headers: String,
     default_cookie: String,
@@ -282,8 +296,10 @@ struct DownloadSettingsDraft {
     show_completion_window: bool,
     completion_sound_enabled: bool,
     open_directory_on_completion: bool,
+    auto_extract_archives_on_completion: bool,
     task_removal_deletes_file: bool,
     taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings,
+    aria2_rpc: DownloadAria2RpcSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +310,7 @@ struct DownloadSettingsViewInitial {
     database_path: String,
     ffmpeg_install_state: FfmpegInstallViewState,
     completion_queues: Vec<DownloadQueue>,
+    aria2_rpc_status: Aria2RpcRuntimeStatus,
 }
 
 const FFMPEG_DOWNLOAD_PAGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -720,8 +737,10 @@ pub(crate) struct DownloadApplication {
     new_download_window: Option<AnyWindowHandle>,
     #[cfg(test)]
     new_download_view: Option<Entity<NewDownloadView>>,
+    queued_browser_dialogs: std::collections::VecDeque<browser_handoff_impl::QueuedBrowserDownloadDialog>,
     pending_new_download_handoff: Option<browser_handoff_impl::PendingNewDownloadHandoff>,
     pending_new_download_clipboard: Option<clipboard_prefill::PendingDownloadClipboard>,
+    active_url_refresh: Option<paused_url::ActiveUrlRefreshTarget>,
     _new_download_close_subscription: Subscription,
     #[cfg(test)]
     new_download_native_handles_override: Option<(i64, i64)>,
@@ -734,6 +753,7 @@ pub(crate) struct DownloadApplication {
     taskbar_overlay_window: Option<AnyWindowHandle>,
     taskbar_overlay_native_window_handle: i64,
     taskbar_overlay_material_ready: bool,
+    taskbar_overlay_retire_on_idle: bool,
     taskbar_overlay_correlation_id: uuid::Uuid,
     taskbar_overlay_edit_draft: Option<DownloadTaskbarProgressOverlaySettings>,
     taskbar_overlay_edit_correlation_id: Option<uuid::Uuid>,
@@ -763,14 +783,31 @@ pub(crate) struct DownloadApplication {
     notified_terminal_states: HashSet<(DownloadTaskId, DownloadStatus)>,
     completion_actions: CompletionActionCoordinator,
     completion_feedback_scheduled: bool,
+    fullscreen_quiet: bool,
+    deferred_fullscreen_feedback: Vec<(CompletionFeedbackBatch, Option<uuid::Uuid>)>,
+    deferred_fullscreen_task_windows: Vec<(DownloadTaskId, DownloadWindowPhase)>,
+    deferred_fullscreen_archive_extracts: Vec<(DownloadTaskId, PathBuf)>,
+    pending_auto_extract_launches: usize,
+    archive_shutdown_poll_scheduled: bool,
     pending_completion_feedback: HashMap<uuid::Uuid, PendingCompletionFeedback>,
     completion_feedback_commands: HashMap<uuid::Uuid, uuid::Uuid>,
     shutdown_window: Option<DownloadShutdownWindow>,
     pending_shutdown_command: Option<PendingShutdownCommand>,
+    last_nonzero_global_speed_limit: Option<u64>,
+    last_synced_tray_download_state: Option<nxtools_protocol::TrayDownloadMenuState>,
+    aria2_rpc: Option<Aria2RpcServerHandle>,
+    aria2_rpc_status: Aria2RpcRuntimeStatus,
+    _aria2_rpc_quit_subscription: Subscription,
     event_generation: u64,
     last_event_sequence: u64,
     _event_task: Task<()>,
     _browser_dialog_task: Task<()>,
+}
+
+impl Drop for DownloadApplication {
+    fn drop(&mut self) {
+        self.shutdown_aria2_rpc();
+    }
 }
 
 impl EventEmitter<DownloadApplicationEvent> for DownloadApplication {}
@@ -907,7 +944,25 @@ impl DownloadApplication {
             .completion_snapshot()
             .map(|snapshot| CompletionActionCoordinator::from_snapshot(&snapshot))
             .unwrap_or_default();
-        Self {
+        let last_nonzero_global_speed_limit = engine.global_speed_limit();
+        let (aria2_rpc, aria2_rpc_status) = if config.download.aria2_rpc.enabled {
+            let handle = Aria2RpcServerHandle::start(
+                engine.clone(),
+                default_directory.clone(),
+                &config.download.aria2_rpc,
+            );
+            let status = handle.status().clone();
+            (Some(handle), status)
+        } else {
+            (None, Aria2RpcRuntimeStatus::Stopped)
+        };
+        let aria2_rpc_quit_subscription = cx.on_app_quit(|this, cx| {
+            this.shutdown_aria2_rpc();
+            this.cleanup_active_new_download_window("app_quit", cx);
+            this.discard_queued_browser_dialogs("app_quit", cx);
+            async {}
+        });
+        let application = Self {
             engine,
             platform,
             notifications,
@@ -942,8 +997,10 @@ impl DownloadApplication {
             new_download_window: None,
             #[cfg(test)]
             new_download_view: None,
+            queued_browser_dialogs: std::collections::VecDeque::new(),
             pending_new_download_handoff: None,
             pending_new_download_clipboard: None,
+            active_url_refresh: None,
             _new_download_close_subscription: {
                 let application = cx.entity().downgrade();
                 cx.on_window_closed(move |cx, _| {
@@ -952,6 +1009,7 @@ impl DownloadApplication {
                         let _ = application.update(cx, |application, cx| {
                             application.cleanup_new_download_handoff(cx);
                             application.cleanup_directory_picker(cx);
+                            application.cleanup_stale_url_refresh(cx);
                         });
                     });
                 })
@@ -967,6 +1025,7 @@ impl DownloadApplication {
             taskbar_overlay_window: None,
             taskbar_overlay_native_window_handle: 0,
             taskbar_overlay_material_ready: false,
+            taskbar_overlay_retire_on_idle: false,
             taskbar_overlay_correlation_id: uuid::Uuid::new_v4(),
             taskbar_overlay_edit_draft: None,
             taskbar_overlay_edit_correlation_id: None,
@@ -996,15 +1055,35 @@ impl DownloadApplication {
             notified_terminal_states,
             completion_actions,
             completion_feedback_scheduled: false,
+            fullscreen_quiet: false,
+            deferred_fullscreen_feedback: Vec::new(),
+            deferred_fullscreen_task_windows: Vec::new(),
+            deferred_fullscreen_archive_extracts: Vec::new(),
+            pending_auto_extract_launches: 0,
+            archive_shutdown_poll_scheduled: false,
             pending_completion_feedback: HashMap::new(),
             completion_feedback_commands: HashMap::new(),
             shutdown_window: None,
             pending_shutdown_command: None,
+            last_nonzero_global_speed_limit,
+            last_synced_tray_download_state: None,
+            aria2_rpc,
+            aria2_rpc_status,
+            _aria2_rpc_quit_subscription: aria2_rpc_quit_subscription,
             event_generation,
             last_event_sequence: event_sequence,
             _event_task: event_task,
             _browser_dialog_task: browser_dialog_task,
+        };
+        if !application.tasks.is_empty() && application.should_keep_taskbar_overlay_open() {
+            let entity = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = entity.update(cx, |application, cx| {
+                    application.sync_taskbar_overlay_lifecycle(cx);
+                });
+            });
         }
+        application
     }
 
     #[cfg(test)]
@@ -1185,6 +1264,7 @@ impl DownloadApplication {
             double_click_action: self.config.download.double_click_action,
             task_list_sort: self.config.download.task_list_sort.clone(),
             task_list_sort_descending: self.config.download.task_list_sort_descending,
+            task_list_visible_columns: self.config.download.task_list_visible_columns.clone(),
             ffmpeg_executable_path: self.config.download.ffmpeg_executable_path.clone(),
             default_request_headers: self.config.download.default_request_headers.clone(),
             default_cookie: self.config.download.default_cookie.clone(),
@@ -1206,8 +1286,13 @@ impl DownloadApplication {
             show_completion_window: self.show_completion_window,
             completion_sound_enabled: self.config.download.completion_sound_enabled,
             open_directory_on_completion: self.config.download.open_directory_on_completion,
+            auto_extract_archives_on_completion: self
+                .config
+                .download
+                .auto_extract_archives_on_completion,
             task_removal_deletes_file: self.config.download.task_removal_deletes_file,
             taskbar_progress_overlay: self.config.download.taskbar_progress_overlay.clone(),
+            aria2_rpc: self.config.download.aria2_rpc.clone(),
         }
     }
 
@@ -1223,7 +1308,41 @@ impl DownloadApplication {
                 .completion_snapshot()
                 .map(|snapshot| snapshot.queues)
                 .unwrap_or_default(),
+            aria2_rpc_status: self.aria2_rpc_status.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aria2_rpc_status(&self) -> &Aria2RpcRuntimeStatus {
+        &self.aria2_rpc_status
+    }
+
+    pub(crate) fn shutdown_aria2_rpc(&mut self) {
+        if let Some(mut server) = self.aria2_rpc.take() {
+            server.stop();
+        }
+        self.aria2_rpc_status = Aria2RpcRuntimeStatus::Stopped;
+    }
+
+    fn sync_aria2_rpc(&mut self, cx: &mut Context<Self>) {
+        if !self.config.download.aria2_rpc.enabled {
+            self.shutdown_aria2_rpc();
+        } else if let Some(handle) = self.aria2_rpc.as_mut() {
+            handle.set_default_directory(self.default_directory.clone());
+            handle.reconfigure(&self.config.download.aria2_rpc);
+            self.aria2_rpc_status = handle.status().clone();
+        } else {
+            let handle = Aria2RpcServerHandle::start(
+                self.engine.clone(),
+                self.default_directory.clone(),
+                &self.config.download.aria2_rpc,
+            );
+            self.aria2_rpc_status = handle.status().clone();
+            self.aria2_rpc = Some(handle);
+        }
+        cx.emit(DownloadApplicationEvent::Aria2RpcStatusChanged {
+            status: self.aria2_rpc_status.clone(),
+        });
     }
 
     fn default_connection_limit(&self) -> u16 {
@@ -1310,6 +1429,18 @@ impl DownloadApplication {
         resolution: Option<nxtools_download::DownloadResolutionOptions>,
         cx: &mut Context<Self>,
     ) -> Result<DownloadTaskId, String> {
+        self.submit_with_options(request, mode, idempotency_key, resolution, false, cx)
+    }
+
+    pub(crate) fn submit_with_options(
+        &mut self,
+        request: DownloadRequest,
+        mode: DownloadSubmitMode,
+        idempotency_key: Option<uuid::Uuid>,
+        resolution: Option<nxtools_download::DownloadResolutionOptions>,
+        skip_probe: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<DownloadTaskId, String> {
         let delayed_progress =
             mode == DownloadSubmitMode::StartNow && request.scheduled_at_unix_ms.is_some();
         let command = if let Some(resolution) = resolution {
@@ -1318,6 +1449,18 @@ impl DownloadApplication {
                 mode,
                 idempotency_key,
                 resolution,
+                skip_probe,
+            }
+        } else if skip_probe {
+            DownloadCommand::SubmitResolved {
+                request,
+                mode,
+                idempotency_key,
+                resolution: nxtools_download::DownloadResolutionOptions {
+                    operation_id: uuid::Uuid::new_v4(),
+                    mode: nxtools_download::DownloadResolutionMode::Bypass,
+                },
+                skip_probe: true,
             }
         } else {
             DownloadCommand::Submit {
@@ -1647,6 +1790,214 @@ impl DownloadApplication {
             ),
         }
         cx.notify();
+    }
+
+    pub(crate) fn task_list_visible_columns(&self) -> Option<&[String]> {
+        self.config.download.task_list_visible_columns.as_deref()
+    }
+
+    pub(crate) fn set_task_list_visible_columns(
+        &mut self,
+        columns: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.download.task_list_visible_columns == columns {
+            return;
+        }
+        self.config.download.task_list_visible_columns = columns.clone();
+        let mut next = self.config.download.clone();
+        next.task_list_visible_columns = columns;
+        match AppConfig::update_download_settings(&self.config_path, next) {
+            Ok(_) => info!(event = "download.columns_preference_saved"),
+            Err(error) => warn!(
+                event = "download.columns_preference_save_failed",
+                %error,
+                "could not persist the task-list visible columns preference"
+            ),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn tray_download_menu_state(&self) -> nxtools_protocol::TrayDownloadMenuState {
+        let mut active_count = 0_u32;
+        let mut paused_count = 0_u32;
+        for task in self.tasks.iter() {
+            match task.task.status() {
+                DownloadStatus::Probing
+                | DownloadStatus::Waiting
+                | DownloadStatus::Downloading
+                | DownloadStatus::Finalizing
+                | DownloadStatus::Verifying => {
+                    active_count = active_count.saturating_add(1);
+                }
+                DownloadStatus::Created | DownloadStatus::Paused => {
+                    paused_count = paused_count.saturating_add(1);
+                }
+                DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled => {}
+            }
+        }
+        let speed_limit = self.engine.global_speed_limit();
+        let speed_limit_label = speed_limit
+            .map(|limit| format!("{}/s", format_download_size(limit)))
+            .unwrap_or_default();
+        nxtools_protocol::TrayDownloadMenuState {
+            active_count,
+            paused_count,
+            speed_limit_enabled: speed_limit.is_some(),
+            speed_limit_label,
+        }
+    }
+
+    pub(crate) fn sync_tray_download_menu_state(&mut self, _cx: &mut Context<Self>) {
+        if !(self.config.system.close_to_tray || self.config.system.start_on_login_silently) {
+            self.last_synced_tray_download_state = None;
+            return;
+        }
+        let next = self.tray_download_menu_state();
+        if self.last_synced_tray_download_state.as_ref() == Some(&next) {
+            return;
+        }
+        let correlation_id = uuid::Uuid::new_v4();
+        let command = PlatformCommand::ConfigureDesktopShell(
+            nxtools_protocol::ConfigureDesktopShellCommand {
+                start_on_login_silently: self.config.system.start_on_login_silently,
+                tray_icon_visible: true,
+                download_menu_state: Some(next.clone()),
+                use_custom_context_menu: true,
+            },
+        );
+        match self.platform.send_command_correlated(command, correlation_id) {
+            Ok(_) => {
+                self.last_synced_tray_download_state = Some(next);
+            }
+            Err(error) => {
+                warn!(
+                    event = "download.tray_menu_state.sync_failed",
+                    %correlation_id,
+                    %error,
+                    "failed to sync download menu state to notification-area tray"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn pause_all_downloads_from_tray(
+        &mut self,
+        correlation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task.task.status(),
+                    DownloadStatus::Created
+                        | DownloadStatus::Probing
+                        | DownloadStatus::Waiting
+                        | DownloadStatus::Downloading
+                )
+            })
+            .map(|task| task.task.id())
+            .collect::<Vec<_>>();
+        info!(
+            event = "download.tray_action.pause_all",
+            %correlation_id,
+            target_count = targets.len(),
+            "tray pause-all download shortcut invoked"
+        );
+        if !targets.is_empty() {
+            self.batch_action(targets, DownloadBatchAction::Pause, cx);
+        }
+    }
+
+    pub(crate) fn resume_all_downloads_from_tray(
+        &mut self,
+        correlation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task.task.status(),
+                    DownloadStatus::Created | DownloadStatus::Paused
+                )
+            })
+            .map(|task| task.task.id())
+            .collect::<Vec<_>>();
+        info!(
+            event = "download.tray_action.resume_all",
+            %correlation_id,
+            target_count = targets.len(),
+            "tray resume-all download shortcut invoked"
+        );
+        if !targets.is_empty() {
+            self.batch_action(targets, DownloadBatchAction::Resume, cx);
+        }
+    }
+
+    pub(crate) fn toggle_speed_limit_from_tray(
+        &mut self,
+        correlation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.engine.global_speed_limit();
+        let next = if let Some(active) = current {
+            self.last_nonzero_global_speed_limit = Some(active);
+            None
+        } else {
+            let fallback = self
+                .config
+                .download
+                .background_speed_limit
+                .bytes_per_second
+                .max(1024 * 1024);
+            Some(self.last_nonzero_global_speed_limit.unwrap_or(fallback))
+        };
+        let outcome = self.engine.handle_command(DownloadCommandEnvelope {
+            protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+            request_id: correlation_id,
+            origin: RequestOrigin::Ui,
+            command: DownloadCommand::SetGlobalSpeedLimit {
+                bytes_per_second: next,
+            },
+        });
+        match outcome.outcome {
+            DownloadCommandOutcome::Accepted { .. } => {
+                info!(
+                    event = "download.tray_action.speed_limit_toggled",
+                    %correlation_id,
+                    enabled = next.is_some(),
+                    bytes_per_second = next.unwrap_or_default(),
+                    "tray download speed limit toggled"
+                );
+                self.sync_tray_download_menu_state(cx);
+                let message = match next {
+                    Some(limit) => format!("全局下载限速已开启（{}/s）", format_download_size(limit)),
+                    None => "全局下载限速已关闭".into(),
+                };
+                self.notifications.update(cx, |notifications, cx| {
+                    notifications.show_info(
+                        format!("download-tray-speed-limit-{correlation_id}"),
+                        "下载限速已切换",
+                        message,
+                        cx,
+                    );
+                });
+                cx.notify();
+            }
+            DownloadCommandOutcome::Rejected { fault } => {
+                warn!(
+                    event = "download.tray_action.speed_limit_toggle_failed",
+                    %correlation_id,
+                    fault_code = ?fault.code,
+                    "tray download speed limit toggle rejected"
+                );
+            }
+            _ => {}
+        }
     }
 
     fn request_ffmpeg_executable(
@@ -2533,6 +2884,7 @@ impl DownloadApplication {
                 self.taskbar_overlay_native_window_handle = *native_slot.borrow();
                 self.taskbar_overlay_window = Some(window.into());
                 self.taskbar_overlay_material_ready = false;
+                self.taskbar_overlay_retire_on_idle = false;
                 self.prepare_taskbar_material(window.into(), cx);
             }
             Err(error) => warn!(
@@ -2557,6 +2909,97 @@ impl DownloadApplication {
         } else {
             TaskbarOverlayNativeCloseIntent::ClosePassive
         })
+    }
+
+    fn has_active_taskbar_overlay_tasks(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| is_active_download_progress(task.task.status()))
+    }
+
+    pub(crate) fn taskbar_overlay_retire_on_idle(&self) -> bool {
+        self.taskbar_overlay_retire_on_idle
+    }
+
+    pub(crate) fn should_keep_taskbar_overlay_open(&self) -> bool {
+        self.taskbar_overlay_edit_draft.is_some()
+            || (self.config.download.taskbar_progress_overlay.enabled
+                && self.has_active_taskbar_overlay_tasks())
+    }
+
+    pub(crate) fn sync_taskbar_overlay_lifecycle(&mut self, cx: &mut Context<Self>) {
+        if self.should_keep_taskbar_overlay_open() {
+            self.taskbar_overlay_retire_on_idle = false;
+            self.open_taskbar_overlay(cx);
+        } else if self.taskbar_overlay_window.is_some() {
+            if !self.taskbar_overlay_material_ready {
+                let correlation_id = self.taskbar_overlay_diagnostic_correlation_id();
+                self.destroy_taskbar_overlay(correlation_id, cx);
+            } else {
+                self.taskbar_overlay_retire_on_idle = true;
+            }
+        }
+    }
+
+    pub(crate) fn retire_taskbar_overlay_after_exit(
+        &mut self,
+        closing_window: AnyWindowHandle,
+        correlation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if self.taskbar_overlay_window != Some(closing_window) {
+            return;
+        }
+        if self.should_keep_taskbar_overlay_open() {
+            return;
+        }
+        self.destroy_taskbar_overlay(correlation_id, cx);
+    }
+
+    fn taskbar_overlay_clear_placement_command() -> PlaceTaskbarProgressOverlayCommand {
+        PlaceTaskbarProgressOverlayCommand {
+            window_handle: 0,
+            enabled: false,
+            visible: false,
+            anchor: TaskbarOverlayAnchor::Right,
+            offset_x: 0,
+            offset_y: 0,
+            width: 1,
+            height: 1,
+            interactive: false,
+        }
+    }
+
+    pub(super) fn destroy_taskbar_overlay(
+        &mut self,
+        correlation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window) = self.taskbar_overlay_window.take() else {
+            return;
+        };
+        let native_handle = std::mem::take(&mut self.taskbar_overlay_native_window_handle);
+        self.taskbar_overlay_material_ready = false;
+        self.taskbar_overlay_retire_on_idle = false;
+        self.taskbar_overlay_edit_gesture_active = false;
+        self.pending_taskbar_overlay_gestures.clear();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        });
+        if self.platform.is_connected() {
+            let _ = self.platform.send_command_correlated(
+                PlatformCommand::PlaceTaskbarProgressOverlay(
+                    Self::taskbar_overlay_clear_placement_command(),
+                ),
+                correlation_id,
+            );
+        }
+        info!(
+            event = "download.taskbar_overlay.destroyed",
+            %correlation_id,
+            window_handle = native_handle,
+            "idle taskbar progress overlay destroyed"
+        );
     }
 
     fn handle_native_taskbar_overlay_close(
@@ -2585,6 +3028,15 @@ impl DownloadApplication {
             {
                 self.taskbar_overlay_window = None;
                 self.taskbar_overlay_native_window_handle = 0;
+                self.taskbar_overlay_material_ready = false;
+                if self.platform.is_connected() {
+                    let _ = self.platform.send_command_correlated(
+                        PlatformCommand::PlaceTaskbarProgressOverlay(
+                            Self::taskbar_overlay_clear_placement_command(),
+                        ),
+                        self.taskbar_overlay_correlation_id,
+                    );
+                }
             }
             _ => {}
         }
@@ -2599,13 +3051,19 @@ impl DownloadApplication {
             return Err("任务栏下载进度窗口尚未就绪".into());
         }
         self.taskbar_overlay_correlation_id = correlation_id;
+        let editing = self.taskbar_overlay_edit_draft.is_some();
+        let settings = self
+            .taskbar_overlay_edit_draft
+            .as_ref()
+            .unwrap_or(&self.config.download.taskbar_progress_overlay);
+        let visible = self.taskbar_overlay_model().is_visible() || editing;
         self.platform
             .send_command_correlated(
                 PlatformCommand::PlaceTaskbarProgressOverlay(taskbar_overlay_placement_command(
                     window_handle,
-                    &self.config.download.taskbar_progress_overlay,
-                    self.taskbar_overlay_model().is_visible(),
-                    false,
+                    settings,
+                    visible,
+                    editing,
                 )),
                 correlation_id,
             )
@@ -2623,27 +3081,35 @@ impl DownloadApplication {
         self.taskbar_overlay_edit_correlation_id = Some(correlation_id);
         self.taskbar_overlay_edit_gesture_active = false;
         self.pending_taskbar_overlay_gestures.clear();
+        if self.taskbar_overlay_window.is_none() {
+            self.open_taskbar_overlay(cx);
+        }
         let window_handle = self.taskbar_overlay_native_window_handle;
-        if window_handle == 0 || !self.taskbar_overlay_material_ready {
+        if window_handle == 0 {
             self.taskbar_overlay_edit_draft = None;
             self.taskbar_overlay_edit_correlation_id = None;
+            if !self.should_keep_taskbar_overlay_open() {
+                self.destroy_taskbar_overlay(correlation_id, cx);
+            }
             return Err("任务栏覆盖层窗口尚未就绪".into());
         }
-        self.platform
-            .send_command_correlated(
-                PlatformCommand::PlaceTaskbarProgressOverlay(taskbar_overlay_placement_command(
-                    window_handle,
-                    &settings,
-                    true,
-                    true,
-                )),
-                correlation_id,
-            )
-            .map_err(|error| {
-                self.taskbar_overlay_edit_draft = None;
-                self.taskbar_overlay_edit_correlation_id = None;
-                format!("无法进入任务栏覆盖层编辑模式：{error}")
-            })?;
+        if self.taskbar_overlay_material_ready {
+            self.platform
+                .send_command_correlated(
+                    PlatformCommand::PlaceTaskbarProgressOverlay(
+                        taskbar_overlay_placement_command(window_handle, &settings, true, true),
+                    ),
+                    correlation_id,
+                )
+                .map_err(|error| {
+                    self.taskbar_overlay_edit_draft = None;
+                    self.taskbar_overlay_edit_correlation_id = None;
+                    if !self.should_keep_taskbar_overlay_open() {
+                        self.destroy_taskbar_overlay(correlation_id, cx);
+                    }
+                    format!("无法进入任务栏覆盖层编辑模式：{error}")
+                })?;
+        }
         info!(
             event = "download.taskbar_overlay.edit_started",
             %correlation_id,
@@ -2679,17 +3145,16 @@ impl DownloadApplication {
         if window_handle == 0 {
             return Err("任务栏覆盖层窗口尚未就绪".into());
         }
-        self.platform
-            .send_command_correlated(
-                PlatformCommand::PlaceTaskbarProgressOverlay(taskbar_overlay_placement_command(
-                    window_handle,
-                    &settings,
-                    true,
-                    true,
-                )),
-                correlation_id,
-            )
-            .map_err(|error| format!("无法刷新任务栏覆盖层编辑预览：{error}"))?;
+        if self.taskbar_overlay_material_ready {
+            self.platform
+                .send_command_correlated(
+                    PlatformCommand::PlaceTaskbarProgressOverlay(
+                        taskbar_overlay_placement_command(window_handle, &settings, true, true),
+                    ),
+                    correlation_id,
+                )
+                .map_err(|error| format!("无法刷新任务栏覆盖层编辑预览：{error}"))?;
+        }
         self.taskbar_overlay_edit_draft = Some(settings.clone());
         info!(
             event = "download.taskbar_overlay.edit_preview_changed",
@@ -2795,6 +3260,22 @@ impl DownloadApplication {
                 "taskbar overlay edit mode finished"
             );
         }
+        if !self.should_keep_taskbar_overlay_open() && self.taskbar_overlay_window.is_some() {
+            if !self.taskbar_overlay_material_ready {
+                let entity = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = entity.update(cx, |application, cx| {
+                        if !application.should_keep_taskbar_overlay_open()
+                            && !application.taskbar_overlay_material_ready
+                        {
+                            application.destroy_taskbar_overlay(correlation_id, cx);
+                        }
+                    });
+                });
+            } else {
+                self.taskbar_overlay_retire_on_idle = true;
+            }
+        }
         cx.notify();
     }
 
@@ -2876,8 +3357,13 @@ impl DownloadApplication {
                 "Chrome 商店扩展 ID 必须留空或为 32 位 a–p 小写字母".into(),
             );
         }
+        if let Err(reason) = draft.aria2_rpc.validate() {
+            return failed("validation", reason);
+        }
         let browser_identity_changed = self.config.download.chrome_web_store_extension_id
             != draft.chrome_web_store_extension_id;
+        let aria2_rpc_changed = self.config.download.aria2_rpc != draft.aria2_rpc
+            || self.default_directory != draft.default_directory;
         if draft.default_directory.exists() && !draft.default_directory.is_dir() {
             return failed("validation", "默认保存位置不是文件夹".into());
         }
@@ -2921,6 +3407,7 @@ impl DownloadApplication {
             double_click_action: draft.double_click_action,
             task_list_sort: draft.task_list_sort.clone(),
             task_list_sort_descending: draft.task_list_sort_descending,
+            task_list_visible_columns: draft.task_list_visible_columns.clone(),
             ffmpeg_executable_path: draft.ffmpeg_executable_path.clone(),
             default_request_headers: draft.default_request_headers.clone(),
             default_cookie: draft.default_cookie.clone(),
@@ -2933,9 +3420,11 @@ impl DownloadApplication {
             show_completion_window: draft.show_completion_window,
             completion_sound_enabled: draft.completion_sound_enabled,
             open_directory_on_completion: draft.open_directory_on_completion,
+            auto_extract_archives_on_completion: draft.auto_extract_archives_on_completion,
             task_removal_deletes_file: draft.task_removal_deletes_file,
             taskbar_progress_overlay: draft.taskbar_progress_overlay.clone(),
             background_speed_limit: draft.background_speed_limit.clone(),
+            aria2_rpc: draft.aria2_rpc.clone(),
         };
         if let Err(error) =
             nxtools_download::DownloadHttpPolicy::from_download_settings(&next_download_settings)
@@ -3048,23 +3537,37 @@ impl DownloadApplication {
         if !self.config.download.default_directory.is_empty() {
             self.default_directory = PathBuf::from(&self.config.download.default_directory);
         }
+        if aria2_rpc_changed
+            || (self.config.download.aria2_rpc.enabled
+                && !matches!(self.aria2_rpc_status, Aria2RpcRuntimeStatus::Listening { .. }))
+        {
+            self.sync_aria2_rpc(cx);
+        }
         self.show_progress_window = self.config.download.show_progress_window;
         self.show_completion_window = self.config.download.show_completion_window;
         let was_editing_taskbar_overlay = self.taskbar_overlay_edit_draft.take().is_some();
         let edit_correlation_id = self.taskbar_overlay_edit_correlation_id.take();
-        match self.apply_taskbar_overlay_placement(correlation_id) {
-            Ok(overlay_correlation_id) => info!(
-                event = "download.taskbar_overlay.accepted",
-                correlation_id = %overlay_correlation_id,
-                settings_correlation_id = %correlation_id,
-                "updated taskbar overlay placement accepted"
-            ),
-            Err(error) => warn!(
-                event = "download.taskbar_overlay.apply_failed",
-                %correlation_id,
-                %error,
-                "download settings saved but taskbar overlay placement failed"
-            ),
+        if self.should_keep_taskbar_overlay_open() {
+            if self.taskbar_overlay_window.is_none() {
+                self.open_taskbar_overlay(cx);
+            } else {
+                match self.apply_taskbar_overlay_placement(correlation_id) {
+                    Ok(overlay_correlation_id) => info!(
+                        event = "download.taskbar_overlay.accepted",
+                        correlation_id = %overlay_correlation_id,
+                        settings_correlation_id = %correlation_id,
+                        "updated taskbar overlay placement accepted"
+                    ),
+                    Err(error) => warn!(
+                        event = "download.taskbar_overlay.apply_failed",
+                        %correlation_id,
+                        %error,
+                        "download settings saved but taskbar overlay placement failed"
+                    ),
+                }
+            }
+        } else if self.taskbar_overlay_window.is_some() && !self.taskbar_overlay_material_ready {
+            self.destroy_taskbar_overlay(correlation_id, cx);
         }
         if was_editing_taskbar_overlay {
             let correlation_id = edit_correlation_id.unwrap_or(correlation_id);
@@ -3076,13 +3579,26 @@ impl DownloadApplication {
             );
         }
         self.refresh(cx);
+        let aria2_rpc_failure = match &self.aria2_rpc_status {
+            Aria2RpcRuntimeStatus::Failed { reason } => Some(reason.clone()),
+            _ => None,
+        };
         self.notifications.update(cx, |notifications, cx| {
-            notifications.show_success(
-                format!("download-settings-saved-{correlation_id}"),
-                "下载设置已保存",
-                "新任务将使用更新后的下载策略。",
-                cx,
-            );
+            if let Some(reason) = aria2_rpc_failure {
+                notifications.show_error(
+                    format!("download-aria2-rpc-failed-{correlation_id}"),
+                    "aria2 RPC 启动失败",
+                    format!("其他下载设置已保存，但本地 aria2 RPC 监听失败：{reason}"),
+                    cx,
+                );
+            } else {
+                notifications.show_success(
+                    format!("download-settings-saved-{correlation_id}"),
+                    "下载设置已保存",
+                    "新任务将使用更新后的下载策略。",
+                    cx,
+                );
+            }
         });
         info!(
             event = "download.settings.apply_succeeded",
@@ -3170,6 +3686,31 @@ impl DownloadApplication {
         if self.handle_browser_store_page(&notification, cx) {
             return;
         }
+        if let PlatformNotification::Event(PlatformEvent::ClipboardCaptured(capture)) =
+            &notification
+            && let Some(text) = capture.text.as_deref()
+        {
+            self.try_capture_url_refresh_from_clipboard(text, cx);
+        }
+        if let PlatformNotification::Event(PlatformEvent::FullscreenStateChanged(state)) =
+            &notification
+        {
+            if self.fullscreen_quiet != state.is_fullscreen {
+                self.fullscreen_quiet = state.is_fullscreen;
+                info!(
+                    event = "download.fullscreen_quiet.changed",
+                    is_fullscreen = state.is_fullscreen,
+                    reason = state.reason.as_str(),
+                    deferred_feedback_count = self.deferred_fullscreen_feedback.len(),
+                    deferred_window_count = self.deferred_fullscreen_task_windows.len(),
+                    "download fullscreen quiet state updated"
+                );
+                if !self.is_fullscreen_quiet_active(cx) {
+                    self.flush_deferred_fullscreen_popups(cx);
+                }
+            }
+            return;
+        }
         if let PlatformNotification::Event(PlatformEvent::ForegroundChanged(foreground)) =
             &notification
         {
@@ -3193,29 +3734,33 @@ impl DownloadApplication {
             return;
         }
         if matches!(&notification, PlatformNotification::Connected) {
+            self.last_synced_tray_download_state = None;
+            self.sync_tray_download_menu_state(cx);
             self.request_task_icons(cx);
             let correlation_id = uuid::Uuid::new_v4();
             self.request_browser_registration(correlation_id, cx);
             self.taskbar_overlay_material_ready = false;
-            match self.apply_taskbar_overlay_placement(correlation_id) {
-                Ok(command_id) => info!(
-                    event = "download.taskbar_overlay.reconnect_restore_accepted",
-                    %correlation_id,
-                    %command_id,
-                    window_handle = self.taskbar_overlay_native_window_handle,
-                    "saved taskbar overlay placement queued after PlatformHost connected"
-                ),
-                Err(error) => warn!(
-                    event = "download.taskbar_overlay.reconnect_restore_failed",
-                    %correlation_id,
-                    %error,
-                    window_handle = self.taskbar_overlay_native_window_handle,
-                    "saved taskbar overlay placement could not be restored after PlatformHost connected"
-                ),
-            }
             if let Some(window) = self.taskbar_overlay_window {
+                match self.apply_taskbar_overlay_placement(correlation_id) {
+                    Ok(command_id) => info!(
+                        event = "download.taskbar_overlay.reconnect_restore_accepted",
+                        %correlation_id,
+                        %command_id,
+                        window_handle = self.taskbar_overlay_native_window_handle,
+                        "saved taskbar overlay placement queued after PlatformHost connected"
+                    ),
+                    Err(error) => warn!(
+                        event = "download.taskbar_overlay.reconnect_restore_failed",
+                        %correlation_id,
+                        %error,
+                        window_handle = self.taskbar_overlay_native_window_handle,
+                        "saved taskbar overlay placement could not be restored after PlatformHost connected"
+                    ),
+                }
                 self.prepare_taskbar_material(window, cx);
                 cx.notify();
+            } else if self.should_keep_taskbar_overlay_open() {
+                self.open_taskbar_overlay(cx);
             }
             return;
         }
@@ -3225,6 +3770,8 @@ impl DownloadApplication {
         } = &notification
         {
             self.taskbar_overlay_material_ready = false;
+            self.fullscreen_quiet = false;
+            self.flush_deferred_fullscreen_popups(cx);
             cx.notify();
             self.foreground_process_id = None;
             let _ = self.apply_background_speed_policy(uuid::Uuid::new_v4());
@@ -3802,6 +4349,7 @@ impl DownloadApplication {
         self.publish_terminal_notifications(&tasks, cx);
         self.tasks = Rc::new(tasks);
         self.queues = snapshot.queues;
+        self.sync_taskbar_overlay_lifecycle(cx);
         self.request_task_icons(cx);
         if refresh_task_detail {
             self.refresh_selected_task_detail(cx);
@@ -3835,6 +4383,7 @@ impl DownloadApplication {
         for task_id in unseen_progress {
             self.retire_controlled_progress(task_id, "task_removed", cx);
         }
+        self.sync_tray_download_menu_state(cx);
         cx.notify();
     }
     fn refresh_open_task_window_for_progress(
@@ -3845,6 +4394,33 @@ impl DownloadApplication {
         if self.task_windows.contains_key(&task_id) {
             self.apply_task_window_directive(task_id, DownloadWindowDirective::RefreshExisting, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_last_event_sequence(&self) -> u64 {
+        self.last_event_sequence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_event_generation(&self) -> u64 {
+        self.event_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_task_snapshot(
+        &self,
+        task_id: DownloadTaskId,
+    ) -> Option<nxtools_download::DownloadTask> {
+        self.task(task_id).map(|entry| entry.task.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_engine_event(
+        &mut self,
+        envelope: DownloadEventEnvelope,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_engine_event(envelope, cx);
     }
 
     fn handle_engine_event(&mut self, envelope: DownloadEventEnvelope, cx: &mut Context<Self>) {
@@ -3958,7 +4534,7 @@ impl DownloadApplication {
         }
         if !sequence_gap && let Some(task_id) = progress_task_id {
             self.refresh_open_task_window_for_progress(task_id, cx);
-            cx.notify();
+            cx.emit(DownloadApplicationEvent::TaskProgressUpdated { task_id });
             return;
         }
         if continuous_state {

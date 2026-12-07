@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use nxtools_extensions::workflow::{
     MAX_TEXT_BYTES, StepProgress, StepState, TextBinding, WorkflowAction, WorkflowDefinition,
-    WorkflowInput, WorkflowOutcome, WorkflowReceipt, WorkflowRole, WorkflowRunResult,
-    WorkflowRunStatus, WorkflowTextSource,
+    WorkflowInput, WorkflowOutcome, WorkflowOutput, WorkflowReceipt, WorkflowRole,
+    WorkflowRunResult, WorkflowRunStatus, WorkflowTextSource, WorkflowValue,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -625,7 +625,7 @@ impl WorkflowEditor {
                             "{} · {}：{}",
                             super::expansion_parameters::output_label(*output),
                             super::variables::type_label(value.value_type()),
-                            super::variables::value_summary(value)
+                            trial_field_value_summary(step.id, *output, value, result)
                         )));
                     }
                 }
@@ -649,6 +649,33 @@ impl WorkflowEditor {
                 .into_any_element(),
         )
     }
+}
+
+pub(super) fn trial_field_value_summary(
+    step_id: Uuid,
+    output: WorkflowOutput,
+    value: &WorkflowValue,
+    result: &WorkflowRunResult,
+) -> String {
+    if output == WorkflowOutput::ErrorMessage
+        && matches!(value, WorkflowValue::Text(text) if !text.is_empty())
+    {
+        let step_error = result
+            .failures
+            .iter()
+            .rev()
+            .find(|failure| failure.step_id == Some(step_id))
+            .or_else(|| {
+                result
+                    .error
+                    .as_ref()
+                    .filter(|error| error.step_id == Some(step_id))
+            });
+        if let Some(error) = step_error {
+            return super::error_code_message(error.code).to_string();
+        }
+    }
+    super::variables::value_summary(value)
 }
 
 pub(super) fn step_state_label(state: StepState) -> &'static str {

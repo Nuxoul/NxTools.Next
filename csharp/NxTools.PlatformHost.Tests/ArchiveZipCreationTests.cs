@@ -148,7 +148,7 @@ internal static class ArchiveZipCreationTests
             foreach (var supplied in new string?[] { null, "wrong synthetic" }) {
                 var (testTerminal, testFrames) = await Run(new(Guid.NewGuid(), "test", Path.Combine(output.FullName, "created.zip"), 0, new { max_entries = 100 }, Password: supplied));
                 var failureCode = testFrames.Single(f => f.GetProperty("op").GetString() == "failure").GetProperty("error_code").GetString();
-                Require(testTerminal.FilesCommitted == 0 && failureCode == (supplied is null ? "PasswordRequired" : "AuthenticationOrDataError"), "created AES missing/wrong password: " + failureCode);
+                Require(testTerminal.FilesCommitted == 0 && failureCode == (supplied is null ? "PasswordRequired" : "WrongPassword"), "created AES missing/wrong password: " + failureCode);
             }
         }
     });
@@ -171,13 +171,38 @@ internal static class ArchiveZipCreationTests
             Require(Call("source_close", file).GetProperty("success").GetBoolean(), "close verifies source");
             File.WriteAllText(path, "edited"); Require(!Call("source_check", file).GetProperty("success").GetBoolean(), "closed source change detected");
         }
-        var roots32 = Enumerable.Range(0, 32).Select(index => Path.Combine(owned.FullName, "root-" + index + ".bin")).ToArray();
-        foreach (var rootPath in roots32) File.WriteAllBytes(rootPath, []);
-        using (var maximumRoots = ArchiveCreationSources.Open(roots32, output.FullName, "roots.zip", 32, 1048576, 1048576, 1048576)) {
-            var reply = System.Text.Json.JsonSerializer.SerializeToElement(maximumRoots.Execute(operation, System.Text.Json.JsonSerializer.SerializeToElement(new { call_id = Guid.NewGuid(), action = "source_roots" })));
-            using var data = System.Text.Json.JsonDocument.Parse(reply.GetProperty("read_data").GetString()!); Require(data.RootElement.GetArrayLength() == 32, "exact source root ceiling");
+        var roots600Dir = Directory.CreateDirectory(Path.Combine(owned.FullName, "roots600"));
+        var roots600 = Enumerable.Range(0, 600).Select(index => Path.Combine(roots600Dir.FullName, "root-" + index + ".bin")).ToArray();
+        foreach (var rootPath in roots600) File.WriteAllBytes(rootPath, []);
+        var overlapTimer = Stopwatch.StartNew();
+        using (var extendedRoots = ArchiveCreationSources.Open(roots600, output.FullName, "roots.zip", 600, 16777216, 1048576, 1048576)) {
+            overlapTimer.Stop();
+            Require(overlapTimer.ElapsedMilliseconds < 10000, $"600-root overlap check too slow ({overlapTimer.ElapsedMilliseconds}ms)");
+            var collected = 0;
+            ulong? nextOffset = null;
+            do {
+                var callObj = nextOffset is { } off
+                    ? System.Text.Json.JsonSerializer.SerializeToElement(new { call_id = Guid.NewGuid(), action = "source_roots", offset = off })
+                    : System.Text.Json.JsonSerializer.SerializeToElement(new { call_id = Guid.NewGuid(), action = "source_roots" });
+                var reply = System.Text.Json.JsonSerializer.SerializeToElement(extendedRoots.Execute(operation, callObj));
+                using var data = System.Text.Json.JsonDocument.Parse(reply.GetProperty("read_data").GetString()!);
+                if (data.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array) { collected += data.RootElement.GetArrayLength(); nextOffset = null; }
+                else {
+                    collected += data.RootElement.GetProperty("items").GetArrayLength();
+                    nextOffset = data.RootElement.TryGetProperty("next_offset", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.Number ? n.GetUInt64() : null;
+                }
+            } while (nextOffset is not null);
+            Require(collected == 600, $"expected 600 source roots, got {collected}");
         }
-        try { using var excess = ArchiveCreationSources.Open(roots32.Concat(new[] { path }).ToArray(), output.FullName, "roots.zip", 100, 1048576, 1048576, 1048576); throw new InvalidOperationException("33 source roots admitted"); }
+        // Hardlink alias to an already-admitted root among 600 must still be detected by cached identity HashSet.
+        var hardlinkPath = Path.Combine(roots600Dir.FullName, "alias-hardlink.bin");
+        using (var linkProc = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /H \"{hardlinkPath}\" \"{roots600[0]}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!) {
+            await linkProc.StandardOutput.ReadToEndAsync(); await linkProc.StandardError.ReadToEndAsync(); await linkProc.WaitForExitAsync();
+            Require(linkProc.ExitCode == 0, "owned hardlink creation");
+        }
+        try { using var dupHardlink = ArchiveCreationSources.Open(roots600.Append(hardlinkPath).ToArray(), output.FullName, "roots.zip", 700, 16777216, 1048576, 1048576); throw new InvalidOperationException("hardlink overlap among 600 roots admitted"); }
+        catch (ArchiveOutputException failure) { Require(failure.Stage == "invalid_source", "hardlink overlap refused as invalid_source"); }
+        try { using var excess = ArchiveCreationSources.Open(Enumerable.Range(0, 4097).Select(i => Path.Combine(owned.FullName, "ov-" + i + ".bin")).ToArray(), output.FullName, "roots.zip", 5000, 16777216, 1048576, 1048576); throw new InvalidOperationException("4097 source roots admitted"); }
         catch (ArchiveOutputException failure) { Require(failure.Stage == "session_entry_limit", "root budget typing"); }
         foreach (var mode in new[] { "self", "junction", "invalid_glob" }) {
             var local = Directory.CreateDirectory(Path.Combine(owned.FullName, Guid.NewGuid().ToString("N"))); File.WriteAllText(Path.Combine(local.FullName, "keep.txt"), "source");

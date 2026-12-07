@@ -250,16 +250,24 @@ fn handle_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let result = receive_upload(&mut stream, staging_root, registry);
-    let (status, reason) = match result {
-        Ok(()) => (204, "No Content"),
-        Err(UploadFailure::NotFound) => (404, "Not Found"),
-        Err(UploadFailure::Busy) => (429, "Too Many Requests"),
-        Err(UploadFailure::Invalid) => (400, "Bad Request"),
-        Err(UploadFailure::Io) => (500, "Internal Server Error"),
+    let response = match result {
+        Ok(UploadSuccess::Preflight) => {
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 60\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        }
+        other => {
+            let (status, reason) = match other {
+                Ok(UploadSuccess::Uploaded) => (204, "No Content"),
+                Ok(UploadSuccess::Preflight) => unreachable!(),
+                Err(UploadFailure::NotFound) => (404, "Not Found"),
+                Err(UploadFailure::Busy) => (429, "Too Many Requests"),
+                Err(UploadFailure::Invalid) => (400, "Bad Request"),
+                Err(UploadFailure::Io) => (500, "Internal Server Error"),
+            };
+            format!(
+                "HTTP/1.1 {status} {reason}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        }
     };
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
     // Windows sends RST - which can destroy a response the peer has already
@@ -278,6 +286,12 @@ fn handle_connection(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadSuccess {
+    Uploaded,
+    Preflight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadFailure {
     Invalid,
     NotFound,
@@ -289,18 +303,25 @@ fn receive_upload(
     stream: &mut TcpStream,
     staging_root: &Path,
     registry: &Arc<Mutex<UploadRegistry>>,
-) -> Result<(), UploadFailure> {
+) -> Result<UploadSuccess, UploadFailure> {
     let header = read_header(stream)?;
     let header_text = std::str::from_utf8(&header).map_err(|_| UploadFailure::Invalid)?;
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().ok_or(UploadFailure::Invalid)?;
     let mut request = request_line.split_whitespace();
-    if request.next() != Some("POST") {
-        return Err(UploadFailure::NotFound);
-    }
+    let method = request.next().ok_or(UploadFailure::Invalid)?;
     let path = request.next().ok_or(UploadFailure::Invalid)?;
     if request.next() != Some("HTTP/1.1") || request.next().is_some() {
         return Err(UploadFailure::Invalid);
+    }
+    if method == "OPTIONS" {
+        if !is_valid_preflight_path(path) {
+            return Err(UploadFailure::NotFound);
+        }
+        return Ok(UploadSuccess::Preflight);
+    }
+    if method != "POST" {
+        return Err(UploadFailure::NotFound);
     }
     let content_length = lines
         .find_map(|line| {
@@ -387,7 +408,7 @@ fn receive_upload(
             "bounded browser Blob upload completed"
         );
     }
-    Ok(())
+    Ok(UploadSuccess::Uploaded)
 }
 
 fn read_header(stream: &mut TcpStream) -> Result<Vec<u8>, UploadFailure> {
@@ -405,17 +426,34 @@ fn read_header(stream: &mut TcpStream) -> Result<Vec<u8>, UploadFailure> {
     Err(UploadFailure::Invalid)
 }
 
-fn parse_capability_path(path: &str) -> Option<(Uuid, &str, u64)> {
-    let (route, query) = path.split_once('?')?;
-    let offset = query.strip_prefix("offset=")?.parse::<u64>().ok()?;
+fn parse_capability_route(route: &str) -> Option<(Uuid, &str)> {
     let segments = route.split('/').collect::<Vec<_>>();
     if segments.len() != 5 || segments[1] != "nxtools" || segments[2] != "blob" {
         return None;
     }
     let id = Uuid::parse_str(segments[3]).ok()?;
     let token = segments[4];
-    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then_some((id, token, offset))
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some((id, token))
+}
+
+fn is_valid_preflight_path(path: &str) -> bool {
+    match path.split_once('?') {
+        Some((route, query)) => {
+            parse_capability_route(route).is_some()
+                && query
+                    .strip_prefix("offset=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some()
+        }
+        None => parse_capability_route(path).is_some(),
+    }
+}
+
+fn parse_capability_path(path: &str) -> Option<(Uuid, &str, u64)> {
+    let (route, query) = path.split_once('?')?;
+    let offset = query.strip_prefix("offset=")?.parse::<u64>().ok()?;
+    let (id, token) = parse_capability_route(route)?;
+    Some((id, token, offset))
 }
 
 fn claim_upload(
@@ -1018,6 +1056,106 @@ mod tests {
         drop(registry);
         assert!(temporary.is_dir());
         std::fs::remove_dir_all(directory).expect("remove Blob staging fixture");
+    }
+
+    #[test]
+    fn options_preflight_returns_cors_pna_headers_without_consuming_capability() {
+        let directory = unique_test_directory();
+        let service = BlobUploadService::start(&directory).expect("start Blob upload service");
+        let correlation_id = super::Uuid::new_v4();
+        let handoff_id = super::Uuid::new_v4();
+        let capability = service
+            .prepare(10, correlation_id, handoff_id)
+            .expect("prepare Blob capability");
+
+        let preflight = send_options(&service, &format!("{}?offset=0", capability.path));
+        assert!(
+            preflight.starts_with("HTTP/1.1 204 No Content\r\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("Access-Control-Allow-Origin: *\r\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("Access-Control-Allow-Methods: POST, OPTIONS\r\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("Access-Control-Allow-Headers: Content-Type\r\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("Access-Control-Allow-Private-Network: true\r\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("Access-Control-Max-Age: 60\r\n"),
+            "{preflight}"
+        );
+        assert!(
+            preflight.contains("Cache-Control: no-store\r\n"),
+            "{preflight}"
+        );
+
+        {
+            let registry = service.registry.lock().expect("lock upload registry");
+            assert_eq!(registry.active, 0);
+            let upload = registry
+                .pending
+                .get(&capability.id)
+                .expect("capability must remain pending after preflight");
+            assert_eq!(upload.state, super::UploadState::Pending);
+            assert_eq!(upload.received, 0);
+        }
+        assert!(
+            !directory
+                .join(format!("{}.uploading", capability.id))
+                .exists()
+        );
+
+        let invalid_route = send_options(&service, "/not-blob/path");
+        assert!(
+            invalid_route.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{invalid_route}"
+        );
+        let invalid_token = send_options(
+            &service,
+            &format!("/nxtools/blob/{}/short?offset=0", capability.id),
+        );
+        assert!(
+            invalid_token.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{invalid_token}"
+        );
+
+        let chunk_one = post_blob(&service, &capability.path, 0, b"hello");
+        assert!(chunk_one.starts_with("HTTP/1.1 204"), "{chunk_one}");
+        let chunk_two = post_blob(&service, &capability.path, 5, b"world");
+        assert!(chunk_two.starts_with("HTTP/1.1 204"), "{chunk_two}");
+        let candidate = service
+            .commit_candidate(capability.id, 10, correlation_id, handoff_id)
+            .expect("commit candidate after preflight + chunked upload");
+        assert!(candidate.registered);
+        assert_eq!(
+            std::fs::read(&candidate.path).expect("read staged Blob"),
+            b"helloworld"
+        );
+        std::fs::remove_dir_all(directory).expect("remove Blob staging fixture");
+    }
+
+    fn send_options(service: &BlobUploadService, target: &str) -> String {
+        let mut stream = TcpStream::connect(service.address()).expect("connect for OPTIONS");
+        write!(
+            stream,
+            "OPTIONS {target} HTTP/1.1\r\nHost: {}\r\nOrigin: https://example.test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n",
+            service.address(),
+        )
+        .expect("write OPTIONS headers");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read OPTIONS response");
+        response
     }
 
     fn post_blob(service: &BlobUploadService, path: &str, offset: u64, body: &[u8]) -> String {

@@ -2849,6 +2849,71 @@ fn step4_drop_add_uses_format_neutral_dialog_and_cancel_has_no_edit(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn drop_add_utf8_overflow_shows_limit_reason_not_stale_connection(cx: &mut gpui_kit::TestAppContext) {
+    let (owner, _endpoint, id, snapshot) = preview_fixture(cx);
+    let archive_path_len = owner.update(cx, |app, cx| {
+        let slot = app.windows.get_mut(&id).expect("browser");
+        let browser = slot.browser.as_mut().expect("context");
+        browser.format = "Tar".into();
+        browser.tar_edit =
+            Some(nxtools_protocol::archive_browser::TarEditEligibility { refusal: None });
+        let browser = browser.clone();
+        let view = slot.view.upgrade().expect("view");
+        slot.window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    let entries = view.model.as_ref().expect("model").entries.clone();
+                    view.install(snapshot, entries, "Tar".into(), window, cx);
+                    view.bind_edit_context(&browser, cx);
+                    assert_eq!(view.edit_reason(), None, "browser must be edit-eligible before drop");
+                })
+            })
+            .expect("window");
+        slot.path.to_str().expect("utf8 archive path").len()
+    });
+    assert!(archive_path_len >= 10);
+    // Build dropped paths whose own UTF-8 sum fits MAX_ARCHIVE_SOURCE_UTF8_BYTES,
+    // but adding the archive's own path pushes Add over MAX_ARCHIVE_SOURCE_UTF8_BYTES.
+    let max_utf8 = nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_UTF8_BYTES;
+    let mut dropped = Vec::<std::path::PathBuf>::new();
+    let mut total = 0usize;
+    let mut index = 0usize;
+    while total + 32_000 <= max_utf8 {
+        let p = format!(r"C:\d{index:02}\{}", "x".repeat(31_990));
+        total += p.len();
+        dropped.push(p.into());
+        index += 1;
+    }
+    let remainder = max_utf8 - total;
+    if remainder > 10 {
+        let tail = format!(r"C:\t\{}", "x".repeat(remainder - 5));
+        total += tail.len();
+        dropped.push(tail.into());
+    }
+    assert!(total <= max_utf8 && total + archive_path_len > max_utf8);
+    let window = owner.read_with(cx, |app, _| app.windows[&id].window);
+    let mut surface = gpui_kit::VisualTestContext::from_window(window, cx);
+    owner.update(&mut surface, |app, cx| {
+        app.handle_drop(id, dropped, window, cx)
+    });
+    surface.run_until_parked();
+    surface.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let nodes = gpui_kit::base::test_support::snapshots(window);
+        let labels = nodes
+            .iter()
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert!(
+            labels.iter().any(|label| {
+                label.contains("路径总长度超出单次限制") && !label.contains("连接已失效")
+            }),
+            "drop-add UTF-8 overflow must report explicit size limit, not stale connection; labels={labels:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn step4_committed_edit_refresh_restores_folder_and_new_name_not_old_ordinal(
     cx: &mut TestAppContext,
 ) {

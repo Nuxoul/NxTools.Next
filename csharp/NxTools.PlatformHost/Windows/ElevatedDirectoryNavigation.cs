@@ -33,6 +33,7 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
     private readonly IPlatformLog _log;
     private readonly CancellationTokenSource _shutdown = new();
     private HelperConnection? _connection;
+    private TaskCompletionSource<bool>? _rendezvousSignal;
     private bool _rendezvousInProgress;
     private int _rendezvousFailures;
     private bool _disposed;
@@ -45,7 +46,19 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
         _log = log;
         _inputPlatform = inputPlatform ?? new ElevatedInputClientPlatform();
         _inputClock = inputClock ?? (() => Environment.TickCount64);
-        TryBeginRendezvous();
+    }
+
+    internal void EnsureElevatedDemand() => EnsureRendezvous();
+
+    internal bool HasPendingOrConnectedRendezvousForTest
+    {
+        get
+        {
+            lock (_connectionGate)
+            {
+                return _connection is not null || _rendezvousInProgress;
+            }
+        }
     }
 
     public DirectoryNavigationContext? TryCapture(ForegroundContext foreground)
@@ -95,9 +108,13 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
 
     private ElevatedDirectoryHelperResponse? SendRequest(
         ElevatedDirectoryHelperRequest request,
-        TimeSpan timeout, out bool dispatched)
+        TimeSpan timeout, out bool dispatched, bool waitForRendezvous = false)
     {
         dispatched = false;
+        if (waitForRendezvous)
+        {
+            WaitForConnectionIfNeeded(timeout);
+        }
         lock (_requestGate)
         {
             HelperConnection? connection;
@@ -158,6 +175,42 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
         }
     }
 
+    private void WaitForConnectionIfNeeded(TimeSpan timeout)
+    {
+        Task<bool>? signal = null;
+        lock (_connectionGate)
+        {
+            if (_disposed || _connection is not null)
+            {
+                return;
+            }
+        }
+        EnsureRendezvous();
+        lock (_connectionGate)
+        {
+            if (_disposed || _connection is not null)
+            {
+                return;
+            }
+            signal = _rendezvousSignal?.Task;
+        }
+        if (signal is null)
+        {
+            return;
+        }
+        var waitBudget = TimeSpan.FromMilliseconds(Math.Min(1_500, Math.Max(50, (int)timeout.TotalMilliseconds)));
+        try
+        {
+            _ = signal.Wait(waitBudget, _shutdown.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (AggregateException)
+        {
+        }
+    }
+
     private void TryBeginRendezvous()
     {
         lock (_connectionGate)
@@ -170,6 +223,10 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
                 return;
             }
             _rendezvousInProgress = true;
+            if (_rendezvousSignal is null || _rendezvousSignal.Task.IsCompleted)
+            {
+                _rendezvousSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
         try
         {
@@ -276,18 +333,22 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
                     "the elevated directory helper handshake was rejected");
             }
             var connection = new HelperConnection(server, reader, writer, hello.ProcessId);
+            TaskCompletionSource<bool>? readySignal;
             lock (_connectionGate)
             {
                 if (_disposed)
                 {
                     connection.Dispose();
+                    _rendezvousSignal?.TrySetResult(false);
                     return;
                 }
                 _connection?.Dispose();
                 _connection = connection;
                 _rendezvousInProgress = false;
                 _rendezvousFailures = 0;
+                readySignal = _rendezvousSignal;
             }
+            readySignal?.TrySetResult(true);
             ObserveHelperExit(connection);
             StartInputConfiguration();
             _log.Write("info", "elevated_directory_helper.connected", fields:
@@ -296,10 +357,13 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             server.Dispose();
+            TaskCompletionSource<bool>? cancelSignal;
             lock (_connectionGate)
             {
                 _rendezvousInProgress = false;
+                cancelSignal = _rendezvousSignal;
             }
+            cancelSignal?.TrySetResult(false);
         }
         catch (Exception error) when (
             error is IOException or
@@ -316,16 +380,24 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
     {
         int failureCount;
         var shouldRetry = false;
+        TaskCompletionSource<bool>? terminalSignal = null;
         lock (_connectionGate)
         {
             _rendezvousInProgress = false;
             if (_disposed)
             {
+                terminalSignal = _rendezvousSignal;
+                terminalSignal?.TrySetResult(false);
                 return;
             }
             failureCount = ++_rendezvousFailures;
             shouldRetry = failureCount < MaximumRendezvousAttempts;
+            if (!shouldRetry)
+            {
+                terminalSignal = _rendezvousSignal;
+            }
         }
+        terminalSignal?.TrySetResult(false);
         _log.Write("warning", "elevated_directory_helper.connection_failed", fields:
             HelperConnectionFailureDiagnosticFields(
                 helperProcessId,
@@ -417,6 +489,7 @@ internal sealed partial class ElevatedDirectoryNavigationClient :
             _connection?.Dispose();
             _connection = null;
             ClearInputOwner();
+            _rendezvousSignal?.TrySetResult(false);
         }
         _shutdown.Dispose();
     }

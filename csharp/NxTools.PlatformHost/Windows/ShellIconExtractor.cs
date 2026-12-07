@@ -165,7 +165,7 @@ internal static class ShellIconExtractor
             cancellationToken.ThrowIfCancellationRequested();
             if (target.IsNamespace)
             {
-                var bitmap = (imageFactory ?? new ShellItemImageFactory()).Load(
+                using var bitmap = (imageFactory ?? new ShellItemImageFactory()).Load(
                     target.Path, command.Size, cancellationToken, out var status);
                 if (bitmap is null)
                 {
@@ -206,11 +206,7 @@ internal static class ShellIconExtractor
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var bitmap = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                    iconHandle,
-                    System.Windows.Int32Rect.Empty,
-                    System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
-                bitmap.Freeze();
+                using var bitmap = NativeBitmapPng.FromHIcon(iconHandle);
                 return WritePng(bitmap, destination, cancellationToken);
             }
             catch (ExternalException error)
@@ -234,14 +230,12 @@ internal static class ShellIconExtractor
             "shell_icon_cache_failed", NativeErrorCode: nativeErrorCode);
     }
 
-    private static bool WritePng(System.Windows.Media.Imaging.BitmapSource bitmap,
+    private static bool WritePng(System.Drawing.Bitmap bitmap,
         string destination, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
         using var output = File.Create(destination);
-        encoder.Save(output);
+        bitmap.Save(output, System.Drawing.Imaging.ImageFormat.Png);
         cancellationToken.ThrowIfCancellationRequested();
         return true;
     }
@@ -251,14 +245,15 @@ internal static class ShellIconExtractor
         try
         {
             using var stream = File.OpenRead(path);
-            var decoder = new System.Windows.Media.Imaging.PngBitmapDecoder(stream,
-                System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-                System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-            return decoder.Frames.Count == 1 && decoder.Frames[0].PixelWidth is > 0 and <= 256
-                && decoder.Frames[0].PixelHeight is > 0 and <= 256;
+            using var image = System.Drawing.Image.FromStream(stream,
+                useEmbeddedColorManagement: false,
+                validateImageData: true);
+            return image.RawFormat.Equals(System.Drawing.Imaging.ImageFormat.Png)
+                && image.Width is > 0 and <= 256
+                && image.Height is > 0 and <= 256;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-            or NotSupportedException or FileFormatException or ArgumentException or ExternalException)
+            or NotSupportedException or ArgumentException or ExternalException)
         {
             return false;
         }
@@ -287,21 +282,18 @@ internal static class ShellIconExtractor
         return result == IntPtr.Zero ? IntPtr.Zero : info.IconHandle;
     }
 
-    internal static bool HasSmallArtworkOnJumboCanvas(System.Windows.Media.Imaging.BitmapSource bitmap)
+    internal static bool HasSmallArtworkOnJumboCanvas(System.Drawing.Bitmap bitmap)
     {
-        if (bitmap.PixelWidth <= 48 || bitmap.PixelHeight <= 48) return false;
-        var pixels = new byte[bitmap.PixelWidth * bitmap.PixelHeight * 4];
-        var bgra = new System.Windows.Media.Imaging.FormatConvertedBitmap(bitmap,
-            System.Windows.Media.PixelFormats.Bgra32, null, 0);
-        bgra.CopyPixels(pixels, bitmap.PixelWidth * 4, 0);
-        var left = bitmap.PixelWidth;
-        var top = bitmap.PixelHeight;
+        if (bitmap.Width <= 48 || bitmap.Height <= 48) return false;
+        var pixels = NativeBitmapPng.CopyBgra32Pixels(bitmap);
+        var left = bitmap.Width;
+        var top = bitmap.Height;
         var right = -1;
         var bottom = -1;
-        for (var y = 0; y < bitmap.PixelHeight; y++)
-        for (var x = 0; x < bitmap.PixelWidth; x++)
+        for (var y = 0; y < bitmap.Height; y++)
+        for (var x = 0; x < bitmap.Width; x++)
         {
-            if (pixels[(y * bitmap.PixelWidth + x) * 4 + 3] == 0) continue;
+            if (pixels[(y * bitmap.Width + x) * 4 + 3] == 0) continue;
             left = Math.Min(left, x);
             right = Math.Max(right, x);
             top = Math.Min(top, y);
@@ -342,9 +334,7 @@ internal static class ShellIconExtractor
     {
         try
         {
-            var bitmap = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                icon, System.Windows.Int32Rect.Empty,
-                System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+            using var bitmap = NativeBitmapPng.FromHIcon(icon);
             return HasSmallArtworkOnJumboCanvas(bitmap);
         }
         catch (ExternalException) { return false; }

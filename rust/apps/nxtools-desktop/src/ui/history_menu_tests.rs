@@ -53,9 +53,11 @@ impl Render for HistoryMenuFixture {
                     title: "按行去重".into(),
                 }],
                 ocr_available: self.ocr_available,
+                paste_queue_position: None,
                 suppressed_summon_modifiers: Rc::new(std::cell::Cell::new(
                     gpui_kit::Modifiers::default(),
                 )),
+                scroll_hover_recovery: Rc::new(std::cell::Cell::new(false)),
             },
         )
     }
@@ -285,7 +287,11 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
         surface.refresh().expect("open context menu");
     };
 
-    // Pack not installed: image menu must omit OCR item completely.
+    // Pack not installed: image menu and hover toolbar must omit OCR item completely.
+    assert!(
+        surface.debug_bounds("clipboard-item-action-0-ocr").is_none(),
+        "OCR hover toolbar action must stay hidden while the optional pack is not installed"
+    );
     open(surface);
     assert!(
         surface.debug_bounds("clipboard-menu-ocr").is_none(),
@@ -294,12 +300,27 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
     surface.simulate_keystrokes("escape");
     surface.refresh().expect("close context menu");
 
-    // Pack installed: image menu exposes OCR item and dispatches RecognizeText.
+    // Pack installed: image hover toolbar AND menu expose OCR and dispatch RecognizeText.
     fixture.update(surface, |fixture, cx| {
         fixture.ocr_available = true;
         cx.notify();
     });
     surface.refresh().expect("refresh installed state");
+    let row = surface
+        .debug_bounds("history-row-slot-0")
+        .expect("image history row");
+    surface.simulate_mouse_move(row.center(), None, Default::default());
+    surface.refresh().expect("hover image row to reveal toolbar");
+    let toolbar_ocr_bounds = surface
+        .debug_bounds("clipboard-item-action-0-ocr")
+        .expect("installed pack must expose OCR action on image card hover toolbar");
+    surface.simulate_click(toolbar_ocr_bounds.center(), Default::default());
+    assert_eq!(
+        management.borrow().as_slice(),
+        &[ClipboardItemAction::RecognizeText]
+    );
+    management.borrow_mut().clear();
+
     open(surface);
     let ocr_bounds = surface
         .debug_bounds("clipboard-menu-ocr")
@@ -319,6 +340,10 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
             cx.notify();
         });
         surface.refresh().expect("refresh non-image kind");
+        assert!(
+            surface.debug_bounds("clipboard-item-action-0-ocr").is_none(),
+            "OCR hover toolbar action must never appear on non-image kind {kind:?}"
+        );
         open(surface);
         assert!(
             surface.debug_bounds("clipboard-menu-ocr").is_none(),
@@ -327,4 +352,98 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
         surface.simulate_keystrokes("escape");
         surface.refresh().expect("close context menu");
     }
+}
+
+#[gpui_kit::test]
+fn history_menu_exposes_quick_actions_save_image_and_paste_queue_actions(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let management = Rc::new(RefCell::new(Vec::new()));
+    let mut json_item = item();
+    json_item.text = r#"{"b":2,"a":1}"#.into();
+
+    let fixture = cx.new({
+        let actions = actions.clone();
+        let management = management.clone();
+        move |_| HistoryMenuFixture {
+            item: json_item,
+            ocr_available: false,
+            actions,
+            management,
+        }
+    });
+    let content = fixture.clone();
+    let (_, surface) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(300.0), px(440.0)));
+        Root::new(content, window, cx)
+    });
+    surface.simulate_resize(size(px(300.0), px(440.0)));
+    let open = |surface: &mut gpui_kit::VisualTestContext| {
+        let row = surface
+            .debug_bounds("history-row-slot-0")
+            .expect("history row");
+        surface.simulate_mouse_down(
+            row.center(),
+            gpui_kit::MouseButton::Right,
+            Default::default(),
+        );
+        surface.simulate_mouse_up(
+            row.center(),
+            gpui_kit::MouseButton::Right,
+            Default::default(),
+        );
+        surface.refresh().expect("open context menu");
+    };
+
+    // Toggle paste queue action.
+    open(surface);
+    let queue_bounds = surface
+        .debug_bounds("clipboard-menu-paste-queue")
+        .expect("paste queue action");
+    surface.simulate_click(queue_bounds.center(), Default::default());
+    assert_eq!(
+        management.borrow().as_slice(),
+        &[ClipboardItemAction::TogglePasteQueue]
+    );
+    management.borrow_mut().clear();
+
+    // JSON quick action submenu item.
+    open(surface);
+    let quick_menu = surface
+        .debug_bounds("clipboard-menu-quick-actions")
+        .expect("quick actions submenu");
+    surface.simulate_mouse_move(quick_menu.center(), None, Default::default());
+    surface.refresh().expect("open quick actions submenu");
+    let pretty_bounds = surface
+        .debug_bounds("clipboard-menu-quick-json_pretty")
+        .expect("json pretty item");
+    surface.simulate_click(pretty_bounds.center(), Default::default());
+    assert_eq!(
+        management.borrow().as_slice(),
+        &[ClipboardItemAction::QuickAction(
+            nxtools_clipboard::ClipboardQuickAction::JsonPretty
+        )]
+    );
+    management.borrow_mut().clear();
+
+    // Image row exposes "图片另存为…".
+    fixture.update(surface, |fixture, cx| {
+        fixture.item.kind = ClipboardKind::Image;
+        fixture.item.text.clear();
+        fixture.item.image_path = "C:\\Synthetic\\pic.png".into();
+        cx.notify();
+    });
+    surface.refresh().expect("refresh image item");
+    open(surface);
+    let save_bounds = surface
+        .debug_bounds("clipboard-menu-save-image")
+        .expect("save image menu item");
+    surface.simulate_click(save_bounds.center(), Default::default());
+    assert_eq!(
+        management.borrow().as_slice(),
+        &[ClipboardItemAction::SaveImageAs]
+    );
 }

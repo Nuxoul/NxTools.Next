@@ -630,6 +630,55 @@ impl QuickLaunchPanel {
             self.activate_selected(action, QuickLaunchActionTrigger::Shortcut, cx);
             return true;
         }
+        if self.action_mode.is_none()
+            && !self.recent_directory_mode
+            && modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+            && key.eq_ignore_ascii_case("c")
+        {
+            let has_text_selection = self.search_input.update(cx, |state, cx| {
+                state
+                    .selected_text_range(false, window, cx)
+                    .is_some_and(|selection| !selection.range.is_empty())
+            });
+            if has_text_selection || self.search_pending {
+                return false;
+            }
+            if let Some(copy_action) = self
+                .results
+                .get(self.selected)
+                .and_then(quick_launch_copy_action)
+            {
+                self.dismiss_preview(cx);
+                self.activate_selected(copy_action, QuickLaunchActionTrigger::Shortcut, cx);
+                return true;
+            }
+            return false;
+        }
+        if !self.recent_directory_mode
+            && ((modifiers.control
+                && !modifiers.alt
+                && !modifiers.shift
+                && !modifiers.platform
+                && key.eq_ignore_ascii_case("k"))
+                || (modifiers.alt
+                    && !modifiers.control
+                    && !modifiers.shift
+                    && !modifiers.platform
+                    && key.eq_ignore_ascii_case("enter")))
+        {
+            if self.action_mode.is_some() {
+                self.exit_action_mode(window, cx);
+                return true;
+            }
+            if !self.results.is_empty() && !self.search_pending {
+                self.enter_action_mode(self.selected, window, cx);
+                return true;
+            }
+            return false;
+        }
         if modifiers.modified() {
             return false;
         }
@@ -665,6 +714,14 @@ impl QuickLaunchPanel {
             self.move_selection(1, window, cx);
             return true;
         }
+        if key.eq_ignore_ascii_case("pageup") {
+            self.move_page(-1, window, cx);
+            return true;
+        }
+        if key.eq_ignore_ascii_case("pagedown") {
+            self.move_page(1, window, cx);
+            return true;
+        }
         if self.action_mode.is_some()
             && (key.eq_ignore_ascii_case("left") || key.eq_ignore_ascii_case("backspace"))
             && self.search_input.read(cx).value().is_empty()
@@ -694,20 +751,75 @@ impl QuickLaunchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_preview(cx);
-        if let Some(mode) = self.action_mode.as_mut() {
-            mode.move_selection(delta);
-            self.pointer_selection_gate.reset();
-            self.action_scroll
-                .scroll_to_item(mode.selected().saturating_add(1));
+        if self.action_mode.is_some() {
+            self.dismiss_preview(cx);
+            if let Some(mode) = self.action_mode.as_mut() {
+                mode.move_selection(delta);
+                let scroll_target = mode.selected().saturating_add(1);
+                self.pointer_selection_gate.reset();
+                self.action_scroll.scroll_to_item(scroll_target);
+            }
             cx.notify();
             return;
         }
         if self.results.is_empty() || self.search_pending {
+            self.dismiss_preview(cx);
             return;
         }
         let count = self.results.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(count) as usize;
+        self.selection_explicit = true;
+        self.pointer_selection_gate.reset();
+        self.result_scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Center);
+        self.schedule_keyboard_selection_preview(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn move_page(
+        &mut self,
+        direction: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const DEFAULT_PAGE_STEP: usize = 8;
+        if self.action_mode.is_some() {
+            self.dismiss_preview(cx);
+            let scroll_target = if let Some(mode) = self.action_mode.as_mut() {
+                if !mode.move_page(direction, DEFAULT_PAGE_STEP) {
+                    return;
+                }
+                Some(mode.selected().saturating_add(1))
+            } else {
+                None
+            };
+            if let Some(scroll_target) = scroll_target {
+                self.pointer_selection_gate.reset();
+                self.action_scroll.scroll_to_item(scroll_target);
+                cx.notify();
+            }
+            return;
+        }
+        if self.results.is_empty() || self.search_pending {
+            self.dismiss_preview(cx);
+            return;
+        }
+        let step = if self.visible_result_range.is_empty() {
+            DEFAULT_PAGE_STEP
+        } else {
+            self.visible_result_range.len().max(1)
+        };
+        let next = if direction < 0 {
+            self.selected.saturating_sub(step)
+        } else {
+            self.selected
+                .saturating_add(step)
+                .min(self.results.len().saturating_sub(1))
+        };
+        if next == self.selected {
+            return;
+        }
+        self.selected = next;
         self.selection_explicit = true;
         self.pointer_selection_gate.reset();
         self.result_scroll
@@ -2002,6 +2114,8 @@ impl Render for QuickLaunchPanel {
                         QUICK_LAUNCH_EMPTY_RESULTS_LABEL,
                         if recent_modified_filter(&query).is_some() {
                             "输入 recent: 后可加文件名筛选；旧索引缺少修改时间时需重建索引。"
+                        } else if window_switcher_filter(&query).is_some() {
+                            "输入 w: 或 win: 后可按窗口标题或进程名筛选。"
                         } else {
                             "尝试缩短关键词，或输入 recent: 查看最近修改文件。"
                         },

@@ -876,6 +876,7 @@ impl MainWindow {
                     .min_h_0()
                     .child(
                         Settings::new("clipboard-official-settings")
+                            .state(&self.clipboard_settings_state)
                             .sidebar_width(px(196.0))
                             .sidebar_size_range(px(180.0)..px(240.0))
                             .with_group_variant(GroupBoxVariant::Fill)

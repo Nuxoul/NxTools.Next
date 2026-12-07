@@ -442,7 +442,7 @@ fn preadmitted_session_rejects_non_hello_before_state_or_ack() {
         output.is_empty(),
         "invalid handshake cannot publish HelloAck"
     );
-    assert!(service.active_generation.is_none());
+    assert_eq!(service.active_generations, [None, None]);
 }
 
 #[test]
@@ -3936,6 +3936,357 @@ fn launcher_stream_preserves_empty_and_homophone_fallback() {
             expected
         );
     }
+}
+
+#[test]
+fn channel_scoped_generation_does_not_drop_normal_search_after_high_bit_channel() {
+    let mut service = IndexerService::from_volume_descriptors([]);
+    let search = |generation| {
+        Envelope::new(Message::IndexerCommand(IndexerCommand::Search(
+            IndexSearchRequest {
+                generation,
+                query: "report".into(),
+                limit: 20,
+                context: IndexSearchContext::default(),
+            },
+        )))
+    };
+
+    let ch1_first = service.handle(search(1 | (1 << 63)));
+    let ch0_next = service.handle(search(2));
+    let ch0_stale = service.handle(search(1));
+    let ch1_next = service.handle(search(3 | (1 << 63)));
+    let ch1_stale = service.handle(search(2 | (1 << 63)));
+
+    assert!(matches!(
+        ch1_first.as_slice(),
+        [Envelope {
+            message: Message::IndexerEvent(IndexerEvent::SearchBatch(batch)),
+            ..
+        }] if batch.generation == (1 | (1 << 63)) && batch.complete
+    ));
+    assert!(matches!(
+        ch0_next.as_slice(),
+        [Envelope {
+            message: Message::IndexerEvent(IndexerEvent::SearchBatch(batch)),
+            ..
+        }] if batch.generation == 2 && batch.complete
+    ));
+    assert!(ch0_stale.is_empty());
+    assert!(matches!(
+        ch1_next.as_slice(),
+        [Envelope {
+            message: Message::IndexerEvent(IndexerEvent::SearchBatch(batch)),
+            ..
+        }] if batch.generation == (3 | (1 << 63)) && batch.complete
+    ));
+    assert!(ch1_stale.is_empty());
+
+    service.begin_client_session();
+    assert!(!service.handle(search(1)).is_empty());
+    assert!(!service.handle(search(1 | (1 << 63))).is_empty());
+
+    let (input, receiver) = mpsc::channel();
+    input
+        .send(m4_hello().encode_line().expect("hello").into_bytes())
+        .expect("send hello");
+    let first = search(1 | (1 << 63));
+    let second = search(2);
+    input
+        .send(first.encode_line().expect("ch1 search").into_bytes())
+        .expect("send ch1");
+    input
+        .send(second.encode_line().expect("ch0 search").into_bytes())
+        .expect("send ch0");
+
+    let output = SharedWriter::default();
+    let observed = output.clone();
+    let session = thread::spawn(move || {
+        serve_with_scanner(
+            BufReader::new(ChannelReader::new(receiver)),
+            observed,
+            IndexerService::from_volume_descriptors([]),
+            Arc::new(|_| anyhow::bail!("unexpected scan")),
+        )
+    });
+
+    wait_for_frame(&output, |frame| {
+        frame.correlation_id == Some(first.id)
+            && matches!(
+                &frame.message,
+                Message::IndexerEvent(IndexerEvent::SearchBatch(batch))
+                    if batch.generation == (1 | (1 << 63)) && batch.complete
+            )
+    });
+    wait_for_frame(&output, |frame| {
+        frame.correlation_id == Some(second.id)
+            && matches!(
+                &frame.message,
+                Message::IndexerEvent(IndexerEvent::SearchBatch(batch))
+                    if batch.generation == 2 && batch.complete
+            )
+    });
+    drop(input);
+    session
+        .join()
+        .expect("coordinator thread")
+        .expect("coordinator exits cleanly");
+}
+
+#[test]
+fn concurrent_cancel_search_only_cancels_its_own_channel() {
+    let cancel_envelope = |search: &Envelope| {
+        let Message::IndexerCommand(IndexerCommand::Search(request)) = &search.message else {
+            panic!("search request");
+        };
+        Envelope::new(Message::IndexerCommand(IndexerCommand::CancelSearch(
+            nxtools_protocol::IndexSearchCancel {
+                request_id: search.id,
+                generation: request.generation,
+            },
+        )))
+    };
+
+    // Case 1: active job in channel 0 + pending job in channel 1 -> cancel channel 1 only.
+    {
+        let mut service = IndexerService::from_volume_descriptors([]);
+        service.snapshots = Arc::new(vec![test_snapshot(
+            r"C:\",
+            Some(1),
+            Some(2),
+            vec![test_entry(r"C:\fixture\needle.txt", "needle.txt", false)],
+        )]);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let calls = AtomicUsize::new(0);
+        service.search_observer = Some(Arc::new(move |_| {
+            if calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                started_tx.send(()).expect("worker owns ch0 active job");
+                let _ = release_rx.lock().expect("worker gate").recv();
+            }
+        }));
+        let (input, receiver) = mpsc::channel();
+        let output = SharedWriter::default();
+        let writer = output.clone();
+        let session = thread::spawn(move || {
+            serve_with_scanner(
+                BufReader::new(ChannelReader::new(receiver)),
+                writer,
+                service,
+                Arc::new(|_| panic!("unexpected scan")),
+            )
+        });
+        input
+            .send(m4_hello().encode_line().expect("hello").into_bytes())
+            .expect("hello");
+        let ch0_active = m4_search(4, "needle");
+        let ch1_pending = m4_search(1 | (1 << 63), "needle");
+        input
+            .send(ch0_active.encode_line().expect("ch0").into_bytes())
+            .expect("ch0");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ch0 started");
+        input
+            .send(ch1_pending.encode_line().expect("ch1").into_bytes())
+            .expect("ch1");
+        input
+            .send(
+                cancel_envelope(&ch1_pending)
+                    .encode_line()
+                    .expect("cancel ch1")
+                    .into_bytes(),
+            )
+            .expect("cancel ch1");
+        let ping = Envelope::new(Message::Ping(Ping { sent_at_unix_ms: 1 }));
+        input
+            .send(ping.encode_line().expect("ping").into_bytes())
+            .expect("ping");
+        wait_for_frame(&output, |frame| frame.correlation_id == Some(ping.id));
+
+        release_tx.send(()).expect("release ch0");
+        wait_for_frame(&output, |frame| {
+            frame.correlation_id == Some(ch0_active.id)
+                && matches!(
+                    &frame.message,
+                    Message::IndexerEvent(IndexerEvent::SearchBatch(batch))
+                        if batch.generation == 4 && batch.complete && batch.items.len() == 1
+                )
+        });
+        drop(input);
+        session
+            .join()
+            .expect("session thread")
+            .expect("session clean exit");
+        assert!(
+            !m4_frames(&output)
+                .iter()
+                .any(|frame| frame.correlation_id == Some(ch1_pending.id)),
+            "cancelled channel 1 search must not publish"
+        );
+    }
+
+    // Case 2: active job in channel 0 + pending job in channel 1 -> cancel channel 0 only.
+    {
+        let mut service = IndexerService::from_volume_descriptors([]);
+        service.snapshots = Arc::new(vec![test_snapshot(
+            r"C:\",
+            Some(1),
+            Some(2),
+            vec![test_entry(r"C:\fixture\needle.txt", "needle.txt", false)],
+        )]);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let calls = AtomicUsize::new(0);
+        service.search_observer = Some(Arc::new(move |_| {
+            if calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                started_tx.send(()).expect("worker owns ch0 active job");
+                let _ = release_rx.lock().expect("worker gate").recv();
+            }
+        }));
+        let (input, receiver) = mpsc::channel();
+        let output = SharedWriter::default();
+        let writer = output.clone();
+        let session = thread::spawn(move || {
+            serve_with_scanner(
+                BufReader::new(ChannelReader::new(receiver)),
+                writer,
+                service,
+                Arc::new(|_| panic!("unexpected scan")),
+            )
+        });
+        input
+            .send(m4_hello().encode_line().expect("hello").into_bytes())
+            .expect("hello");
+        let ch0_active = m4_search(5, "needle");
+        let ch1_pending = m4_search(2 | (1 << 63), "needle");
+        input
+            .send(ch0_active.encode_line().expect("ch0").into_bytes())
+            .expect("ch0");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ch0 started");
+        input
+            .send(ch1_pending.encode_line().expect("ch1").into_bytes())
+            .expect("ch1");
+        input
+            .send(
+                cancel_envelope(&ch0_active)
+                    .encode_line()
+                    .expect("cancel ch0")
+                    .into_bytes(),
+            )
+            .expect("cancel ch0");
+        let ping = Envelope::new(Message::Ping(Ping { sent_at_unix_ms: 2 }));
+        input
+            .send(ping.encode_line().expect("ping").into_bytes())
+            .expect("ping");
+        wait_for_frame(&output, |frame| frame.correlation_id == Some(ping.id));
+
+        release_tx.send(()).expect("release ch0");
+        wait_for_frame(&output, |frame| {
+            frame.correlation_id == Some(ch1_pending.id)
+                && matches!(
+                    &frame.message,
+                    Message::IndexerEvent(IndexerEvent::SearchBatch(batch))
+                        if batch.generation == (2 | (1 << 63)) && batch.complete && batch.items.len() == 1
+                )
+        });
+        drop(input);
+        session
+            .join()
+            .expect("session thread")
+            .expect("session clean exit");
+        assert!(
+            !m4_frames(&output)
+                .iter()
+                .any(|frame| frame.correlation_id == Some(ch0_active.id)),
+            "cancelled channel 0 search must not publish"
+        );
+    }
+}
+
+#[test]
+fn preferred_directory_ranks_first_past_800_identical_name_truncation() {
+    let mut entries = (0..1_100)
+        .map(|index| {
+            let path = if index == 950 {
+                r"C:\Target\README.md".to_owned()
+            } else {
+                format!(r"C:\Repo\sub-{index:04}\README.md")
+            };
+            test_entry(path, "README.md", false)
+        })
+        .collect::<Vec<_>>();
+    entries.push(test_entry(r"C:\Target", "Target", true));
+    let snapshots = [test_snapshot(r"C:\", Some(17), Some(100), entries)];
+    let settings = IndexSettings::default();
+
+    for query in ["readme", "'readme", "README.md"] {
+        for limit in [20, 200] {
+            for retain_kinds_apart in [false, true] {
+                let request = IndexSearchRequest {
+                    generation: 1,
+                    query: query.into(),
+                    limit,
+                    context: IndexSearchContext {
+                        preferred_directory: Some(r"C:\Target".into()),
+                        include_files: true,
+                        include_directories: true,
+                        retain_kinds_apart,
+                        ..Default::default()
+                    },
+                };
+                let items = search_snapshots_while(&snapshots, &settings, &request, || true)
+                    .expect("preferred directory search");
+                assert!(
+                    !items.is_empty(),
+                    "expected results for {query} limit={limit}"
+                );
+                assert_eq!(
+                    items[0].path, r"C:\Target\README.md",
+                    "preferred_directory match past index 900 must rank first for query={query} limit={limit} retain_kinds_apart={retain_kinds_apart}"
+                );
+                if items.len() > 1 {
+                    assert!(items[0].score > items[1].score);
+                }
+            }
+        }
+    }
+
+    // Also verify across >1,000 distinct names matching the query where preferred match is past 900.
+    let distinct_entries = (0..1_100)
+        .map(|index| {
+            let name = format!("readme-{index:04}.md");
+            let path = if index == 950 {
+                format!(r"C:\Target\{name}")
+            } else {
+                format!(r"C:\Repo\{name}")
+            };
+            test_entry(path, name, false)
+        })
+        .collect::<Vec<_>>();
+    let distinct_snapshots = [test_snapshot(r"C:\", Some(17), Some(100), distinct_entries)];
+    let distinct_request = IndexSearchRequest {
+        generation: 2,
+        query: "readme".into(),
+        limit: 200,
+        context: IndexSearchContext {
+            preferred_directory: Some(r"C:\Target".into()),
+            include_files: true,
+            include_directories: true,
+            ..Default::default()
+        },
+    };
+    let distinct_items =
+        search_snapshots_while(&distinct_snapshots, &settings, &distinct_request, || true)
+            .expect("distinct preferred directory search");
+    assert_eq!(
+        distinct_items[0].path, r"C:\Target\readme-0950.md",
+        "preferred_directory match past 800 distinct-name truncation must rank first"
+    );
 }
 
 #[path = "search_retirement_tests.rs"]

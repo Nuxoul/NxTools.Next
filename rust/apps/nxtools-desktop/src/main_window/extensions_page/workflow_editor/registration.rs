@@ -374,6 +374,36 @@ impl RegistrationForm {
         Ok(handler)
     }
 }
+fn default_result_for_role(
+    role: WorkflowRole,
+) -> nxtools_extensions::workflow::WorkflowResultBinding {
+    use nxtools_extensions::workflow::WorkflowResultBinding;
+    match role {
+        WorkflowRole::DownloadResolve => WorkflowResultBinding::NotHandled,
+        WorkflowRole::QuickLaunchCommand | WorkflowRole::QuickLaunchProvider => {
+            WorkflowResultBinding::Candidates { items: Vec::new() }
+        }
+        _ => WorkflowResultBinding::Action,
+    }
+}
+
+fn result_compatible_with_role(
+    role: WorkflowRole,
+    result: &nxtools_extensions::workflow::WorkflowResultBinding,
+) -> bool {
+    use nxtools_extensions::workflow::WorkflowResultBinding;
+    match result {
+        WorkflowResultBinding::Action => !role.calculates(),
+        WorkflowResultBinding::NotHandled | WorkflowResultBinding::Resolve { .. } => {
+            role == WorkflowRole::DownloadResolve
+        }
+        WorkflowResultBinding::Candidates { .. } => matches!(
+            role,
+            WorkflowRole::QuickLaunchCommand | WorkflowRole::QuickLaunchProvider
+        ),
+    }
+}
+
 impl WorkflowEditor {
     pub(super) fn current_handler(&self) -> Handler {
         let mut h = self.registration.clone();
@@ -392,18 +422,21 @@ impl WorkflowEditor {
         let role = role(&handler);
         self.checkpoint = self.snapshot(cx);
         if self.definition().steps.is_empty() {
-            use nxtools_extensions::workflow::WorkflowResultBinding;
-            self.draft.set_result(match role {
-                WorkflowRole::DownloadResolve => WorkflowResultBinding::NotHandled,
-                WorkflowRole::QuickLaunchCommand | WorkflowRole::QuickLaunchProvider => {
-                    WorkflowResultBinding::Candidates { items: Vec::new() }
-                }
-                _ => WorkflowResultBinding::Action,
-            });
+            self.draft.set_result(default_result_for_role(role));
         }
         self.registration = handler;
         self.changed(cx);
     }
+    pub(super) fn apply_registration(&mut self, handler: Handler, cx: &mut Context<Self>) {
+        self.checkpoint = self.snapshot(cx);
+        let next_role = role(&handler);
+        if !result_compatible_with_role(next_role, &self.definition().result) {
+            self.draft.set_result(default_result_for_role(next_role));
+        }
+        self.registration = handler;
+        self.changed(cx);
+    }
+
     pub(super) fn edit_registration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.locked() {
             return;
@@ -440,9 +473,7 @@ impl WorkflowEditor {
                     .on_ok(move |_, window, cx| match accepted.finish(cx) {
                         Ok(handler) => {
                             let _ = view.update(cx, |editor, cx| {
-                                editor.checkpoint = editor.snapshot(cx);
-                                editor.registration = handler;
-                                editor.changed(cx);
+                                editor.apply_registration(handler, cx);
                             });
                             true
                         }

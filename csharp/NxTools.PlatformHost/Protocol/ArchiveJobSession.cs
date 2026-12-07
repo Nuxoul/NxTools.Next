@@ -19,7 +19,7 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
     private readonly ArchiveWorkerRunner runner;
     private readonly IPlatformLog? log;
     private readonly bool largeCount;
-    private int timeoutMs=30000;
+    private int? configuredTimeoutMs;
     private bool stopped;
     internal ChannelReader<ProtocolEnvelope> Progress=>progress.Reader;
     internal ChannelReader<ProtocolEnvelope> Events=>events.Reader;
@@ -62,7 +62,7 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
     }
     internal void ConfigureControlFixture(int timeout,ulong riskBytes=0,ulong riskRatio=0) {
         if(!string.Equals(Path.GetFileName(Environment.ProcessPath),"NxTools.PlatformHost.Tests.exe",StringComparison.OrdinalIgnoreCase) || timeout<200 || timeout>30000)throw new InvalidOperationException("Owned test control required.");
-        timeoutMs=timeout;
+        configuredTimeoutMs=timeout;
 #if DEBUG
         if(riskBytes>0)runner.RiskThresholdFixture=(riskBytes,riskRatio);
 #endif
@@ -89,6 +89,8 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
             var request=command.Request!;var limits=request.Limits;var create=request.Create;
             var kind=request.Kind=="modify"?(request.Modify!.Browser.Format switch {"SevenZ"=>"modify_7z","Tar" or "TarGz" or "TarXz"=>"modify_tar",_=>"modify_zip"}):request.Kind=="create" ? create!.Format switch {"seven_z"=>"create_7z","gz"=>"create_gzip",var format=>"create_"+format} : request.Kind;
             var largeExtract=largeCount && request.Kind=="extract" && request.Extract?.Reclamation is null;
+            var noHardTimeout=largeExtract || request.Kind is "create" or "modify" or "test" || request.Extract?.Reclamation is not null;
+            var requestTimeoutMs=configuredTimeoutMs is {} fixtureTimeout ? (largeExtract?0:fixtureTimeout) : (noHardTimeout?0:30000);
             string? password=null;
             try {
                 if(create?.Password is {} secret)password=new UTF8Encoding(false,true).GetString(secret);
@@ -96,7 +98,7 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
                 var admitted=runner.Start(new(command.OperationId,kind,request.Paths[0],(int)request.Codepage,
                     new ArchiveAdmittedLimits(limits.MaxEntries,limits.MaxMetadataBytes,limits.MaxWorkingBytes,limits.MaxEntryBytes,limits.MaxOutputBytes),
                     Password:password,OutputRoot:ArchiveWorkerRunner.IsModification(kind)?Path.GetDirectoryName(request.Paths[0]):request.Destination,CreateName:create?.Name,CompressionLevel:create?.Level,
-                    TimeoutMs:largeExtract?0:timeoutMs,
+                    TimeoutMs:requestTimeoutMs,
                     ZipOptions:kind=="create_zip"?new(create!.Method!,password is null?"none":"aes256",create.StripSingleRoot,create.ExcludePatterns,create.SelfExtracting):null,
                     SourcePaths:ArchiveWorkerRunner.IsModification(kind) && request.Modify?.Action is ("add" or "replace_content")?request.Paths.Skip(1).ToArray():ArchiveWorkerRunner.IsTreeCreation(kind)?request.Paths:null,
                     TreeOptions:tree?new(create!.StripSingleRoot,create.ExcludePatterns):null,
@@ -202,13 +204,13 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
                         }break;
                     case "password_state":
                         var password=frame.GetProperty("password_state");
-                        if(password.TryGetProperty("error_code",out var passwordError) && passwordError.GetString()=="WrongPassword")InvalidateBatchPassword(op);
+                        if(password.TryGetProperty("error_code",out var passwordError) && passwordError.GetString() is "WrongPassword" or "AuthenticationOrDataError")InvalidateBatchPassword(op);
                         if(password.GetProperty("state").GetString()=="awaiting_password")Prompt(op,password,"password",password.TryGetProperty("error_code",out var failure)?failure.GetString():null,password.GetProperty("attempt").GetUInt32());break;
                     case "conflict_prompt":Prompt(op,frame.GetProperty("conflict_prompt"),"conflict");break;
                     case "risk_prompt":Prompt(op,frame.GetProperty("risk_prompt"),"risk");break;
                     case "complete":op.Complete=true;op.Files=frame.GetProperty("files_verified").GetUInt64();op.Bytes=frame.GetProperty("bytes_verified").GetUInt64();break;
                     case "output_budget_shortfall":op.Shortfall=frame.GetProperty("output_budget_shortfall").Deserialize<ArchiveJobOutputShortfall>(ArchiveJobWire.Strict)??throw new InvalidDataException();break;
-                    case "failure":op.Failure=Map(frame.GetProperty("error_code").GetString());if(op.Failure=="wrong_password")InvalidateBatchPassword(op);break;
+                    case "failure":op.Failure=Map(frame.GetProperty("error_code").GetString());if(op.Failure is "wrong_password" or "authentication_or_data_error")InvalidateBatchPassword(op);break;
                 }
                 return Task.FromResult<string?>(null);
             }catch{return Task.FromResult<string?>(op.Failure="protocol_violation");}
@@ -234,7 +236,7 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
     private void State(Operation op,string state){if(!active.TryGetValue(op.Command.OperationId,out var current) || current!=op || op.State==state)return;op.State=state;Publish(ArchiveJobEvent.For(op.Command,"state",state));Diagnostic(state,op.Command);}
     private void Finish(Operation op,ArchiveJobTerminal terminal) {
         if(!active.ContainsKey(op.Command.OperationId))return;
-        if(terminal.Outcome is "cancelled" or "rejected" || terminal.Code is "WrongPassword" or "wrong_password" || !terminal.CleanupComplete)RetireBatchSecret(op.Command.BatchId);
+        if(terminal.Outcome is "cancelled" or "rejected" || terminal.Code is "WrongPassword" or "wrong_password" or "AuthenticationOrDataError" or "authentication_or_data_error" || !terminal.CleanupComplete)RetireBatchSecret(op.Command.BatchId);
         op.CreateOverwriteReply=null;op.DestinationReply=null;op.Prompt=null;
         active.Remove(op.Command.OperationId);retired.Add(op.Command.OperationId);recent.Enqueue(op.Command.OperationId);if(recent.Count>4096)retired.Remove(recent.Dequeue());
         Publish(ArchiveJobEvent.For(op.Command,"terminal",terminal:terminal));Diagnostic("terminal",op.Command,terminal);

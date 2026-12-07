@@ -334,8 +334,133 @@
     return facts?.fragment === true ? "fragment" : "";
   }
 
+  const MAX_LEGACY_SCHEME_LENGTH = 16 * 1024;
+  const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const BASE64_LOOKUP = (() => {
+    const table = new Int16Array(128).fill(-1);
+    for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+      table[BASE64_ALPHABET.charCodeAt(i)] = i;
+    }
+    table["-".charCodeAt(0)] = 62;
+    table["_".charCodeAt(0)] = 63;
+    return table;
+  })();
+
+  function decodeBase64StrictUtf8(encoded) {
+    const cleaned = String(encoded || "").replace(/[\t\r\n ]+/g, "");
+    if (!cleaned || cleaned.length > MAX_LEGACY_SCHEME_LENGTH) {
+      return "";
+    }
+    const remainder = cleaned.length % 4;
+    if (remainder === 1) {
+      return "";
+    }
+    const padded = remainder === 0 ? cleaned : cleaned + "=".repeat(4 - remainder);
+    const bytes = [];
+    for (let i = 0; i < padded.length; i += 4) {
+      const c0 = padded.charCodeAt(i);
+      const c1 = padded.charCodeAt(i + 1);
+      const c2 = padded.charCodeAt(i + 2);
+      const c3 = padded.charCodeAt(i + 3);
+      if (c0 >= 128 || c1 >= 128 || c2 >= 128 || c3 >= 128) {
+        return "";
+      }
+      const v0 = BASE64_LOOKUP[c0];
+      const v1 = BASE64_LOOKUP[c1];
+      if (v0 < 0 || v1 < 0) {
+        return "";
+      }
+      const pad2 = c2 === 61;
+      const pad3 = c3 === 61;
+      if (pad2 && !pad3) {
+        return "";
+      }
+      if ((pad2 || pad3) && i + 4 !== padded.length) {
+        return "";
+      }
+      const v2 = pad2 ? 0 : BASE64_LOOKUP[c2];
+      const v3 = pad3 ? 0 : BASE64_LOOKUP[c3];
+      if ((!pad2 && v2 < 0) || (!pad3 && v3 < 0)) {
+        return "";
+      }
+      bytes.push((v0 << 2) | (v1 >> 4));
+      if (!pad2) {
+        bytes.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+      }
+      if (!pad3) {
+        bytes.push(((v2 & 0x03) << 6) | v3);
+      }
+    }
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+    } catch {
+      return "";
+    }
+  }
+
+  function validateHttpDownloadUrl(candidate) {
+    const text = String(candidate || "").trim();
+    if (!text || text.length > MAX_LEGACY_SCHEME_LENGTH || /[\s\x00-\x1f\x7f]/.test(text)) {
+      return "";
+    }
+    try {
+      const parsed = new URL(text);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+        return "";
+      }
+      return parsed.toString();
+    } catch {
+      return "";
+    }
+  }
+
+  function decodeLegacyDownloadScheme(raw) {
+    const text = String(raw || "").trim();
+    if (!text || text.length > MAX_LEGACY_SCHEME_LENGTH) {
+      return "";
+    }
+    const lower = text.toLowerCase();
+    let unpacked = "";
+    if (lower.startsWith("thunder://")) {
+      const decoded = decodeBase64StrictUtf8(text.slice("thunder://".length));
+      if (!decoded || decoded.length < 4 || !decoded.startsWith("AA") || !decoded.endsWith("ZZ")) {
+        return "";
+      }
+      unpacked = decoded.slice(2, -2);
+    } else if (lower.startsWith("flashget://")) {
+      const body = text.slice("flashget://".length).split("&", 1)[0];
+      const decoded = decodeBase64StrictUtf8(body);
+      if (!decoded || decoded.length < 20 || !decoded.startsWith("[FLASHGET]") || !decoded.endsWith("[FLASHGET]")) {
+        return "";
+      }
+      unpacked = decoded.slice(10, -10);
+    } else if (lower.startsWith("qqdl://")) {
+      const decoded = decodeBase64StrictUtf8(text.slice("qqdl://".length));
+      if (!decoded) {
+        return "";
+      }
+      unpacked = decoded;
+    } else {
+      return "";
+    }
+    return validateHttpDownloadUrl(unpacked);
+  }
+
+  function resolveDownloadableUrl(raw) {
+    const text = String(raw || "").trim();
+    if (!text) {
+      return "";
+    }
+    if (/^https?:\/\//i.test(text)) {
+      return validateHttpDownloadUrl(text);
+    }
+    return decodeLegacyDownloadScheme(text);
+  }
+
   return {
     Sources,
+    decodeLegacyDownloadScheme,
+    resolveDownloadableUrl,
     discoveryCandidateReason,
     normalizeDiscovery,
     normalizeMediaElement,

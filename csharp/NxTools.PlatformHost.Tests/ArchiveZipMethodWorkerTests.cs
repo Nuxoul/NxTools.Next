@@ -69,7 +69,7 @@ internal static class ArchiveZipMethodWorkerTests
                 Require(!frames.Any(f => f.GetProperty("op").GetString() == "native_call"), "private output escaped");
                 if (!success && mode is not "cancel")
                     Require(frames.Single(f => f.GetProperty("op").GetString() == "failure").GetProperty("error_code").GetString() ==
-                        (mode is "budget" or "metadata" ? "ResourceLimit" : mode == "unknown" ? "UnsupportedMethod" : mode == "existing" ? "OutputCollision" : mode == "missing" ? "PasswordRequired" : password is not null ? "AuthenticationOrDataError" : "CorruptArchive"), "ZIP fixed failure category");
+                        (mode is "budget" or "metadata" ? "ResourceLimit" : mode == "unknown" ? "UnsupportedMethod" : mode == "existing" ? "OutputCollision" : mode == "missing" ? "PasswordRequired" : mode is "wrong" or "header" ? "WrongPassword" : password is not null ? "AuthenticationOrDataError" : "CorruptArchive"), "ZIP fixed failure category");
                 if (success && operation == "open")
                 {
                     var entries = frames.Where(f => f.GetProperty("op").GetString() == "entry_batch").SelectMany(f => f.GetProperty("entries").EnumerateArray().ToArray()).ToArray();

@@ -48,6 +48,9 @@ pub struct PackageRegistry {
     /// Once seeded, an empty catalog is an explicit user choice, not a request to reseed.
     #[serde(default)]
     pub bundled_defaults_initialized: bool,
+    /// Tracks seeding of the built-in `example.workflow-starters` package so upgraded users receive it once.
+    #[serde(default)]
+    pub bundled_workflow_starters_initialized: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolver_preferences: BTreeMap<String, crate::HandlerReference>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

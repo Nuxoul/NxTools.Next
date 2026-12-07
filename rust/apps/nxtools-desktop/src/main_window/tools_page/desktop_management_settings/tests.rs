@@ -83,7 +83,14 @@ fn desktop_management_tool_manage_is_separate_and_keyboard_toggle_commits_once(
     );
     surface.simulate_click(card.center(), Modifiers::default());
     surface.run_until_parked();
-    assert!(surface.read(|cx| owner.read(cx).settings().enabled));
+    assert!(
+        !surface.read(|cx| owner.read(cx).settings().enabled),
+        "clicking tool card body opens/reuses settings without toggling enablement"
+    );
+    assert_eq!(
+        surface.read(|cx| main.read(cx).tool_settings_windows.len()),
+        1
+    );
     surface.update(|window, cx| {
         let focus = main.read(cx).desktop_tool_focus.clone();
         focus.focus(window, cx);
@@ -92,6 +99,18 @@ fn desktop_management_tool_manage_is_separate_and_keyboard_toggle_commits_once(
     surface.simulate_event(KeyUpEvent {
         keystroke: Keystroke::parse("space").expect("Space"),
     });
+    surface.run_until_parked();
+    assert!(
+        !surface.read(|cx| owner.read(cx).settings().enabled),
+        "card keyboard activation reuses settings without toggling enablement"
+    );
+    let switch = surface
+        .debug_bounds("tool-desktop-management-switch")
+        .expect("explicit switch");
+    surface.simulate_click(switch.center(), Modifiers::default());
+    surface.run_until_parked();
+    assert!(surface.read(|cx| owner.read(cx).settings().enabled));
+    surface.simulate_click(switch.center(), Modifiers::default());
     surface.run_until_parked();
     assert!(!surface.read(|cx| owner.read(cx).settings().enabled));
     assert_eq!(

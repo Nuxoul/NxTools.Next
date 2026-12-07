@@ -228,14 +228,13 @@ impl DesktopManagementManager {
                 Some(basket.clone())
             }
         };
-        let (directory, display, desktop, custom_root) = if let Some(basket) = &basket {
+        let (directory, display, desktop) = if let Some(basket) = &basket {
             (
                 basket.directory.clone(),
                 basket.display_device_name.clone(),
                 environment
                     .as_ref()
                     .map(|env| PathBuf::from(&env.desktop_directory)),
-                false,
             )
         } else {
             let Some(environment) = environment else {
@@ -243,15 +242,14 @@ impl DesktopManagementManager {
                 cx.notify();
                 return;
             };
-            let root = environment
+            let default_root = environment
                 .documents_directory
                 .as_ref()
                 .map(|path| super::storage::default_content_root(std::path::Path::new(path)));
             (
-                root.clone().unwrap_or_default(),
+                default_root.unwrap_or_default(),
                 environment.cursor_device_name,
                 Some(PathBuf::from(environment.desktop_directory)),
-                root.is_none(),
             )
         };
         let name = match decision {
@@ -268,8 +266,20 @@ impl DesktopManagementManager {
             }
             _ => None,
         };
-        let root = custom_root.then(|| {
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如 D:\\NxTools\\Baskets"))
+        let root = matches!(decision, Decision::Create).then(|| {
+            let initial_root = if directory.as_os_str().is_empty() {
+                String::new()
+            } else {
+                super::storage::shell_path_string(&directory)
+            };
+            cx.new(|cx| {
+                let state = InputState::new(window, cx).placeholder("例如 D:\\NxTools\\Baskets");
+                if initial_root.is_empty() {
+                    state
+                } else {
+                    state.default_value(initial_root)
+                }
+            })
         });
         let draft = Draft {
             id: Uuid::new_v4(),
@@ -287,6 +297,7 @@ impl DesktopManagementManager {
         // Root owns the overlay and focus; never update it while this view is leased.
         window.defer(cx, move |window, cx| {
             window.open_dialog(cx, move |dialog, _, cx| {
+                let dialog = dialog.bg(crate::theme::overlay_background(cx));
                 let Some(view) = view.upgrade() else {
                     return dialog;
                 };
@@ -337,42 +348,58 @@ impl DesktopManagementManager {
             );
         }
         if let Some(root) = &draft.root {
+            let current_root = root.read(cx).value();
+            let in_onedrive = is_onedrive_path(std::path::Path::new(current_root.trim()));
+            let mut root_controls = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    Input::new(root)
+                        .aria_label("独立内容根目录")
+                        .with_size(Size::Medium)
+                        .disabled(busy),
+                )
+                .child(
+                    Button::new("desktop-management-choose-root")
+                        .label("选择目录…")
+                        .outline()
+                        .with_size(Size::Medium)
+                        .disabled(busy)
+                        .on_click({
+                            let view = view.downgrade();
+                            move |_, window, cx| {
+                                let view = view.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.choose_directory(window, cx)
+                                    });
+                                });
+                            }
+                        }),
+                );
+            if in_onedrive {
+                root_controls = root_controls.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .debug_selector(|| "desktop-management-onedrive-hint".into())
+                        .child(
+                            Alert::warning(
+                                "desktop-management-onedrive-hint",
+                                "检测到所选路径位于 OneDrive 同步目录内，收纳文件可能触发云同步或占用云空间；建议改选本地非同步目录。",
+                            )
+                            .small(),
+                        ),
+                );
+            }
             form = form.child(
                 Field::new()
                     .label("独立存储根目录")
                     .required(true)
-                    .description("选择独立目录或输入绝对路径；仅在点击创建后分配唯一短编号子目录。")
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                Input::new(root)
-                                    .aria_label("独立内容根目录")
-                                    .with_size(Size::Medium)
-                                    .disabled(busy),
-                            )
-                            .child(
-                                Button::new("desktop-management-choose-root")
-                                    .label("选择目录…")
-                                    .outline()
-                                    .with_size(Size::Medium)
-                                    .disabled(busy)
-                                    .on_click({
-                                        let view = view.downgrade();
-                                        move |_, window, cx| {
-                                            let view = view.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.choose_directory(window, cx)
-                                                });
-                                            });
-                                        }
-                                    }),
-                            ),
-                    ),
+                    .description("可直接使用默认路径、手动输入绝对路径或点击选择目录；仅在点击创建后分配唯一短编号子目录。")
+                    .child(root_controls),
             );
         } else if matches!(
             draft.decision,
@@ -1145,6 +1172,16 @@ impl Render for DesktopManagementManager {
         }
         body.into_any_element()
     }
+}
+
+fn is_onedrive_path(path: &std::path::Path) -> bool {
+    path.components().any(|component| {
+        let std::path::Component::Normal(segment) = component else {
+            return false;
+        };
+        let lower = segment.to_string_lossy().to_ascii_lowercase();
+        lower == "onedrive" || lower.starts_with("onedrive ") || lower.starts_with("onedrive-")
+    })
 }
 
 fn format_display_label(device_name: &str, environment: Option<&DesktopEnvironment>) -> String {

@@ -212,6 +212,39 @@ struct BrowserDownloadPayload {
     open_dialog: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserPairedTrackPayload {
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    referrer: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserPairedDownloadPayload {
+    #[serde(default)]
+    handoff_id: String,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    source_page_url: String,
+    #[serde(default)]
+    source_page_title: String,
+    #[serde(default)]
+    start_immediately: bool,
+    #[serde(default)]
+    open_dialog: bool,
+    video: BrowserPairedTrackPayload,
+    audio: BrowserPairedTrackPayload,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BrowserBatchDownloadPayload {
@@ -398,6 +431,7 @@ pub fn run() -> Result<()> {
         if matches!(
             request_kind.as_str(),
             "create_task"
+                | "create_paired_task"
                 | "create_tasks"
                 | "task_action"
                 | "prepare_blob_upload"
@@ -536,10 +570,13 @@ fn handle_request(
             Some(json!({
                 "hostVersion": env!("CARGO_PKG_VERSION"),
                 "extensionVersion": request.extension_version,
-                "capabilities": ["ordinary_download", "batch_download_v1", "blob_upload_v1", "task_snapshot", "task_action", "controlled_browser_handoff_v1"]
+                "capabilities": ["ordinary_download", "batch_download_v1", "blob_upload_v1", "paired_tracks_download_v1", "task_snapshot", "task_action", "controlled_browser_handoff_v1"]
             })),
         )),
         "create_task" => submit_download(request_id, request.payload, paths, executable),
+        "create_paired_task" => {
+            submit_paired_download(request_id, request.payload, paths, executable)
+        }
         "prepare_browser_handoff" => {
             controlled_handoff::prepare(request_id, request.payload, paths, executable)
         }
@@ -899,12 +936,107 @@ fn submit_download(
     )
 }
 
+fn submit_paired_download(
+    request_id: String,
+    payload: Value,
+    paths: &AppPaths,
+    executable: &Path,
+) -> Result<BrowserResponse> {
+    submit_paired_download_with_client(
+        request_id,
+        payload,
+        paths,
+        |start_mode, correlation_id| connect_or_start(executable, start_mode, correlation_id),
+        |client, command, open_dialog| {
+            if open_dialog {
+                command_browser_dialog_when_ready(client, command)
+            } else {
+                client.command(command)
+            }
+        },
+    )
+}
+
+fn submit_paired_download_with_client(
+    request_id: String,
+    payload: Value,
+    paths: &AppPaths,
+    connect: impl FnOnce(DesktopStartMode, Uuid) -> Result<DownloadIpcClient>,
+    send_command: impl FnMut(
+        &mut DownloadIpcClient,
+        nxtools_download::DownloadCommandEnvelope,
+        bool,
+    ) -> Result<DownloadCommandResult>,
+) -> Result<BrowserResponse> {
+    let payload: BrowserPairedDownloadPayload = serde_json::from_value(payload)
+        .context("browser paired download payload has an invalid shape")?;
+    let handoff_id = if payload.handoff_id.is_empty() {
+        Uuid::parse_str(&request_id).unwrap_or_else(|_| Uuid::new_v4())
+    } else {
+        Uuid::parse_str(&payload.handoff_id).context("handoffId must be a UUID")?
+    };
+    let open_dialog = payload.open_dialog;
+    let start_immediately = payload.start_immediately;
+    let command_request_id = correlation_id(&request_id)?;
+    let started = Instant::now();
+    info!(
+        event = "browser_native_host.handoff_started",
+        correlation_id = %command_request_id,
+        %handoff_id,
+        open_dialog,
+        paired_tracks = true,
+        "browser paired-tracks handoff received by the native host"
+    );
+    let config = match AppConfig::load_or_create(paths) {
+        Ok(config) => config,
+        Err(_) => {
+            return Ok(browser_handoff_failure(
+                request_id,
+                handoff_id,
+                "desktop_unavailable",
+                started,
+                None,
+                None,
+            ));
+        }
+    };
+    let save_directory = if config.download.default_directory.trim().is_empty() {
+        default_download_directory(paths)
+    } else {
+        PathBuf::from(&config.download.default_directory)
+    };
+    let request = match build_browser_paired_download_request(payload, &config, save_directory) {
+        Ok(request) => request,
+        Err(_) => {
+            return Ok(browser_handoff_failure(
+                request_id,
+                handoff_id,
+                "desktop_refused",
+                started,
+                None,
+                None,
+            ));
+        }
+    };
+    dispatch_browser_download_request_with_client(
+        request_id,
+        handoff_id,
+        command_request_id,
+        open_dialog,
+        start_immediately,
+        started,
+        request,
+        connect,
+        send_command,
+    )
+}
+
 fn submit_download_with_client(
     request_id: String,
     payload: Value,
     paths: &AppPaths,
     connect: impl FnOnce(DesktopStartMode, Uuid) -> Result<DownloadIpcClient>,
-    mut send_command: impl FnMut(
+    send_command: impl FnMut(
         &mut DownloadIpcClient,
         nxtools_download::DownloadCommandEnvelope,
         bool,
@@ -959,6 +1091,35 @@ fn submit_download_with_client(
             ));
         }
     };
+    dispatch_browser_download_request_with_client(
+        request_id,
+        handoff_id,
+        command_request_id,
+        open_dialog,
+        start_immediately,
+        started,
+        request,
+        connect,
+        send_command,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_browser_download_request_with_client(
+    request_id: String,
+    handoff_id: Uuid,
+    command_request_id: Uuid,
+    open_dialog: bool,
+    start_immediately: bool,
+    started: Instant,
+    request: DownloadRequest,
+    connect: impl FnOnce(DesktopStartMode, Uuid) -> Result<DownloadIpcClient>,
+    mut send_command: impl FnMut(
+        &mut DownloadIpcClient,
+        nxtools_download::DownloadCommandEnvelope,
+        bool,
+    ) -> Result<DownloadCommandResult>,
+) -> Result<BrowserResponse> {
     let mode = if start_immediately {
         DownloadSubmitMode::StartNow
     } else {
@@ -1130,21 +1291,17 @@ fn browser_handoff_failure(
     response
 }
 
-fn build_browser_download_request(
-    payload: BrowserDownloadPayload,
-    config: &AppConfig,
-    save_directory: PathBuf,
-) -> Result<DownloadRequest> {
-    validate_payload(&payload)?;
-    let referrer = non_empty(payload.referrer.clone()).or_else(|| {
-        payload
-            .headers
+fn sanitize_track_headers_and_referrer(
+    raw_headers: BTreeMap<String, String>,
+    raw_referrer: String,
+) -> (Vec<DownloadRequestHeader>, Option<String>) {
+    let referrer = non_empty(raw_referrer).or_else(|| {
+        raw_headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
             .and_then(|(_, value)| non_empty(value.clone()))
     });
-    let mut headers = payload
-        .headers
+    let mut headers = raw_headers
         .into_iter()
         .filter(|(name, _)| {
             !name.eq_ignore_ascii_case("cookie")
@@ -1154,6 +1311,107 @@ fn build_browser_download_request(
         .map(|(name, value)| DownloadRequestHeader { name, value })
         .collect::<Vec<_>>();
     headers.sort_by(|left, right| left.name.cmp(&right.name));
+    (headers, referrer)
+}
+
+fn normalize_mp4_file_name(file_name: Option<String>) -> Option<String> {
+    let name = file_name?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let normalized = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("mp4") => trimmed.to_owned(),
+        Some(ext)
+            if ["m4s", "m4a", "m4v", "ts", "webm", "flv", "mkv"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known)) =>
+        {
+            let mut swapped = PathBuf::from(trimmed);
+            swapped.set_extension("mp4");
+            swapped.to_string_lossy().into_owned()
+        }
+        _ => format!("{trimmed}.mp4"),
+    };
+    (normalized.len() <= MAX_FILE_NAME_BYTES).then_some(normalized)
+}
+
+fn build_browser_paired_download_request(
+    payload: BrowserPairedDownloadPayload,
+    config: &AppConfig,
+    save_directory: PathBuf,
+) -> Result<DownloadRequest> {
+    validate_paired_payload(&payload)?;
+    let (video_headers, video_referrer) =
+        sanitize_track_headers_and_referrer(payload.video.headers, payload.video.referrer);
+    let (audio_headers, audio_referrer) =
+        sanitize_track_headers_and_referrer(payload.audio.headers, payload.audio.referrer);
+    let video = nxtools_download::PairedTrackSource {
+        source_url: payload.video.url.clone(),
+        headers: video_headers.clone(),
+        cookie: non_empty(payload.video.cookie),
+        referrer: video_referrer.clone(),
+        expected_total_bytes: (payload.video.size > 0).then_some(payload.video.size),
+    };
+    let audio = nxtools_download::PairedTrackSource {
+        source_url: payload.audio.url,
+        headers: audio_headers,
+        cookie: non_empty(payload.audio.cookie),
+        referrer: audio_referrer,
+        expected_total_bytes: (payload.audio.size > 0).then_some(payload.audio.size),
+    };
+    let combined_expected = match (video.expected_total_bytes, audio.expected_total_bytes) {
+        (Some(v), Some(a)) => v.checked_add(a),
+        _ => None,
+    };
+    let file_name = normalize_mp4_file_name(non_empty(payload.file_name));
+    let request = DownloadRequest {
+        source_url: video.source_url.clone(),
+        save_directory,
+        save_directory_explicit: false,
+        file_name,
+        headers: video_headers,
+        cookie: video.cookie.clone(),
+        referrer: video_referrer,
+        source_page: non_empty(payload.source_page_url).map(|url| {
+            nxtools_download::DownloadSourcePage {
+                url,
+                title: payload.source_page_title,
+            }
+        }),
+        certificate_policy: Default::default(),
+        connection_limit: Some(config.download.default_connection_limit),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: combined_expected,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: Some(DownloadAdaptiveSegmentPolicy {
+            enabled: config.download.adaptive_segment_scaling_enabled,
+            max_segments: config
+                .download
+                .adaptive_segment_max_segments
+                .max(config.download.default_connection_limit),
+            min_segment_mib: config.download.adaptive_segment_min_mib,
+        }),
+        media: Some(nxtools_download::DownloadRequestMedia::PairedTracks(
+            nxtools_download::PairedTracksDownloadRequest { video, audio },
+        )),
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn build_browser_download_request(
+    payload: BrowserDownloadPayload,
+    config: &AppConfig,
+    save_directory: PathBuf,
+) -> Result<DownloadRequest> {
+    validate_payload(&payload)?;
+    let (headers, referrer) =
+        sanitize_track_headers_and_referrer(payload.headers, payload.referrer);
     let request = DownloadRequest {
         source_url: payload.url,
         save_directory,
@@ -1384,6 +1642,37 @@ fn task_action(
         )),
         _ => bail!("download engine returned an unexpected task action result"),
     }
+}
+
+fn validate_paired_track(prefix: &str, track: &BrowserPairedTrackPayload) -> Result<()> {
+    bounded(&format!("{prefix}.url"), &track.url, MAX_URL_BYTES)?;
+    bounded(
+        &format!("{prefix}.referrer"),
+        &track.referrer,
+        MAX_URL_BYTES,
+    )?;
+    bounded(&format!("{prefix}.cookie"), &track.cookie, MAX_COOKIE_BYTES)?;
+    if track.headers.len() > MAX_HEADER_COUNT {
+        bail!("{prefix}.headers exceed the bounded count limit");
+    }
+    for (name, value) in &track.headers {
+        bounded("header name", name, MAX_HEADER_NAME_BYTES)?;
+        bounded("header value", value, MAX_HEADER_VALUE_BYTES)?;
+    }
+    Ok(())
+}
+
+fn validate_paired_payload(payload: &BrowserPairedDownloadPayload) -> Result<()> {
+    bounded("fileName", &payload.file_name, MAX_FILE_NAME_BYTES)?;
+    bounded("sourcePageUrl", &payload.source_page_url, MAX_URL_BYTES)?;
+    bounded(
+        "sourcePageTitle",
+        &payload.source_page_title,
+        MAX_SOURCE_PAGE_TITLE_BYTES,
+    )?;
+    validate_paired_track("video", &payload.video)?;
+    validate_paired_track("audio", &payload.audio)?;
+    Ok(())
 }
 
 fn validate_payload(payload: &BrowserDownloadPayload) -> Result<()> {
@@ -2398,6 +2687,126 @@ mod metadata_refactor_tests {
         let (id, kind) = request_metadata_from_bytes(b"not JSON");
         assert!(Uuid::parse_str(&id).is_ok());
         assert_eq!(kind, "invalid");
+    }
+
+    #[test]
+    fn hello_advertises_paired_tracks_capability_and_create_paired_task_isolates_tracks() {
+        let directory = std::env::temp_dir().join(format!("nxtools-bh-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create temp dir");
+        let paths = AppPaths {
+            data_dir: directory.clone(),
+            config_dir: directory.clone(),
+            cache_dir: directory.clone(),
+            log_dir: directory.clone(),
+        };
+        let blob_uploads =
+            BlobUploadService::start(directory.join("blob-staging")).expect("blob service");
+        let exe = Path::new("C:\\nonexistent\\nxtools-browser-host.exe");
+
+        let hello_ack = handle_request(
+            BrowserRequest {
+                protocol_version: BROWSER_PROTOCOL_VERSION,
+                kind: "hello".into(),
+                request_id: Uuid::new_v4().to_string(),
+                extension_version: "1.0.0".into(),
+                payload: Value::Null,
+                task_id: String::new(),
+                action: String::new(),
+            },
+            &paths,
+            exe,
+            &blob_uploads,
+        )
+        .expect("hello");
+        let caps = hello_ack
+            .data
+            .as_ref()
+            .and_then(|d| d.get("capabilities"))
+            .and_then(Value::as_array)
+            .expect("capabilities");
+        assert!(
+            caps.iter()
+                .any(|c| c.as_str() == Some("paired_tracks_download_v1"))
+        );
+
+        let request_id = Uuid::new_v4().to_string();
+        let handoff_id = Uuid::new_v4();
+        let payload: BrowserPairedDownloadPayload = serde_json::from_value(json!({
+            "handoffId": handoff_id.to_string(),
+            "fileName": "Bilibili Demo.m4s",
+            "sourcePageUrl": "https://www.bilibili.com/video/BV1xx",
+            "sourcePageTitle": "Bilibili Demo",
+            "startImmediately": true,
+            "openDialog": false,
+            "video": {
+                "url": "https://cdn.example.test/video.m4s",
+                "headers": { "X-Track": "v", "Cookie": "ignored", "Referer": "https://www.bilibili.com/v" },
+                "cookie": "SESSDATA=v1",
+                "size": 2048
+            },
+            "audio": {
+                "url": "https://cdn.example.test/audio.m4s",
+                "headers": { "X-Track": "a", "Range": "bytes=0-1" },
+                "cookie": "SESSDATA=a1",
+                "referrer": "https://www.bilibili.com/a",
+                "size": 512
+            }
+        }))
+        .expect("parse paired payload");
+        let built = build_browser_paired_download_request(
+            payload,
+            &AppConfig::default(),
+            directory.clone(),
+        )
+        .expect("build paired request");
+        assert_eq!(built.file_name.as_deref(), Some("Bilibili Demo.mp4"));
+        assert_eq!(built.expected_total_bytes, Some(2560));
+        let Some(nxtools_download::DownloadRequestMedia::PairedTracks(paired)) = built.media else {
+            panic!("expected PairedTracks media");
+        };
+        assert_eq!(
+            paired.video.source_url,
+            "https://cdn.example.test/video.m4s"
+        );
+        assert_eq!(paired.video.cookie.as_deref(), Some("SESSDATA=v1"));
+        assert_eq!(
+            paired.video.referrer.as_deref(),
+            Some("https://www.bilibili.com/v")
+        );
+        assert_eq!(paired.video.headers.len(), 1);
+        assert_eq!(paired.video.headers[0].name, "X-Track");
+        assert_eq!(paired.video.headers[0].value, "v");
+
+        assert_eq!(
+            paired.audio.source_url,
+            "https://cdn.example.test/audio.m4s"
+        );
+        assert_eq!(paired.audio.cookie.as_deref(), Some("SESSDATA=a1"));
+        assert_eq!(
+            paired.audio.referrer.as_deref(),
+            Some("https://www.bilibili.com/a")
+        );
+        assert_eq!(paired.audio.headers.len(), 1);
+        assert_eq!(paired.audio.headers[0].name, "X-Track");
+        assert_eq!(paired.audio.headers[0].value, "a");
+
+        // Reject oversized track URL cleanly before IPC.
+        let rejected = submit_paired_download_with_client(
+            request_id,
+            json!({
+                "handoffId": handoff_id.to_string(),
+                "fileName": "bad.mp4",
+                "video": { "url": format!("https://cdn.example.test/{}", "a".repeat(MAX_URL_BYTES)) },
+                "audio": { "url": "https://cdn.example.test/audio.m4s" }
+            }),
+            &paths,
+            |_mode, _cid| unreachable!("validation rejects before connecting"),
+            |_client, _envelope, _| unreachable!("validation rejects before command"),
+        )
+        .expect("structured rejection");
+        assert!(!rejected.ok);
+        assert_eq!(rejected.error.as_deref(), Some("download_rejected"));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
 

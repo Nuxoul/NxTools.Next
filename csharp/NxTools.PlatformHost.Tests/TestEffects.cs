@@ -10,12 +10,14 @@ internal static class TestEffects
         "BlueLightFilterTests.SmoothTransitionAndBackendFallbackWithRestore",
         "BlueLightFilterTests.FullscreenAutoPauseSuppressesAndRestoresCleanly",
         "BlueLightFilterTests.CoordinatorWorkerThreadRestoresOnStopAndSkipsStartupWhenInactive",
+        "BlueLightFilterTests.GdiBaselinePersistenceCrashRecoveryUnpluggedResetAndPowerResume",
         // Pure deterministic state machine, wire parsing and virtual-key mapping only; no hooks, input or live windows.
         "MouseGestureTests.ShortRightClickPreservesMenuAndSmallJitterNeverTriggers",
         "MouseGestureTests.MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling",
         "MouseGestureTests.ExclusionsFullscreenAndRecordingPassThroughWithoutSwallowing",
         "MouseGestureTests.EscapeAndLeftClickCancelSuppressTrailingRightUp",
         "MouseGestureTests.StrictWireAndVirtualKeyMapping",
+        "MouseGestureTests.VirtualDesktopReplayMappingAsyncContextCacheAndOnDemandKeyboardHook",
         // Owned temp directory and injected window validation only; recycle disabled in fixture so Recycle Bin stays untouched.
         "DesktopItemActionTests.RenameAndDeleteRoundtripAndAuth",
         // Hidden self-owned HWNDs, owned pipe/reader and injected topology clock; no hooks/input/product startup.
@@ -74,6 +76,11 @@ internal static class TestEffects
         "InstalledApplicationTests.OrdinaryShellDispatch",
         "InstalledApplicationTests.RejectUnsafeShellActions",
         "InstalledApplicationTests.DetachedRouting",
+        // Pure deterministic wire/filtering/fake IWindowSwitcherBackend and temp GUID log only; no live user windows or input.
+        "WindowSwitcherTests.StrictWireAndParsing",
+        "WindowSwitcherTests.EnumeratesVisibleTopLevelWindowsWithFilteringAndOrdering",
+        "WindowSwitcherTests.SwitchesAndRestoresMinimizedWindowWithThreadAttachAndDiagnostics",
+        "WindowSwitcherTests.DetachedRoutingAndPickerPeerValidation",
         // Explicit matching worker and GUID-owned copies; no GUI, Shell or user-source mutation.
         "ArchiveLargeCountTests.SuppliedSeventyThousand",
         "ArchiveParallelExtractionTests.NativeBeginsOverlap",
@@ -195,6 +202,7 @@ internal static class TestEffects
         "FloatingAssistantInputTests.ForeignRendererOleLifecycle",
         "FloatingAssistantInputTests.GesturesStaySingleAndLockStillClicks",
         "FloatingAssistantDropTests.NativeComAbiAndBoundedFailures",
+        "FloatingAssistantDropTests.DecodeTruncatesAtFirstNulIgnoringTrailingHeapBytes",
         "TrustedUpdateRecoveryTests.SupersededCleanupPreservesForeignFiles",
         "TrustedMissingBootstrapRepairTests.MissingRootEnrollsExactlyOnce",
         "TrustedMissingBootstrapRepairTests.ExistingRootAndBadRegistrationNeverStop",
@@ -264,6 +272,7 @@ internal static class TestEffects
         "ArchiveJobTests.ActualUniqueDestinationFolder",
         "ArchiveJobTests.ActualEmptyDirectoryResultLocation",
         "ArchiveJobTests.ActualEmptyDirectoryNoOutputAndTerminalGuards",
+        "ArchiveJobTests.ProductionJobsAdmitUnlimitedTimeoutAndPreserveFixtureOverride",
         "ArchiveDestinationPreflightTests.MissingAndLowSpaceRequireOriginalConfirmation",
         "ArchiveRecoveryInspectionTests.BoundedDetachedAndPrivateDiagnostics",
         "ArchiveRecoveryInspectionTests.ReadonlyDescriptorAndTarget",
@@ -295,6 +304,7 @@ internal static class TestEffects
         "ArchiveCacheRetirementTests.ExpiryStartupAndRetainedOwners",
         "ArchiveCacheRetirementTests.AncestryAndMalformedRecovery",
         "ArchiveCacheRetirementTests.LocallyRetiredLeasesRotateWithoutStarvation",
+        "ArchiveCacheRetirementTests.ExternallyModifiedCacheReclaimedWithoutInfiniteRehash",
         "ArchiveEncryptedBrowserTests.EncryptedSelectedZipUsesOriginalPrivatePasswordWait",
         "ArchiveEncryptedBrowserTests.HeaderEncryptedRarReadCancelAndSelected",
         "ArchiveBrowserTests.SessionRejectsStaleAndMissingHelper",
@@ -473,6 +483,7 @@ internal static class TestEffects
         "NotificationWindowTests.WireAndPeerValidation",
         "NotificationWindowTests.SixAnchorsDpiAndReadback",
         "NotificationWindowTests.BoundedDetachedAndDiagnostics",
+        "NotificationWindowTests.FullscreenQuietModeAndEventWire",
         "NotificationWindowTests.OwnedHwndHiddenPolicyAndClientReadback",
         "NativeContextMenuTests.SemanticValidationAndWire",
         "NativeContextMenuTests.AdmissionCancellationAndNonblocking",
@@ -586,6 +597,11 @@ internal static class TestEffects
         "ClipboardPauseTests.CancellationAndStop",
         "ClipboardPauseTests.ApplicationFailureAndDiagnostics",
         "ClipboardPauseTests.CancellationAtApplicationBoundary",
+        // Pure injected NativeClipboardFormats.CaptureCore + EventWindow fixture with owned scratch only; no live OS clipboard, HWND, hooks or user files.
+        "ClipboardPrivacyTests.PrivacyFormatsBlockCaptureWithoutReadingContentOrStaging",
+        "ClipboardPrivacyTests.CanIncludeInClipboardHistoryEnabledAllowsCaptureAndSkipsMarkerFormat",
+        "ClipboardPrivacyTests.ClipboardOwnerProcessExcludesCaptureEvenWhenForegroundIsAllowed",
+        "ClipboardPrivacyTests.SequenceChangeMidReadDiscardsTornSnapshotAndCleansStaging",
         "QuickLaunchContractsRoundTrip",
         "QuickLaunchSummonDiagnosticsKeepPublishedCorrelationAndRateLimitFailures",
         "QuickLaunchFullscreenSuppressionIsPrecise",
@@ -692,6 +708,7 @@ internal static class TestEffects
         "NativeFileDragDiagnosticsPreserveCorrelation",
         "AnchoredWindowPlacementCentersVisibleContent",
         "AnchoredWindowFollowReusesCalibratedInsets",
+        "AnchoredWindowPlacementClampsInsideMonitorWorkArea",
         "FileDialogSearchHostPreservesPlacement",
         "VisibilityCommandPreservesNativeWindow",
         "DesktopShellAndTrayContractsRoundTrip",
@@ -767,6 +784,12 @@ internal static class TestEffects
         "ErrorDialogReadsBoundedReport",
         "B5CompletionSuspendSystemWireRoutesThroughProductionDispatch",
         "B5CompletionHeldSuspendKeepsDispatcherResponsiveAndDrains",
+        "IdleResourceConvergenceTests.MonitorParentInvalidAndExitedCancelsShutdown",
+        "IdleResourceConvergenceTests.ArchiveEntryAuthorizationTimerTracksActiveGrants",
+        "IdleResourceConvergenceTests.ProcessWindowPickExitsOnIdleAndRelaunches",
+        "IdleResourceConvergenceTests.FloatingAssistantStartsLazilyAndRetiresOnRetire",
+        "IdleResourceConvergenceTests.EventWindowPointerMonitorAndHooksActivateOnDemand",
+        "IdleResourceConvergenceTests.ElevatedNavigationRemainsIdleUntilDemand",
     };
 
     internal static TestCase Create(string name, Func<Task> run)

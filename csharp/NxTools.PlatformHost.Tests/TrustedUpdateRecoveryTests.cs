@@ -31,6 +31,13 @@ internal static class TrustedUpdateRecoveryTests
                 File.ReadAllBytes(Path.Combine(fixture.Deployment.Target, path))), "old artifact restored: " + path);
         Assert(TrustedReleaseManifestTests.ArchiveMembers.All(name => !File.Exists(Path.Combine(fixture.Deployment.Target, name))),
             "failed current-only archive members must not remain beside the restored legacy release");
+        Assert(TrustedReleaseManifestTests.FontMembers.All(name => !File.Exists(Path.Combine(fixture.Deployment.Target, name.Replace('/', Path.DirectorySeparatorChar)))),
+            "failed current-only font members must not remain beside the restored legacy release");
+        Assert(TrustedReleaseManifestTests.Win11ShellMembers.All(name => !File.Exists(Path.Combine(fixture.Deployment.Target, name.Replace('/', Path.DirectorySeparatorChar)))),
+            "failed current-only win11-shell members must not remain beside the restored legacy release");
+        Assert(!Directory.Exists(Path.Combine(fixture.Deployment.Target, "fonts")) &&
+               !Directory.Exists(Path.Combine(fixture.Deployment.Target, "win11-shell")),
+            "empty superseded fonts and win11-shell directories must be removed on rollback");
         Reject(() => TrustedReleaseManifest.VerifyPackage(fixture.Active, fixture.PublicKey, 0).Dispose());
         fixture.Deployment.FailSequence = null;
         var committed = await transaction.ApplyAsync(next, Guid.NewGuid(), CancellationToken.None);
@@ -216,6 +223,10 @@ internal static class TrustedUpdateRecoveryTests
         internal string Package(long sequence)
         {
             var path = LegacyPackage(sequence, sign: false);
+            Directory.CreateDirectory(Path.Combine(path, "fonts"));
+            Directory.CreateDirectory(Path.Combine(path, "win11-shell", "Assets"));
+            foreach (var font in TrustedReleaseManifestTests.FontMembers) File.WriteAllText(Path.Combine(path, font.Replace('/', Path.DirectorySeparatorChar)), "synthetic current " + sequence + " " + font);
+            foreach (var shellAsset in TrustedReleaseManifestTests.Win11ShellMembers) File.WriteAllText(Path.Combine(path, shellAsset.Replace('/', Path.DirectorySeparatorChar)), "synthetic current " + sequence + " " + shellAsset);
             foreach (var member in TrustedReleaseManifestTests.ArchiveMembers) File.WriteAllText(Path.Combine(path, member), "synthetic current " + sequence + " " + member);
             TrustedReleaseManifest.SignPackage(path, Key, sequence, Guid.NewGuid());
             return path;
@@ -243,7 +254,7 @@ internal static class TrustedUpdateRecoveryTests
                 var destination = Path.Combine(target, file.Path);
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 File.Copy(Path.Combine(package, file.Path), destination, true);
-                if (FailSequence == verified.Manifest.ReleaseSequence && file.Path == "NxTools.ShellSelectionHelper.runtimeconfig.json") throw new IOException("synthetic partial deployment failure after archive members");
+                if (FailSequence == verified.Manifest.ReleaseSequence && file.Path == "win11-shell/NxTools.ShellSparse.msix") throw new IOException("synthetic partial deployment failure after archive/font/win11 members");
             }
             return Task.CompletedTask;
         }

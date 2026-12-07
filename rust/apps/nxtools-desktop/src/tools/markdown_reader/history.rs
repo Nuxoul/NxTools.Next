@@ -19,14 +19,21 @@ pub(super) struct Version {
     event: String,
 }
 
+const PER_DOCUMENT_UNNAMED_LIMIT: i64 = 32;
+const GLOBAL_MAX_VERSIONS: usize = 1024;
+const GLOBAL_MAX_CONTENT_BYTES: i64 = 64 * 1024 * 1024;
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(2))?;
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS markdown_version(
+        connection.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL;
+            CREATE TABLE IF NOT EXISTS markdown_version(
             id INTEGER PRIMARY KEY AUTOINCREMENT, document TEXT NOT NULL, content BLOB NOT NULL,
             date TEXT NOT NULL, event TEXT NOT NULL, name TEXT
-        ); CREATE INDEX IF NOT EXISTS markdown_version_document ON markdown_version(document, id DESC);")?;
+        ); CREATE INDEX IF NOT EXISTS markdown_version_document ON markdown_version(document, id DESC);",
+        )?;
         Ok(Self(connection))
     }
 
@@ -39,11 +46,34 @@ impl Store {
     }
 
     pub fn record(&mut self, path: &Path, bytes: &[u8], event: &str) -> anyhow::Result<i64> {
+        self.record_with_limits(
+            path,
+            bytes,
+            event,
+            GLOBAL_MAX_VERSIONS,
+            GLOBAL_MAX_CONTENT_BYTES,
+        )
+    }
+
+    pub fn record_with_limits(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        event: &str,
+        max_global_rows: usize,
+        max_global_bytes: i64,
+    ) -> anyhow::Result<i64> {
         let key = path.to_string_lossy();
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let last = tx.query_row("SELECT id, content FROM markdown_version WHERE document=?1 ORDER BY id DESC LIMIT 1", [&key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))).optional()?;
+        let last = tx
+            .query_row(
+                "SELECT id, content FROM markdown_version WHERE document=?1 ORDER BY id DESC LIMIT 1",
+                [&key],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
         if let Some((id, previous)) = last
             && previous == bytes
         {
@@ -54,9 +84,57 @@ impl Store {
             params![key, bytes, chrono::Utc::now().to_rfc3339(), event],
         )?;
         let id = tx.last_insert_rowid();
-        tx.execute("DELETE FROM markdown_version WHERE id IN (SELECT id FROM markdown_version WHERE document=?1 AND name IS NULL ORDER BY id DESC LIMIT -1 OFFSET 32)", [&key])?;
+        let per_doc_deleted = tx.execute(
+            "DELETE FROM markdown_version WHERE id IN (SELECT id FROM markdown_version WHERE document=?1 AND (name IS NULL OR TRIM(name) = '') ORDER BY id DESC LIMIT -1 OFFSET ?2)",
+            params![key, PER_DOCUMENT_UNNAMED_LIMIT],
+        )?;
+        let mut evicted_global = 0usize;
+        let (total_rows, total_bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM markdown_version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if (total_rows as usize) > max_global_rows || total_bytes > max_global_bytes {
+            let mut remaining_rows = total_rows as usize;
+            let mut remaining_bytes = total_bytes;
+            let victims = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, LENGTH(content) FROM markdown_version WHERE id != ?1 ORDER BY CASE WHEN name IS NULL OR TRIM(name) = '' THEN 0 ELSE 1 END ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                let mut to_delete = Vec::new();
+                for candidate in rows {
+                    let (victim_id, size) = candidate?;
+                    if remaining_rows <= max_global_rows && remaining_bytes <= max_global_bytes {
+                        break;
+                    }
+                    to_delete.push(victim_id);
+                    remaining_rows = remaining_rows.saturating_sub(1);
+                    remaining_bytes = remaining_bytes.saturating_sub(size);
+                }
+                to_delete
+            };
+            for victim_id in victims {
+                evicted_global += tx.execute("DELETE FROM markdown_version WHERE id=?1", [victim_id])?;
+            }
+        }
         tx.commit()?;
+        if per_doc_deleted > 0 || evicted_global > 0 {
+            let _ = self.0.execute_batch("PRAGMA incremental_vacuum(64);");
+        }
         Ok(id)
+    }
+
+    #[cfg(test)]
+    pub fn total_stats(&self) -> anyhow::Result<(usize, i64)> {
+        let (rows, bytes): (i64, i64) = self.0.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM markdown_version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((rows as usize, bytes))
     }
 
     pub fn list(&self, path: &Path) -> anyhow::Result<Vec<Version>> {
@@ -400,6 +478,7 @@ impl Reader {
                         tab.outline.update(cx, |tree, cx| tree.set_items(outline_items(&restored.headings), cx));
                         tab.watch_stamp = restored.stamp;
                         tab.document = restored;
+                        tab.external_conflict = false;
                         tab.problem = None;
                         this.history = None;
                         this.notice = Some("已恢复所选版本。");

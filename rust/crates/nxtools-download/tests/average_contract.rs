@@ -384,6 +384,7 @@ async fn average_hls_pause_resume_restart_measures_bytes_not_fragment_count() {
     download.file_name = Some("average.ts".into());
     download.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/concurrent/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_second_segment(true);
     let task_id = engine
@@ -551,6 +552,7 @@ async fn average_encrypted_hls_counts_actual_ciphertext_bytes_not_plaintext_outp
     download.connection_limit = Some(3);
     download.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     let task_id = engine
         .submit(download, RequestOrigin::Internal)

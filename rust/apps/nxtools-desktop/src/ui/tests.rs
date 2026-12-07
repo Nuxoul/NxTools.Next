@@ -269,7 +269,8 @@ fn category_editor_is_compact_occluding_and_keeps_preview_outside_the_modal() {
         .nth(1)
         .and_then(|body| body.split(".child(panel_resize_hitbox").next())
         .expect("category editor render block");
-    assert!(editor.contains(".h(px(CATEGORY_EDITOR_HEIGHT))"));
+    assert!(editor.contains("CATEGORY_EDITOR_HEIGHT"));
+    assert!(editor.contains(".h(px(editor_height))"));
     assert!(editor.contains("clipboard-category-editor-backdrop"));
     assert!(editor.contains(".occlude()"));
     let dialog = editor
@@ -1097,7 +1098,7 @@ fn clipboard_panel_registers_action_before_platform_command_and_clears_it_on_res
         directory.path().join("images"),
         nxtools_clipboard::ClipboardRetentionPolicy {
             max_items: 100,
-            retention_days: 30,
+            retention_days: 0,
         },
         1_000,
     )
@@ -1457,7 +1458,7 @@ fn round2_active_clipboard_preview_does_not_close_on_conflicting_foreground(
         directory.path().join("assets"),
         nxtools_clipboard::ClipboardRetentionPolicy {
             max_items: 100,
-            retention_days: 30,
+            retention_days: 0,
         },
         1000,
     )
@@ -1587,7 +1588,7 @@ fn summon_hotkey_panel_ignores_lingering_alt_click_and_allows_re_pressed_alt(
         directory.path().join("images"),
         nxtools_clipboard::ClipboardRetentionPolicy {
             max_items: 100,
-            retention_days: 30,
+            retention_days: 0,
         },
         1_000,
     )
@@ -1799,7 +1800,7 @@ fn initial_bounds_observation_before_size_tracking_does_not_drop_first_hover(
         directory.path().join("images"),
         nxtools_clipboard::ClipboardRetentionPolicy {
             max_items: 100,
-            retention_days: 30,
+            retention_days: 0,
         },
         1_000,
     )
@@ -1929,4 +1930,762 @@ fn initial_bounds_observation_before_size_tracking_does_not_drop_first_hover(
         "first hover after opening must schedule preview without requiring a second move"
     );
     shutdown.shutdown().expect("close first hover worker");
+}
+
+#[gpui_kit::test]
+fn category_tab_click_keeps_keyboard_navigation_and_shift_enter_plain_text(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("category nav dir");
+    let db_path = directory.path().join("history.db");
+    let (first, second) = {
+        let mut history = nxtools_clipboard::ClipboardHistory::open(&db_path).expect("seed db");
+        let seed = |history: &mut nxtools_clipboard::ClipboardHistory, text: &str, ts: i64| {
+            match history
+                .capture(nxtools_clipboard::TextCapture {
+                    text: text.into(),
+                    native_formats: Vec::new(),
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 2,
+                        process_name: "Code.exe".into(),
+                        process_icon_path: String::new(),
+                        window_title: "Editor".into(),
+                    },
+                    captured_at_unix_ms: ts,
+                })
+                .expect("capture")
+            {
+                nxtools_clipboard::CaptureOutcome::Inserted(item) => item,
+                other => panic!("expected inserted item: {other:?}"),
+            }
+        };
+        (seed(&mut history, "第一条文本", 10), seed(&mut history, "第二条文本", 20))
+    };
+    let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+        db_path,
+        directory.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 100,
+            retention_days: 0,
+        },
+        1_000,
+    )
+    .expect("start worker");
+    let shutdown = worker.clone();
+    let panel_worker = worker.clone();
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+    let notifications =
+        cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            crate::clipboard::ClipboardApplication::new(
+                worker,
+                Rc::new(platform),
+                nxtools_core::AppConfig::default(),
+                directory.path().join("config.json"),
+                notifications,
+                cx,
+            )
+        })
+    });
+    let app_weak = application.downgrade();
+    let panel_slot = Rc::new(RefCell::new(None));
+    let panel_slot_win = Rc::clone(&panel_slot);
+    let first_id = first.id;
+    let second_id = second.id;
+    let (_root, window) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(360.0), px(440.0)));
+        let panel = cx.new(|cx| {
+            ClipboardPanel::new(
+                ClipboardHistoryPage {
+                    items: vec![second.clone(), first.clone()],
+                    total: 2,
+                    has_more: false,
+                },
+                vec![
+                    ClipboardCategory {
+                        id: BUILTIN_ALL_CATEGORY_ID.into(),
+                        name: "全部".into(),
+                        kind: ClipboardCategoryKind::All,
+                        sort_order: 0,
+                    },
+                    ClipboardCategory {
+                        id: "builtin-text".into(),
+                        name: "文本".into(),
+                        kind: ClipboardCategoryKind::Text,
+                        sort_order: 1,
+                    },
+                ],
+                HashMap::new(),
+                Vec::new(),
+                ClipboardModifierActions::default(),
+                nxtools_protocol::ForegroundContext {
+                    window_handle: 42,
+                    focus_window_handle: 43,
+                    process_id: 7,
+                    process_name: "Code.exe".into(),
+                    window_title: "Editor".into(),
+                },
+                panel_worker.clone(),
+                app_weak,
+                uuid::Uuid::new_v4(),
+                None,
+                window,
+                cx,
+            )
+        });
+        *panel_slot_win.borrow_mut() = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    window.refresh().expect("initial panel");
+    let panel = panel_slot.borrow().clone().expect("panel");
+
+    let tab_bounds = window
+        .debug_bounds("clipboard-category-tab-builtin-text")
+        .expect("text category tab");
+    window.simulate_click(tab_bounds.center(), Default::default());
+    for _ in 0..40 {
+        window.run_until_parked();
+        if panel.read_with(window, |panel, _| {
+            panel.active_category_id == "builtin-text" && !panel.search_pending
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    window.refresh().expect("after category click");
+    let generation_after_click = panel.read_with(window, |panel, _| {
+        assert_eq!(panel.active_category_id, "builtin-text");
+        assert_eq!(panel.selected_entry_index, Some(0));
+        panel.query_dispatch_generation
+    });
+
+    // Clicking a category tab and pressing plain Enter immediately pastes the 1st item
+    // instead of re-activating the category tab.
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    panel.update_in(window, |panel, _, _| {
+        assert!(
+            matches!(
+                panel.pending_action,
+                Some((_, ClipboardAction::OriginalPaste, id)) if id == second_id
+            ),
+            "plain Enter immediately after clicking category tab must paste 1st entry, got {:?}",
+            panel.pending_action
+        );
+        assert_eq!(
+            panel.query_dispatch_generation, generation_after_click,
+            "plain Enter must not re-trigger category tab activation"
+        );
+        panel.pending_action = None;
+        panel.pending_action_started_at = None;
+    });
+
+    window.simulate_keystrokes("down");
+    window.run_until_parked();
+    panel.update_in(window, |panel, window, cx| {
+        assert_eq!(
+            panel.selected_entry_index,
+            Some(1),
+            "arrow navigation must keep working immediately after clicking a category tab"
+        );
+        assert!(
+            panel.search_input.focus_handle(cx).is_focused(window),
+            "arrow navigation after category tab click returns focus to search input"
+        );
+    });
+
+    window.simulate_keystrokes("shift-enter");
+    window.run_until_parked();
+    panel.read_with(window, |panel, _| {
+        assert!(
+            matches!(
+                panel.pending_action,
+                Some((_, ClipboardAction::PlainText, id)) if id == first_id
+            ),
+            "Shift+Enter must dispatch PlainText action for the selected entry, got {:?}",
+            panel.pending_action
+        );
+    });
+    shutdown.shutdown().expect("close worker");
+}
+
+#[gpui_kit::test]
+fn escape_clears_non_empty_search_before_closing_and_delete_preserves_search_editing(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("escape delete dir");
+    let db_path = directory.path().join("history.db");
+    let (item_a, item_b) = {
+        let mut history = nxtools_clipboard::ClipboardHistory::open(&db_path).expect("seed db");
+        let seed = |history: &mut nxtools_clipboard::ClipboardHistory, text: &str, ts: i64| {
+            match history
+                .capture(nxtools_clipboard::TextCapture {
+                    text: text.into(),
+                    native_formats: Vec::new(),
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 2,
+                        process_name: "Code.exe".into(),
+                        process_icon_path: String::new(),
+                        window_title: "Editor".into(),
+                    },
+                    captured_at_unix_ms: ts,
+                })
+                .expect("capture")
+            {
+                nxtools_clipboard::CaptureOutcome::Inserted(item) => item,
+                other => panic!("expected inserted item: {other:?}"),
+            }
+        };
+        (
+            seed(&mut history, "abc target one", 10),
+            seed(&mut history, "bc target two", 20),
+        )
+    };
+    let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+        db_path,
+        directory.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 100,
+            retention_days: 0,
+        },
+        1_000,
+    )
+    .expect("start worker");
+    let shutdown = worker.clone();
+    let panel_worker = worker.clone();
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+    let notifications =
+        cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            crate::clipboard::ClipboardApplication::new(
+                worker,
+                Rc::new(platform),
+                nxtools_core::AppConfig::default(),
+                directory.path().join("config.json"),
+                notifications,
+                cx,
+            )
+        })
+    });
+    let app_weak = application.downgrade();
+    let panel_slot = Rc::new(RefCell::new(None));
+    let panel_slot_win = Rc::clone(&panel_slot);
+    let item_b_id = item_b.id;
+    let (_root, window) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(360.0), px(440.0)));
+        let panel = cx.new(|cx| {
+            ClipboardPanel::new(
+                ClipboardHistoryPage {
+                    items: vec![item_b.clone(), item_a.clone()],
+                    total: 2,
+                    has_more: false,
+                },
+                vec![ClipboardCategory {
+                    id: BUILTIN_ALL_CATEGORY_ID.into(),
+                    name: "全部".into(),
+                    kind: ClipboardCategoryKind::All,
+                    sort_order: 0,
+                }],
+                HashMap::new(),
+                Vec::new(),
+                ClipboardModifierActions::default(),
+                nxtools_protocol::ForegroundContext {
+                    window_handle: 42,
+                    focus_window_handle: 43,
+                    process_id: 7,
+                    process_name: "Code.exe".into(),
+                    window_title: "Editor".into(),
+                },
+                panel_worker.clone(),
+                app_weak,
+                uuid::Uuid::new_v4(),
+                None,
+                window,
+                cx,
+            )
+        });
+        *panel_slot_win.borrow_mut() = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    window.refresh().expect("initial panel");
+    let panel = panel_slot.borrow().clone().expect("panel");
+    let search_input = panel.read_with(window, |panel, _| panel.search_input.clone());
+
+    // Non-empty search: plain Delete edits text inside search input instead of deleting an item.
+    search_input.update_in(window, |input, window, cx| {
+        input.set_value("abc", window, cx);
+        input.set_cursor_position(
+            gpui_kit::component::input::Position { line: 0, character: 0 },
+            window,
+            cx,
+        );
+    });
+    window.refresh().expect("search text ready");
+    window.simulate_keystrokes("delete");
+    window.run_until_parked();
+    assert_eq!(
+        search_input.read_with(window, |input, _| input.value().to_string()),
+        "bc",
+        "plain Delete while search input is non-empty must delete text in search box"
+    );
+    assert_eq!(
+        panel.read_with(window, |panel, _| panel.last_deleted_item_id),
+        None,
+        "plain Delete while editing search text must not delete history items"
+    );
+
+    // First Escape clears non-empty search without closing panel and must NOT schedule a
+    // duplicate debounced Change query on top of the immediate Replace query.
+    let gen_before_clear = panel.read_with(window, |panel, _| panel.query_dispatch_generation);
+    window.simulate_keystrokes("escape");
+    window.run_until_parked();
+    panel.read_with(window, |panel, cx| {
+        assert_eq!(
+            panel.query_dispatch_generation,
+            gen_before_clear + 1,
+            "clear_search_query must dispatch exactly one Replace generation without duplicate debounced Change"
+        );
+        assert!(panel.search_input.read(cx).value().is_empty());
+    });
+    for _ in 0..40 {
+        window.run_until_parked();
+        if panel.read_with(window, |panel, _| {
+            !panel.search_pending && panel.entries.borrow().len() == 2
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    window
+        .executor()
+        .advance_clock(Duration::from_millis(150));
+    window.run_until_parked();
+    panel.update_in(window, |panel, window, cx| {
+        assert_eq!(
+            panel.query_dispatch_generation,
+            gen_before_clear + 1,
+            "no debounced Change query may fire after clear_search_query"
+        );
+        assert!(!panel.search_pending);
+        assert!(panel.is_open, "first Escape with query must keep panel open");
+        assert!(panel.search_input.read(cx).value().is_empty());
+        assert!(panel.search_input.focus_handle(cx).is_focused(window));
+    });
+
+    // Subsequent real user edit after Escape must still emit Change and advance query generation.
+    search_input.update_in(window, |input, window, cx| {
+        input.replace_all("bc", window, cx);
+    });
+    window.run_until_parked();
+    assert_eq!(
+        panel.read_with(window, |panel, _| panel.query_dispatch_generation),
+        gen_before_clear + 2,
+        "next real edit after clear_search_query must not be swallowed"
+    );
+    window.simulate_keystrokes("escape");
+    for _ in 0..40 {
+        window.run_until_parked();
+        if panel.read_with(window, |panel, cx| {
+            panel.search_input.read(cx).value().is_empty()
+                && !panel.search_pending
+                && panel.entries.borrow().len() == 2
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Empty search: plain Delete deletes the selected entry; Ctrl+P triggers keyboard preview.
+    window.simulate_keystrokes("ctrl-p");
+    window.run_until_parked();
+    assert_eq!(
+        window.read(|cx| application.read(cx).preview_hover_for_test().1),
+        Some(item_b_id),
+        "Ctrl+P must trigger keyboard preview for the selected entry"
+    );
+
+    window.simulate_keystrokes("delete");
+    for _ in 0..40 {
+        window.run_until_parked();
+        if panel.read_with(window, |panel, _| {
+            panel.last_deleted_item_id == Some(item_b_id) && !panel.search_pending
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        panel.read_with(window, |panel, _| panel.last_deleted_item_id),
+        Some(item_b_id),
+        "plain Delete with empty search must delete the selected entry"
+    );
+
+    // Second Escape with empty search routes to close_with_reason (in TestWindow without native HWND,
+    // close_with_reason records the native-handle unavailable error instead of clearing search).
+    window.simulate_keystrokes("escape");
+    window.run_until_parked();
+    panel.read_with(window, |panel, _| {
+        assert!(
+            !panel.is_open
+                || matches!(
+                    &panel.status,
+                    PanelStatus::Error(message) if message.contains("无法隐藏面板")
+                ),
+            "Escape with empty search must invoke close_with_reason, got is_open={} status={:?}",
+            panel.is_open,
+            panel.status
+        );
+    });
+    shutdown.shutdown().expect("close worker");
+}
+
+#[gpui_kit::test]
+fn back_to_top_past_320_items_resets_window_offset_to_zero(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("back to top dir");
+    let db_path = directory.path().join("history.db");
+    let mut newest_id = 0;
+    let mut shifted_item = None;
+    {
+        let mut history = nxtools_clipboard::ClipboardHistory::open(&db_path).expect("seed db");
+        for idx in 1..=360 {
+            let recorded = match history
+                .capture(nxtools_clipboard::TextCapture {
+                    text: format!("entry-{idx}"),
+                    native_formats: Vec::new(),
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 2,
+                        process_name: "Code.exe".into(),
+                        process_icon_path: String::new(),
+                        window_title: "Editor".into(),
+                    },
+                    captured_at_unix_ms: idx as i64 * 10,
+                })
+                .expect("capture")
+            {
+                nxtools_clipboard::CaptureOutcome::Inserted(item) => item,
+                other => panic!("expected inserted item: {other:?}"),
+            };
+            if idx == 360 {
+                newest_id = recorded.id;
+            }
+            if idx == 20 {
+                shifted_item = Some(recorded);
+            }
+        }
+    }
+    let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+        db_path,
+        directory.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 500,
+            retention_days: 0,
+        },
+        1_000,
+    )
+    .expect("start worker");
+    let shutdown = worker.clone();
+    let panel_worker = worker.clone();
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+    let notifications =
+        cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            crate::clipboard::ClipboardApplication::new(
+                worker,
+                Rc::new(platform),
+                nxtools_core::AppConfig::default(),
+                directory.path().join("config.json"),
+                notifications,
+                cx,
+            )
+        })
+    });
+    let app_weak = application.downgrade();
+    let panel_slot = Rc::new(RefCell::new(None));
+    let panel_slot_win = Rc::clone(&panel_slot);
+    let shifted_item = shifted_item.expect("shifted item");
+    let (_root, window) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(360.0), px(440.0)));
+        let panel = cx.new(|cx| {
+            ClipboardPanel::new(
+                ClipboardHistoryPage {
+                    items: vec![shifted_item.clone()],
+                    total: 360,
+                    has_more: false,
+                },
+                vec![ClipboardCategory {
+                    id: BUILTIN_ALL_CATEGORY_ID.into(),
+                    name: "全部".into(),
+                    kind: ClipboardCategoryKind::All,
+                    sort_order: 0,
+                }],
+                HashMap::new(),
+                Vec::new(),
+                ClipboardModifierActions::default(),
+                nxtools_protocol::ForegroundContext {
+                    window_handle: 42,
+                    focus_window_handle: 43,
+                    process_id: 7,
+                    process_name: "Code.exe".into(),
+                    window_title: "Editor".into(),
+                },
+                panel_worker.clone(),
+                app_weak,
+                uuid::Uuid::new_v4(),
+                None,
+                window,
+                cx,
+            )
+        });
+        *panel_slot_win.borrow_mut() = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    let panel = panel_slot.borrow().clone().expect("panel");
+    panel.update_in(window, |panel, _, cx| {
+        panel.window_start_offset = 320;
+        panel.list_is_scrolled = true;
+        cx.notify();
+    });
+    window.refresh().expect("render scrolled panel");
+    let button = window
+        .debug_bounds("clipboard-back-to-top")
+        .expect("back-to-top button must be visible when scrolled past 320 items");
+    window.simulate_click(button.center(), Default::default());
+    for _ in 0..80 {
+        window.run_until_parked();
+        let at_head = panel.read_with(window, |panel, _| {
+            panel.window_start_offset == 0
+                && !panel.search_pending
+                && panel
+                    .entries
+                    .borrow()
+                    .first()
+                    .is_some_and(|item| item.id == newest_id)
+        });
+        if at_head {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panel.update_in(window, |panel, window, cx| {
+        assert_eq!(panel.window_start_offset, 0);
+        assert_eq!(
+            panel.entries.borrow().first().map(|item| item.id),
+            Some(newest_id),
+            "clicking back-to-top past 320 items must reload from offset 0"
+        );
+        assert!(
+            panel.search_input.focus_handle(cx).is_focused(window),
+            "clicking back-to-top must restore focus to search_input so plain Enter works"
+        );
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    panel.read_with(window, |panel, _| {
+        assert!(
+            matches!(
+                panel.pending_action,
+                Some((_, ClipboardAction::OriginalPaste, id)) if id == newest_id
+            ),
+            "plain Enter after clicking back-to-top must paste the newest entry, got {:?}",
+            panel.pending_action
+        );
+    });
+    shutdown.shutdown().expect("close worker");
+}
+
+#[gpui_kit::test]
+fn scroll_hover_recovery_retracks_stationary_pointer_and_resets_scroll_timer(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("scroll hover dir");
+    let db_path = directory.path().join("clipboard.db");
+    let mut items = Vec::new();
+    {
+        let mut history = nxtools_clipboard::ClipboardHistory::open(&db_path).expect("seed db");
+        for idx in 1..=20 {
+            let item = match history
+                .capture(nxtools_clipboard::TextCapture {
+                    text: format!("scroll hover row {idx}"),
+                    native_formats: Vec::new(),
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 2,
+                        process_name: "Code.exe".into(),
+                        process_icon_path: String::new(),
+                        window_title: "Editor".into(),
+                    },
+                    captured_at_unix_ms: idx as i64 * 10,
+                })
+                .expect("capture")
+            {
+                nxtools_clipboard::CaptureOutcome::Inserted(item) => item,
+                other => panic!("expected inserted item: {other:?}"),
+            };
+            items.push(item);
+        }
+    }
+    let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+        db_path,
+        directory.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 100,
+            retention_days: 0,
+        },
+        1_000,
+    )
+    .expect("start worker");
+    items.reverse();
+    let shutdown = worker.clone();
+    let panel_worker = worker.clone();
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+    let notifications =
+        cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+    let application = cx.update(|cx| {
+        cx.new(|cx| {
+            crate::clipboard::ClipboardApplication::new(
+                worker,
+                Rc::new(platform),
+                nxtools_core::AppConfig::default(),
+                directory.path().join("config.json"),
+                notifications,
+                cx,
+            )
+        })
+    });
+    let app_weak = application.downgrade();
+    let panel_slot = Rc::new(RefCell::new(None));
+    let panel_slot_win = Rc::clone(&panel_slot);
+    let initial_items = items.clone();
+    let (_root, window) = cx.add_window_view(move |window, cx| {
+        window.resize(size(px(360.0), px(360.0)));
+        let panel = cx.new(|cx| {
+            ClipboardPanel::new(
+                ClipboardHistoryPage {
+                    items: initial_items,
+                    total: 20,
+                    has_more: false,
+                },
+                vec![ClipboardCategory {
+                    id: BUILTIN_ALL_CATEGORY_ID.into(),
+                    name: "全部".into(),
+                    kind: ClipboardCategoryKind::All,
+                    sort_order: 0,
+                }],
+                HashMap::new(),
+                Vec::new(),
+                ClipboardModifierActions::default(),
+                nxtools_protocol::ForegroundContext {
+                    window_handle: 42,
+                    focus_window_handle: 43,
+                    process_id: 7,
+                    process_name: "Code.exe".into(),
+                    window_title: "Editor".into(),
+                },
+                panel_worker.clone(),
+                app_weak,
+                uuid::Uuid::new_v4(),
+                None,
+                window,
+                cx,
+            )
+        });
+        *panel_slot_win.borrow_mut() = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    window.refresh().expect("initial scroll panel");
+    let panel = panel_slot.borrow().clone().expect("panel");
+    let row0 = window
+        .debug_bounds("history-row-slot-0")
+        .expect("row 0 bounds");
+    let stationary_cursor = row0.center();
+    panel.update_in(window, |panel, _, _| {
+        panel.preview_motion_anchor.set(None);
+    });
+    window.simulate_mouse_move(stationary_cursor, None, Default::default());
+    window.run_until_parked();
+    assert_eq!(
+        window.read(|cx| application.read(cx).preview_hover_for_test().1),
+        Some(items[0].id),
+        "initial mouse hover tracks row 0"
+    );
+
+    // Continuous scroll ticks must advance scroll_generation each time instead of early returning.
+    application.update(window, |app, cx| app.suspend_preview_for_scroll(cx));
+    let (suppressed_1, gen_1) = window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    assert!(suppressed_1);
+    application.update(window, |app, cx| app.suspend_preview_for_scroll(cx));
+    let (suppressed_2, gen_2) = window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    assert!(suppressed_2);
+    assert!(
+        gen_2 > gen_1,
+        "repeated scroll ticks must bump scroll_generation to debounce resume timer"
+    );
+
+    // Scrolling the list under a stationary cursor must update hover candidate via scroll_hover_recovery
+    // and immediately consume the one-shot scroll_hover_recovery flag.
+    window.simulate_event(gpui_kit::ScrollEvent {
+        position: stationary_cursor,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+        modifiers: Default::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    window.run_until_parked();
+    window.refresh().expect("paint scrolled rows under stationary pointer");
+    window.run_until_parked();
+    let hovered_after_scroll = window.read(|cx| application.read(cx).preview_hover_for_test().1);
+    assert!(
+        hovered_after_scroll.is_some() && hovered_after_scroll != Some(items[0].id),
+        "stationary pointer after list scroll must track the newly scrolled-in row, got {hovered_after_scroll:?}"
+    );
+    assert!(
+        !panel.read_with(window, |panel, _| panel.scroll_hover_recovery.get()),
+        "scroll_hover_recovery must reset to false after one recovery hover"
+    );
+
+    // Triggering Ctrl+P or dismiss_preview during scroll suppression must clear scroll_suppressed
+    // and advance scroll_generation so an old scroll resume timer cannot clobber preview state.
+    application.update(window, |app, cx| app.suspend_preview_for_scroll(cx));
+    let (suppressed_before_kb, gen_before_kb) =
+        window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    assert!(suppressed_before_kb);
+    window.simulate_keystrokes("ctrl-p");
+    window.run_until_parked();
+    let (suppressed_after_kb, gen_after_kb) =
+        window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    assert!(!suppressed_after_kb);
+    assert!(
+        gen_after_kb > gen_before_kb,
+        "toggle_keyboard_preview must invalidate any in-flight scroll resume timer"
+    );
+    application.update(window, |app, cx| app.suspend_preview_for_scroll(cx));
+    let (_, gen_before_dismiss) =
+        window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    application.update(window, |app, cx| app.dismiss_preview(cx));
+    let (suppressed_after_dismiss, gen_after_dismiss) =
+        window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    assert!(!suppressed_after_dismiss);
+    assert!(
+        gen_after_dismiss > gen_before_dismiss,
+        "dismiss_preview must clear scroll suppression and invalidate old scroll resume timer"
+    );
+    shutdown.shutdown().expect("close worker");
 }

@@ -221,6 +221,7 @@ impl MouseGesturesManager {
         let view = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             window.open_dialog(cx, move |dialog, window, cx| {
+                let dialog = dialog.bg(crate::theme::overlay_background(cx));
                 let Some(view) = view.upgrade() else {
                     return dialog;
                 };
@@ -621,7 +622,6 @@ impl MouseGesturesManager {
         let cancel_view = view.downgrade();
         let close_view = view.downgrade();
         dialog
-            .bg(crate::theme::overlay_background(cx))
             .title(title)
             .w(px(540.0))
             .close_button(false)

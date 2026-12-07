@@ -1627,6 +1627,7 @@ async fn selected_hls_vod_downloads_segments_and_commits_them_in_playlist_order(
     hls_request.connection_limit = Some(2);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/high/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -1661,6 +1662,7 @@ async fn selected_aes128_hls_vod_decrypts_rotation_and_caches_shared_keys() {
     hls_request.connection_limit = Some(3);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -1702,6 +1704,7 @@ async fn paused_aes128_hls_vod_reopens_from_plaintext_checkpoint_and_refetches_k
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_aes_second_segment(true);
 
@@ -1769,6 +1772,7 @@ async fn invalid_aes128_key_length_fails_without_committing_ciphertext() {
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/bad-key.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -1809,6 +1813,7 @@ async fn invalid_aes128_padding_fails_without_committing_ciphertext() {
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/bad-padding.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -1845,6 +1850,7 @@ async fn pausing_during_aes128_key_fetch_leaves_no_segment_staging() {
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_aes_first_key(true);
 
@@ -1890,6 +1896,7 @@ async fn pausing_after_aes128_decryption_failure_cleans_retry_staging() {
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/bad-padding.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_invalid_padding_retry(true);
 
@@ -1936,6 +1943,7 @@ async fn cancelling_with_partial_aes128_ciphertext_removes_task_owned_staging() 
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/aes/cancel.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_ciphertext_body(true);
 
@@ -1984,6 +1992,7 @@ async fn selected_hls_vod_bounds_parallel_segment_transfers_by_connection_limit(
     hls_request.connection_limit = Some(3);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/concurrent/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     let task_id = engine
         .submit(hls_request, RequestOrigin::Ui)
@@ -2022,6 +2031,7 @@ async fn live_hls_attempt_keeps_its_proxy_snapshot_after_the_global_policy_chang
             host: first_proxy.address().ip().to_string(),
             port: first_proxy.address().port(),
         },
+        site_rules: Vec::new(),
     })
     .expect("first proxy policy");
     let engine = DownloadEngine::open_in_memory_with_network_policy(policy.clone())
@@ -2033,6 +2043,7 @@ async fn live_hls_attempt_keeps_its_proxy_snapshot_after_the_global_policy_chang
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: "http://origin.invalid/hls/concurrent/index.m3u8".into(),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -2054,6 +2065,7 @@ async fn live_hls_attempt_keeps_its_proxy_snapshot_after_the_global_policy_chang
                 host: next_proxy.address().ip().to_string(),
                 port: next_proxy.address().port(),
             },
+            site_rules: Vec::new(),
         })
         .expect("publish next proxy policy");
     first_proxy.hold_hls_first_segment(false);
@@ -2092,6 +2104,7 @@ async fn paused_hls_vod_resumes_after_engine_reopen_from_durable_segment_checkpo
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/concurrent/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_second_segment(true);
     let task_id = engine
@@ -2162,6 +2175,7 @@ async fn hls_pause_interrupts_a_worker_waiting_for_task_bandwidth() {
     hls_request.speed_limit_bytes_per_second = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/rate-limited/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -2205,6 +2219,7 @@ async fn reopened_hls_vod_rejects_an_incompatible_media_playlist_before_mixing_s
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/concurrent/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -2256,6 +2271,7 @@ async fn hls_cancel_cleanup_failure_is_terminal_and_preserves_checkpoint_ownersh
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/concurrent/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     server.hold_hls_first_segment(true);
 
@@ -2315,6 +2331,7 @@ async fn cancelling_a_paused_hls_task_removes_segments_and_durable_plan() {
     hls_request.connection_limit = Some(1);
     hls_request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/concurrent/index.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
 
     let task_id = engine
@@ -6006,6 +6023,7 @@ async fn ref06_existing_http_hls_dash_waiters_wake_without_restarting_tasks() {
                         "http://{}/hls/rate-limited/index.m3u8",
                         server.address()
                     ),
+                    audio_playlist_url: None,
                 }));
                 vec![b'x'; 64 * 1024]
             }

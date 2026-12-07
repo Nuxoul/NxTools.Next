@@ -35,6 +35,9 @@ public static class TrustedReleaseManifest
         "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe",
         "NxTools.ArchiveWorker.exe", "NxTools.ShellSelectionHelper.exe", "NxTools.ShellSelectionHelper.dll",
         "NxTools.ShellSelectionHelper.deps.json", "NxTools.ShellSelectionHelper.runtimeconfig.json",
+        "fonts/SarasaUiSC-Regular.ttf", "fonts/OFL-Sarasa-Gothic.txt",
+        "win11-shell/AppxManifest.xml", "win11-shell/NxTools.ShellSparse.msix",
+        "win11-shell/Assets/Square44x44Logo.png", "win11-shell/Assets/Square150x150Logo.png",
         "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", ExtensionPrefix + "manifest.json"
     ];
     // Historical completeness is available only after exact durable recovery identity binding.
@@ -140,7 +143,9 @@ public static class TrustedReleaseManifest
                 var relative = Path.GetRelativePath(packageRoot, entry).Replace('\\', '/');
                 if ((attributes & FileAttributes.Directory) != 0)
                 {
-                    if (relative != "browser_extension" && relative != "browser_extension/nxtools-interceptor" && !relative.StartsWith(ExtensionPrefix, StringComparison.Ordinal))
+                    if (relative != "fonts" && relative != "win11-shell" && relative != "win11-shell/Assets" &&
+                        relative != "browser_extension" && relative != "browser_extension/nxtools-interceptor" &&
+                        !relative.StartsWith(ExtensionPrefix, StringComparison.Ordinal))
                         throw new InvalidDataException("Unexpected package directory.");
                     ValidateComponents(relative);
                     pending.Push(entry);
@@ -301,11 +306,37 @@ public static class TrustedReleaseManifest
     {
         var oldNames = previous.Files.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
         using var handles = new PackageHandles(target);
+        var removedSubdirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in failed.Files.Where(file => !oldNames.Contains(file.Path) &&
-            (file.Path == "NxTools.ArchiveWorker.exe" || file.Path.StartsWith("NxTools.ShellSelectionHelper.", StringComparison.Ordinal))))
+            (file.Path == "NxTools.ArchiveWorker.exe" ||
+             file.Path.StartsWith("NxTools.ShellSelectionHelper.", StringComparison.Ordinal) ||
+             file.Path.StartsWith("fonts/", StringComparison.Ordinal) ||
+             file.Path.StartsWith("win11-shell/", StringComparison.Ordinal))))
         {
-            if (!File.Exists(Path.Combine(target, file.Path))) continue;
+            var fullPath = Path.Combine(target, file.Path.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(fullPath)) continue;
             handles.DeleteExact(file);
+            if (file.Path.StartsWith("fonts/", StringComparison.Ordinal) ||
+                file.Path.StartsWith("win11-shell/", StringComparison.Ordinal))
+            {
+                var directory = Path.GetDirectoryName(fullPath);
+                while (!string.IsNullOrEmpty(directory) &&
+                    !string.Equals(Path.GetFullPath(directory), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                {
+                    removedSubdirectories.Add(directory);
+                    directory = Path.GetDirectoryName(directory);
+                }
+            }
+        }
+        handles.Dispose();
+        foreach (var directory in removedSubdirectories.OrderByDescending(path => path.Length))
+        {
+            if (Directory.Exists(directory) &&
+                (File.GetAttributes(directory) & FileAttributes.ReparsePoint) == 0 &&
+                !Directory.EnumerateFileSystemEntries(directory).Any())
+            {
+                Directory.Delete(directory, recursive: false);
+            }
         }
     }
 

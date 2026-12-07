@@ -205,7 +205,8 @@ async function refresh(options = {}) {
   refreshInFlight = sendMessage({
     type: "popup_get_state",
     mediaIndex: selectedMediaIndex,
-    currentView
+    currentView,
+    ...(options.deepScan ? { deepScan: true } : {})
   }, 9000).then((state) => {
     if (revision !== renderRevision) return currentState;
     render(state);
@@ -413,6 +414,9 @@ function bindPopupEvents() {
       if (currentState) {
         renderResourceLists();
       }
+      if (currentResourceFilter === "image" && typeof refresh === "function") {
+        refresh({ force: true, deepScan: true }).catch(() => {});
+      }
     });
   });
 
@@ -573,6 +577,8 @@ function bindPopupEvents() {
   }
   for (const input of [
     elements.interceptDownloads,
+    elements.contextMenuEnabled,
+    elements.bypassShortcut,
     elements.captureFileTypes,
     elements.captureMinimumKiB,
     elements.captureExcludedSites,
@@ -580,6 +586,8 @@ function bindPopupEvents() {
     elements.openDialog,
     elements.captureResources,
     elements.mediaOverlayEnabled,
+    elements.mediaOverlayHideInFullscreen,
+    elements.mediaOverlayScale,
     elements.dropTargetEnabled,
     elements.dropTargetPosition,
     elements.dropTargetWidth,

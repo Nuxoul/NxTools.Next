@@ -20,6 +20,7 @@ internal sealed partial class WindowsPlatformAdapter
         private bool _clipboardCaptureStopped;
         private bool _clipboardCaptureCleaned;
         private bool _clipboardRetryArmed;
+        private string? _pendingClipboardOwnerProcessName;
 
         private sealed class ClipboardPauseRequest(bool paused, Guid correlationId, CancellationToken cancellation)
         {
@@ -47,7 +48,10 @@ internal sealed partial class WindowsPlatformAdapter
             {
                 if (NativeMethods.SetTimer(Handle, (UIntPtr)RetryTimerId, 40, IntPtr.Zero) == UIntPtr.Zero)
                     throw new Win32Exception(Marshal.GetLastWin32Error());
-            });
+            })
+        {
+            ClipboardOwnerProcessName = _foregroundContextProvider.CaptureClipboardOwnerProcessName
+        };
 
         // No HWND/hooks/listener/COM/global input. Only the OS operations are substituted;
         // WndProc, admission, application, read guard, retry and shutdown are production code.
@@ -62,6 +66,7 @@ internal sealed partial class WindowsPlatformAdapter
             _clipboardCaptureDropDiagnosticGate = new();
             _foregroundCallback = OnForegroundChanged;
             _fileDialogWindowCallback = OnFileDialogWindowChanged;
+            _desktopWindowDestroyCallback = OnDesktopWindowDestroyed;
             _deferExplorerDelivery = _ => throw new InvalidOperationException("Clipboard fixture has no Explorer delivery.");
             _clipboardCapture = operations;
             if (content is not null) _clipboardContent = content;
@@ -258,6 +263,7 @@ internal sealed partial class WindowsPlatformAdapter
         private void ClearPendingClipboardRead()
         {
             _pendingClipboardSource = null;
+            _pendingClipboardOwnerProcessName = null;
             _clipboardReadAttempts = 0;
             _clipboardRetryArmed = false;
             _clipboardCapture.StopRetry();
@@ -288,6 +294,7 @@ internal sealed partial class WindowsPlatformAdapter
             catch (Exception error)
             {
                 _pendingClipboardSource = null;
+                _pendingClipboardOwnerProcessName = null;
                 _clipboardReadAttempts = 0;
                 WriteClipboardCaptureFailure("clipboard.capture_failed", error);
                 return;
@@ -306,12 +313,31 @@ internal sealed partial class WindowsPlatformAdapter
                 if (!_clipboardPause.MayReadSequence(sequence)) return;
                 var source = _pendingClipboardSource ?? _clipboardCapture.Source();
                 _pendingClipboardSource = source;
-                if (_captureExclusions.Contains(source.ProcessName))
+                var ownerProcessName = !string.IsNullOrEmpty(_pendingClipboardOwnerProcessName)
+                    ? _pendingClipboardOwnerProcessName
+                    : (_clipboardCapture.ClipboardOwnerProcessName() ?? string.Empty);
+                if (!string.IsNullOrEmpty(ownerProcessName))
+                {
+                    _pendingClipboardOwnerProcessName = ownerProcessName;
+                }
+                var foregroundExcluded = !string.IsNullOrWhiteSpace(source.ProcessName) &&
+                    _captureExclusions.Contains(source.ProcessName);
+                var ownerExcluded = !string.IsNullOrWhiteSpace(ownerProcessName) &&
+                    _captureExclusions.Contains(ownerProcessName);
+                if (foregroundExcluded || ownerExcluded)
                 {
                     try
                     {
                         _log.Write("info", "clipboard.capture_excluded", null,
-                            new Dictionary<string, object?> { ["source_process_name"] = source.ProcessName });
+                            new Dictionary<string, object?>
+                            {
+                                ["match_source"] = ownerExcluded && foregroundExcluded
+                                    ? "both"
+                                    : ownerExcluded
+                                        ? "clipboard_owner"
+                                        : "foreground",
+                                ["source_process_name"] = ownerExcluded ? ownerProcessName : source.ProcessName
+                            });
                     }
                     catch { /* Diagnostics cannot change exclusion. */ }
                     return;
@@ -333,6 +359,7 @@ internal sealed partial class WindowsPlatformAdapter
                 if (!retry)
                 {
                     _pendingClipboardSource = null;
+                    _pendingClipboardOwnerProcessName = null;
                     _clipboardReadAttempts = 0;
                     _clipboardRetryArmed = false;
                 }

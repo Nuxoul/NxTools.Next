@@ -333,3 +333,60 @@ fn ordinary_create_duplicate_roots_still_refuse_before_traversal_or_payload() {
         }
     }
 }
+
+#[test]
+fn creation_plan_admits_4096_roots_and_rejects_4097() {
+    struct FlatRoots(Vec<SourceEntry>);
+    impl CreationSource for FlatRoots {
+        fn roots(&mut self) -> Result<Vec<SourceEntry>> {
+            Ok(self.0.clone())
+        }
+        fn next_child(&mut self, _: Uuid, _: u64) -> Result<Option<SourceEntry>> {
+            Ok(None)
+        }
+        fn open_file(&mut self, _: Uuid) -> Result<()> {
+            Ok(())
+        }
+        fn read_file(&mut self, _: Uuid, _: u64, _: u32) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn close_file(&mut self, _: Uuid) -> Result<()> {
+            Ok(())
+        }
+        fn revalidate(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut within = FlatRoots(
+        (0..nxtools_archive::creation::MAX_SOURCE_ROOTS)
+            .map(|idx| entry(&format!("f-{idx:04}.txt"), false, 1))
+            .collect(),
+    );
+    let plan = CreationPlan::build(
+        &mut within,
+        &CreationOptions::default(),
+        &ResourceLimits::default(),
+        &OperationControl::default(),
+    )
+    .expect("4096 distinct roots must be admitted");
+    assert_eq!(
+        plan.entries().len(),
+        nxtools_archive::creation::MAX_SOURCE_ROOTS
+    );
+
+    let mut overflow = FlatRoots(
+        (0..=nxtools_archive::creation::MAX_SOURCE_ROOTS)
+            .map(|idx| entry(&format!("f-{idx:04}.txt"), false, 1))
+            .collect(),
+    );
+    assert_eq!(
+        CreationPlan::build(
+            &mut overflow,
+            &CreationOptions::default(),
+            &ResourceLimits::default(),
+            &OperationControl::default(),
+        )
+        .err(),
+        Some(nxtools_archive::ArchiveError::ResourceLimit)
+    );
+}

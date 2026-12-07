@@ -233,6 +233,8 @@ function wildcardMimeForElementKind(kind) {
       return "video/*";
     case "image":
       return "image/*";
+    case "subtitle":
+      return "text/vtt";
     default:
       return "";
   }
@@ -368,7 +370,9 @@ function buildResourceFileName(resource) {
           ? "video"
           : info.kind === "image"
             ? "image"
-          : "resource";
+            : info.kind === "subtitle"
+              ? "subtitle"
+              : "resource";
   }
 
   if (resolution && !stem.includes(resolution)) {

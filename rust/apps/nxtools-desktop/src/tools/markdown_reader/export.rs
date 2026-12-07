@@ -11,8 +11,7 @@ const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_EMBEDDED_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) fn standalone(path: &Path, text: &str) -> io::Result<String> {
-    let body = markdown::to_html_with_options(text, &markdown::Options::gfm())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Markdown"))?;
+    let body = render_markdown_html(text)?;
     let (headings, _) = document::project(path, text);
     let mut outline = String::new();
     let mut content = String::new();
@@ -51,6 +50,283 @@ pub(super) fn standalone(path: &Path, text: &str) -> io::Result<String> {
 <title>{}</title><style>{STYLES}</style><main>{outline}<article>{content}</article></main></html>"#,
         escape(&title)
     ))
+}
+
+#[derive(Clone, Copy)]
+enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl TableAlign {
+    fn attr(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Left => " align=\"left\"",
+            Self::Center => " align=\"center\"",
+            Self::Right => " align=\"right\"",
+        }
+    }
+}
+
+fn split_gfm_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            current.push('|');
+            chars.next();
+        } else if ch == '|' {
+            cells.push(current.trim().to_owned());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    // Trailing pipe leaves an empty trailing slot only if line ended with an unescaped '|'.
+    let trailing_pipe = {
+        let mut backslashes = 0usize;
+        let bytes = trimmed.as_bytes();
+        if bytes.last() == Some(&b'|') {
+            for &b in bytes[..bytes.len() - 1].iter().rev() {
+                if b == b'\\' {
+                    backslashes += 1;
+                } else {
+                    break;
+                }
+            }
+            backslashes.is_multiple_of(2)
+        } else {
+            false
+        }
+    };
+    if !trailing_pipe || !current.trim().is_empty() {
+        cells.push(current.trim().to_owned());
+    }
+    cells
+}
+
+fn parse_delimiter_row(line: &str) -> Option<Vec<TableAlign>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.contains('-') {
+        return None;
+    }
+    let cells = split_gfm_cells(trimmed);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if cell.is_empty() {
+            return None;
+        }
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':');
+        let core = cell.strip_prefix(':').unwrap_or(&cell);
+        let core = core.strip_suffix(':').unwrap_or(core);
+        if core.is_empty() || !core.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        alignments.push(match (left, right) {
+            (true, true) => TableAlign::Center,
+            (true, false) => TableAlign::Left,
+            (false, true) => TableAlign::Right,
+            (false, false) => TableAlign::None,
+        });
+    }
+    Some(alignments)
+}
+
+fn render_cell_html(cell: &str, inline_opts: &markdown::Options) -> String {
+    if cell.is_empty() {
+        return String::new();
+    }
+    let needs_markdown = cell
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'!' | b'~' | b'<' | b'\\' | b'&'))
+        || cell.contains("http://")
+        || cell.contains("https://");
+    if !needs_markdown {
+        return escape(cell);
+    }
+    match markdown::to_html_with_options(cell, inline_opts) {
+        Ok(rendered) => {
+            let trimmed = rendered.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("<p>")
+                .and_then(|rest| rest.strip_suffix("</p>"))
+            {
+                inner.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(_) => escape(cell),
+    }
+}
+
+fn render_gfm_table_html(
+    headers: &[String],
+    alignments: &[TableAlign],
+    body_rows: &[Vec<String>],
+    inline_opts: &markdown::Options,
+) -> String {
+    let cols = alignments.len();
+    let mut html = String::with_capacity(64 + body_rows.len() * cols * 24);
+    html.push_str("<table><thead><tr>");
+    for (col, alignment) in alignments.iter().enumerate() {
+        let cell = headers.get(col).map(String::as_str).unwrap_or("");
+        html.push_str("<th");
+        html.push_str(alignment.attr());
+        html.push('>');
+        html.push_str(&render_cell_html(cell, inline_opts));
+        html.push_str("</th>");
+    }
+    html.push_str("</tr></thead>");
+    if !body_rows.is_empty() {
+        html.push_str("<tbody>");
+        for row in body_rows {
+            html.push_str("<tr>");
+            for (col, alignment) in alignments.iter().enumerate() {
+                let cell = row.get(col).map(String::as_str).unwrap_or("");
+                html.push_str("<td");
+                html.push_str(alignment.attr());
+                html.push('>');
+                html.push_str(&render_cell_html(cell, inline_opts));
+                html.push_str("</td>");
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</tbody>");
+    }
+    html.push_str("</table>");
+    html
+}
+
+fn fence_delimiter(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn render_markdown_html(text: &str) -> io::Result<String> {
+    let mut opts = markdown::Options::gfm();
+    // Avoid markdown-rs v1.0 EditMap::add_impl O(cells^2) blowup on large GFM tables while keeping
+    // allow_dangerous_html = false so raw <script> tags stay escaped.
+    opts.parse.constructs.gfm_table = false;
+
+    let mut inline_opts = markdown::Options::gfm();
+    inline_opts.parse.constructs.gfm_table = false;
+    inline_opts.parse.constructs.heading_atx = false;
+    inline_opts.parse.constructs.heading_setext = false;
+    inline_opts.parse.constructs.block_quote = false;
+    inline_opts.parse.constructs.list_item = false;
+    inline_opts.parse.constructs.thematic_break = false;
+    inline_opts.parse.constructs.code_fenced = false;
+    inline_opts.parse.constructs.code_indented = false;
+    inline_opts.parse.constructs.definition = false;
+    inline_opts.parse.constructs.gfm_footnote_definition = false;
+    inline_opts.parse.constructs.html_flow = false;
+
+    let lines: Vec<&str> = text.lines().collect();
+    let token = Uuid::new_v4().simple().to_string();
+    let mut rewritten = String::with_capacity(text.len());
+    let mut tables = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((fchar, flen)) = fence {
+            rewritten.push_str(line);
+            rewritten.push('\n');
+            let trimmed = line.trim_start_matches(' ');
+            if line.len() - trimmed.len() <= 3
+                && trimmed.bytes().take_while(|&b| b == fchar).count() >= flen
+                && trimmed.trim_start_matches(fchar as char).trim().is_empty()
+            {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(opened) = fence_delimiter(line) {
+            fence = Some(opened);
+            rewritten.push_str(line);
+            rewritten.push('\n');
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < lines.len()
+            && line.contains('|')
+            && let Some(alignments) = parse_delimiter_row(lines[i + 1])
+        {
+            let headers = split_gfm_cells(line);
+            if headers.len() == alignments.len() {
+                let mut body_rows = Vec::new();
+                let mut j = i + 2;
+                while j < lines.len() {
+                    let row_line = lines[j];
+                    let trimmed = row_line.trim();
+                    if trimmed.is_empty()
+                        || !trimmed.contains('|')
+                        || fence_delimiter(row_line).is_some()
+                        || trimmed.starts_with('#')
+                        || trimmed.starts_with('>')
+                    {
+                        break;
+                    }
+                    body_rows.push(split_gfm_cells(row_line));
+                    j += 1;
+                }
+                let table_html =
+                    render_gfm_table_html(&headers, &alignments, &body_rows, &inline_opts);
+                let idx = tables.len();
+                tables.push(table_html);
+                if !rewritten.ends_with("\n\n") {
+                    rewritten.push('\n');
+                }
+                rewritten.push_str(&format!("NXTOOLS_MD_TABLE_{token}_{idx}\n\n"));
+                i = j;
+                continue;
+            }
+        }
+
+        rewritten.push_str(line);
+        rewritten.push('\n');
+        i += 1;
+    }
+
+    let mut html = markdown::to_html_with_options(&rewritten, &opts)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Markdown"))?;
+    if !tables.is_empty() {
+        for (idx, table_html) in tables.into_iter().enumerate() {
+            let marker = format!("<p>NXTOOLS_MD_TABLE_{token}_{idx}</p>");
+            if let Some(pos) = html.find(&marker) {
+                html.replace_range(pos..pos + marker.len(), &table_html);
+            }
+        }
+    }
+    Ok(html)
 }
 
 fn escape(text: &str) -> String {
@@ -164,21 +440,45 @@ pub(super) struct Print {
     output: StagedOutput,
 }
 
+fn is_unc_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"))
+}
+
 struct StagedOutput {
     directory: PathBuf,
     target: PathBuf,
     original: Option<document::Stamp>,
+    local_stage: bool,
 }
 
 impl StagedOutput {
-    fn new(target: PathBuf) -> io::Result<Self> {
+    fn new(target: PathBuf, format: MarkdownExportFormat) -> io::Result<Self> {
+        let stage_locally = format == MarkdownExportFormat::Pdf && is_unc_path(&target);
+        if stage_locally {
+            Self::new_staged_in(target, std::env::temp_dir())
+        } else {
+            let original = target_stamp(&target)?;
+            let directory = target.with_file_name(format!(".nxtools-export-{}", Uuid::new_v4()));
+            std::fs::create_dir(&directory)?;
+            Ok(Self {
+                directory,
+                target,
+                original,
+                local_stage: false,
+            })
+        }
+    }
+
+    fn new_staged_in(target: PathBuf, local_root: PathBuf) -> io::Result<Self> {
         let original = target_stamp(&target)?;
-        let directory = target.with_file_name(format!(".nxtools-export-{}", Uuid::new_v4()));
+        let directory = local_root.join(format!("nxtools-export-{}", Uuid::new_v4()));
         std::fs::create_dir(&directory)?;
         Ok(Self {
             directory,
             target,
             original,
+            local_stage: true,
         })
     }
 
@@ -208,7 +508,33 @@ impl StagedOutput {
                 "export destination changed",
             ));
         }
-        std::fs::rename(staged, &self.target)
+        if !self.local_stage {
+            return std::fs::rename(staged, &self.target);
+        }
+        let remote_tmp = self
+            .target
+            .with_file_name(format!(".nxtools-export-{}.tmp", Uuid::new_v4()));
+        let result = (|| {
+            let mut src = std::fs::File::open(&staged)?;
+            let mut dst = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&remote_tmp)?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+            drop(dst);
+            if target_stamp(&self.target)? != self.original {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "export destination changed",
+                ));
+            }
+            std::fs::rename(&remote_tmp, &self.target)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&remote_tmp);
+        }
+        result
     }
 }
 
@@ -419,7 +745,7 @@ impl Reader {
                 ));
             }
             let html = standalone(&path, &text)?;
-            let stage = StagedOutput::new(target)?;
+            let stage = StagedOutput::new(target, format)?;
             let mut file = std::fs::File::options()
                 .create_new(true)
                 .write(true)
@@ -525,14 +851,16 @@ mod tests {
         let folder = tempfile::tempdir().expect("create export fixture directory");
         let target = folder.path().join("document.pdf");
         std::fs::write(&target, b"original PDF").expect("write original PDF target");
-        let failed = StagedOutput::new(target.clone()).expect("stage failed PDF export");
+        let failed = StagedOutput::new(target.clone(), MarkdownExportFormat::Pdf)
+            .expect("stage failed PDF export");
         std::fs::write(failed.pdf(), b"incomplete file").expect("write incomplete staged PDF");
         assert!(failed.publish(MarkdownExportFormat::Pdf).is_err());
         assert_eq!(
             std::fs::read(&target).expect("read target after failed export"),
             b"original PDF"
         );
-        let superseded = StagedOutput::new(target.clone()).expect("stage superseded PDF export");
+        let superseded = StagedOutput::new(target.clone(), MarkdownExportFormat::Pdf)
+            .expect("stage superseded PDF export");
         std::fs::write(superseded.pdf(), b"%PDF-1.7\n").expect("write superseded staged PDF");
         std::fs::write(&target, b"another writer's new PDF").expect("write competing PDF target");
         assert!(superseded.publish(MarkdownExportFormat::Pdf).is_err());
@@ -546,5 +874,90 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn markdown_reader_unc_pdf_stages_locally_copies_safely_and_cleans_temp() {
+        assert!(is_unc_path(Path::new(r"\\server\share\report.pdf")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\server\share\report.pdf")));
+        assert!(!is_unc_path(Path::new(r"C:\Docs\report.pdf")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\Docs\report.pdf")));
+
+        let local_temp = tempfile::tempdir().expect("local temp root");
+        let remote_dir = tempfile::tempdir().expect("simulated unc target dir");
+        let target = remote_dir.path().join("report.pdf");
+
+        let stage = StagedOutput::new_staged_in(target.clone(), local_temp.path().to_path_buf())
+            .expect("stage pdf locally");
+        assert!(stage.html().starts_with(local_temp.path()));
+        assert!(stage.pdf().starts_with(local_temp.path()));
+        assert_eq!(
+            std::fs::read_dir(remote_dir.path())
+                .expect("remote dir before publish")
+                .count(),
+            0
+        );
+        std::fs::write(stage.html(), b"<html></html>").expect("write staged html");
+        std::fs::write(stage.pdf(), b"%PDF-1.7\nbody").expect("write staged pdf");
+
+        stage
+            .publish(MarkdownExportFormat::Pdf)
+            .expect("publish locally staged pdf to target");
+        assert_eq!(
+            std::fs::read(&target).expect("read published pdf"),
+            b"%PDF-1.7\nbody"
+        );
+        assert_eq!(
+            std::fs::read_dir(local_temp.path())
+                .expect("local temp cleaned")
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(remote_dir.path())
+                .expect("no orphan temp files at target")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn markdown_reader_table_cells_disable_block_constructs_and_preserve_toc_anchors() {
+        let dir = tempfile::tempdir().expect("create table cell inline export dir");
+        let path = dir.path().join("table-inline.md");
+        let src = concat!(
+            "# First Heading\n\n",
+            "| Syntax | Sample |\n",
+            "| --- | --- |\n",
+            "| heading | # *Not a heading* |\n",
+            "| quote | > `not a quote` |\n",
+            "| list | - **not a list** |\n",
+            "| hr | *** |\n",
+            "| fence | ```not_fenced``` |\n\n",
+            "## Second Heading\n\n",
+            "Body text.\n",
+        );
+        std::fs::write(&path, src).expect("write fixture");
+
+        let html = standalone(&path, src).expect("export standalone HTML");
+        assert!(
+            html.contains("<h1 id=\"first-heading\">First Heading</h1>"),
+            "first heading anchor must be intact: {html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"second-heading\">Second Heading</h2>"),
+            "second heading anchor must align after table: {html}"
+        );
+        assert!(html.contains("href=\"#first-heading\""));
+        assert!(html.contains("href=\"#second-heading\""));
+        assert!(!html.contains("<h1><em>Not a heading</em></h1>"));
+        assert!(!html.contains("<blockquote>"));
+        assert!(!html.contains("<td><ul>"));
+        assert!(!html.contains("<li>"));
+        assert!(!html.contains("<hr"));
+        assert!(!html.contains("<pre>"));
+        assert!(html.contains("# <em>Not a heading</em>"));
+        assert!(html.contains("&gt; <code>not a quote</code>"));
+        assert!(html.contains("- <strong>not a list</strong>"));
     }
 }

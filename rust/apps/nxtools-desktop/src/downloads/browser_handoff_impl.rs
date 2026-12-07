@@ -7,8 +7,14 @@ use super::*;
 use nxtools_protocol::window_material::MaterialSurface;
 
 const FIXED_CONFIRMATION_IPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_QUEUED_BROWSER_DOWNLOAD_DIALOGS: usize = 16;
 
 pub(super) const CHROME_STORE_EXTENSION_ID: &str = "eldfplghejhopcmgfkacimanhaojakph";
+
+pub(super) struct QueuedBrowserDownloadDialog {
+    pub(super) source: NewDownloadInitialSource,
+    pub(super) browser_context: (uuid::Uuid, uuid::Uuid),
+}
 
 pub(super) struct PendingNewDownloadHandoff {
     pub(super) command_id: uuid::Uuid,
@@ -234,6 +240,123 @@ impl DownloadApplication {
             {
                 self.new_download_view = None;
             }
+            if self.pending_new_download_handoff.is_none() {
+                self.open_next_queued_browser_dialog(cx);
+            }
+        }
+    }
+
+    pub(super) fn is_controlled_handoff_inactive(&self, handoff_id: uuid::Uuid) -> bool {
+        let result = self.engine.handle_command(DownloadCommandEnvelope {
+            protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4(),
+            origin: RequestOrigin::Internal,
+            command: DownloadCommand::BrowserHandoffStatus { handoff_id },
+        });
+        matches!(
+            result.outcome,
+            DownloadCommandOutcome::BrowserHandoff {
+                state: nxtools_download::BrowserHandoffState::Aborted
+                    | nxtools_download::BrowserHandoffState::Expired
+                    | nxtools_download::BrowserHandoffState::Committed
+                    | nxtools_download::BrowserHandoffState::Held
+                    | nxtools_download::BrowserHandoffState::Missing,
+                ..
+            }
+        )
+    }
+
+    fn cleanup_unopened_initial_source(
+        &mut self,
+        source: &NewDownloadInitialSource,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        match source {
+            NewDownloadInitialSource::ControlledDownload { context, .. } => {
+                if context.claim_abort() {
+                    self.abort_controlled_browser_handoff(context, reason, cx);
+                }
+            }
+            NewDownloadInitialSource::Blob(blob_context) => {
+                self.discard_browser_blob(blob_context);
+            }
+            NewDownloadInitialSource::Download(_) | NewDownloadInitialSource::Url { .. } => {}
+        }
+    }
+
+    pub(crate) fn cleanup_active_new_download_window(
+        &mut self,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window) = self.new_download_window.take() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.new_download_view = None;
+        }
+        let view = window
+            .update(cx, |root, _, cx| {
+                root.downcast::<Root>()
+                    .ok()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<NewDownloadView>().ok())
+            })
+            .ok()
+            .flatten();
+        if let Some(view) = view {
+            if let Some(context) = view.read(cx).controlled_handoff.clone()
+                && context.claim_abort_for_window(window)
+            {
+                self.abort_controlled_browser_handoff(&context, reason, cx);
+            }
+            if let Some(blob_context) = view.read(cx).external_blob.clone() {
+                self.discard_browser_blob(&blob_context);
+            }
+        }
+    }
+
+    pub(crate) fn discard_queued_browser_dialogs(
+        &mut self,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        while let Some(queued) = self.queued_browser_dialogs.pop_front() {
+            self.cleanup_unopened_initial_source(&queued.source, reason, cx);
+        }
+    }
+
+    pub(super) fn open_next_queued_browser_dialog(&mut self, cx: &mut Context<Self>) {
+        while self.new_download_window.is_none() {
+            let Some(queued) = self.queued_browser_dialogs.pop_front() else {
+                break;
+            };
+            if let NewDownloadInitialSource::ControlledDownload { context, .. } = &queued.source
+                && self.is_controlled_handoff_inactive(context.handoff_id)
+            {
+                let _ = context.claim_abort();
+                info!(
+                    event = "download.browser_dialog.queued_skipped_inactive",
+                    correlation_id = %queued.browser_context.0,
+                    handoff_id = %queued.browser_context.1,
+                    "skipped queued browser handoff that is no longer pending"
+                );
+                continue;
+            }
+            let (correlation_id, handoff_id) = queued.browser_context;
+            info!(
+                event = "download.browser_dialog.dequeued",
+                %correlation_id,
+                %handoff_id,
+                remaining = self.queued_browser_dialogs.len(),
+                "opening next queued browser download dialog"
+            );
+            let _ = self.open_new_download_window_with_request(
+                Some(queued.source),
+                Some(queued.browser_context),
+                cx,
+            );
         }
     }
 
@@ -808,6 +931,157 @@ impl DownloadApplication {
         let _ = self.open_new_download_window_with_request(None, None, cx);
     }
 
+    pub(super) fn register_url_refresh_target(
+        &mut self,
+        target: paused_url::ActiveUrlRefreshTarget,
+    ) {
+        self.active_url_refresh = Some(target);
+    }
+
+    pub(super) fn clear_url_refresh_target(&mut self, operation_id: uuid::Uuid) {
+        if self
+            .active_url_refresh
+            .as_ref()
+            .is_some_and(|target| target.operation_id == operation_id)
+        {
+            self.active_url_refresh = None;
+        }
+    }
+
+    pub(super) fn cleanup_stale_url_refresh(&mut self, cx: &App) {
+        if self
+            .active_url_refresh
+            .as_ref()
+            .is_some_and(|target| !cx.windows().contains(&target.window) || target.view.upgrade().is_none())
+        {
+            self.active_url_refresh = None;
+        }
+    }
+
+    pub(super) fn try_capture_url_refresh_from_clipboard(
+        &mut self,
+        clipboard_text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cleanup_stale_url_refresh(cx);
+        let Some(target) = self.active_url_refresh.as_ref() else {
+            return false;
+        };
+        let Some(url) = clipboard_prefill::single_download_url(clipboard_text) else {
+            return false;
+        };
+        if url == target.expected_source_url {
+            return false;
+        }
+        let task_id = target.task_id;
+        let window = target.window;
+        let view = target.view.clone();
+        let operation_id = target.operation_id;
+        info!(
+            event = "download.url_refresh.clipboard_captured",
+            task_id = %task_id.as_uuid(),
+            operation_id = %operation_id,
+            "captured fresh download URL from clipboard into active refresh dialog"
+        );
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.receive_captured_url(
+                        super::paused_url::CapturedUrlRefresh {
+                            operation_id,
+                            source_url: url,
+                            refreshed_context: None,
+                            controlled_handoff: None,
+                            source_label: "clipboard",
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
+        true
+    }
+
+    fn try_capture_url_refresh_from_browser(
+        &mut self,
+        source: &BrowserDownloadDialogSource,
+        correlation_id: uuid::Uuid,
+        handoff_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cleanup_stale_url_refresh(cx);
+        let Some(target) = self.active_url_refresh.as_ref() else {
+            return false;
+        };
+        let (request, controlled) = match source {
+            BrowserDownloadDialogSource::Download(request) => (request.as_ref(), None),
+            BrowserDownloadDialogSource::ControlledDownload(request) => (
+                request.as_ref(),
+                Some(ControlledBrowserDialogContext::new(
+                    correlation_id,
+                    handoff_id,
+                )),
+            ),
+            BrowserDownloadDialogSource::Blob { .. } => return false,
+        };
+        if matches!(
+            request.media.as_ref(),
+            Some(
+                nxtools_download::DownloadRequestMedia::RemoteZip(_)
+                    | nxtools_download::DownloadRequestMedia::PairedTracks(_)
+            )
+        ) || !clipboard_prefill::valid_download_url(&request.source_url)
+        {
+            return false;
+        }
+        let refreshed_context =
+            if !request.headers.is_empty() || request.cookie.is_some() || request.referrer.is_some()
+            {
+                Some(nxtools_download::DownloadUrlRefreshContext {
+                    headers: (!request.headers.is_empty()).then(|| request.headers.clone()),
+                    cookie: request.cookie.clone(),
+                    referrer: request.referrer.clone(),
+                })
+            } else {
+                None
+            };
+        if request.source_url == target.expected_source_url && refreshed_context.is_none() {
+            return false;
+        }
+        let url = request.source_url.clone();
+        let task_id = target.task_id;
+        let window = target.window;
+        let view = target.view.clone();
+        let operation_id = target.operation_id;
+        info!(
+            event = "download.url_refresh.browser_captured",
+            %correlation_id,
+            task_id = %task_id.as_uuid(),
+            operation_id = %operation_id,
+            controlled = controlled.is_some(),
+            "captured fresh download URL from browser handoff into active refresh dialog"
+        );
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.receive_captured_url(
+                        super::paused_url::CapturedUrlRefresh {
+                            operation_id,
+                            source_url: url,
+                            refreshed_context,
+                            controlled_handoff: controlled,
+                            source_label: "browser",
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
+        true
+    }
+
     pub(crate) fn open_browser_download_dialog(
         &mut self,
         dialog: BrowserDownloadDialogRequest,
@@ -815,6 +1089,11 @@ impl DownloadApplication {
     ) {
         let correlation_id = dialog.correlation_id;
         let handoff_id = dialog.handoff_id;
+        if self.try_capture_url_refresh_from_browser(&dialog.source, correlation_id, handoff_id, cx)
+        {
+            let _ = dialog.completion.send(Ok(()));
+            return;
+        }
         let source = match dialog.source {
             BrowserDownloadDialogSource::Download(request) => {
                 NewDownloadInitialSource::Download(*request)
@@ -859,7 +1138,54 @@ impl DownloadApplication {
         };
         if let Some(window) = self.new_download_window {
             if initial_source.is_some() && explicit_url.is_none() {
-                if window.update(cx, |_, _, _| {}).is_ok() {
+                if window.update(cx, |_, native_window, _| native_window.refresh()).is_ok() {
+                    if let (Some(source), Some(browser_ctx)) = (initial_source, browser_context) {
+                        if self.queued_browser_dialogs.len() >= MAX_QUEUED_BROWSER_DOWNLOAD_DIALOGS
+                        {
+                            self.cleanup_unopened_initial_source(
+                                &source,
+                                "dialog_queue_full",
+                                cx,
+                            );
+                            warn!(
+                                event = "download.browser_dialog.queue_full",
+                                correlation_id = %browser_ctx.0,
+                                handoff_id = %browser_ctx.1,
+                                capacity = MAX_QUEUED_BROWSER_DOWNLOAD_DIALOGS,
+                                "queued browser download dialog limit reached"
+                            );
+                            return Err("待确认的浏览器下载队列已满，请先处理当前窗口".into());
+                        }
+                        self.queued_browser_dialogs.push_back(QueuedBrowserDownloadDialog {
+                            source,
+                            browser_context: browser_ctx,
+                        });
+                        let queued_count = self.queued_browser_dialogs.len();
+                        info!(
+                            event = "download.browser_dialog.queued",
+                            correlation_id = %browser_ctx.0,
+                            handoff_id = %browser_ctx.1,
+                            queued_count,
+                            "queued browser download confirmation behind active dialog"
+                        );
+                        let notifications = self.notifications.clone();
+                        cx.defer(move |cx| {
+                            notifications.update(cx, |center, cx| {
+                                center.push(
+                                    crate::notifications::AppNotification::new(
+                                        "download-browser-dialog-queued",
+                                        crate::notifications::NotificationLevel::Info,
+                                        "已加入待确认下载队列",
+                                        format!(
+                                            "当前已有 {queued_count} 项浏览器下载等待确认，完成或关闭当前窗口后将自动弹出。"
+                                        ),
+                                    ),
+                                    cx,
+                                );
+                            });
+                        });
+                        return Ok(());
+                    }
                     return Err("已有添加下载窗口，请先完成或关闭后重试".into());
                 }
             } else if window
@@ -940,6 +1266,16 @@ impl DownloadApplication {
         let mut options = new_download_window_options(window_bounds);
         options.show = false;
         options.focus = false;
+        let fallback_cleanup_controlled = match initial_source.as_ref() {
+            Some(NewDownloadInitialSource::ControlledDownload { context, .. }) => {
+                Some(context.clone())
+            }
+            _ => None,
+        };
+        let fallback_cleanup_blob = match initial_source.as_ref() {
+            Some(NewDownloadInitialSource::Blob(context)) => Some(context.clone()),
+            _ => None,
+        };
         let opened = cx.open_window(options, move |window, cx| {
             let blob_cleanup = match initial_source.as_ref() {
                 Some(NewDownloadInitialSource::Blob(context)) => Some(context.clone()),
@@ -1003,6 +1339,14 @@ impl DownloadApplication {
             }
             Err(error) => {
                 let message = error.to_string();
+                if let Some(context) = fallback_cleanup_controlled
+                    && context.claim_abort()
+                {
+                    self.abort_controlled_browser_handoff(&context, "dialog_open_failed", cx);
+                }
+                if let Some(blob_context) = fallback_cleanup_blob {
+                    self.discard_browser_blob(&blob_context);
+                }
                 if let Some((correlation_id, handoff_id)) = browser_context {
                     warn!(
                         event = "download.browser_dialog.open_failed",

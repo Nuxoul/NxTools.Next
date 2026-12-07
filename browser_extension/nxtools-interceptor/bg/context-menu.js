@@ -4,13 +4,16 @@
 // Classic script sharing the background global scope; loaded by background.js
 // (Chrome importScripts) and manifest background.scripts (Firefox).
 
-function createContextMenus() {
+function createContextMenus(enabled = true) {
   chrome.contextMenus.removeAll(() => {
+    if (!enabled) {
+      return;
+    }
     chrome.contextMenus.create({
       id: "nxtools-download-link",
       title: "使用 NxTools 下载",
       contexts: ["link", "image", "audio", "video"],
-      targetUrlPatterns: ["http://*/*", "https://*/*"]
+      documentUrlPatterns: ["http://*/*", "https://*/*"]
     });
 
     chrome.contextMenus.create({
@@ -65,8 +68,14 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     return;
   }
 
-  const url = info.linkUrl || info.srcUrl || info.pageUrl;
+  const rawUrl = info.linkUrl || info.srcUrl || info.pageUrl;
+  const url = NxToolsCapturePolicy.resolveDownloadableUrl(rawUrl);
   if (!url) {
+    if (rawUrl) {
+      sendExtensionLog("warn", "context_menu_unsupported_url", "右键链接协议不受支持或解包失败", {}, 0);
+      setBadge("!", "#9a3412");
+      setTimeout(() => setBadge("", "#138a72"), 1600);
+    }
     return;
   }
 

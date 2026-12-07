@@ -1085,7 +1085,10 @@ fn collapsed_task_completion_changes_content_without_native_resize(cx: &mut Test
     let footer = surface
         .debug_bounds("download-task-window-footer")
         .expect("fixed footer");
-    assert_eq!(shell.size.height, px(184.0));
+    assert_eq!(
+        shell.size.height,
+        download_task_window_size(DownloadWindowPhase::Completed).height
+    );
     assert_eq!(shell.bottom(), footer.bottom());
     assert!(surface.debug_bounds("download-complete-summary").is_some());
     let _ = std::fs::remove_dir_all(directory);
@@ -1850,14 +1853,17 @@ pub(super) fn official_download_navigation_bounds(
     page: DownloadSettingsPage,
 ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
     window.refresh().expect("official download navigation");
+    let page_id = gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!(
+        "0-{}",
+        page.index()
+    )));
+    let item_id = gpui_kit::ElementId::from("sidebar-item");
     window
         .update(|window, _| gpui_kit::base::test_support::snapshots(window))
         .into_iter()
         .find(|snapshot| {
-            snapshot.path().last()
-                == Some(&gpui_kit::ElementId::from(gpui_kit::SharedString::from(
-                    format!("0-{}", page.index()),
-                )))
+            let path = snapshot.path();
+            path.len() >= 2 && path[path.len() - 2] == page_id && path[path.len() - 1] == item_id
         })
         .expect("published Settings menu node")
         .bounds()

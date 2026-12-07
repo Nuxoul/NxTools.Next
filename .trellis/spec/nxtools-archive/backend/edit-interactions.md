@@ -105,12 +105,15 @@ index and retains the old replacement binding/metadata, never deletes an externa
 Logical directory merge keeps accepted parent spelling/old metadata. No selected addition
 means zero candidate/publication, including merge-only without any skipped file. New empty
 directories are changes. ApplyAll is local to this resolution attempt.
-ZIP new files stay plain Deflate; checked size plus worst-case expansion reserves ZIP64
-local headers before encoding. This does not change existing encoded-record preservation.
+ZIP new files into plain archives use Deflate; additions into encrypted ZIP archives require the
+archive password and encrypt new file entries with AES-256 (directories stay unencrypted Stored),
+preserving source DOS last_modified_time; checked size plus worst-case expansion reserves ZIP64
+local headers before encoding. Existing encoded-record preservation is unchanged.
 The existing ZIP password transition `password_state.state="modifying"` is accepted by
 `ArchiveWorkerRunner.Password.cs::DiagnosticPassword` after successful preparation; it is
-not an unknown frame. PasswordRequired prompts; ZIP/7z ambiguous authentication remains
-terminal AuthenticationOrDataError, with no guessed WrongPassword or blind retry.
+not an unknown frame. PasswordRequired prompts; explicit ZIP/7z password-verification failures
+map to WrongPassword with bounded retries, while post-verifier/ambiguous data corruption remains
+terminal AuthenticationOrDataError.
 ### 4. Validation & Error Matrix
 - Same-type file collision -> original Ask/Overwrite/Skip/AutoRename/Cancel.
 - File/directory or ancestor type mismatch -> OutputCollision, no payload/candidate.

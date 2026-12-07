@@ -102,11 +102,16 @@ impl MainWindow {
         }
 
         let downloads = self.downloads.clone();
+        let network_policy = self
+            .network_settings
+            .as_ref()
+            .map(|settings| settings.read(cx).network_policy());
         let options = about_material_window_options(self.platform.is_some(), cx);
         let result = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| {
                 let mut view = About::new(id, cx);
                 view.downloads = Some(downloads);
+                view.network_policy = network_policy;
                 view
             });
             About::observe_close(&view, window, cx);
@@ -185,6 +190,7 @@ struct About {
     update_task: Option<Task<()>>,
     update_request: Option<Uuid>,
     downloads: Option<gpui_kit::WeakEntity<crate::downloads::DownloadApplication>>,
+    network_policy: Option<nxtools_network::NetworkPolicy>,
     closed: bool,
     emblem: Entity<emblem::Emblem>,
 }
@@ -211,6 +217,7 @@ impl About {
             update_task: None,
             update_request: None,
             downloads: None,
+            network_policy: None,
             closed: false,
             emblem: cx.new(|_| emblem::Emblem::default()),
         }
@@ -247,13 +254,27 @@ impl About {
         let id = Uuid::new_v4();
         let started = Instant::now();
         let local_sequence = local_release_sequence();
+        let network_snapshot = self
+            .network_policy
+            .as_ref()
+            .and_then(|policy| policy.snapshot().ok())
+            .or_else(|| {
+                nxtools_network::NetworkPolicy::new(nxtools_core::NetworkSettings::default())
+                    .ok()
+                    .and_then(|policy| policy.snapshot().ok())
+            });
+        let proxy_mode = network_snapshot
+            .as_ref()
+            .map(|snapshot| nxtools_network::proxy_mode_name(snapshot.mode()))
+            .unwrap_or("default");
         self.update_request = Some(id);
         self.update = UpdateStatus::Checking;
         info!(
             event = "desktop.about.update.start",
             correlation_id = %id,
             local_version = VERSION,
-            local_sequence = ?local_sequence
+            local_sequence = ?local_sequence,
+            proxy_mode
         );
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         let spawn = std::thread::Builder::new().name("nxtools-update-check".into()).spawn(move || {
@@ -261,7 +282,7 @@ impl About {
                 Ok(runtime) => runtime.block_on(async {
                     tokio::select! {
                         _ = tx.closed() => None,
-                        status = latest_release(local_sequence) => Some(status),
+                        status = latest_release(local_sequence, network_snapshot) => Some(status),
                     }
                 }),
                 Err(error) => Some(ReleaseCheck::status(UpdateStatus::Failed(UpdateFailure::Worker(error.raw_os_error())))),
@@ -849,14 +870,30 @@ async fn read_bounded_body(
     Ok(body)
 }
 
-async fn latest_release(local_sequence: Option<u64>) -> ReleaseCheck {
-    async fn request(local_sequence: Option<u64>) -> Result<ReleaseCheck, UpdateFailure> {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(6))
-            .user_agent("NxTools")
-            .build()
-            .map_err(|_| UpdateFailure::Network)?;
+fn build_update_client(
+    snapshot: Option<&nxtools_network::NetworkOperationSnapshot>,
+) -> Result<reqwest::Client, UpdateFailure> {
+    let builder = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(6))
+        .user_agent("NxTools");
+    match snapshot {
+        Some(snapshot) => snapshot
+            .build_client_for_url(builder, LATEST_RELEASE)
+            .map_err(|_| UpdateFailure::Network),
+        None => builder.build().map_err(|_| UpdateFailure::Network),
+    }
+}
+
+async fn latest_release(
+    local_sequence: Option<u64>,
+    network_snapshot: Option<nxtools_network::NetworkOperationSnapshot>,
+) -> ReleaseCheck {
+    async fn request(
+        local_sequence: Option<u64>,
+        network_snapshot: Option<nxtools_network::NetworkOperationSnapshot>,
+    ) -> Result<ReleaseCheck, UpdateFailure> {
+        let client = build_update_client(network_snapshot.as_ref())?;
         let mut response = client
             .get(LATEST_RELEASE)
             .send()
@@ -891,7 +928,7 @@ async fn latest_release(local_sequence: Option<u64>) -> ReleaseCheck {
             };
         checked_release(VERSION, local_sequence, TARGET, release, verification)
     }
-    request(local_sequence)
+    request(local_sequence, network_snapshot)
         .await
         .unwrap_or_else(|failure| ReleaseCheck::status(UpdateStatus::Failed(failure)))
 }

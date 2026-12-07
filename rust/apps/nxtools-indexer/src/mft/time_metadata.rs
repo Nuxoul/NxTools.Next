@@ -1,4 +1,10 @@
-//! True NTFS last-write metadata. Journal event time is deliberately never an input.
+//! True NTFS last-write and file-size metadata. Journal event time is deliberately never an input.
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FileMetadata {
+    pub(crate) modified_at_unix_ms: Option<i64>,
+    pub(crate) size_bytes: Option<u64>,
+}
 
 #[cfg(any(windows, test))]
 pub(super) fn filetime_to_unix_ms(ticks: i64) -> Option<i64> {
@@ -21,7 +27,7 @@ pub(super) fn attribute_read_count() -> u64 {
 }
 
 #[cfg(windows)]
-pub(crate) use native::read_last_write_by_id;
+pub(crate) use native::read_metadata_by_id;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -31,17 +37,25 @@ mod native {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileIdType, GetFileInformationByHandleEx,
-        OpenFileById,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileIdType,
+        FileStandardInfo, GetFileInformationByHandleEx, OpenFileById,
     };
 
+    use super::FileMetadata;
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn read_last_write_by_id(volume: HANDLE, reference: u64) -> Option<i64> {
+        read_metadata_by_id(volume, reference).modified_at_unix_ms
+    }
+
+    pub(crate) fn read_metadata_by_id(volume: HANDLE, reference: u64) -> FileMetadata {
         #[cfg(test)]
         super::ATTRIBUTE_READS.with(|count| count.set(count.get() + 1));
         let descriptor = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
-            // Retain sequence bits: a reused MFT slot must not supply another file's time.
+            // Retain sequence bits: a reused MFT slot must not supply another file's metadata.
             Anonymous: FILE_ID_DESCRIPTOR_0 {
                 FileId: reference as i64,
             },
@@ -59,24 +73,33 @@ mod native {
             )
         };
         if file == INVALID_HANDLE_VALUE {
-            return None;
+            return FileMetadata::default();
         }
-        let mut info = FILE_BASIC_INFO::default();
-        // SAFETY: output points to a correctly sized live structure; close exactly this handle.
-        let success = unsafe {
-            let success = GetFileInformationByHandleEx(
+        let mut basic = FILE_BASIC_INFO::default();
+        let mut standard = FILE_STANDARD_INFO::default();
+        // SAFETY: both output pointers refer to live aligned structures; close exactly this handle.
+        let (basic_ok, standard_ok) = unsafe {
+            let basic_ok = GetFileInformationByHandleEx(
                 file,
                 FileBasicInfo,
-                (&raw mut info).cast::<c_void>(),
+                (&raw mut basic).cast::<c_void>(),
                 size_of::<FILE_BASIC_INFO>() as u32,
-            );
+            ) != 0;
+            let standard_ok = GetFileInformationByHandleEx(
+                file,
+                FileStandardInfo,
+                (&raw mut standard).cast::<c_void>(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            ) != 0;
             let _ = CloseHandle(file);
-            success
+            (basic_ok, standard_ok)
         };
-        if success == 0 {
-            None
-        } else {
-            super::filetime_to_unix_ms(info.LastWriteTime)
+        FileMetadata {
+            modified_at_unix_ms: basic_ok
+                .then(|| super::filetime_to_unix_ms(basic.LastWriteTime))
+                .flatten(),
+            size_bytes: (standard_ok && !standard.Directory && standard.EndOfFile >= 0)
+                .then_some(standard.EndOfFile as u64),
         }
     }
 }

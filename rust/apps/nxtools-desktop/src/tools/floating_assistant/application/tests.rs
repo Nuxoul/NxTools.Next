@@ -1048,3 +1048,138 @@ fn floating_drop_retire_recovers_after_original_deadlines(cx: &mut TestAppContex
         FloatingAssistantOperation::Prepare
     );
 }
+
+#[gpui_kit::test]
+fn audit3_floating_assistant_updates_download_projection_on_task_progress_event(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.executor().allow_parking();
+    let (_, window) = cx.add_window_view(|window, cx| {
+        gpui_kit::base::Root::new(cx.new(|_| MainFixture), window, cx)
+    });
+    let source = window.update(|window, _| window.window_handle());
+    let directory = tempfile::tempdir().expect("temporary floating download fixture");
+    let config_path = directory.path().join("config.json");
+    let mut config = AppConfig::default();
+    config.floating_assistant.enabled = false;
+    config.save_to(&config_path).expect("write config");
+
+    let engine = nxtools_download::DownloadEngine::open_in_memory().expect("open engine");
+    let task_id = engine
+        .enqueue(
+            nxtools_download::DownloadRequest {
+                source_url: "https://example.test/floating-progress.bin".into(),
+                save_directory: directory.path().to_path_buf(),
+                save_directory_explicit: true,
+                file_name: Some("floating-progress.bin".into()),
+                headers: Vec::new(),
+                cookie: None,
+                referrer: None,
+                source_page: None,
+                certificate_policy: Default::default(),
+                connection_limit: Some(1),
+                speed_limit_bytes_per_second: None,
+                expected_total_bytes: Some(1024),
+                scheduled_at_unix_ms: None,
+                adaptive_segment_policy: None,
+                media: None,
+                category_id: None,
+                category_name: None,
+                duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+            },
+            nxtools_download::RequestOrigin::Internal,
+        )
+        .expect("enqueue download");
+    let mut tasks = engine.tasks().expect("tasks");
+    for status in [
+        nxtools_download::DownloadStatus::Probing,
+        nxtools_download::DownloadStatus::Waiting,
+        nxtools_download::DownloadStatus::Downloading,
+    ] {
+        tasks[0]
+            .task
+            .transition_to(status, 10)
+            .expect("advance downloading task");
+    }
+
+    let (bridge, _endpoint) = nxtools_ipc::platform_bridge(32);
+    let platform = Rc::new(bridge);
+    let notifications = cx.new(|_| NotificationCenter::default());
+    let downloads = cx.new(|cx| {
+        DownloadApplication::new(
+            engine,
+            Rc::clone(&platform),
+            notifications.clone(),
+            crate::downloads::DownloadRuntimeContext {
+                fallback_default_directory: directory.path().to_path_buf(),
+                config: config.clone(),
+                config_path: config_path.clone(),
+                log_directory: directory.path().to_path_buf(),
+                database_path: directory.path().join("downloads.sqlite3"),
+                ffmpeg_install_directory: directory.path().join("ffmpeg"),
+            },
+            cx,
+        )
+    });
+    downloads.update(cx, |app, _| app.replace_tasks_for_test(tasks));
+
+    let owner = cx.new(|cx| {
+        FloatingAssistantApplication::new(
+            platform,
+            config,
+            config_path,
+            notifications,
+            source,
+            downloads.downgrade(),
+            WeakEntity::new_invalid(),
+            cx,
+        )
+    });
+    owner.update(cx, |owner, cx| owner.refresh_downloads(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |owner, _| owner.download_projection),
+        DownloadProjection {
+            downloading: 1,
+            speed: 0,
+            active_count: 1,
+            progress: Some(0.0),
+        }
+    );
+
+    let seq = downloads.read_with(cx, |app, _| app.test_last_event_sequence());
+    let generation = downloads.read_with(cx, |app, _| app.test_event_generation());
+    downloads.update(cx, |app, cx| {
+        app.apply_test_engine_event(
+            nxtools_download::DownloadEventEnvelope {
+                generation,
+                sequence: seq + 1,
+                emitted_at_unix_ms: 0,
+                event: nxtools_download::DownloadEvent::TaskProgress {
+                    progress: nxtools_download::DownloadProgress {
+                        task_id,
+                        downloaded_bytes: 512,
+                        total_bytes: Some(1024),
+                        bytes_per_second: 4096,
+                        active_connections: 1,
+                        segments: Vec::new(),
+                        finishing: None,
+                    },
+                },
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |owner, _| owner.download_projection),
+        DownloadProjection {
+            downloading: 1,
+            speed: 4096,
+            active_count: 1,
+            progress: Some(50.0),
+        },
+        "FloatingAssistantApplication must update speed and progress on TaskProgressUpdated"
+    );
+}

@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
+  <Identity
+    Name="NxTools.Next.ShellContextMenu"
+    Publisher="CN=NxTools"
+    Version="0.7.8.0"
+    ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>NxTools</DisplayName>
+    <PublisherDisplayName>NxTools</PublisherDisplayName>
+    <Logo>Assets\Square150x150Logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="zh-CN" />
+    <Resource Language="en-US" />
+  </Resources>
+  <Applications>
+    <Application
+      Id="NxTools"
+      Executable="NxTools.exe"
+      uap10:TrustLevel="mediumIL"
+      uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+        DisplayName="NxTools"
+        Description="NxTools Archive Shell Integration"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
+      <Extensions>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop4:ItemType Type="*">
+              <desktop4:Verb Id="NxToolsArchiveMenu" Clsid="6b7a4f21-9d38-4e6b-a8b2-71c4e90d52f3" />
+            </desktop4:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="NxToolsArchiveMenu" Clsid="6b7a4f21-9d38-4e6b-a8b2-71c4e90d52f3" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="NxTools.ShellSelectionHelper.exe" Arguments="-Embedding" DisplayName="NxTools Shell Selection Helper">
+              <com:Class Id="6b7a4f21-9d38-4e6b-a8b2-71c4e90d52f3" />
+              <com:Class Id="01e01d02-96b5-4338-901e-2c55d944a7a8" />
+              <com:Class Id="104e8fcf-4bfc-47ca-9ee2-c8d5fc96d025" />
+              <com:Class Id="fbbf077f-81df-4ae8-a56e-89f7ff2a43b7" />
+              <com:Class Id="a0e1a23b-af9e-4c5c-898d-0d486e6d170e" />
+              <com:Class Id="306f1051-91fa-4d1b-87bc-e02e9d68fb46" />
+              <com:Class Id="133c1261-3ebc-4b3a-89c6-9aeceb6c352d" />
+              <com:Class Id="bc9707af-8361-431d-82cc-36554bdda04c" />
+              <com:Class Id="0e30b5e0-6767-4ffb-8198-d748035b3e6d" />
+              <com:Class Id="55ccff86-9d14-4750-9497-7a8d586a6402" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

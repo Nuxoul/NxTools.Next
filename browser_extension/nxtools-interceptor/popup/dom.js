@@ -24,6 +24,8 @@ const captureRuleDrafts = new Set();
 
 const elements = {
   interceptDownloads: document.getElementById("interceptDownloads"),
+  contextMenuEnabled: document.getElementById("contextMenuEnabled"),
+  bypassShortcut: document.getElementById("bypassShortcut"),
   captureFileTypes: document.getElementById("captureFileTypes"),
   captureMinimumKiB: document.getElementById("captureMinimumKiB"),
   captureExcludedSites: document.getElementById("captureExcludedSites"),
@@ -36,6 +38,8 @@ const elements = {
   openDialog: document.getElementById("openDialog"),
   captureResources: document.getElementById("captureResources"),
   mediaOverlayEnabled: document.getElementById("mediaOverlayEnabled"),
+  mediaOverlayHideInFullscreen: document.getElementById("mediaOverlayHideInFullscreen"),
+  mediaOverlayScale: document.getElementById("mediaOverlayScale"),
   dropTargetEnabled: document.getElementById("dropTargetEnabled"),
   dropTargetPosition: document.getElementById("dropTargetPosition"),
   dropTargetWidth: document.getElementById("dropTargetWidth"),
@@ -112,6 +116,7 @@ const KIND_ICON_PATHS = {
   video: ["M4 6.5h11a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 16V8A1.5 1.5 0 0 1 4 6.5z", "M16.5 10.5l5-3v9l-5-3"],
   audio: ["M9 17.5V6l11-2v11.5", "M9 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M20 15.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z"],
   image: ["M4.5 4.5h15a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1z", "M3.5 16l5-5 4 4 3-3 5 5", "M15.5 8.5h.01"],
+  subtitle: ["M3.5 6h17a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z", "M7 11h4", "M13 11h4", "M7 14.5h6", "M15 14.5h2"],
   streaming: ["M4 7h12", "M4 12h16", "M4 17h9", "M18 15l3 2-3 2z"],
   download: ["M6.5 3.5h7l4 4v13h-11z", "M13.5 3.5v4h4", "M12 11v6", "M9.5 14.5L12 17l2.5-2.5"]
 };
@@ -171,6 +176,8 @@ function collectSettings() {
   }
   return {
     interceptDownloads: elements.interceptDownloads.checked,
+    contextMenuEnabled: elements.contextMenuEnabled.checked,
+    bypassShortcut: elements.bypassShortcut.value,
     captureFileTypes: elements.captureFileTypes.value,
     captureMinimumKiB: minimumKiB,
     captureExcludedSites: elements.captureExcludedSites.value,
@@ -178,6 +185,8 @@ function collectSettings() {
     openDialog: elements.openDialog.checked,
     captureResources: elements.captureResources.checked,
     mediaOverlayEnabled: elements.mediaOverlayEnabled.checked,
+    mediaOverlayHideInFullscreen: elements.mediaOverlayHideInFullscreen.checked,
+    mediaOverlayScale: Number(elements.mediaOverlayScale.value || 100),
     dropTargetEnabled: elements.dropTargetEnabled.checked,
     dropTargetPosition: elements.dropTargetPosition.value,
     dropTargetWidth: Math.max(96, Math.min(360, Number.isFinite(Number(elements.dropTargetWidth.value)) && elements.dropTargetWidth.value.trim() !== "" ? Number(elements.dropTargetWidth.value) : 188)),

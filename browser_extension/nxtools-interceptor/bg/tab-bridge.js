@@ -208,16 +208,25 @@ async function scanTabForResources(tabId, force = false) {
   }
 
   lastFrameScanByTab.set(tabId, now);
-  await injectContentBridge(tabId);
-  if (resourcesByTab.get(tabId) !== owner) return [];
   const frames = await tabFrames(tabId);
-  await Promise.all(frames.map((frame) => injectPageHook(tabId, frame.frameId).catch(() => false)));
   if (resourcesByTab.get(tabId) !== owner) return [];
-  const results = await Promise.all(frames.map((frame) => sendMessageToTab(tabId, { type: "content_scan_now" }, frame)
+  let results = await Promise.all(frames.map((frame) => sendMessageToTab(tabId, { type: "content_scan_now" }, frame)
     .then((result) => ({ ...result, frameId: frame.frameId }))));
   if (resourcesByTab.get(tabId) !== owner) return [];
 
-  const okCount = results.filter((result) => result.ok).length;
+  let okCount = results.filter((result) => result.ok).length;
+  if (okCount === 0) {
+    const injected = await injectContentBridge(tabId);
+    if (resourcesByTab.get(tabId) !== owner) return [];
+    if (injected) {
+      await Promise.all(frames.map((frame) => injectPageHook(tabId, frame.frameId).catch(() => false)));
+      if (resourcesByTab.get(tabId) !== owner) return [];
+      results = await Promise.all(frames.map((frame) => sendMessageToTab(tabId, { type: "content_scan_now" }, frame)
+        .then((result) => ({ ...result, frameId: frame.frameId }))));
+      if (resourcesByTab.get(tabId) !== owner) return [];
+      okCount = results.filter((result) => result.ok).length;
+    }
+  }
   if (okCount === 0) {
     sendExtensionLog("warn", "page_scan_no_receiver", "页面资源扫描没有收到内容脚本响应", {
       reason: "content_script_unavailable",

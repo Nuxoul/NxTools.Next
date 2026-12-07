@@ -61,7 +61,7 @@ impl State {
             verifier.copy_from_slice(&header.data[..12]);
             crate::formats::zip_crypto::decrypt(&mut keys, &mut *verifier);
             if verifier[11] != header.data[15] {
-                return Err(ArchiveError::AuthenticationOrDataError);
+                return Err(ArchiveError::WrongPassword);
             }
             return Ok((
                 Self {
@@ -89,7 +89,7 @@ impl State {
             derived[2 * key_length..2 * key_length + 2]
                 .ct_eq(&header.data[salt_length..salt_length + 2]),
         ) {
-            return Err(ArchiveError::AuthenticationOrDataError);
+            return Err(ArchiveError::WrongPassword);
         }
         let mac = <Authenticator as Mac>::new_from_slice(&derived[key_length..2 * key_length])
             .map_err(|_| ArchiveError::UnsupportedEncryption)?;

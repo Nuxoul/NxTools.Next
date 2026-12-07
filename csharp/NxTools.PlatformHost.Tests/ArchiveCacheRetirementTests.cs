@@ -58,23 +58,25 @@ internal static class ArchiveCacheRetirementTests
     {
         var root = ArchiveProductReadTests.Root(); var clock = new Clock();
         try {
-            string expiredPath, editedPath;
+            string expiredPath, editedPath, replacedPath;
             using (var first = ArchiveEntryCache.ForOwnedTestCache(root, clock)) {
                 var expired = first.Create(Guid.NewGuid(), Guid.NewGuid(), 1); expiredPath = Path.Combine(expired.Root, "selected.txt"); File.WriteAllText(expiredPath, "baseline"); expired.Seal(expiredPath);
                 var edited = first.Create(Guid.NewGuid(), Guid.NewGuid(), 1); editedPath = Path.Combine(edited.Root, "selected.txt"); File.WriteAllText(editedPath, "baseline"); edited.Seal(editedPath); File.WriteAllText(editedPath, "edited");
+                var replaced = first.Create(Guid.NewGuid(), Guid.NewGuid(), 1); replacedPath = Path.Combine(replaced.Root, "selected.txt"); File.WriteAllText(replacedPath, "baseline"); replaced.Seal(replacedPath);
+                var foreign = Path.Combine(root, "foreign-replacement.txt"); File.WriteAllText(foreign, "foreign-file"); File.Move(foreign, replacedPath, true);
             }
             using (var early = ArchiveEntryCache.ForOwnedTestCache(root, clock)) {
                 await early.StartupCleanup;
-                Check(File.Exists(expiredPath), "unexpired output cleaned at startup");
+                Check(File.Exists(expiredPath) && File.Exists(editedPath) && File.Exists(replacedPath), "unexpired output cleaned at startup");
             }
             clock.Now += ArchiveEntryCache.Retention + TimeSpan.FromTicks(1);
             using (var locked = File.Open(expiredPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
                 using var restart = ArchiveEntryCache.ForOwnedTestCache(root, clock); await restart.StartupCleanup;
-                Check(File.Exists(expiredPath) && File.ReadAllText(editedPath) == "edited", "expiry bypassed lock or content verification");
+                Check(File.Exists(expiredPath) && !File.Exists(editedPath) && File.ReadAllText(replacedPath) == "foreign-file", "expiry must respect lock and replaced FileId while safely reclaiming expired own modified file");
             }
             using (var restart = ArchiveEntryCache.ForOwnedTestCache(root, clock)) {
                 await restart.StartupCleanup;
-                Check(!File.Exists(expiredPath) && File.ReadAllText(editedPath) == "edited", "startup did not clean unlocked expired output or lost edit");
+                Check(!File.Exists(expiredPath) && File.ReadAllText(replacedPath) == "foreign-file", "startup did not clean unlocked expired output or deleted foreign replacement");
                 var active = restart.Create(Guid.NewGuid(), Guid.NewGuid(), 1); var activePath = Path.Combine(active.Root, "active.txt"); File.WriteAllText(activePath, "active"); active.Seal(activePath);
                 clock.Now += ArchiveEntryCache.Retention + TimeSpan.FromTicks(1);
                 using (var peer = ArchiveEntryCache.ForOwnedTestCache(root, clock)) {
@@ -178,5 +180,113 @@ internal static class ArchiveCacheRetirementTests
                 Check(!File.Exists(lease.Root + ".retire.json"), "completed retirement left its recovery record");
             }
         } finally { Directory.Delete(root, true); }
+    }
+
+    public static async Task ExternallyModifiedCacheReclaimedWithoutInfiniteRehash()
+    {
+        var root = ArchiveProductReadTests.Root(); var clock = new Clock();
+        try {
+            var payload = new byte[256 * 1024];
+            new Random(42).NextBytes(payload);
+            string modifiedPath, modifiedRoot, foreignPath, foreignManifest, busyPath, busyRoot, busyManifest, restartUnexpiredPath, restartUnexpiredRoot;
+            FileStream? externalLocker = null;
+            try {
+                using var cache = ArchiveEntryCache.ForOwnedTestCache(root, clock);
+                await cache.StartupCleanup;
+
+                // 1. In-place attribute/content modification while unexpired must NOT spin or re-hash infinitely.
+                var modified = cache.Create(Guid.NewGuid(), Guid.NewGuid(), 1);
+                modifiedRoot = modified.Root;
+                modifiedPath = Path.Combine(modified.Root, "files", "preview.bin");
+                File.WriteAllBytes(modifiedPath, payload);
+                modified.Seal(modifiedPath);
+                // Flip content in-place keeping the exact NTFS FileId.
+                payload[0] ^= 0xFF;
+                File.WriteAllBytes(modifiedPath, payload);
+                File.SetAttributes(modifiedPath, FileAttributes.Archive | FileAttributes.ReadOnly);
+                Check(!cache.Release(modified.Id), "unexpired modified cache file stays preserved until expiry");
+                Check(File.Exists(modifiedPath), "unexpired user edit must survive immediate release");
+                var countsAfterRelease = cache.RetirementForFixture;
+                for (var sweep = 0; sweep < 25; sweep++) cache.Sweep();
+                Check(cache.RetirementForFixture == countsAfterRelease,
+                    $"unexpired modified lease re-checked/re-hashed in Sweep: before={countsAfterRelease} after={cache.RetirementForFixture}");
+
+                // 2. Replaced file (different NTFS FileId) must NEVER be deleted, AND its Win32 handles must be disposed immediately.
+                var foreignLease = cache.Create(Guid.NewGuid(), Guid.NewGuid(), 1);
+                foreignManifest = Path.Combine(foreignLease.Root, "manifest.json");
+                foreignPath = Path.Combine(foreignLease.Root, "files", "replaced.txt");
+                File.WriteAllText(foreignPath, "owned");
+                foreignLease.Seal(foreignPath);
+                var replacementTemp = Path.Combine(root, "outside-file.txt");
+                File.WriteAllText(replacementTemp, "outside-content");
+                File.Move(replacementTemp, foreignPath, true);
+                Check(!cache.Release(foreignLease.Id), "replaced FileId must be refused");
+                Check(!cache.Release(foreignLease.Id), "repeat release of unsafe/foreign lease must still return false");
+                using (File.Open(foreignManifest, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+
+                // 3. Sharing violation lock retries boundedly, then disposes active lease handles so it doesn't leak or block later disk sweep.
+                var busyLease = cache.Create(Guid.NewGuid(), Guid.NewGuid(), 1);
+                busyRoot = busyLease.Root;
+                busyManifest = Path.Combine(busyLease.Root, "manifest.json");
+                busyPath = Path.Combine(busyLease.Root, "files", "locked.txt");
+                File.WriteAllText(busyPath, "locked-content");
+                busyLease.Seal(busyPath);
+                externalLocker = File.Open(busyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                Check(!cache.Release(busyLease.Id), "locked file must defer");
+                for (var sweep = 0; sweep < 45; sweep++) cache.Sweep();
+                Check(File.Exists(busyPath), "locked file must remain while held");
+                Check(!cache.Release(busyLease.Id), "repeat release after busy retry limit must still return false");
+                using (File.Open(busyManifest, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+
+                // 4. Advance past Retention: expired own modified file IS safely reclaimed; replaced FileId stays untouched.
+                clock.Now += ArchiveEntryCache.Retention + TimeSpan.FromTicks(1);
+                cache.Sweep();
+                Check(!File.Exists(modifiedPath) && !Directory.Exists(modifiedRoot),
+                    "expired own modified cache file/session root must be safely reclaimed");
+                Check(File.ReadAllText(foreignPath) == "outside-content",
+                    "replaced FileId must NEVER be deleted even after expiry");
+
+                // 5. Create an unexpired modified lease right before host exit to verify cross-restart deferredDiskExpiry.
+                var unexpiredBeforeRestart = cache.Create(Guid.NewGuid(), Guid.NewGuid(), 1);
+                restartUnexpiredRoot = unexpiredBeforeRestart.Root;
+                restartUnexpiredPath = Path.Combine(unexpiredBeforeRestart.Root, "files", "restart-edited.bin");
+                File.WriteAllBytes(restartUnexpiredPath, payload);
+                unexpiredBeforeRestart.Seal(restartUnexpiredPath);
+                payload[1] ^= 0xFF;
+                File.WriteAllBytes(restartUnexpiredPath, payload);
+                Check(!cache.Release(unexpiredBeforeRestart.Id), "unexpired pre-restart modified lease stays preserved");
+            } finally {
+                // External app closes the locked file AFTER the previous host process exited (cache disposed).
+                externalLocker?.Dispose();
+            }
+
+            // 6. Restart sweep reclaims the previously busy lease AND avoids re-reading unexpired modified disk lease until expiry.
+            using (var restarted = ArchiveEntryCache.ForOwnedTestCache(root, clock)) {
+                await restarted.StartupCleanup;
+                for (var sweep = 0; sweep < 4; sweep++) restarted.Sweep();
+                Check(!File.Exists(busyPath) && !Directory.Exists(busyRoot),
+                    "unlocked lease deferred by busy retry limit must reclaim on restart sweep");
+                Check(File.ReadAllText(foreignPath) == "outside-content",
+                    "restart sweep must still refuse foreign FileId");
+                Check(File.Exists(restartUnexpiredPath), "unexpired modified lease must survive restart sweep before expiry");
+
+                var countsAfterInitialRestartSweep = restarted.RetirementForFixture;
+                for (var sweep = 0; sweep < 20; sweep++) restarted.Sweep();
+                Check(restarted.RetirementForFixture == countsAfterInitialRestartSweep,
+                    $"restarted cache re-opened/re-hashed unexpired modified disk lease: before={countsAfterInitialRestartSweep} after={restarted.RetirementForFixture}");
+
+                // Advance past Retention again: restarted disk sweep now reclaims the expired modified lease.
+                clock.Now += ArchiveEntryCache.Retention + TimeSpan.FromTicks(1);
+                for (var sweep = 0; sweep < 4; sweep++) restarted.Sweep();
+                Check(!File.Exists(restartUnexpiredPath) && !Directory.Exists(restartUnexpiredRoot),
+                    "expired modified disk lease must reclaim on restarted sweep after expiry");
+                Check(File.ReadAllText(foreignPath) == "outside-content",
+                    "foreign FileId must still remain untouched after expiry");
+            }
+        } finally {
+            foreach (var f in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+                File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(root, true);
+        }
     }
 }

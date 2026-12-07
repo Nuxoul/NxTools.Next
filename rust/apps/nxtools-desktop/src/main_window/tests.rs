@@ -571,21 +571,12 @@ fn foundation_tools_workspace_keeps_continuous_bounds_at_minimum_size(cx: &mut T
         keystroke: Keystroke::parse("enter").expect("Enter stroke"),
     });
     window.run_until_parked();
-    assert!(
-        window.read(|cx| main.read(cx).tool_settings_windows.is_empty()),
-        "card activation cannot open settings, including disconnected owner"
-    );
-    let configure = window
-        .debug_bounds("tool-link-detector-configure")
-        .expect("Configure");
-    window.simulate_click(configure.center(), Modifiers::default());
-    window.run_until_parked();
     let first = window.read(|cx| {
         main.read(cx)
             .tool_settings_windows
             .get("tool-link-detector")
             .copied()
-            .expect("Configure opened settings")
+            .expect("Decision #3: focused card Enter opens tool settings")
     });
     window.update(|window, cx| {
         let focus = main.read(cx).tool_focus.clone();
@@ -604,7 +595,7 @@ fn foundation_tools_workspace_keeps_continuous_bounds_at_minimum_size(cx: &mut T
             .get("tool-link-detector")
             .copied())
             == Some(first),
-        "card Space does not create another settings window"
+        "card Space reuses existing settings window without creating a duplicate"
     );
     let configure = window
         .debug_bounds("tool-link-detector-configure")
@@ -618,7 +609,7 @@ fn foundation_tools_workspace_keeps_continuous_bounds_at_minimum_size(cx: &mut T
             .get("tool-link-detector")
             .copied()),
         Some(first),
-        "Configure has its own single dispatcher and reuses the keyed window"
+        "Configure reuses the same keyed settings window opened by card activation"
     );
     assert_eq!(
         window.read(|cx| main.read(cx).tool_settings_windows.len()),
@@ -655,7 +646,10 @@ fn markdown_reader_tool_configures_without_opening_preview(cx: &mut TestAppConte
             .debug_bounds("tool-markdown-reader-status-dot")
             .is_some()
     );
-    assert!(surface.debug_bounds("tool-markdown-reader-open").is_none());
+    assert!(
+        surface.debug_bounds("tool-markdown-reader-open").is_some(),
+        "Markdown reader card exposes direct Open button"
+    );
     let configure = surface
         .debug_bounds("tool-markdown-reader-configure")
         .expect("Configure Markdown reader")
@@ -4203,7 +4197,7 @@ fn download_workspace_is_one_filter_strip_flat_table_and_docked_inspector() {
     let row = source
         .split("fn download_task_row")
         .nth(1)
-        .and_then(|source| source.split("fn download_task_detail").next())
+        .and_then(|source| source.split("fn download_aggregate_progress").next())
         .expect("download task row source");
     let detail = source
         .split("fn download_task_detail")
@@ -4215,7 +4209,7 @@ fn download_workspace_is_one_filter_strip_flat_table_and_docked_inspector() {
     assert!(downloads.contains("download_table_header("));
     assert!(production.contains("download-table-header"));
     assert!(!downloads.contains("download-filter-sidebar"));
-    assert!(row.contains(".border_b_1()"));
+    assert!(source.contains(".border_b_1()"));
     assert!(row.contains(".border_l_2()"));
     assert!(!row.contains(".rounded(px(RADIUS_FLOATING))"));
     assert!(!row.contains("Button::new"));
@@ -6585,22 +6579,47 @@ fn tool_card_toggles_and_configure_opens_without_toggling(cx: &mut TestAppContex
         .clone()
         .expect("production main view");
 
+    let switch = main_surface
+        .debug_bounds("tool-link-detector-switch")
+        .expect("link detector tool switch");
+    // Only the top-right Switch toggles enablement, and it never opens the settings window.
+    main_surface.simulate_click(switch.center(), Modifiers::default());
+    main_surface.run_until_parked();
+    assert!(main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()));
+    assert!(
+        main_surface.read(|cx| main_window.read(cx).tool_settings_windows.is_empty()),
+        "Switch click must stop propagation and never open settings"
+    );
+    assert!(
+        AppConfig::load_from(&config_path)
+            .expect("switch persisted enabled")
+            .clipboard
+            .link_detector_enabled
+    );
+    main_surface.simulate_click(switch.center(), Modifiers::default());
+    main_surface.run_until_parked();
+    assert!(!main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()));
+    assert!(main_surface.read(|cx| main_window.read(cx).tool_settings_windows.is_empty()));
+
+    // Decision #3: Clicking card body or activating via Enter/Space opens/reuses settings
+    // and NEVER mutates enabled state.
     let card = main_surface
         .debug_bounds("tool-link-detector-card")
         .expect("link detector tool card");
     main_surface.simulate_click(card.center(), Modifiers::default());
     main_surface.run_until_parked();
-    assert!(main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()));
-    assert!(main_surface.read(|cx| main_window.read(cx).tool_settings_windows.is_empty()));
     assert!(
-        AppConfig::load_from(&config_path)
-            .expect("card persisted enabled")
-            .clipboard
-            .link_detector_enabled
+        !main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()),
+        "clicking card body must not toggle enablement"
     );
-    main_surface.simulate_click(card.center(), Modifiers::default());
-    main_surface.run_until_parked();
-    assert!(!main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()));
+    let card_settings = main_surface.read(|cx| {
+        main_window
+            .read(cx)
+            .tool_settings_windows
+            .get("tool-link-detector")
+            .copied()
+            .expect("clicking card body opens settings window")
+    });
     main_surface.update(|window, cx| {
         let focus = main_window.read(cx).tool_focus.clone();
         focus.focus(window, cx);
@@ -6611,8 +6630,8 @@ fn tool_card_toggles_and_configure_opens_without_toggling(cx: &mut TestAppContex
     });
     main_surface.run_until_parked();
     assert!(
-        main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()),
-        "card Enter toggles once"
+        !main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()),
+        "card Enter must not toggle enablement"
     );
     main_surface.simulate_keystrokes("space");
     main_surface.simulate_event(gpui_kit::KeyUpEvent {
@@ -6621,11 +6640,36 @@ fn tool_card_toggles_and_configure_opens_without_toggling(cx: &mut TestAppContex
     main_surface.run_until_parked();
     assert!(
         !main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()),
-        "card Space toggles once"
+        "card Space must not toggle enablement"
     );
-    assert!(main_surface.read(|cx| main_window.read(cx).tool_settings_windows.is_empty()));
+    assert_eq!(
+        main_surface.read(|cx| main_window
+            .read(cx)
+            .tool_settings_windows
+            .get("tool-link-detector")
+            .copied()),
+        Some(card_settings),
+        "card keyboard activation reuses the keyed settings window"
+    );
+    // Card tab order: card -> top-right Switch -> Configure button.
     main_surface.simulate_keystrokes("tab");
-    main_surface.refresh().expect("Tab focuses Configure");
+    main_surface.refresh().expect("First Tab focuses Switch");
+    let switch_focused = main_surface.update(|window, _| {
+        gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .filter(|node| node.focused() == Some(true))
+            .map(|node| (node.path().to_vec(), node.label().map(str::to_owned)))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        switch_focused.iter().any(|(path, _)| path.last()
+            == Some(&gpui_kit::ElementId::from("tool-link-detector-switch"))),
+        "Switch must be first tab-stop inside card: {switch_focused:?}"
+    );
+    main_surface.simulate_keystrokes("tab");
+    main_surface
+        .refresh()
+        .expect("Second Tab focuses Configure");
     let focused_controls = main_surface.update(|window, _| {
         gpui_kit::base::test_support::snapshots(window)
             .into_iter()
@@ -6636,7 +6680,7 @@ fn tool_card_toggles_and_configure_opens_without_toggling(cx: &mut TestAppContex
     assert!(
         focused_controls.iter().any(|(path, _)| path.last()
             == Some(&gpui_kit::ElementId::from("tool-link-detector-configure"))),
-        "Configure must be next focused control: {focused_controls:?}"
+        "Configure must be next focused control after Switch: {focused_controls:?}"
     );
     main_surface.simulate_keystrokes("enter");
     main_surface.simulate_event(gpui_kit::KeyUpEvent {
@@ -6651,6 +6695,7 @@ fn tool_card_toggles_and_configure_opens_without_toggling(cx: &mut TestAppContex
             .copied()
             .expect("Tab/Enter Configure opens settings")
     });
+    assert_eq!(keyboard_settings, card_settings);
     assert!(
         !main_surface.read(|cx| clipboard.read(cx).link_detector_enabled()),
         "keyboard Configure does not toggle"
@@ -7337,5 +7382,677 @@ fn u4_index_settings_renders_per_volume_maintenance_within_minimum_width(cx: &mu
     assert_eq!(
         window.update(|_, cx| quick_launch.read(cx).settings().indexed_volumes),
         vec![r"C:\".to_owned(), r"E:\".to_owned()]
+    );
+}
+
+#[gpui_kit::test]
+fn p0_completed_download_rows_dispatch_native_file_drag_directly_from_pointer_move(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let engine = DownloadEngine::open_in_memory().expect("open in-memory download engine");
+    let make_request = |name: &str| DownloadRequest {
+        source_url: format!("https://example.com/{name}"),
+        save_directory: r"C:\Downloads".into(),
+        save_directory_explicit: false,
+        file_name: Some(name.into()),
+        headers: Vec::new(),
+        cookie: None,
+        referrer: None,
+        source_page: None,
+        certificate_policy: Default::default(),
+        connection_limit: Some(1),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: None,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: None,
+        media: None,
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    let id1 = engine
+        .enqueue(make_request("alpha.zip"), RequestOrigin::Internal)
+        .expect("enqueue alpha");
+    let id2 = engine
+        .enqueue(make_request("beta.zip"), RequestOrigin::Internal)
+        .expect("enqueue beta");
+    let id_failed = engine
+        .enqueue(make_request("expired.bin"), RequestOrigin::Internal)
+        .expect("enqueue failed");
+    let mut tasks = engine.tasks().expect("load drag tasks");
+    for task in &mut tasks {
+        if task.task.id() == id1 || task.task.id() == id2 {
+            for status in [
+                DownloadStatus::Probing,
+                DownloadStatus::Waiting,
+                DownloadStatus::Downloading,
+                DownloadStatus::Finalizing,
+                DownloadStatus::Completed,
+            ] {
+                task.task
+                    .transition_to(status, 1)
+                    .expect("advance completed drag fixture");
+            }
+            let name = task.task.request().file_name.as_deref().expect("file name");
+            task.final_path = Some(std::path::PathBuf::from(format!(r"C:\Downloads\{name}")));
+            task.has_final_artifact = true;
+            task.queue_eligible = true;
+        } else {
+            task.task
+                .transition_to(DownloadStatus::Probing, 1)
+                .expect("probing");
+            task.task
+                .transition_to(DownloadStatus::Failed, 2)
+                .expect("failed");
+            task.has_final_artifact = false;
+            task.queue_eligible = false;
+        }
+    }
+
+    let (platform, platform_endpoint) = nxtools_ipc::platform_bridge(16);
+    platform_endpoint.set_connected_for_contract_test(true);
+    let notifications = cx.update(|cx| cx.new(|_| NotificationCenter::default()));
+    let downloads = cx.update(|cx| {
+        cx.new(|cx| {
+            DownloadApplication::new(
+                engine,
+                std::rc::Rc::new(platform),
+                notifications.clone(),
+                DownloadRuntimeContext {
+                    fallback_default_directory: r"C:\Downloads".into(),
+                    config: AppConfig::default(),
+                    config_path: std::env::temp_dir().join("nxtools-p0-drag-config.json"),
+                    log_directory: std::env::temp_dir(),
+                    database_path: std::env::temp_dir().join("p0-drag-downloads.sqlite3"),
+                    ffmpeg_install_directory: std::env::temp_dir()
+                        .join("nxtools-test-tools")
+                        .join("ffmpeg"),
+                },
+                cx,
+            )
+        })
+    });
+    let downloads_for_window = downloads.downgrade();
+    let (main_window, window) = cx.add_window_view(move |window, cx| {
+        let mut main_window = MainWindow::new(
+            gpui_kit::WeakEntity::<ClipboardApplication>::new_invalid(),
+            gpui_kit::WeakEntity::<QuickLaunchApplication>::new_invalid(),
+            downloads_for_window,
+            MainWindowShellContext {
+                settings: None,
+                platform: None,
+                system_settings: Rc::new(RefCell::new(SystemSettings::default())),
+            },
+            notifications,
+            window,
+            cx,
+        );
+        main_window.shell.activate(MainModule::Downloads);
+        main_window.set_download_drag_hwnd_for_test(404);
+        main_window
+    });
+    window.update(|_, cx| {
+        downloads.update(cx, |application, _| {
+            application.replace_tasks_for_test(tasks);
+        });
+    });
+    window.refresh().expect("render p0 drag rows");
+    window.run_until_parked();
+
+    let row1_selector: &'static str =
+        Box::leak(format!("download-task-row-{}", id1.as_uuid()).into_boxed_str());
+    let row_failed_selector: &'static str =
+        Box::leak(format!("download-task-row-{}", id_failed.as_uuid()).into_boxed_str());
+    let row1 = window
+        .debug_bounds(row1_selector)
+        .expect("completed row 1 bounds");
+
+    while platform_endpoint
+        .try_receive_command_for_contract_test()
+        .is_ok()
+    {}
+
+    // Single completed row drag dispatches BeginFileDrag with prefer_move=false.
+    window.simulate_mouse_down(row1.center(), MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_move(
+        gpui_kit::point(row1.center().x + px(14.0), row1.center().y + px(2.0)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    let single_cmd = platform_endpoint
+        .try_receive_command_for_contract_test()
+        .expect("single completed drag command");
+    match single_cmd.message {
+        nxtools_protocol::Message::PlatformCommand(
+            nxtools_protocol::PlatformCommand::BeginFileDrag(drag),
+        ) => {
+            assert_eq!(drag.path, r"C:\Downloads\alpha.zip");
+            assert!(drag.paths.is_empty());
+            assert!(!drag.prefer_move);
+        }
+        other => panic!("expected BeginFileDrag for single completed row, got {other:?}"),
+    }
+    window.simulate_mouse_up(
+        gpui_kit::point(row1.center().x + px(14.0), row1.center().y + px(2.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    // Multi-selected completed rows dispatch vector BeginFileDrag with prefer_move=true.
+    // Advance clock past the double-click window so the second press starts a new single-click drag.
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    window.update(|_, cx| {
+        main_window.update(cx, |view, cx| {
+            view.selected_download_task = Some(id1);
+            view.selected_download_tasks = HashSet::from([id1, id2]);
+            cx.notify();
+        });
+    });
+    window.refresh().expect("refresh multi-selected drag");
+    let row1 = window
+        .debug_bounds(row1_selector)
+        .expect("completed row 1 bounds after batch toolbar appears");
+    let row_failed = window
+        .debug_bounds(row_failed_selector)
+        .expect("failed row bounds after batch toolbar appears");
+    window.simulate_mouse_down(row1.center(), MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_move(
+        gpui_kit::point(row1.center().x + px(14.0), row1.center().y + px(2.0)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    let multi_cmd = platform_endpoint
+        .try_receive_command_for_contract_test()
+        .expect("multi completed drag command");
+    match multi_cmd.message {
+        nxtools_protocol::Message::PlatformCommand(
+            nxtools_protocol::PlatformCommand::BeginFileDrag(drag),
+        ) => {
+            assert!(drag.path.is_empty());
+            assert_eq!(drag.paths.len(), 2);
+            assert!(drag.paths.contains(&r"C:\Downloads\alpha.zip".to_owned()));
+            assert!(drag.paths.contains(&r"C:\Downloads\beta.zip".to_owned()));
+            assert!(drag.prefer_move);
+        }
+        other => panic!("expected multi-file BeginFileDrag, got {other:?}"),
+    }
+    window.simulate_mouse_up(
+        gpui_kit::point(row1.center().x + px(14.0), row1.center().y + px(2.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    // Incomplete/failed row drag does NOT dispatch BeginFileDrag.
+    window.simulate_mouse_down(row_failed.center(), MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_move(
+        gpui_kit::point(
+            row_failed.center().x + px(14.0),
+            row_failed.center().y + px(2.0),
+        ),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    assert!(
+        platform_endpoint
+            .try_receive_command_for_contract_test()
+            .is_err(),
+        "failed row must not dispatch BeginFileDrag"
+    );
+    window.simulate_mouse_up(
+        gpui_kit::point(
+            row_failed.center().x + px(14.0),
+            row_failed.center().y + px(2.0),
+        ),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    // Failed row context menu exposes "刷新 / 更换链接…" (download-menu-replace-url).
+    window
+        .refresh()
+        .expect("refresh after selecting failed row");
+    let row_failed = window
+        .debug_bounds(row_failed_selector)
+        .expect("failed row bounds after batch toolbar dismissed");
+    window.simulate_mouse_down(
+        row_failed.center(),
+        MouseButton::Right,
+        Modifiers::default(),
+    );
+    window.refresh().expect("render failed task context menu");
+    window.run_until_parked();
+    assert!(
+        window.debug_bounds("download-menu-replace-url").is_some(),
+        "failed single-task context menu must expose URL refresh action"
+    );
+}
+
+#[gpui_kit::test]
+fn p1_download_verification_computes_hash_compares_expected_and_discards_stale_switch(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::apply_component_theme);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let file_a = temp.path().join("alpha.bin");
+    let file_b = temp.path().join("beta.bin");
+    std::fs::write(&file_a, b"abc").expect("write alpha");
+    std::fs::write(&file_b, b"hello").expect("write beta");
+
+    let engine = DownloadEngine::open_in_memory().expect("open in-memory download engine");
+    let make_request = |name: &str| DownloadRequest {
+        source_url: format!("https://example.com/{name}"),
+        save_directory: temp.path().to_path_buf(),
+        save_directory_explicit: false,
+        file_name: Some(name.into()),
+        headers: Vec::new(),
+        cookie: None,
+        referrer: None,
+        source_page: None,
+        certificate_policy: Default::default(),
+        connection_limit: Some(1),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: None,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: None,
+        media: None,
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    let id_a = engine
+        .enqueue(make_request("alpha.bin"), RequestOrigin::Internal)
+        .expect("enqueue alpha");
+    let id_b = engine
+        .enqueue(make_request("beta.bin"), RequestOrigin::Internal)
+        .expect("enqueue beta");
+    let id_paused = engine
+        .enqueue(make_request("gamma.bin"), RequestOrigin::Internal)
+        .expect("enqueue gamma");
+
+    let mut tasks = engine.tasks().expect("load tasks");
+    for task in &mut tasks {
+        if task.task.id() == id_a || task.task.id() == id_b {
+            for next in [
+                DownloadStatus::Probing,
+                DownloadStatus::Waiting,
+                DownloadStatus::Downloading,
+                DownloadStatus::Finalizing,
+                DownloadStatus::Completed,
+            ] {
+                task.task
+                    .transition_to(next, 10)
+                    .expect("advance completed task");
+            }
+            task.final_path = Some(if task.task.id() == id_a {
+                file_a.clone()
+            } else {
+                file_b.clone()
+            });
+            task.has_final_artifact = true;
+        } else {
+            task.task
+                .transition_to(DownloadStatus::Paused, 10)
+                .expect("pause task");
+            task.has_final_artifact = false;
+        }
+    }
+
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+    let notifications = cx.update(|cx| cx.new(|_| NotificationCenter::default()));
+    let downloads = cx.update(|cx| {
+        cx.new(|cx| {
+            DownloadApplication::new(
+                engine,
+                std::rc::Rc::new(platform),
+                notifications.clone(),
+                DownloadRuntimeContext {
+                    fallback_default_directory: temp.path().to_path_buf(),
+                    config: AppConfig::default(),
+                    config_path: temp.path().join("config.json"),
+                    log_directory: temp.path().to_path_buf(),
+                    database_path: temp.path().join("downloads.sqlite3"),
+                    ffmpeg_install_directory: temp.path().join("ffmpeg"),
+                },
+                cx,
+            )
+        })
+    });
+    let downloads_for_window = downloads.downgrade();
+    let (main_window, window) = cx.add_window_view(move |window, cx| {
+        let mut main_window = MainWindow::new(
+            gpui_kit::WeakEntity::<ClipboardApplication>::new_invalid(),
+            gpui_kit::WeakEntity::<QuickLaunchApplication>::new_invalid(),
+            downloads_for_window,
+            MainWindowShellContext {
+                settings: None,
+                platform: None,
+                system_settings: Rc::new(RefCell::new(SystemSettings::default())),
+            },
+            notifications,
+            window,
+            cx,
+        );
+        main_window.shell.activate(MainModule::Downloads);
+        main_window
+    });
+    window.simulate_resize(gpui_kit::size(px(960.0), px(620.0)));
+    window.update(|_, cx| {
+        downloads.update(cx, |application, _| {
+            application.replace_tasks_for_test(tasks);
+        });
+        main_window.update(cx, |view, cx| {
+            view.selected_download_task = Some(id_a);
+            view.selected_download_tasks = HashSet::from([id_a]);
+            view.download_detail_tab = DownloadDetailTab::Verification;
+            view.download_detail_height = 280.0;
+            view.open_download_detail(id_a, cx);
+        });
+    });
+    window.refresh().expect("render verification detail");
+    assert!(
+        window
+            .debug_bounds("download-verification-hash-section")
+            .is_some(),
+        "completed task must render file hash verification section"
+    );
+    let compute_bounds = window
+        .debug_bounds("download-hash-compute")
+        .expect("compute hash button");
+    window.simulate_click(compute_bounds.center(), Modifiers::default());
+    window.run_until_parked();
+    window.refresh().expect("render computed hashes");
+
+    assert!(
+        window.debug_bounds("download-hash-value-sha256").is_some()
+            && window.debug_bounds("download-hash-value-md5").is_some(),
+        "both SHA-256 and MD5 rows must appear after calculation"
+    );
+    let ready_digest =
+        main_window.read_with(window, |view, _| view.download_file_hash.phase.clone());
+    assert_eq!(
+        ready_digest,
+        crate::main_window::DownloadFileHashPhase::Ready(
+            crate::downloads::file_hash::FileHashDigest {
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                    .to_owned(),
+                md5: "900150983cd24fb0d6963f7d28e17f72".to_owned(),
+                bytes_read: 3,
+            }
+        )
+    );
+
+    // Expected hash matching (with prefix, uppercase, spaces, hyphens).
+    window.update(|win, cx| {
+        let input = main_window.read(cx).download_expected_hash_input.clone();
+        input.update(cx, |state, cx| {
+            state.replace_all(
+                "SHA256: BA7816BF-8F01 CFEA 414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                win,
+                cx,
+            );
+        });
+    });
+    window.refresh().expect("render matched expected hash");
+    assert!(
+        window
+            .debug_bounds("download-hash-compare-matched")
+            .is_some(),
+        "matching SHA-256 must show pass badge"
+    );
+
+    // Expected hash mismatching MD5.
+    window.update(|win, cx| {
+        let input = main_window.read(cx).download_expected_hash_input.clone();
+        input.update(cx, |state, cx| {
+            state.replace_all("900150983cd24fb0d6963f7d28e17f73", win, cx);
+        });
+    });
+    window.refresh().expect("render mismatched expected hash");
+    assert!(
+        window
+            .debug_bounds("download-hash-compare-mismatched")
+            .is_some(),
+        "mismatching MD5 must show failure badge"
+    );
+
+    // Start calculation for task A, then switch selection/detail to task B before background completes:
+    // stale completion from A must be cancelled/discarded and never populate task B.
+    window.update(|_, cx| {
+        main_window.update(cx, |view, cx| {
+            view.start_download_file_hash(id_a, file_a.clone(), cx);
+            view.selected_download_task = Some(id_b);
+            view.selected_download_tasks = HashSet::from([id_b]);
+            view.open_download_detail(id_b, cx);
+        });
+    });
+    window.run_until_parked();
+    window
+        .refresh()
+        .expect("render task B after stale A cancel");
+    let state_after_switch = main_window.read_with(window, |view, _| {
+        (
+            view.download_file_hash.task_id,
+            view.download_file_hash.phase.clone(),
+        )
+    });
+    assert_eq!(
+        state_after_switch,
+        (None, crate::main_window::DownloadFileHashPhase::Idle)
+    );
+    assert!(
+        window.debug_bounds("download-hash-value-sha256").is_none(),
+        "stale hash result from previous task must not render under new task"
+    );
+
+    // Paused task must show unavailable hint instead of compute button.
+    window.update(|_, cx| {
+        main_window.update(cx, |view, cx| {
+            view.selected_download_task = Some(id_paused);
+            view.selected_download_tasks = HashSet::from([id_paused]);
+            view.open_download_detail(id_paused, cx);
+        });
+    });
+    window.refresh().expect("render paused verification detail");
+    assert!(
+        window
+            .debug_bounds("download-verification-hash-unavailable")
+            .is_some(),
+        "non-completed task must show unavailable hint"
+    );
+    assert!(window.debug_bounds("download-hash-compute").is_none());
+}
+
+#[gpui_kit::test]
+fn audit3_main_window_throttles_download_progress_redraws_off_page_and_when_hidden(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let engine = DownloadEngine::open_in_memory().expect("open in-memory download engine");
+    let task_id = engine
+        .enqueue(
+            DownloadRequest {
+                source_url: "https://example.com/progress.bin".into(),
+                save_directory: temp.path().to_path_buf(),
+                save_directory_explicit: true,
+                file_name: Some("progress.bin".into()),
+                headers: Vec::new(),
+                cookie: None,
+                referrer: None,
+                source_page: None,
+                certificate_policy: Default::default(),
+                connection_limit: Some(1),
+                speed_limit_bytes_per_second: None,
+                expected_total_bytes: Some(1024),
+                scheduled_at_unix_ms: None,
+                adaptive_segment_policy: None,
+                media: None,
+                category_id: None,
+                category_name: None,
+                duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+            },
+            RequestOrigin::Internal,
+        )
+        .expect("enqueue progress task");
+
+    let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+    let notifications = cx.update(|cx| cx.new(|_| NotificationCenter::default()));
+    let downloads = cx.update(|cx| {
+        cx.new(|cx| {
+            DownloadApplication::new(
+                engine,
+                std::rc::Rc::new(platform),
+                notifications.clone(),
+                DownloadRuntimeContext {
+                    fallback_default_directory: temp.path().to_path_buf(),
+                    config: AppConfig::default(),
+                    config_path: temp.path().join("config.json"),
+                    log_directory: temp.path().to_path_buf(),
+                    database_path: temp.path().join("downloads.sqlite3"),
+                    ffmpeg_install_directory: temp.path().join("ffmpeg"),
+                },
+                cx,
+            )
+        })
+    });
+    let downloads_for_window = downloads.downgrade();
+    let (main_window, window) = cx.add_window_view(move |window, cx| {
+        let mut main_window = MainWindow::new(
+            gpui_kit::WeakEntity::<ClipboardApplication>::new_invalid(),
+            gpui_kit::WeakEntity::<QuickLaunchApplication>::new_invalid(),
+            downloads_for_window,
+            MainWindowShellContext {
+                settings: None,
+                platform: None,
+                system_settings: std::rc::Rc::new(std::cell::RefCell::new(
+                    SystemSettings::default(),
+                )),
+            },
+            notifications,
+            window,
+            cx,
+        );
+        main_window.shell.activate(MainModule::Downloads);
+        main_window
+    });
+    let notify_count = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+    let notify_counter = std::rc::Rc::clone(&notify_count);
+    let _observer = window.update(|_, cx| {
+        cx.observe(&main_window, move |_, _| {
+            notify_counter.set(notify_counter.get() + 1);
+        })
+    });
+    window.run_until_parked();
+    let initial_seq = downloads.read_with(window, |app, _| app.test_last_event_sequence());
+    let initial_gen = downloads.read_with(window, |app, _| app.test_event_generation());
+    let make_progress = |seq: u64, bytes: u64| nxtools_download::DownloadEventEnvelope {
+        generation: initial_gen,
+        sequence: seq,
+        emitted_at_unix_ms: 0,
+        event: nxtools_download::DownloadEvent::TaskProgress {
+            progress: DownloadProgress {
+                task_id,
+                downloaded_bytes: bytes,
+                total_bytes: Some(1024),
+                bytes_per_second: 512,
+                active_connections: 1,
+                segments: Vec::new(),
+                finishing: None,
+            },
+        },
+    };
+
+    // 1. On Downloads page and visible -> TaskProgress notifies MainWindow.
+    notify_count.set(0);
+    window.update(|_, cx| {
+        downloads.update(cx, |app, cx| {
+            app.apply_test_engine_event(make_progress(initial_seq + 1, 256), cx);
+        });
+    });
+    window.run_until_parked();
+    assert!(
+        notify_count.get() >= 1,
+        "visible Downloads page must redraw on TaskProgress"
+    );
+
+    // 2. Switched away to Clipboard -> TaskProgress must NOT trigger MainWindow redraws.
+    window.update(|_, cx| {
+        main_window.update(cx, |main, _| {
+            main.shell.activate(MainModule::Clipboard);
+        });
+    });
+    window.run_until_parked();
+    notify_count.set(0);
+    window.update(|_, cx| {
+        downloads.update(cx, |app, cx| {
+            app.apply_test_engine_event(make_progress(initial_seq + 2, 512), cx);
+            app.apply_test_engine_event(make_progress(initial_seq + 3, 768), cx);
+        });
+    });
+    window.run_until_parked();
+    assert_eq!(
+        notify_count.get(),
+        0,
+        "non-Downloads page must not repaint on high-frequency TaskProgress"
+    );
+
+    // 3. Even on Clipboard page, TaskChanged still notifies MainWindow for status updates.
+    let task_snapshot = downloads.read_with(window, |app, _| {
+        app.test_task_snapshot(task_id).expect("task snapshot")
+    });
+    window.update(|_, cx| {
+        downloads.update(cx, |app, cx| {
+            app.apply_test_engine_event(
+                nxtools_download::DownloadEventEnvelope {
+                    generation: initial_gen,
+                    sequence: initial_seq + 4,
+                    emitted_at_unix_ms: 0,
+                    event: nxtools_download::DownloadEvent::TaskChanged {
+                        task: Box::new(task_snapshot),
+                    },
+                },
+                cx,
+            );
+        });
+    });
+    window.run_until_parked();
+    assert!(
+        notify_count.get() >= 1,
+        "TaskChanged must still notify MainWindow"
+    );
+
+    // 4. Back on Downloads page, hidden to tray -> TaskProgress suppressed until restored.
+    window.update(|_, cx| {
+        main_window.update(cx, |main, cx| {
+            main.shell.activate(MainModule::Downloads);
+            main.set_window_visible(false, cx);
+        });
+    });
+    window.run_until_parked();
+    notify_count.set(0);
+    window.update(|_, cx| {
+        downloads.update(cx, |app, cx| {
+            app.apply_test_engine_event(make_progress(initial_seq + 5, 900), cx);
+        });
+    });
+    window.run_until_parked();
+    assert_eq!(
+        notify_count.get(),
+        0,
+        "hidden-to-tray MainWindow must not repaint on TaskProgress"
+    );
+    window.update(|_, cx| {
+        main_window.update(cx, |main, cx| {
+            main.set_window_visible(true, cx);
+        });
+    });
+    window.run_until_parked();
+    assert!(
+        notify_count.get() >= 1,
+        "restoring MainWindow visibility must repaint latest progress"
     );
 }

@@ -654,10 +654,10 @@ fn ref19_source_revision_work_is_stage_bounded() {
             }
         );
         assert_eq!(
-            terminal["work"]["revision_passes"], 3,
-            "ordinary source has no normalization scan"
+            terminal["work"]["revision_passes"], 1,
+            "protected single-file source hashes once and revalidates metadata"
         );
-        assert_eq!(terminal["work"]["revision_bytes"], size * 3);
+        assert_eq!(terminal["work"]["revision_bytes"], size);
         fs::remove_file(source).expect("actual reader released");
     }
 }
@@ -811,8 +811,8 @@ fn ref19_alz_password_and_damaged_ciphertext_are_typed() {
         for operation in ["test", "extract"] {
             for (secret, code) in [
                 (None, "PasswordRequired"),
-                (Some("wrong-alz-password"), "AuthenticationOrDataError"),
-                (Some("🦀"), "AuthenticationOrDataError"),
+                (Some("wrong-alz-password"), "WrongPassword"),
+                (Some("🦀"), "WrongPassword"),
             ] {
                 let (terminal, _, output) = worker_options(
                     &source,
@@ -838,6 +838,11 @@ fn ref19_alz_password_and_damaged_ciphertext_are_typed() {
                 "complete",
                 "clear catalog does not authenticate payload"
             );
+            let expected_code = if offset == header + 11 {
+                "WrongPassword"
+            } else {
+                "AuthenticationOrDataError"
+            };
             for operation in ["test", "extract"] {
                 let (terminal, _, output) = worker_options(
                     &source,
@@ -846,7 +851,7 @@ fn ref19_alz_password_and_damaged_ciphertext_are_typed() {
                     Effect::None,
                 );
                 assert_eq!(
-                    terminal["error_code"], "AuthenticationOrDataError",
+                    terminal["error_code"], expected_code,
                     "damaged {fixture} {operation}: {terminal}"
                 );
                 assert!(output.is_empty());
@@ -881,8 +886,8 @@ fn ref19_alz_original_password_session_prepares_before_output() {
                     .iter()
                     .filter(|state| state["state"] == "awaiting_password")
                     .count(),
-                1,
-                "one original ticket; ambiguous failure never retries"
+                if effect == Effect::PasswordWrong { 2 } else { 1 },
+                "bounded password retry cap"
             );
             if effect == Effect::PasswordCorrect {
                 assert_eq!(terminal["op"], "complete", "{terminal}");
@@ -904,7 +909,7 @@ fn ref19_alz_original_password_session_prepares_before_output() {
                     if effect == Effect::PasswordCancel {
                         "Cancelled"
                     } else {
-                        "AuthenticationOrDataError"
+                        "WrongPassword"
                     },
                     "{terminal}"
                 );
@@ -1100,7 +1105,7 @@ fn ref19_egg_password_ciphertext_and_authentication_are_typed() {
         for operation in ["test", "extract"] {
             for (password, code) in [
                 (None, "PasswordRequired"),
-                (Some("wrong-alz-password"), "AuthenticationOrDataError"),
+                (Some("wrong-alz-password"), "WrongPassword"),
             ] {
                 let (terminal, _, output) = worker_options(
                     &source,
@@ -1143,6 +1148,13 @@ fn ref19_egg_password_ciphertext_and_authentication_are_typed() {
                 "complete",
                 "clear Browse is not authentication"
             );
+            let expected_code = if offset == verifier
+                || (offset == start + size - 1 && member["encryption"] == 0)
+            {
+                "WrongPassword"
+            } else {
+                "AuthenticationOrDataError"
+            };
             for operation in ["test", "extract"] {
                 let (terminal, _, output) = worker_options(
                     &source,
@@ -1151,7 +1163,7 @@ fn ref19_egg_password_ciphertext_and_authentication_are_typed() {
                     Effect::None,
                 );
                 assert_eq!(
-                    terminal["error_code"], "AuthenticationOrDataError",
+                    terminal["error_code"], expected_code,
                     "damaged {fixture}: {terminal}"
                 );
                 assert!(output.is_empty(), "no unauthenticated commit");
@@ -1193,8 +1205,8 @@ fn ref19_egg_original_password_session_prepares_before_output() {
                         .iter()
                         .filter(|s| s["state"] == "awaiting_password")
                         .count(),
-                    1,
-                    "one ticket; ambiguous authentication failure cannot automatically retry"
+                    if effect == Effect::PasswordWrong { 2 } else { 1 },
+                    "bounded password retry cap"
                 );
                 if effect == Effect::PasswordCorrect {
                     assert_eq!(terminal["op"], "complete", "{fixture}: {terminal}");
@@ -1213,7 +1225,7 @@ fn ref19_egg_original_password_session_prepares_before_output() {
                         if effect == Effect::PasswordCancel {
                             "Cancelled"
                         } else {
-                            "AuthenticationOrDataError"
+                            "WrongPassword"
                         }
                     );
                     assert!(output.is_empty());
@@ -1495,7 +1507,12 @@ fn worker_options(
                         incomplete.is_empty() && completed.is_empty() && held.is_empty(),
                         "password preparation has zero output"
                     );
-                    assert_eq!(state["error_code"], "PasswordRequired");
+                    let expected_prompt = if state["attempt"] == 1 {
+                        "PasswordRequired"
+                    } else {
+                        "WrongPassword"
+                    };
+                    assert_eq!(state["error_code"], expected_prompt);
                     let password = match effect {
                         Effect::PasswordCorrect => Some("test1234"),
                         Effect::PasswordWrong => Some("wrong-alz-password"),

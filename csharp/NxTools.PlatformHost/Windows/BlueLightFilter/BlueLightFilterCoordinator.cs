@@ -274,6 +274,45 @@ internal sealed class BlueLightFilterEngine
 
     public void HandleSystemDisplayEvent(string trigger)
     {
+        if (string.Equals(trigger, "power_resume", StringComparison.Ordinal))
+        {
+            var resumeCorrelationId = Guid.NewGuid();
+            _transitioning = false;
+            var state = _fullscreenSuppressed
+                ? "paused_fullscreen"
+                : (!_desired.Active
+                    ? "inactive"
+                    : (_activeBackend is not null ? "applied" : "failed"));
+            var backend = _activeBackend?.BackendKind ?? "none";
+            var appliedKelvin = _fullscreenSuppressed || !_desired.Active || _activeBackend is null
+                ? BlueLightFilterContract.MaxKelvin
+                : _currentKelvin;
+            _hasPublishedEvent = false;
+            _lastPublished = null;
+            _log.Write(
+                "info",
+                "blue_light.power.resumed",
+                resumeCorrelationId,
+                new Dictionary<string, object?>
+                {
+                    ["trigger"] = trigger,
+                    ["active"] = _desired.Active,
+                    ["fullscreen_suppressed"] = _fullscreenSuppressed,
+                    ["backend"] = backend,
+                    ["kelvin"] = appliedKelvin,
+                    ["state"] = state
+                });
+            _publishEvent(
+                new BlueLightFilterEventPayload(
+                    state,
+                    backend,
+                    appliedKelvin,
+                    _fullscreenSuppressed,
+                    "power_resume"),
+                resumeCorrelationId);
+            return;
+        }
+
         if (!_desired.Active || _fullscreenSuppressed)
         {
             return;
@@ -507,6 +546,21 @@ internal sealed class BlueLightFilterCoordinator : IDisposable
             publishEvent,
             log)
     {
+        if (GdiGammaDisplayColorBackend.HasPersistedBaseline())
+        {
+            var recoveryCorrelationId = Guid.NewGuid();
+            var recovery = new GdiGammaDisplayColorBackend().Reset();
+            log.Write(
+                recovery.Succeeded ? "info" : "warning",
+                "blue_light.gdi.crash_baseline_recovered",
+                recoveryCorrelationId,
+                new Dictionary<string, object?>
+                {
+                    ["success"] = recovery.Succeeded,
+                    ["reason"] = recovery.FailureReason,
+                    ["native_error_code"] = recovery.NativeErrorCode
+                });
+        }
     }
 
     internal BlueLightFilterCoordinator(
@@ -770,6 +824,7 @@ internal sealed class BlueLightFilterCoordinator : IDisposable
                     if (powerEvent is PbtApmResumeSuspend or PbtApmResumeAutomatic)
                     {
                         _engine.HandleSystemDisplayEvent("power_resume");
+                        SyncTimers();
                     }
                     break;
                 case WmWtsSessionChange:

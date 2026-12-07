@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
@@ -6,8 +7,10 @@ using NxTools.PlatformHost.Diagnostics;
 namespace NxTools.PlatformHost.Windows.MouseGestures;
 
 /// <summary>
-/// Owns one dedicated blocking WH_MOUSE_LL + WH_KEYBOARD_LL thread installed only while
-/// mouse gestures are enabled and unpaused. Zero IPC wait occurs inside the hook callback.
+/// Owns one dedicated blocking WH_MOUSE_LL thread installed only while mouse gestures
+/// are enabled and unpaused. WH_KEYBOARD_LL is installed strictly on-demand while a
+/// gesture is Pending/Tracking and uninstalled immediately on return to Idle.
+/// Zero Shell RPC, process queries, or IPC waits occur inside hook callbacks.
 /// </summary>
 internal sealed class MouseGestureHookMonitor : IDisposable
 {
@@ -26,9 +29,20 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private const int VkEscape = 0x1B;
     private const uint WmQuit = 0x0012;
     private const uint WmAppConfigure = 0x8001;
+    private const uint WmAppSyncKeyboardHook = 0x8002;
     private const uint GaRoot = 2;
     private const uint ProcessQueryLimitedInformation = 0x1000;
-    private static readonly TimeSpan ThreadWaitBudget = TimeSpan.FromSeconds(2);
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+    private const uint MouseEventfMove = 0x0001;
+    private const uint MouseEventfVirtualDesk = 0x4000;
+    private const uint MouseEventfAbsolute = 0x8000;
+    private static readonly TimeSpan DefaultThreadWaitBudget = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DefaultRefreshWaitBudget = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan ContextRefreshInterval = TimeSpan.FromMilliseconds(250);
+    private const int MaxWarmPidsPerRefresh = 64;
 
     private readonly MouseGestureStateMachine _stateMachine;
     private readonly Action<MouseGestureEventPayload> _publish;
@@ -36,6 +50,12 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private readonly object _lifecycle = new();
     private readonly LowLevelHookProc _mouseProc;
     private readonly LowLevelHookProc _keyboardProc;
+    private readonly Func<int, int, MouseGesturePointerTarget> _resolvePointerTarget;
+    private readonly Func<bool> _isAnyModifierKeyHeld;
+    private readonly Func<IntPtr> _installMouseHook;
+    private readonly Action<IntPtr> _uninstallMouseHook;
+    private readonly TimeSpan _threadWaitBudget;
+    private readonly TimeSpan _refreshWaitBudget;
     private readonly Channel<(MouseGestureTriggerButton Button, int X, int Y)> _replayQueue =
         Channel.CreateBounded<(MouseGestureTriggerButton, int, int)>(
             new BoundedChannelOptions(4)
@@ -45,37 +65,120 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                 SingleWriter = false
             });
     private readonly Task _replayTask;
-    private readonly Dictionary<uint, string> _processNameCache = new();
+    private readonly MouseGesturePointerContextCache _contextCache;
+    private readonly OnDemandKeyboardHookController _keyboardHookController;
 
     private MouseGestureConfigureRequest _desiredConfig = MouseGestureConfigureRequest.Disabled;
     private Run? _run;
+    private IntPtr _moduleHandle;
     private IntPtr _mouseHook;
-    private IntPtr _keyboardHook;
+    private uint _hookThreadId;
     private int _disposed;
 
     private delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    private static readonly EnumWindowsProc WarmEnumProc = CollectVisibleWindowPid;
+    [ThreadStatic]
+    private static List<uint>? t_warmPids;
+    [ThreadStatic]
+    private static HashSet<uint>? t_warmPidSeen;
 
     private sealed class Run(Guid correlationId)
     {
         public readonly Guid CorrelationId = correlationId;
         public readonly TaskCompletionSource<bool> Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly CancellationTokenSource ContextRefreshCts = new();
+        private readonly object _ctsLock = new();
+        private bool _ctsDisposed;
         public Thread Thread = null!;
+        public Task? ContextRefreshTask;
         public uint ThreadId;
         public int StopRequested;
+
+        public void CancelRefresh()
+        {
+            lock (_ctsLock)
+            {
+                if (_ctsDisposed)
+                {
+                    return;
+                }
+                try
+                {
+                    ContextRefreshCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public void DisposeRefresh()
+        {
+            lock (_ctsLock)
+            {
+                if (_ctsDisposed)
+                {
+                    return;
+                }
+                _ctsDisposed = true;
+                ContextRefreshCts.Dispose();
+            }
+        }
     }
 
     public MouseGestureHookMonitor(
         uint desktopProcessId,
         Action<MouseGestureEventPayload> publish,
         IPlatformLog log)
+        : this(desktopProcessId, publish, log, resolvePointerTarget: null)
+    {
+    }
+
+    internal MouseGestureHookMonitor(
+        uint desktopProcessId,
+        Action<MouseGestureEventPayload> publish,
+        IPlatformLog log,
+        Func<int, int, MouseGesturePointerTarget>? resolvePointerTarget = null,
+        Func<bool>? isAnyModifierKeyHeld = null,
+        Func<IntPtr>? installMouseHook = null,
+        Action<IntPtr>? uninstallMouseHook = null,
+        Func<bool>? queryFullscreen = null,
+        Func<uint, string>? queryProcessName = null,
+        Func<uint>? queryForegroundPid = null,
+        Func<IReadOnlyList<uint>>? queryWarmPids = null,
+        TimeSpan? threadWaitBudget = null,
+        TimeSpan? contextRefreshInterval = null,
+        TimeSpan? refreshWaitBudget = null)
     {
         _stateMachine = new MouseGestureStateMachine(desktopProcessId);
         _publish = publish;
         _log = log;
         _mouseProc = MouseHookCallback;
         _keyboardProc = KeyboardHookCallback;
+        _resolvePointerTarget = resolvePointerTarget ?? ResolvePointerTarget;
+        _isAnyModifierKeyHeld = isAnyModifierKeyHeld ?? IsAnyModifierKeyHeld;
+        _installMouseHook = installMouseHook ?? (() => SetWindowsHookExW(WhMouseLl, _mouseProc, _moduleHandle, 0));
+        _uninstallMouseHook = uninstallMouseHook ?? (handle => _ = UnhookWindowsHookEx(handle));
+        _threadWaitBudget = threadWaitBudget ?? DefaultThreadWaitBudget;
+        _refreshWaitBudget = refreshWaitBudget ?? DefaultRefreshWaitBudget;
+        _contextCache = new MouseGesturePointerContextCache(
+            queryFullscreen ?? QueryFullscreenState,
+            queryProcessName ?? QueryProcessName,
+            queryForegroundPid ?? QueryForegroundProcessId,
+            contextRefreshInterval ?? ContextRefreshInterval,
+            queryWarmPids ?? QueryCursorAndVisibleWindowPids);
+        _keyboardHookController = new OnDemandKeyboardHookController(
+            install: () => SetWindowsHookExW(WhKeyboardLl, _keyboardProc, _moduleHandle, 0),
+            uninstall: handle => _ = UnhookWindowsHookEx(handle));
         _replayTask = Task.Run(RunReplayLoopAsync);
     }
+
+    internal void ConfigureStateMachineForTest(MouseGestureConfigureRequest config) =>
+        _stateMachine.Configure(config);
+
+    internal bool IsGesturePendingOrActiveForTest => _stateMachine.IsPending || _stateMachine.IsActive;
+    internal string CurrentPatternForTest => _stateMachine.CurrentPattern;
 
     public WindowsCommandResult ApplyConfiguration(MouseGestureConfigureRequest config, Guid correlationId)
     {
@@ -139,11 +242,16 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     {
         if (_run is { } previous)
         {
-            previous.Thread.Join(ThreadWaitBudget);
+            RetireRunLocked(previous);
             _run = null;
         }
 
         var run = new Run(correlationId);
+        var refreshToken = run.ContextRefreshCts.Token;
+        run.ContextRefreshTask = Task.Run(() =>
+            _contextCache.RunRefreshLoopAsync(
+                () => Volatile.Read(ref _desiredConfig).SuppressInFullscreen,
+                refreshToken));
         run.Thread = new Thread(() => RunHookLoop(run))
         {
             IsBackground = true,
@@ -152,14 +260,13 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         _run = run;
         run.Thread.Start();
 
-        if (run.Started.Task.Wait(ThreadWaitBudget) && run.Started.Task.Result)
+        if (run.Started.Task.Wait(_threadWaitBudget) && run.Started.Task.Result)
         {
             return new WindowsCommandResult(true);
         }
 
-        Volatile.Write(ref run.StopRequested, 1);
-        var tid = Volatile.Read(ref run.ThreadId);
-        if (tid != 0) _ = PostThreadMessageW(tid, WmQuit, IntPtr.Zero, IntPtr.Zero);
+        RetireRunLocked(run);
+        _run = null;
         return new WindowsCommandResult(false, "Failed to install mouse gesture hook.", NativeErrorCode: 1460);
     }
 
@@ -167,7 +274,14 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     {
         var run = _run;
         if (run is null) return;
+        RetireRunLocked(run);
+        _run = null;
+    }
+
+    private void RetireRunLocked(Run run)
+    {
         Volatile.Write(ref run.StopRequested, 1);
+        run.CancelRefresh();
         var tid = Volatile.Read(ref run.ThreadId);
         if (tid != 0)
         {
@@ -175,24 +289,49 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         }
         if (run.Thread.IsAlive)
         {
-            run.Thread.Join(ThreadWaitBudget);
+            run.Thread.Join(_threadWaitBudget);
         }
-        _run = null;
+        var refreshTask = run.ContextRefreshTask;
+        if (refreshTask is not null && !refreshTask.IsCompleted)
+        {
+            try { refreshTask.Wait(_refreshWaitBudget); } catch { }
+        }
+        if (!run.Thread.IsAlive && (refreshTask is null || refreshTask.IsCompleted))
+        {
+            run.DisposeRefresh();
+            return;
+        }
+        if (refreshTask is not null && !refreshTask.IsCompleted)
+        {
+            _ = refreshTask.ContinueWith(
+                static (_, state) =>
+                {
+                    var retired = (Run)state!;
+                    if (!retired.Thread.IsAlive)
+                    {
+                        retired.DisposeRefresh();
+                    }
+                },
+                run,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     private void RunHookLoop(Run run)
     {
         var mouseInstalled = false;
-        var keyboardInstalled = false;
         var nativeError = 0;
         try
         {
             _ = PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
-            Volatile.Write(ref run.ThreadId, GetCurrentThreadId());
+            _hookThreadId = GetCurrentThreadId();
+            Volatile.Write(ref run.ThreadId, _hookThreadId);
             if (Volatile.Read(ref run.StopRequested) != 0) return;
 
-            var module = GetModuleHandleW(null);
-            _mouseHook = SetWindowsHookExW(WhMouseLl, _mouseProc, module, 0);
+            _moduleHandle = GetModuleHandleW(null);
+            _mouseHook = _installMouseHook();
             if (_mouseHook == IntPtr.Zero)
             {
                 nativeError = Marshal.GetLastPInvokeError();
@@ -200,15 +339,8 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             }
             mouseInstalled = true;
 
-            _keyboardHook = SetWindowsHookExW(WhKeyboardLl, _keyboardProc, module, 0);
-            if (_keyboardHook == IntPtr.Zero)
-            {
-                nativeError = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(nativeError);
-            }
-            keyboardInstalled = true;
-
             _stateMachine.Configure(Volatile.Read(ref _desiredConfig));
+            _keyboardHookController.Sync(_stateMachine.IsPending || _stateMachine.IsActive);
             _log.Write("info", "mouse_gestures.hook.installed", run.CorrelationId);
             run.Started.TrySetResult(true);
 
@@ -218,6 +350,12 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                 {
                     var cancelled = _stateMachine.Configure(Volatile.Read(ref _desiredConfig));
                     if (cancelled is not null) _publish(cancelled);
+                    _keyboardHookController.Sync(_stateMachine.IsPending || _stateMachine.IsActive);
+                    continue;
+                }
+                if (msg.Message == WmAppSyncKeyboardHook)
+                {
+                    _keyboardHookController.Sync(_stateMachine.IsPending || _stateMachine.IsActive);
                     continue;
                 }
                 _ = TranslateMessage(ref msg);
@@ -232,19 +370,17 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         }
         finally
         {
-            if (keyboardInstalled && _keyboardHook != IntPtr.Zero)
-            {
-                _ = UnhookWindowsHookEx(_keyboardHook);
-                _keyboardHook = IntPtr.Zero;
-            }
+            _keyboardHookController.ForceUninstall();
             if (mouseInstalled && _mouseHook != IntPtr.Zero)
             {
-                _ = UnhookWindowsHookEx(_mouseHook);
+                _uninstallMouseHook(_mouseHook);
                 _mouseHook = IntPtr.Zero;
             }
+            _hookThreadId = 0;
+            run.CancelRefresh();
             var cancelled = _stateMachine.Cancel("hook_stopped", triggerButtonStillHeld: false);
             if (cancelled is not null) _publish(cancelled);
-            _processNameCache.Clear();
+            _contextCache.Reset();
 
             if (Volatile.Read(ref run.StopRequested) == 0 && Volatile.Read(ref _disposed) == 0)
             {
@@ -275,6 +411,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             var msg = (int)wParam;
             var hookStruct = Marshal.PtrToStructure<MsLlHookStruct>(lParam);
             var decision = HandleMouseMessage(msg, hookStruct);
+            _keyboardHookController.Sync(_stateMachine.IsPending || _stateMachine.IsActive);
 
             if (decision.Event is not null)
             {
@@ -292,8 +429,13 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
     }
 
-    private MouseGestureHookDecision HandleMouseMessage(int msg, MsLlHookStruct hookStruct)
+    internal MouseGestureHookDecision HandleMouseMessage(int msg, MsLlHookStruct hookStruct)
     {
+        if (hookStruct.DwExtraInfo == MouseGestureStateMachine.SyntheticClickMarker)
+        {
+            return MouseGestureHookDecision.PassThrough;
+        }
+
         switch (msg)
         {
             case WmMouseMove:
@@ -306,8 +448,8 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                     hookStruct.Pt.X,
                     hookStruct.Pt.Y,
                     hookStruct.DwExtraInfo,
-                    () => ResolvePointerTarget(hookStruct.Pt.X, hookStruct.Pt.Y),
-                    hasModifierHeld: IsAnyModifierKeyHeld());
+                    () => _resolvePointerTarget(hookStruct.Pt.X, hookStruct.Pt.Y),
+                    hasModifierHeld: _isAnyModifierKeyHeld());
             case WmRButtonUp:
                 return _stateMachine.OnButtonUp(
                     MouseGestureTriggerButton.Right,
@@ -320,8 +462,8 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                     hookStruct.Pt.X,
                     hookStruct.Pt.Y,
                     hookStruct.DwExtraInfo,
-                    () => ResolvePointerTarget(hookStruct.Pt.X, hookStruct.Pt.Y),
-                    hasModifierHeld: IsAnyModifierKeyHeld());
+                    () => _resolvePointerTarget(hookStruct.Pt.X, hookStruct.Pt.Y),
+                    hasModifierHeld: _isAnyModifierKeyHeld());
             case WmMButtonUp:
                 return _stateMachine.OnButtonUp(
                     MouseGestureTriggerButton.Middle,
@@ -339,8 +481,8 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                         hookStruct.Pt.X,
                         hookStruct.Pt.Y,
                         hookStruct.DwExtraInfo,
-                        () => ResolvePointerTarget(hookStruct.Pt.X, hookStruct.Pt.Y),
-                        hasModifierHeld: IsAnyModifierKeyHeld());
+                        () => _resolvePointerTarget(hookStruct.Pt.X, hookStruct.Pt.Y),
+                        hasModifierHeld: _isAnyModifierKeyHeld());
                 }
                 return MouseGestureHookDecision.PassThrough;
             }
@@ -365,6 +507,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
+        var currentHook = _keyboardHookController.CurrentHandle;
         if (nCode >= 0 && lParam != IntPtr.Zero && (_stateMachine.IsActive || _stateMachine.IsPending))
         {
             var msg = (int)wParam;
@@ -374,6 +517,10 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                 if (vkCode == VkEscape)
                 {
                     var decision = _stateMachine.OnCancelKeyOrButton("escape");
+                    if (_hookThreadId != 0)
+                    {
+                        _ = PostThreadMessageW(_hookThreadId, WmAppSyncKeyboardHook, IntPtr.Zero, IntPtr.Zero);
+                    }
                     if (decision.Event is not null)
                     {
                         _publish(decision.Event);
@@ -385,7 +532,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                 }
             }
         }
-        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        return CallNextHookEx(currentHook, nCode, wParam, lParam);
     }
 
     private static bool IsAnyModifierKeyHeld() =>
@@ -405,23 +552,11 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         {
             _ = GetWindowThreadProcessId(root, out pid);
         }
-        var processName = pid != 0 ? ResolveNormalizedProcessName(pid) : string.Empty;
+        var processName = pid != 0 ? _contextCache.GetCachedProcessNameOrSchedule(pid) : string.Empty;
         var cursorMonitor = WindowsPlatformAdapter.QueryCurrentCursorMonitor();
         var dpi = cursorMonitor?.Dpi ?? 96u;
-        var isFullscreen = false;
-        if (Volatile.Read(ref _desiredConfig).SuppressInFullscreen)
-        {
-            try
-            {
-                var observation = QuickLaunchSummonGate.QueryWindowsFullscreenState();
-                var classification = QuickLaunchSummonGate.Classify(observation);
-                isFullscreen = classification.Kind != FullscreenSuppressionKind.None;
-            }
-            catch
-            {
-                isFullscreen = false;
-            }
-        }
+        var isFullscreen = Volatile.Read(ref _desiredConfig).SuppressInFullscreen
+            && _contextCache.IsFullscreenCached;
         return new MouseGesturePointerTarget(
             WindowHandle: root.ToInt64(),
             FocusWindowHandle: hit.ToInt64(),
@@ -432,22 +567,83 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             IsFullscreen: isFullscreen);
     }
 
-    private string ResolveNormalizedProcessName(uint pid)
+    private static bool QueryFullscreenState()
     {
-        if (_processNameCache.TryGetValue(pid, out var cached))
+        try
         {
-            return cached;
+            var observation = QuickLaunchSummonGate.QueryWindowsFullscreenState();
+            var classification = QuickLaunchSummonGate.Classify(observation);
+            return classification.Kind != FullscreenSuppressionKind.None;
         }
-        var name = QueryProcessName(pid);
-        if (_processNameCache.Count >= 128)
+        catch
         {
-            _processNameCache.Clear();
+            return false;
         }
-        if (!string.IsNullOrEmpty(name))
+    }
+
+    private static uint QueryForegroundProcessId()
+    {
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return 0;
+        _ = GetWindowThreadProcessId(foreground, out var pid);
+        return pid;
+    }
+
+    private static IReadOnlyList<uint> QueryCursorAndVisibleWindowPids()
+    {
+        var pids = t_warmPids ??= new List<uint>(MaxWarmPidsPerRefresh);
+        var seen = t_warmPidSeen ??= new HashSet<uint>();
+        pids.Clear();
+        seen.Clear();
+        try
         {
-            _processNameCache[pid] = name;
+            if (GetCursorPos(out var pt))
+            {
+                var hit = WindowFromPoint(pt);
+                var root = hit != IntPtr.Zero ? GetAncestor(hit, GaRoot) : IntPtr.Zero;
+                if (root == IntPtr.Zero) root = hit;
+                if (root != IntPtr.Zero)
+                {
+                    _ = GetWindowThreadProcessId(root, out var cursorPid);
+                    if (cursorPid != 0 && seen.Add(cursorPid))
+                    {
+                        pids.Add(cursorPid);
+                    }
+                }
+            }
+
+            _ = EnumWindows(WarmEnumProc, IntPtr.Zero);
+            return pids.Count == 0 ? Array.Empty<uint>() : pids.ToArray();
         }
-        return name;
+        finally
+        {
+            pids.Clear();
+            seen.Clear();
+        }
+    }
+
+    private static bool CollectVisibleWindowPid(IntPtr hwnd, IntPtr lParam)
+    {
+        var pids = t_warmPids;
+        var seen = t_warmPidSeen;
+        if (pids is null || seen is null || pids.Count >= MaxWarmPidsPerRefresh)
+        {
+            return false;
+        }
+        if (!IsWindowVisible(hwnd))
+        {
+            return true;
+        }
+        _ = GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid != 0 && seen.Add(pid))
+        {
+            pids.Add(pid);
+            if (pids.Count >= MaxWarmPidsPerRefresh)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static string QueryProcessName(uint pid)
@@ -474,11 +670,34 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     {
         await foreach (var item in _replayQueue.Reader.ReadAllAsync())
         {
-            SendSyntheticButtonClick(item.Button);
+            SendSyntheticButtonClick(item.Button, item.X, item.Y);
         }
     }
 
-    private static void SendSyntheticButtonClick(MouseGestureTriggerButton button)
+    internal static (int Dx, int Dy, bool Valid) MapToVirtualDesktopAbsolute(
+        int x,
+        int y,
+        int virtualLeft,
+        int virtualTop,
+        int virtualWidth,
+        int virtualHeight)
+    {
+        if (virtualWidth <= 0 || virtualHeight <= 0)
+        {
+            return (0, 0, false);
+        }
+        var clampedX = Math.Clamp(x, virtualLeft, virtualLeft + virtualWidth - 1);
+        var clampedY = Math.Clamp(y, virtualTop, virtualTop + virtualHeight - 1);
+        var dx = virtualWidth == 1
+            ? 0
+            : (int)Math.Round((clampedX - virtualLeft) * 65535.0 / (virtualWidth - 1));
+        var dy = virtualHeight == 1
+            ? 0
+            : (int)Math.Round((clampedY - virtualTop) * 65535.0 / (virtualHeight - 1));
+        return (Math.Clamp(dx, 0, 65535), Math.Clamp(dy, 0, 65535), true);
+    }
+
+    private static void SendSyntheticButtonClick(MouseGestureTriggerButton button, int x, int y)
     {
         var (downFlag, upFlag, mouseData) = button switch
         {
@@ -488,41 +707,105 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             MouseGestureTriggerButton.X2 => (0x0080u, 0x0100u, 2u),
             _ => (0x0008u, 0x0010u, 0u)
         };
-        var inputs = new NativeInput[2];
-        inputs[0] = new NativeInput
+        var (dx, dy, hasCoords) = MapToVirtualDesktopAbsolute(
+            x,
+            y,
+            GetSystemMetrics(SmXVirtualScreen),
+            GetSystemMetrics(SmYVirtualScreen),
+            GetSystemMetrics(SmCxVirtualScreen),
+            GetSystemMetrics(SmCyVirtualScreen));
+        NativeInput[] inputs;
+        if (hasCoords)
         {
-            Type = 0,
-            Union = new InputUnion
-            {
-                Mouse = new MouseInput
+            const uint absFlags = MouseEventfAbsolute | MouseEventfVirtualDesk;
+            inputs =
+            [
+                new NativeInput
                 {
-                    MouseData = mouseData,
-                    Flags = downFlag,
-                    ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                    Type = 0,
+                    Union = new InputUnion
+                    {
+                        Mouse = new MouseInput
+                        {
+                            Dx = dx,
+                            Dy = dy,
+                            Flags = MouseEventfMove | absFlags,
+                            ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                        }
+                    }
+                },
+                new NativeInput
+                {
+                    Type = 0,
+                    Union = new InputUnion
+                    {
+                        Mouse = new MouseInput
+                        {
+                            Dx = dx,
+                            Dy = dy,
+                            MouseData = mouseData,
+                            Flags = downFlag | absFlags,
+                            ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                        }
+                    }
+                },
+                new NativeInput
+                {
+                    Type = 0,
+                    Union = new InputUnion
+                    {
+                        Mouse = new MouseInput
+                        {
+                            Dx = dx,
+                            Dy = dy,
+                            MouseData = mouseData,
+                            Flags = upFlag | absFlags,
+                            ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                        }
+                    }
                 }
-            }
-        };
-        inputs[1] = new NativeInput
+            ];
+        }
+        else
         {
-            Type = 0,
-            Union = new InputUnion
-            {
-                Mouse = new MouseInput
+            inputs =
+            [
+                new NativeInput
                 {
-                    MouseData = mouseData,
-                    Flags = upFlag,
-                    ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                    Type = 0,
+                    Union = new InputUnion
+                    {
+                        Mouse = new MouseInput
+                        {
+                            MouseData = mouseData,
+                            Flags = downFlag,
+                            ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                        }
+                    }
+                },
+                new NativeInput
+                {
+                    Type = 0,
+                    Union = new InputUnion
+                    {
+                        Mouse = new MouseInput
+                        {
+                            MouseData = mouseData,
+                            Flags = upFlag,
+                            ExtraInfo = MouseGestureStateMachine.SyntheticClickMarker
+                        }
+                    }
                 }
-            }
-        };
+            ];
+        }
         _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint { public int X; public int Y; }
+    internal struct NativePoint { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct MsLlHookStruct
+    internal struct MsLlHookStruct
     {
         public NativePoint Pt;
         public uint MouseData;
@@ -619,7 +902,13 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
@@ -637,4 +926,228 @@ internal sealed class MouseGestureHookMonitor : IDisposable
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+}
+
+internal sealed class MouseGesturePointerContextCache
+{
+    private const int MaxProcessEntries = 128;
+    internal static readonly TimeSpan DefaultProcessEntryTtl = TimeSpan.FromSeconds(5);
+
+    private readonly record struct CachedProcessEntry(string Name, long ExpiresAtMs);
+
+    private readonly Func<bool> _queryFullscreen;
+    private readonly Func<uint, string> _queryProcessName;
+    private readonly Func<uint> _queryForegroundPid;
+    private readonly Func<IReadOnlyList<uint>>? _queryWarmPids;
+    private readonly TimeSpan _refreshInterval;
+    private readonly long _processEntryTtlMs;
+    private readonly long _processEntryRenewMarginMs;
+    private readonly Func<long> _nowMs;
+    private readonly ConcurrentDictionary<uint, CachedProcessEntry> _processNames = new();
+    private readonly Channel<uint> _pendingPids = Channel.CreateBounded<uint>(
+        new BoundedChannelOptions(32)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = false,
+            SingleWriter = false
+        });
+    private int _isFullscreen;
+    private int _resetGeneration;
+
+    public MouseGesturePointerContextCache(
+        Func<bool> queryFullscreen,
+        Func<uint, string> queryProcessName,
+        Func<uint> queryForegroundPid,
+        TimeSpan refreshInterval,
+        Func<IReadOnlyList<uint>>? queryWarmPids = null,
+        TimeSpan? processEntryTtl = null,
+        Func<long>? nowMs = null)
+    {
+        _queryFullscreen = queryFullscreen;
+        _queryProcessName = queryProcessName;
+        _queryForegroundPid = queryForegroundPid;
+        _queryWarmPids = queryWarmPids;
+        _refreshInterval = refreshInterval;
+        _processEntryTtlMs = Math.Max(1L, (long)(processEntryTtl ?? DefaultProcessEntryTtl).TotalMilliseconds);
+        var desiredMarginMs = Math.Max(1L, (long)_refreshInterval.TotalMilliseconds * 2);
+        _processEntryRenewMarginMs = Math.Min(_processEntryTtlMs / 2, desiredMarginMs);
+        _nowMs = nowMs ?? (() => Environment.TickCount64);
+    }
+
+    public bool IsFullscreenCached => Volatile.Read(ref _isFullscreen) != 0;
+
+    public string GetCachedProcessNameOrSchedule(uint pid)
+    {
+        if (pid == 0) return string.Empty;
+        var now = _nowMs();
+        if (_processNames.TryGetValue(pid, out var cached) && now < cached.ExpiresAtMs)
+        {
+            return cached.Name;
+        }
+        _pendingPids.Writer.TryWrite(pid);
+        return string.Empty;
+    }
+
+    public void Reset()
+    {
+        Interlocked.Increment(ref _resetGeneration);
+        Volatile.Write(ref _isFullscreen, 0);
+        _processNames.Clear();
+        while (_pendingPids.Reader.TryRead(out _)) { }
+    }
+
+    public void RefreshOnce(bool checkFullscreen)
+    {
+        var generation = Volatile.Read(ref _resetGeneration);
+        var fullscreen = false;
+        if (checkFullscreen)
+        {
+            try { fullscreen = _queryFullscreen(); } catch { fullscreen = false; }
+        }
+        if (Volatile.Read(ref _resetGeneration) == generation)
+        {
+            Volatile.Write(ref _isFullscreen, fullscreen ? 1 : 0);
+        }
+
+        var now = _nowMs();
+        var fgPid = 0u;
+        try { fgPid = _queryForegroundPid(); } catch { fgPid = 0; }
+        if (fgPid != 0 && NeedsRefresh(fgPid, now))
+        {
+            CacheProcessName(fgPid, now, generation);
+        }
+
+        if (_queryWarmPids is not null)
+        {
+            IReadOnlyList<uint>? warmPids = null;
+            try { warmPids = _queryWarmPids(); } catch { warmPids = null; }
+            if (warmPids is not null)
+            {
+                for (var i = 0; i < warmPids.Count; i++)
+                {
+                    var pid = warmPids[i];
+                    if (pid != 0 && NeedsRefresh(pid, now))
+                    {
+                        CacheProcessName(pid, now, generation);
+                    }
+                }
+            }
+        }
+
+        while (_pendingPids.Reader.TryRead(out var pid))
+        {
+            if (pid != 0 && NeedsRefresh(pid, now))
+            {
+                CacheProcessName(pid, now, generation);
+            }
+        }
+    }
+
+    public async Task RunRefreshLoopAsync(Func<bool> shouldCheckFullscreen, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            RefreshOnce(shouldCheckFullscreen());
+            if (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            try
+            {
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var waitRead = _pendingPids.Reader.WaitToReadAsync(delayCts.Token).AsTask();
+                var delay = Task.Delay(_refreshInterval, delayCts.Token);
+                _ = await Task.WhenAny(waitRead, delay).ConfigureAwait(false);
+                delayCts.Cancel();
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+        }
+    }
+
+    private bool NeedsRefresh(uint pid, long now) =>
+        !_processNames.TryGetValue(pid, out var entry) || now + _processEntryRenewMarginMs >= entry.ExpiresAtMs;
+
+    private void CacheProcessName(uint pid, long now, int generation)
+    {
+        string name;
+        try { name = _queryProcessName(pid); } catch { name = string.Empty; }
+        if (Volatile.Read(ref _resetGeneration) != generation)
+        {
+            return;
+        }
+        if (string.IsNullOrEmpty(name))
+        {
+            _processNames.TryRemove(pid, out _);
+            return;
+        }
+        if (_processNames.Count >= MaxProcessEntries)
+        {
+            foreach (var kv in _processNames)
+            {
+                if (now >= kv.Value.ExpiresAtMs)
+                {
+                    _processNames.TryRemove(kv.Key, out _);
+                }
+            }
+            if (_processNames.Count >= MaxProcessEntries)
+            {
+                _processNames.Clear();
+            }
+        }
+        _processNames[pid] = new CachedProcessEntry(name, now + _processEntryTtlMs);
+    }
+}
+
+internal sealed class OnDemandKeyboardHookController
+{
+    private readonly Func<IntPtr> _install;
+    private readonly Action<IntPtr> _uninstall;
+    private IntPtr _handle;
+
+    public OnDemandKeyboardHookController(Func<IntPtr> install, Action<IntPtr> uninstall)
+    {
+        _install = install;
+        _uninstall = uninstall;
+    }
+
+    public IntPtr CurrentHandle => _handle;
+    public bool IsInstalled => _handle != IntPtr.Zero;
+
+    public void Sync(bool gestureActiveOrPending)
+    {
+        if (gestureActiveOrPending)
+        {
+            if (_handle == IntPtr.Zero)
+            {
+                _handle = _install();
+            }
+        }
+        else if (_handle != IntPtr.Zero)
+        {
+            var handle = _handle;
+            _handle = IntPtr.Zero;
+            _uninstall(handle);
+        }
+    }
+
+    public void ForceUninstall() => Sync(false);
 }

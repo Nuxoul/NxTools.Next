@@ -392,3 +392,160 @@ fn desktop_management_manager_rename_and_open_uses_shell_open_and_short_guid_dir
         super::super::storage::shell_path_string(&created.directory)
     );
 }
+
+#[gpui_kit::test]
+fn create_basket_draft_exposes_editable_root_and_directory_picker_when_documents_exists(
+    cx: &mut TestAppContext,
+) {
+    let (manager, owner, directory, _basket, surface) = mount(cx);
+    let onedrive_documents = directory.path().join("OneDrive").join("Documents");
+    let expected_default_root = super::super::storage::default_content_root(&onedrive_documents);
+    let custom_root = directory.path().join("LocalBaskets");
+    let desktop_dir = directory.path().join("Desktop");
+    std::fs::create_dir_all(&onedrive_documents).expect("documents dir");
+    std::fs::create_dir_all(&desktop_dir).expect("desktop dir");
+
+    owner.update(surface, |app, _| {
+        app.environment = Some(DesktopEnvironment {
+            documents_directory: Some(onedrive_documents.to_string_lossy().into_owned()),
+            desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
+            cursor_device_name: r"\\.\DISPLAY1".into(),
+            displays: Vec::new(),
+        });
+    });
+
+    surface.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.decide(Decision::Create, window, cx);
+        });
+    });
+    settle(surface);
+
+    assert!(surface.update(|window, cx| window.has_active_dialog(cx)));
+    let (name_input, root_input) = surface.read(|cx| {
+        let draft = manager.read(cx).draft.as_ref().expect("create draft");
+        (
+            draft.name.clone().expect("name input"),
+            draft
+                .root
+                .clone()
+                .expect("root input must be exposed even when documents_directory exists"),
+        )
+    });
+    let prefilled = surface.read(|cx| root_input.read(cx).value().to_string());
+    assert_eq!(
+        prefilled,
+        super::super::storage::shell_path_string(&expected_default_root)
+    );
+    assert!(is_onedrive_path(std::path::Path::new(&prefilled)));
+    assert!(!is_onedrive_path(&custom_root));
+
+    let choose_root_id: gpui_kit::ElementId = "desktop-management-choose-root".into();
+    surface.update(|window, _| {
+        assert!(
+            gpui_kit::base::test_support::find(window, &[], &choose_root_id).is_some(),
+            "directory picker button must be visible in create dialog"
+        );
+    });
+    let onedrive_hint = surface
+        .debug_bounds("desktop-management-onedrive-hint")
+        .expect("OneDrive path should surface concise non-blocking hint");
+    assert!(
+        onedrive_hint.size.width > px(0.0) && onedrive_hint.size.height > px(0.0),
+        "OneDrive hint must render with non-zero bounds: {onedrive_hint:?}"
+    );
+
+    // User edits the root path away from OneDrive and submits: basket is created under custom_root.
+    surface.update(|window, cx| {
+        name_input.update(cx, |input, cx| input.set_value("本地工具", window, cx));
+        root_input.update(cx, |input, cx| {
+            input.set_value(
+                super::super::storage::shell_path_string(&custom_root),
+                window,
+                cx,
+            )
+        });
+    });
+    confirm(surface);
+
+    let created = surface.read(|cx| {
+        owner
+            .read(cx)
+            .settings()
+            .baskets
+            .iter()
+            .find(|basket| basket.name == "本地工具")
+            .cloned()
+            .expect("created basket in custom root")
+    });
+    assert!(
+        created.directory.starts_with(&custom_root),
+        "created basket must use user-edited root {:?}, got {:?}",
+        custom_root,
+        created.directory
+    );
+}
+
+#[gpui_kit::test]
+fn manager_dialog_closes_cleanly_when_queued_record_origins_flushes_after_user_edit(
+    cx: &mut TestAppContext,
+) {
+    let (manager, owner, directory, basket, surface) = mount(cx);
+    let work_dir = directory.path().join("Work");
+    std::fs::create_dir_all(&work_dir).expect("work dir");
+
+    surface.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.decide(Decision::Rename(basket), window, cx);
+        });
+    });
+    settle(surface);
+
+    let input = surface.read(|cx| {
+        manager
+            .read(cx)
+            .draft
+            .as_ref()
+            .expect("rename draft")
+            .name
+            .clone()
+            .expect("name input")
+    });
+    surface.update(|window, cx| {
+        input.update(cx, |input, cx| input.set_value("同步完成", window, cx));
+    });
+
+    // Submit user edit, then queue RecordOrigins while the user edit is in flight.
+    surface.update(|window, cx| {
+        window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
+    });
+    // Advance one turn so manager.edit()'s cx.defer starts owner.edit() while still in flight.
+    surface.update(|_, cx| {
+        owner.update(cx, |app, cx| {
+            app.edit(
+                Edit::RecordOrigins(vec![super::super::application::operations::OriginUpdate {
+                    basket,
+                    add: vec![("queued.pdf".into(), work_dir.clone())],
+                    remove: Vec::new(),
+                }]),
+                Uuid::new_v4(),
+                cx,
+            );
+        });
+    });
+    settle(surface);
+    settle(surface);
+
+    assert!(
+        !surface.update(|window, cx| window.has_active_dialog(cx)),
+        "dialog must close after user edit even when queued metadata flushes immediately afterward"
+    );
+    surface.read(|cx| {
+        assert!(manager.read(cx).pending.is_none());
+        assert!(manager.read(cx).draft.is_none());
+        let saved = &owner.read(cx).settings().baskets[0];
+        assert_eq!(saved.name, "同步完成");
+        assert_eq!(saved.item_origins.get("queued.pdf"), Some(&work_dir));
+    });
+}

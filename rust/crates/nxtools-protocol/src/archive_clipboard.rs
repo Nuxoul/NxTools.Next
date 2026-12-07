@@ -1,5 +1,8 @@
 //! On-demand file-list intake. Display/input data, never source deletion authority.
-use crate::{archive_job::valid_job_path, archive_read::ArchiveReadError};
+use crate::{
+    archive_job::{MAX_ARCHIVE_SOURCE_PATHS, MAX_ARCHIVE_SOURCE_UTF8_BYTES, valid_job_path},
+    archive_read::ArchiveReadError,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -47,13 +50,13 @@ impl ArchiveClipboardResult {
             || self.operation_id != command.operation_id
             || self.session_id != command.session_id
             || self.generation != command.generation
-            || self.paths.len() > 32
+            || self.paths.len() > MAX_ARCHIVE_SOURCE_PATHS
             || self.paths.iter().any(|path| !valid_job_path(path))
             || self
                 .paths
                 .iter()
                 .try_fold(0usize, |size, path| size.checked_add(path.len()))
-                .is_none_or(|size| size > 131_072)
+                .is_none_or(|size| size > MAX_ARCHIVE_SOURCE_UTF8_BYTES)
             || self.code.as_deref().is_some_and(|code| {
                 !matches!(
                     code,
@@ -98,7 +101,11 @@ mod tests {
         .expect("omitted optional fields");
         assert!(result.validate(&command).is_ok());
         assert!(!format!("{result:?}").contains("input.txt"));
-        result.paths = vec!["C:\\a.txt".into(); 33];
+        result.paths = (0..MAX_ARCHIVE_SOURCE_PATHS)
+            .map(|i| format!("C:\\f\\{i}"))
+            .collect();
+        assert!(result.validate(&command).is_ok());
+        result.paths.push("C:\\f\\overflow".into());
         assert!(result.validate(&command).is_err());
         result.paths.clear();
         assert!(

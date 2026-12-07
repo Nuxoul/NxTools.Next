@@ -297,7 +297,14 @@ pub(crate) fn search_recent_modified(
                 .as_deref()
                 .filter(|dir| !dir.trim().is_empty())
                 .is_some_and(|dir| !crate::path_is_within(entry.path, dir))
-                || (ordinary && query.score(entry.name, entry.path).is_none())
+                || (ordinary
+                    && (query.score(entry.name, entry.path).is_none()
+                        || !query.matches_metadata(
+                            entry.name,
+                            entry.is_directory,
+                            entry.size_bytes,
+                            entry.modified_at_unix_ms,
+                        )))
             {
                 continue;
             }

@@ -339,8 +339,10 @@ pub(crate) struct ClipboardPanel {
     full_item_request: Option<uuid::Uuid>,
     capture_pause: crate::clipboard::CapturePauseSnapshot,
     ocr_available: bool,
+    active_ocr_operation: Option<uuid::Uuid>,
     open_targets: HashMap<i64, Vec<nxtools_clipboard::ClipboardOpenTarget>>,
     open_targets_pending: bool,
+    paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot,
     total_entries: usize,
     has_more_entries: bool,
     page_request_pending: bool,
@@ -359,6 +361,7 @@ pub(crate) struct ClipboardPanel {
     category_editor: Option<CategoryEditorState>,
     active_category_id: String,
     category_scroll: ScrollHandle,
+    category_tab_focus: HashMap<String, gpui_kit::FocusHandle>,
     category_sources: HashMap<String, HashSet<String>>,
     category_request_generation: u64,
     modifier_actions: ClipboardModifierActions,
@@ -367,6 +370,7 @@ pub(crate) struct ClipboardPanel {
     suppressed_summon_modifiers: Rc<std::cell::Cell<gpui_kit::Modifiers>>,
     list_scroll: ListState,
     preview_motion_anchor: Rc<std::cell::Cell<Option<Point<Pixels>>>>,
+    scroll_hover_recovery: Rc<std::cell::Cell<bool>>,
     image_resource_cache: Rc<RefCell<BoundedImageResourceCache>>,
     list_thumbnails: HashMap<String, Option<PathBuf>>,
     thumbnail_pending: HashSet<String>,
@@ -458,6 +462,7 @@ impl ClipboardPanel {
             // Suppress stationary-pointer hover only when an already-open popup
             // moves or resizes under the cursor, never during initial placement.
             self.last_observed_origin = origin;
+            self.scroll_hover_recovery.set(false);
             self.preview_motion_anchor
                 .set(Some(origin + window.mouse_position()));
         }
@@ -476,12 +481,28 @@ impl ClipboardPanel {
         );
     }
 
+    pub(crate) fn begin_ocr_status(
+        &mut self,
+        operation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_ocr_operation = Some(operation_id);
+        self.set_operation_status_for(
+            operation_id,
+            PanelStatus::Pending("正在识别图片文字…"),
+            cx,
+        );
+    }
+
     pub(crate) fn finish_ocr_status(
         &mut self,
         operation_id: uuid::Uuid,
         outcome: Result<String, String>,
         cx: &mut Context<Self>,
     ) {
+        if self.active_ocr_operation == Some(operation_id) {
+            self.active_ocr_operation = None;
+        }
         match outcome {
             Ok(notice) => {
                 self.set_operation_status_for(operation_id, PanelStatus::Notice(notice), cx);
@@ -489,6 +510,30 @@ impl ClipboardPanel {
             Err(error) => {
                 self.set_operation_status_for(operation_id, PanelStatus::Error(error), cx);
             }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_ocr_status(
+        &mut self,
+        operation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ocr_operation == Some(operation_id) {
+            self.active_ocr_operation = None;
+            self.status = PanelStatus::Ready(String::new());
+        } else if self.active_ocr_operation.is_none()
+            && matches!(self.status, PanelStatus::Pending(_))
+        {
+            self.status = PanelStatus::Ready(String::new());
+        }
+        let id = format!("clipboard-operation-{}-{operation_id}", self.session_id);
+        if let Some(center) = crate::notifications::current(cx) {
+            cx.defer(move |cx| {
+                center.update(cx, |center, cx| {
+                    center.dismiss_current(id, cx);
+                });
+            });
         }
         cx.notify();
     }
@@ -668,6 +713,112 @@ impl ClipboardPanel {
         true
     }
 
+    fn delete_selected_from_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.selected_entry_index else {
+            return false;
+        };
+        let Some(entry) = self.entries.borrow().get(index).cloned() else {
+            return false;
+        };
+        self.handle_item_action(&entry, ClipboardItemAction::Delete, window, cx);
+        true
+    }
+
+    fn toggle_selected_preview_from_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let index = match self.selected_entry_index {
+            Some(index) => index,
+            None => {
+                if self.entries.borrow().is_empty() {
+                    return false;
+                }
+                self.selected_entry_index = Some(0);
+                0
+            }
+        };
+        let Some(entry) = self.entries.borrow().get(index).cloned() else {
+            return false;
+        };
+        let panel_bounds = window.bounds();
+        let anchor = point(
+            panel_bounds.origin.x + panel_bounds.size.width * 0.5,
+            panel_bounds.origin.y + panel_bounds.size.height * 0.35,
+        );
+        let scale_factor = window.scale_factor();
+        schedule_entity_update(
+            self.application.clone(),
+            move |application, cx| {
+                application.toggle_keyboard_preview(
+                    entry,
+                    panel_bounds,
+                    anchor,
+                    scale_factor,
+                    cx,
+                );
+            },
+            cx,
+        );
+        true
+    }
+
+    fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_preview_for_input("search_cleared", cx);
+        // `InputState::set_value` suppresses `InputEvent::Change` internally (`emit_events = false`),
+        // so clearing here dispatches only the single immediate `Replace` request below.
+        if !self.search_input.read(cx).value().is_empty() {
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.query_dispatch_generation = self.query_dispatch_generation.wrapping_add(1).max(1);
+        self.search_pending = false;
+        self.page_request_pending = false;
+        let generation = self.query_dispatch_generation;
+        self.request_entries(
+            String::new(),
+            generation,
+            0,
+            ClipboardPageRequest::Replace,
+            None,
+            None,
+            cx,
+        );
+        self.focus_search_input(window, cx);
+        cx.notify();
+    }
+
+    fn scroll_to_top_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_preview_for_input("scroll_to_top", cx);
+        if self.window_start_offset > 0 {
+            self.query_dispatch_generation = self.query_dispatch_generation.wrapping_add(1).max(1);
+            self.search_pending = false;
+            self.page_request_pending = false;
+            let query = self.search_input.read(cx).value().to_string();
+            let generation = self.query_dispatch_generation;
+            self.request_entries(
+                query,
+                generation,
+                0,
+                ClipboardPageRequest::Replace,
+                None,
+                None,
+                cx,
+            );
+        } else {
+            self.list_scroll.scroll_to(Default::default());
+            self.list_is_scrolled = false;
+            self.selected_entry_index = (!self.entries.borrow().is_empty()).then_some(0);
+        }
+        self.focus_search_input(window, cx);
+        cx.notify();
+    }
+
     fn schedule_search(&mut self, query: String, generation: u64, cx: &mut Context<Self>) {
         let panel = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -780,30 +931,74 @@ impl ClipboardPanel {
                 }
             }
             let key = event.keystroke.key.as_str();
-            if event.keystroke.modifiers.modified()
-                && !(key.eq_ignore_ascii_case("enter") && event.keystroke.modifiers.control)
-            {
-                return;
-            }
-            if !matches!(key.to_ascii_lowercase().as_str(), "pageup" | "pagedown")
-                && !this.search_input.focus_handle(cx).is_focused(window)
-            {
-                return;
-            }
-            let handled = match key.to_ascii_lowercase().as_str() {
-                "up" => this.move_selection(-1, cx),
-                "down" => this.move_selection(1, cx),
-                "pageup" => this.move_page(-1, window, cx),
-                "pagedown" => this.move_page(1, window, cx),
-                "enter" => this.activate_selected_from_keyboard(
-                    if event.keystroke.modifiers.control {
+            let key_lower = key.to_ascii_lowercase();
+            let modifiers = event.keystroke.modifiers;
+            let plain_modifiers = !modifiers.modified();
+            let only_control =
+                modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform;
+            let only_shift =
+                modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform;
+            let only_alt =
+                modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform;
+            let search_focused = this.search_input.focus_handle(cx).is_focused(window);
+            let active_category_tab_focused = this
+                .category_tab_focus
+                .get(&this.active_category_id)
+                .is_some_and(|handle| handle.is_focused(window));
+            let any_category_tab_focused = active_category_tab_focused
+                || this
+                    .category_tab_focus
+                    .values()
+                    .any(|handle| handle.is_focused(window));
+            let handled = match key_lower.as_str() {
+                "p" if only_control => this.toggle_selected_preview_from_keyboard(window, cx),
+                "q" if only_control => this.trigger_toggle_selected_paste_queue(window, cx),
+                "space" if only_alt => this.toggle_selected_preview_from_keyboard(window, cx),
+                "pageup" if plain_modifiers => this.move_page(-1, window, cx),
+                "pagedown" if plain_modifiers => this.move_page(1, window, cx),
+                "up" if plain_modifiers => {
+                    let moved = this.move_selection(-1, cx);
+                    if !search_focused && (moved || any_category_tab_focused) {
+                        this.focus_search_input(window, cx);
+                    }
+                    moved || any_category_tab_focused
+                }
+                "down" if plain_modifiers => {
+                    let moved = this.move_selection(1, cx);
+                    if !search_focused && (moved || any_category_tab_focused) {
+                        this.focus_search_input(window, cx);
+                    }
+                    moved || any_category_tab_focused
+                }
+                "enter"
+                    if event.keystroke.modifiers.control
+                        && event.keystroke.modifiers.shift
+                        && !event.keystroke.modifiers.alt
+                        && !event.keystroke.modifiers.platform =>
+                {
+                    this.trigger_paste_next_from_queue(ClipboardAction::OriginalPaste, cx)
+                }
+                "enter"
+                    if only_control
+                        || only_shift
+                        || ((search_focused || active_category_tab_focused) && plain_modifiers) =>
+                {
+                    let action = if only_control {
                         ClipboardAction::CopyOnly
+                    } else if only_shift {
+                        ClipboardAction::PlainText
                     } else {
                         ClipboardAction::OriginalPaste
-                    },
-                    window,
-                    cx,
-                ),
+                    };
+                    this.activate_selected_from_keyboard(action, window, cx)
+                }
+                "delete" if only_shift => this.delete_selected_from_keyboard(window, cx),
+                "delete"
+                    if plain_modifiers
+                        && (!search_focused || this.search_input.read(cx).value().is_empty()) =>
+                {
+                    this.delete_selected_from_keyboard(window, cx)
+                }
                 _ => false,
             };
             if handled {
@@ -824,7 +1019,11 @@ impl ClipboardPanel {
                     this.cancel_category_editor(window, cx);
                 } else if this.editing_item_id.is_some() {
                     this.cancel_edit(window, cx);
-                } else {
+                } else if !this.search_is_composing(window, cx)
+                    && !this.search_input.read(cx).value().is_empty()
+                {
+                    this.clear_search_query(window, cx);
+                } else if !this.search_is_composing(window, cx) {
                     this.close_with_reason(window, cx, PopupCloseReason::Escape);
                 }
             } else if this.category_editor.is_some()
@@ -883,6 +1082,8 @@ impl ClipboardPanel {
                 app,
             );
             let load_request = panel.update(app, |panel, cx| {
+                panel.preview_motion_anchor.set(None);
+                panel.scroll_hover_recovery.set(true);
                 if panel.list_is_scrolled != event.is_scrolled {
                     panel.list_is_scrolled = event.is_scrolled;
                     cx.notify();
@@ -953,8 +1154,10 @@ impl ClipboardPanel {
             full_item_request: None,
             capture_pause: crate::clipboard::CapturePauseSnapshot::default(),
             ocr_available: false,
+            active_ocr_operation: None,
             open_targets: HashMap::new(),
             open_targets_pending: false,
+            paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot::default(),
             has_more_entries: page.has_more,
             page_request_pending: false,
             notification_source: window.window_handle(),
@@ -974,6 +1177,7 @@ impl ClipboardPanel {
             category_request_generation: 0,
             category_editor: None,
             category_scroll: ScrollHandle::new(),
+            category_tab_focus: HashMap::new(),
             modifier_actions,
             text_card_max_height: nxtools_core::default_clipboard_text_card_max_height(),
             active_modifier_action: None,
@@ -984,6 +1188,7 @@ impl ClipboardPanel {
             preview_motion_anchor: Rc::new(std::cell::Cell::new(Some(
                 window.bounds().origin + window.mouse_position(),
             ))),
+            scroll_hover_recovery: Rc::new(std::cell::Cell::new(false)),
             image_resource_cache: Rc::new(RefCell::new(BoundedImageResourceCache::new(
                 IMAGE_RESOURCE_CACHE_CAPACITY,
             ))),
@@ -1043,6 +1248,199 @@ impl ClipboardPanel {
             nxtools_core::CLIPBOARD_TEXT_CARD_MAX_HEIGHT,
         );
         self
+    }
+
+    pub(crate) fn with_paste_queue(
+        mut self,
+        paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot,
+    ) -> Self {
+        self.paste_queue = paste_queue;
+        self
+    }
+
+    pub(crate) fn sync_paste_queue_snapshot(
+        &mut self,
+        snapshot: crate::clipboard::paste_queue::PasteQueueSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_queue = snapshot;
+        cx.notify();
+    }
+
+    pub(crate) fn set_operation_status_notice(
+        &mut self,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_operation_status(PanelStatus::Notice(message), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_operation_status_error(
+        &mut self,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_operation_status(PanelStatus::Error(message), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_sequential_paste_success(
+        &mut self,
+        command_id: uuid::Uuid,
+        remaining_after: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_operation_status(
+            PanelStatus::Notice(if remaining_after == 0 {
+                "顺序粘贴完成，队列已清空".into()
+            } else {
+                format!("已粘贴队列首项（剩余 {remaining_after} 项）")
+            }),
+            cx,
+        );
+        if !self.fixed_display {
+            self.close_with_reason(
+                window,
+                cx,
+                PopupCloseReason::PasteSuccess { command_id },
+            );
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn trigger_toggle_selected_paste_queue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.selected_entry_index else {
+            return false;
+        };
+        let Some(entry) = self.entries.borrow().get(index).cloned() else {
+            return false;
+        };
+        self.handle_item_action(&entry, ClipboardItemAction::TogglePasteQueue, window, cx);
+        true
+    }
+
+    fn trigger_paste_next_from_queue(
+        &mut self,
+        action: ClipboardAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.paste_queue.len == 0 {
+            return false;
+        }
+        let target = self.target.clone();
+        let panel = cx.entity().downgrade();
+        schedule_entity_update(
+            self.application.clone(),
+            move |application, cx| {
+                application.paste_next_in_queue(target, action, Some(panel), cx);
+            },
+            cx,
+        );
+        true
+    }
+
+    fn render_paste_queue_bar(&self, cx: &mut Context<Self>) -> Div {
+        if self.paste_queue.len == 0 {
+            return div();
+        }
+        let theme = self.theme;
+        let len = self.paste_queue.len;
+        let next_preview = self
+            .paste_queue
+            .next_preview
+            .as_deref()
+            .unwrap_or("待粘贴项");
+        let summary = format!("顺序队列 · {len} 项 · 下一项：{next_preview}");
+        let paste_panel = cx.entity().downgrade();
+        let skip_panel = cx.entity().downgrade();
+        let clear_panel = cx.entity().downgrade();
+        let skip_app = self.application.clone();
+        let clear_app = self.application.clone();
+        div()
+            .debug_selector(|| "clipboard-paste-queue-bar".into())
+            .mt(px(4.0))
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS_CONTROL))
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        gpui_kit::component::label::Label::new(summary)
+                            .text_size(px(TEXT_META))
+                            .text_color(theme.text_secondary),
+                    ),
+            )
+            .child(
+                Button::new("clipboard-queue-paste-next")
+                    .debug_selector(|| "clipboard-queue-paste-next".into())
+                    .primary()
+                    .xsmall()
+                    .label("粘贴下一项")
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        schedule_entity_update(
+                            paste_panel.clone(),
+                            |panel, cx| {
+                                panel.trigger_paste_next_from_queue(
+                                    ClipboardAction::OriginalPaste,
+                                    cx,
+                                );
+                            },
+                            app,
+                        );
+                    }),
+            )
+            .child(
+                Button::new("clipboard-queue-skip")
+                    .debug_selector(|| "clipboard-queue-skip".into())
+                    .outline()
+                    .xsmall()
+                    .label("跳过")
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        let panel = skip_panel.clone();
+                        schedule_entity_update(
+                            skip_app.clone(),
+                            move |application, cx| {
+                                application.skip_paste_queue_next(Some(panel), cx);
+                            },
+                            app,
+                        );
+                    }),
+            )
+            .child(
+                Button::new("clipboard-queue-clear")
+                    .debug_selector(|| "clipboard-queue-clear".into())
+                    .outline()
+                    .xsmall()
+                    .label("清空")
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        let panel = clear_panel.clone();
+                        schedule_entity_update(
+                            clear_app.clone(),
+                            move |application, cx| {
+                                application.clear_paste_queue(Some(panel), cx);
+                            },
+                            app,
+                        );
+                    }),
+            )
     }
 
     pub(crate) fn set_text_card_max_height(&mut self, height: u32, cx: &mut Context<Self>) {
@@ -1345,6 +1743,7 @@ impl ClipboardPanel {
             return;
         }
         self.active_category_id = category_id;
+        self.dismiss_preview_for_input("category_changed", cx);
         self.query_dispatch_generation = self.query_dispatch_generation.wrapping_add(1).max(1);
         self.search_pending = false;
         self.page_request_pending = false;
@@ -1727,6 +2126,68 @@ impl ClipboardPanel {
                 });
             }
             ClipboardItemAction::Edit => self.begin_edit(entry, window, cx),
+            ClipboardItemAction::TogglePasteQueue => {
+                if self.summary_counts.contains_key(&entry.id) {
+                    self.load_full_item_for_management(
+                        entry.id,
+                        ClipboardItemAction::TogglePasteQueue,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let panel = cx.entity().downgrade();
+                let entry = entry.clone();
+                schedule_entity_update(
+                    self.application.clone(),
+                    move |application, cx| {
+                        application.toggle_paste_queue_item(entry, Some(panel), cx);
+                    },
+                    cx,
+                );
+            }
+            ClipboardItemAction::SaveImageAs => {
+                let panel = cx.entity().downgrade();
+                let entry = entry.clone();
+                let source_window_handle = native_window_handle(window).unwrap_or(0);
+                schedule_entity_update(
+                    self.application.clone(),
+                    move |application, cx| {
+                        application.request_save_clipboard_image_as(
+                            entry,
+                            source_window_handle,
+                            Some(panel),
+                            cx,
+                        );
+                    },
+                    cx,
+                );
+            }
+            ClipboardItemAction::QuickAction(quick_action) => {
+                if self.summary_counts.contains_key(&entry.id) {
+                    self.load_full_item_for_management(
+                        entry.id,
+                        ClipboardItemAction::QuickAction(quick_action),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let panel = cx.entity().downgrade();
+                let entry = entry.clone();
+                schedule_entity_update(
+                    self.application.clone(),
+                    move |application, cx| {
+                        application.execute_text_quick_action(
+                            entry,
+                            quick_action,
+                            Some(panel),
+                            cx,
+                        );
+                    },
+                    cx,
+                );
+            }
             ClipboardItemAction::RecognizeText => {
                 if entry.kind != ClipboardKind::Image || entry.image_path.is_empty() {
                     self.set_operation_status(
@@ -1741,11 +2202,7 @@ impl ClipboardPanel {
                 let item_id = entry.id;
                 let image_path = PathBuf::from(&entry.image_path);
                 let panel = cx.entity().downgrade();
-                self.set_operation_status_for(
-                    operation_id,
-                    PanelStatus::Pending("正在识别图片文字…"),
-                    cx,
-                );
+                self.begin_ocr_status(operation_id, cx);
                 schedule_entity_update(
                     self.application.clone(),
                     move |application, cx| {
@@ -1857,6 +2314,13 @@ impl ClipboardPanel {
                         match result {
                             Ok(()) => {
                                 panel.last_deleted_item_id = Some(item_id);
+                                schedule_entity_update(
+                                    panel.application.clone(),
+                                    move |application, cx| {
+                                        application.remove_from_paste_queue(item_id, cx);
+                                    },
+                                    cx,
+                                );
                                 panel.set_operation_status_for(
                                     operation_id,
                                     PanelStatus::Notice("已删除，可在底部撤销".into()),
@@ -2595,6 +3059,7 @@ impl ClipboardPanel {
         let final_viewport = window.viewport_size();
         self.is_open = false;
         self.fixed_display = false;
+        self.active_ocr_operation = None;
         self.full_item_request = None;
         self.extension_feedback.clear();
         if let Some(center) = crate::notifications::current(cx) {
@@ -2667,7 +3132,7 @@ impl Render for ClipboardPanel {
         let selected_entry_index = self.selected_entry_index;
         let header_summary = clipboard_header_summary(&summary, self.total_entries);
         let modifier_action = self.active_modifier_action;
-        let is_scrolled = self.list_is_scrolled;
+        let is_scrolled = self.list_is_scrolled || self.window_start_offset > 0;
         let is_editing = self.editing_item_id.is_some();
         let is_editing_category = self.category_editor.is_some();
         let category_editor_title = self
@@ -2697,9 +3162,25 @@ impl Render for ClipboardPanel {
         // The shared result row supplies 7px on each side; image wells also
         // carry 4px inset each side. Keep the aspect-ratio budget aligned.
         let available_image_width = (list_width - 22.0).max(28.0);
-        let scroll_to_top = self.list_scroll.clone();
         let panel = cx.entity().downgrade();
         let categories = self.categories.clone();
+        let valid_category_ids: HashSet<&str> = categories
+            .iter()
+            .map(|category| category.id.as_str())
+            .collect();
+        self.category_tab_focus
+            .retain(|id, _| valid_category_ids.contains(id.as_str()));
+        let category_tabs_with_focus: Vec<(ClipboardCategory, gpui_kit::FocusHandle)> = categories
+            .iter()
+            .map(|category| {
+                let focus = self
+                    .category_tab_focus
+                    .entry(category.id.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .clone();
+                (category.clone(), focus)
+            })
+            .collect();
         let category_strip_width = category_strip_width(&categories);
         let active_category_id = self.active_category_id.clone();
         let category_panel = cx.entity().downgrade();
@@ -2746,17 +3227,13 @@ impl Render for ClipboardPanel {
                     cx.stop_propagation();
                 }
             })
-            .on_mouse_move(move |event, window, _| {
+            .on_mouse_move(move |event, window, app| {
                 suppressed_on_move.set(reconcile_suppressed_summon_modifiers(
                     suppressed_on_move.get(),
                     event.modifiers,
                 ));
-                let pointer = window.bounds().origin + event.position;
-                if preview_motion
-                    .get()
-                    .is_some_and(|anchor| anchor != pointer)
-                {
-                    preview_motion.set(None);
+                if event.pressed_button.is_none() && !app.has_active_drag() {
+                    preview_motion.set(Some(window.bounds().origin + event.position));
                 }
             })
             .on_modifiers_changed(move |event, _window, app| {
@@ -2883,16 +3360,18 @@ impl Render for ClipboardPanel {
                                     .flex_none()
                                     .items_center()
                                     .gap_1()
-                                    .children(categories.into_iter().map(|category| {
-                                        category_tab(
-                                            theme,
-                                            category.clone(),
-                                            category.id == active_category_id,
-                                            category_panel.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    })),
+                                    .children(category_tabs_with_focus.into_iter().map(
+                                        |(category, focus)| {
+                                            category_tab(
+                                                theme,
+                                                category.clone(),
+                                                category.id == active_category_id,
+                                                focus,
+                                                category_panel.clone(),
+                                                cx,
+                                            )
+                                        },
+                                    )),
                             ),
                     )
                     .child(
@@ -2989,6 +3468,9 @@ impl Render for ClipboardPanel {
                     .child(self.render_history_filter_button(cx)),
             ))
             .child(inset_panel_section(self.render_active_history_filters(cx)))
+            .when(self.paste_queue.len > 0, |panel| {
+                panel.child(inset_panel_section(self.render_paste_queue_bar(cx)))
+            })
             .child(inset_panel_section(self.render_capture_failure()))
             .child(inset_panel_section(
                 div()
@@ -3033,6 +3515,7 @@ impl Render for ClipboardPanel {
                         let preview_session_id = self.session_id;
                         let preview_query_generation = self.query_dispatch_generation;
                         let preview_motion_anchor = Rc::clone(&self.preview_motion_anchor);
+                        let scroll_hover_recovery = Rc::clone(&self.scroll_hover_recovery);
                         let suppressed_summon_modifiers =
                             Rc::clone(&self.suppressed_summon_modifiers);
                         let item_feedback = extension_feedback.clone();
@@ -3040,6 +3523,7 @@ impl Render for ClipboardPanel {
                         let thumbnails = self.list_thumbnails.clone();
                         let source_icon_colors = self.source_icon_colors.clone();
                         let ocr_available = self.ocr_available;
+                        let paste_queue_positions = self.paste_queue.positions.clone();
                         let theme = self.theme;
                         container.child(
                             list(self.list_scroll.clone(), move |index, _window, app| {
@@ -3166,12 +3650,12 @@ impl Render for ClipboardPanel {
                                         if !preview_enabled {
                                             return;
                                         }
-                                        // Suppress only stationary-pointer hit-test noise at the initial/drag anchor.
+                                        // Suppress stationary-pointer hit-test noise at the initial/drag/last-seen anchor.
                                         if entered {
                                             if preview_motion_anchor.get() == Some(pointer_position) {
                                                 return;
                                             }
-                                            preview_motion_anchor.set(None);
+                                            preview_motion_anchor.set(Some(pointer_position));
                                         }
                                         let application = preview_application.clone();
                                         let panel = preview_panel.clone();
@@ -3206,6 +3690,7 @@ impl Render for ClipboardPanel {
                                     count: if entry.kind == nxtools_clipboard::ClipboardKind::Files { entry.file_paths.len() } else { 1 },
                                     bytes: if entry.kind == nxtools_clipboard::ClipboardKind::Text { text_character_count.unwrap_or_else(|| entry.text.chars().count()) } else { entry.file_paths.iter().map(String::len).sum() },
                                 }), app);
+                                let queue_pos = paste_queue_positions.get(&entry.id).copied();
                                 history_row(
                                     theme,
                                     entry,
@@ -3230,9 +3715,11 @@ impl Render for ClipboardPanel {
                                         extension_actions,
                                         extension_feedback: feedback,
                                         ocr_available,
+                                        paste_queue_position: queue_pos,
                                         suppressed_summon_modifiers: Rc::clone(
                                             &suppressed_summon_modifiers,
                                         ),
+                                        scroll_hover_recovery: Rc::clone(&scroll_hover_recovery),
                                     },
                                 )
                                 .into_any_element()
@@ -3252,13 +3739,12 @@ impl Render for ClipboardPanel {
                                 .justify_center()
                                 .child(
                                     Button::new("back-to-top")
+                                        .debug_selector(|| "clipboard-back-to-top".into())
                                         .small().outline().icon(MaterialIcon::ArrowUpward).label("回到开头")
-                                        .on_click(move |_event, _window, app| {
+                                        .on_click(move |_event, window, app| {
                                             app.stop_propagation();
-                                            scroll_to_top.scroll_to(Default::default());
                                             let _ = panel.update(app, |panel, cx| {
-                                                panel.list_is_scrolled = false;
-                                                cx.notify();
+                                                panel.scroll_to_top_entry(window, cx);
                                             });
                                         }),
                                 ),
@@ -3931,8 +4417,8 @@ fn category_tab(
     theme: Theme,
     category: ClipboardCategory,
     selected: bool,
+    focus: gpui_kit::FocusHandle,
     panel: WeakEntity<ClipboardPanel>,
-    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let tab_width = category_tab_width(&category);
@@ -3953,19 +4439,14 @@ fn category_tab(
         position: point(px(0.0), px(0.0)),
     };
     let is_custom = category.kind == ClipboardCategoryKind::Custom;
-    let focus = window
-        .use_keyed_state(
-            gpui_kit::SharedString::from(format!("category-action-{category_id}")),
-            cx,
-            |_, cx| cx.focus_handle().tab_stop(true),
-        )
-        .read(cx)
-        .clone();
+    let _ = cx;
     let click_panel = panel.clone();
+    let tab_debug_id = category_id.clone();
     let tab = div()
         .id(gpui_kit::SharedString::from(format!(
             "category-{category_id}"
         )))
+        .debug_selector(move || format!("clipboard-category-tab-{tab_debug_id}"))
         .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
         .w(px(tab_width))
         .flex_none()

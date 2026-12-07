@@ -2,7 +2,6 @@ use super::*;
 use gpui_kit::SharedString;
 use gpui_kit::component::{
     IndexPath,
-    dialog::Dialog,
     form::{Field, Form},
     select::{Select, SelectState},
 };
@@ -80,7 +79,8 @@ impl ExtensionManagerView {
                     let select = cx.new(|cx| {
                         SelectState::new(labels, Some(IndexPath::default().row(0)), window, cx)
                     });
-                    window.open_dialog(cx, move |dialog: Dialog, _, _| {
+                    window.open_dialog(cx, move |dialog, _, cx| {
+                        let dialog = dialog.bg(crate::theme::overlay_background(cx));
                         let select_ok = select.clone();
                         let handlers = handlers.clone();
                         let package = package.clone();

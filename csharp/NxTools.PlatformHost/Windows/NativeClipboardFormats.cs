@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -15,69 +16,208 @@ internal sealed record CapturedClipboardNativeFormat(
         : this(formatId, formatName, (ReadOnlyMemory<byte>)data, sortOrder) { }
 }
 
+internal sealed record ClipboardNativeCaptureResult(
+    IReadOnlyList<CapturedClipboardNativeFormat> Formats,
+    string? PrivacyExclusionRule)
+{
+    internal bool IsPrivacyExcluded => !string.IsNullOrEmpty(PrivacyExclusionRule);
+
+    internal static ClipboardNativeCaptureResult Allowed(IReadOnlyList<CapturedClipboardNativeFormat> formats) =>
+        new(formats, null);
+
+    internal static ClipboardNativeCaptureResult Excluded(string rule) =>
+        new(Array.Empty<CapturedClipboardNativeFormat>(), rule);
+}
+
 internal static class NativeClipboardFormats
 {
     private const ulong MaxFormatBytes = 8 * 1024 * 1024;
     private const ulong MaxCaptureBytes = 32 * 1024 * 1024;
     private const int MaxFormatCount = 64;
+    private const int MaxPrivacyScanFormatCount = 512;
     private const uint GmemMoveable = 0x0002;
 
-    public static IReadOnlyList<CapturedClipboardNativeFormat> Capture(IntPtr owner, ClipboardNativeBuffers buffers)
+    internal const string ExcludeFromMonitorFormatName = "ExcludeClipboardContentFromMonitorProcessing";
+    internal const string ClipboardViewerIgnoreFormatName = "Clipboard Viewer Ignore";
+    internal const string CanIncludeInClipboardHistoryFormatName = "CanIncludeInClipboardHistory";
+
+    public static IReadOnlyList<CapturedClipboardNativeFormat> Capture(IntPtr owner, ClipboardNativeBuffers buffers) =>
+        CaptureWithPrivacyCheck(owner, buffers).Formats;
+
+    public static ClipboardNativeCaptureResult CaptureWithPrivacyCheck(IntPtr owner, ClipboardNativeBuffers buffers) =>
+        CaptureCore(
+            () => OpenClipboard(owner),
+            () => { _ = CloseClipboard(); },
+            static () => Marshal.GetHRForLastWin32Error(),
+            EnumClipboardFormats,
+            GetFormatName,
+            ReadDwordBytes,
+            (format, maxBytes) => TryCopyNativeFormat(format, maxBytes, buffers));
+
+    internal static ClipboardNativeCaptureResult CaptureCore(
+        Func<bool> openClipboard,
+        Action closeClipboard,
+        Func<int> getLastHr,
+        Func<uint, uint> enumClipboardFormats,
+        Func<uint, string> getFormatName,
+        Func<uint, byte[]?> readPrivacyDword,
+        Func<uint, ulong, ReadOnlyMemory<byte>?> readFormatPayload)
     {
-        if (!OpenClipboard(owner))
+        if (!openClipboard())
         {
             throw new ExternalException(
                 "Could not open the Windows clipboard for native format capture.",
-                Marshal.GetHRForLastWin32Error());
+                getLastHr());
         }
 
         try
         {
+            var enumerated = new List<(uint FormatId, string FormatName)>();
+            uint format = 0;
+            while (enumerated.Count < MaxPrivacyScanFormatCount &&
+                   (format = enumClipboardFormats(format)) != 0)
+            {
+                var formatName = format >= 0xC000 ? getFormatName(format) : string.Empty;
+                enumerated.Add((format, formatName));
+            }
+
+            var exclusionRule = EvaluatePrivacyExclusion(enumerated, readPrivacyDword);
+            if (exclusionRule is not null)
+            {
+                return ClipboardNativeCaptureResult.Excluded(exclusionRule);
+            }
+
             var captured = new List<CapturedClipboardNativeFormat>();
             ulong totalBytes = 0;
-            uint format = 0;
-            while (captured.Count < MaxFormatCount &&
-                   (format = EnumClipboardFormats(format)) != 0)
+            foreach (var (formatId, formatName) in enumerated)
             {
-                if (ShouldSkip(format))
+                if (captured.Count >= MaxFormatCount)
+                {
+                    break;
+                }
+                if (ShouldSkip(formatId, formatName))
                 {
                     continue;
                 }
-                var handle = GetClipboardData(format);
-                if (handle == IntPtr.Zero)
+                var remainingBytes = MaxCaptureBytes - totalBytes;
+                var maxAllowed = Math.Min(MaxFormatBytes, remainingBytes);
+                if (maxAllowed == 0)
                 {
                     continue;
                 }
-                var size = GlobalSize(handle).ToUInt64();
-                if (size == 0 || size > MaxFormatBytes || totalBytes + size > MaxCaptureBytes)
+                var data = readFormatPayload(formatId, maxAllowed);
+                if (data is null || data.Value.IsEmpty)
                 {
                     continue;
                 }
-                var pointer = GlobalLock(handle);
-                if (pointer == IntPtr.Zero)
+                var size = (ulong)data.Value.Length;
+                if (size > MaxFormatBytes || totalBytes + size > MaxCaptureBytes)
                 {
                     continue;
                 }
-                try
-                {
-                    var data = buffers.Copy(pointer, checked((int)size));
-                    captured.Add(new CapturedClipboardNativeFormat(
-                        format,
-                        GetFormatName(format),
-                        data,
-                        checked((uint)captured.Count)));
-                    totalBytes += size;
-                }
-                finally
-                {
-                    _ = GlobalUnlock(handle);
-                }
+                captured.Add(new CapturedClipboardNativeFormat(
+                    formatId,
+                    formatName,
+                    data.Value,
+                    checked((uint)captured.Count)));
+                totalBytes += size;
             }
-            return captured;
+            return ClipboardNativeCaptureResult.Allowed(captured);
         }
         finally
         {
-            _ = CloseClipboard();
+            closeClipboard();
+        }
+    }
+
+    internal static string? EvaluatePrivacyExclusion(
+        IEnumerable<(uint FormatId, string FormatName)> formats,
+        Func<uint, byte[]?> readPrivacyDword)
+    {
+        foreach (var (formatId, formatName) in formats)
+        {
+            if (formatId < 0xC000 || string.IsNullOrEmpty(formatName))
+            {
+                continue;
+            }
+            if (string.Equals(formatName, ExcludeFromMonitorFormatName, StringComparison.OrdinalIgnoreCase))
+            {
+                return ExcludeFromMonitorFormatName;
+            }
+            if (string.Equals(formatName, ClipboardViewerIgnoreFormatName, StringComparison.OrdinalIgnoreCase))
+            {
+                return ClipboardViewerIgnoreFormatName;
+            }
+            if (string.Equals(formatName, CanIncludeInClipboardHistoryFormatName, StringComparison.OrdinalIgnoreCase))
+            {
+                var data = readPrivacyDword(formatId);
+                if (data is not null &&
+                    data.Length >= 4 &&
+                    BinaryPrimitives.ReadUInt32LittleEndian(data) == 0)
+                {
+                    return CanIncludeInClipboardHistoryFormatName;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static byte[]? ReadDwordBytes(uint format)
+    {
+        var handle = GetClipboardData(format);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+        var size = GlobalSize(handle).ToUInt64();
+        if (size < 4)
+        {
+            return null;
+        }
+        var pointer = GlobalLock(handle);
+        if (pointer == IntPtr.Zero)
+        {
+            return null;
+        }
+        try
+        {
+            var bytes = new byte[4];
+            Marshal.Copy(pointer, bytes, 0, 4);
+            return bytes;
+        }
+        finally
+        {
+            _ = GlobalUnlock(handle);
+        }
+    }
+
+    private static ReadOnlyMemory<byte>? TryCopyNativeFormat(
+        uint format,
+        ulong maxBytes,
+        ClipboardNativeBuffers buffers)
+    {
+        var handle = GetClipboardData(format);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+        var size = GlobalSize(handle).ToUInt64();
+        if (size == 0 || size > maxBytes)
+        {
+            return null;
+        }
+        var pointer = GlobalLock(handle);
+        if (pointer == IntPtr.Zero)
+        {
+            return null;
+        }
+        try
+        {
+            return buffers.Copy(pointer, checked((int)size));
+        }
+        finally
+        {
+            _ = GlobalUnlock(handle);
         }
     }
 
@@ -428,9 +568,17 @@ internal static class NativeClipboardFormats
 
     // Handle-backed formats cannot be serialized as movable global-memory bytes.
     // CF_DIB (8) and CF_DIBV5 (17) are intentionally retained for original image paste.
-    private static bool ShouldSkip(uint format) => format is
+    // Windows privacy marker formats must never be persisted as captured native payloads.
+    internal static bool ShouldSkip(uint format, string? formatName = null) => format is
         2 or 3 or 9 or 14 or 16 or
-        >= 0x0080 and <= 0x008F;
+        >= 0x0080 and <= 0x008F ||
+        IsPrivacyMarkerFormatName(formatName);
+
+    internal static bool IsPrivacyMarkerFormatName(string? formatName) =>
+        !string.IsNullOrEmpty(formatName) &&
+        (string.Equals(formatName, ExcludeFromMonitorFormatName, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(formatName, ClipboardViewerIgnoreFormatName, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(formatName, CanIncludeInClipboardHistoryFormatName, StringComparison.OrdinalIgnoreCase));
 
     private static string GetFormatName(uint format)
     {

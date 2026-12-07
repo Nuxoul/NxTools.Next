@@ -144,6 +144,7 @@ impl ClipboardPanel {
             && !components::native_context_menu::active(window, cx)
     }
     pub(super) fn dismiss_preview_for_input(&self, reason: &'static str, cx: &mut Context<Self>) {
+        self.scroll_hover_recovery.set(false);
         schedule_entity_update(
             self.application.clone(),
             move |owner, cx| owner.dismiss_preview_for_interaction(reason, cx),

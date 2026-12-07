@@ -16,7 +16,10 @@ pub(crate) struct ImagePlan {
     pub image: ImageViewport,
 }
 const HORIZONTAL_CHROME: f32 = 22.0;
-const VERTICAL_CHROME: f32 = 46.0;
+const VERTICAL_CHROME: f32 = 54.0;
+pub(crate) const OCR_ACTION_MIN_WINDOW_WIDTH: f32 = 220.0;
+
+#[cfg(test)]
 pub(crate) fn image_plan(
     width: u32,
     height: u32,
@@ -24,6 +27,26 @@ pub(crate) fn image_plan(
     available_height: f32,
     dpi_scale: f32,
     mode: ClipboardImageViewMode,
+) -> ImagePlan {
+    image_plan_with_min_width(
+        width,
+        height,
+        available_width,
+        available_height,
+        dpi_scale,
+        mode,
+        0.0,
+    )
+}
+
+pub(crate) fn image_plan_with_min_width(
+    width: u32,
+    height: u32,
+    available_width: f32,
+    available_height: f32,
+    dpi_scale: f32,
+    mode: ClipboardImageViewMode,
+    min_window_width: f32,
 ) -> ImagePlan {
     let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 {
         dpi_scale
@@ -64,8 +87,13 @@ pub(crate) fn image_plan(
     let content_height = source_height * scale;
     let viewport_width = content_width.min(body_width).max(1.0);
     let viewport_height = content_height.min(body_height).max(1.0);
+    let min_width = if min_window_width.is_finite() && min_window_width > 0.0 {
+        min_window_width.min(available_width.max(HORIZONTAL_CHROME + 1.0))
+    } else {
+        0.0
+    };
     ImagePlan {
-        window_width: viewport_width + HORIZONTAL_CHROME,
+        window_width: (viewport_width + HORIZONTAL_CHROME).max(min_width),
         window_height: viewport_height + VERTICAL_CHROME,
         viewport_width,
         viewport_height,

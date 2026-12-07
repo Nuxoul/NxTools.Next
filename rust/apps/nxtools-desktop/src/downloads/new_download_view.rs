@@ -18,6 +18,82 @@ mod template;
 /// Translates raw engine failure text into guidance the user can act on.
 /// The engine strings stay canonical for logs; only the surfaced message is
 /// humanized.
+fn decode_percent_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hi = (bytes[index + 1] as char).to_digit(16)?;
+            let lo = (bytes[index + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_safe_fallback_file_name(candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.len() > 180
+        || matches!(candidate, "." | "..")
+        || candidate.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    if candidate
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = candidate.split('.').next().unwrap_or(candidate);
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn infer_fallback_file_name_from_url(source_url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(source_url)
+        && let Some(segment) = parsed
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+    {
+        let decoded = decode_percent_utf8(segment).unwrap_or_else(|| segment.to_owned());
+        let candidate = decoded.trim();
+        if is_safe_fallback_file_name(candidate) {
+            return candidate.to_owned();
+        }
+    }
+    "download.bin".to_owned()
+}
+
 pub(crate) fn humanize_download_fault(message: &str) -> String {
     if message.contains("status 404") {
         "服务器返回 404:该地址不存在或已过期。链接可能需要登录后从页面重新获取。".into()
@@ -124,14 +200,16 @@ impl NewDownloadView {
             confirmed_request: self.confirmed_request.clone(),
             submission_idempotency_key: self.submission_idempotency_key,
             probe: self.probe.clone(),
+            directory_available_bytes: self.directory_available_bytes,
             hls: self.selected_hls_variant,
             video: self.selected_dash_video_track,
             audio: self.selected_dash_audio_track,
+            remote_zip_entries: self.selected_remote_zip_entries.clone(),
             generation: self.probe_generation,
         }
     }
 
-    fn resize_window_with_correlation(
+    pub(crate) fn resize_window_with_correlation(
         &self,
         window: &mut Window,
         window_size: gpui_kit::Size<gpui_kit::Pixels>,
@@ -300,9 +378,11 @@ pub(crate) struct FixedConfirmationDraft {
     confirmed_request: Option<DownloadRequest>,
     submission_idempotency_key: uuid::Uuid,
     probe: Option<DownloadProbe>,
+    directory_available_bytes: Option<u64>,
     hls: Option<usize>,
     video: Option<usize>,
     audio: Option<usize>,
+    remote_zip_entries: Option<Vec<String>>,
     generation: u64,
 }
 
@@ -335,12 +415,15 @@ impl FixedConfirmationDraft {
         view.confirmed_request = self.confirmed_request;
         view.submission_idempotency_key = self.submission_idempotency_key;
         view.probe = self.probe;
+        view.directory_available_bytes = self.directory_available_bytes;
         view.selected_hls_variant = self.hls;
         view.selected_dash_video_track = self.video;
         view.selected_dash_audio_track = self.audio;
+        view.selected_remote_zip_entries = self.remote_zip_entries;
         view.probe_generation = self.generation;
         cx.defer_in(window, |view, _, cx| {
             view.hydrating_stage = false;
+            view.schedule_directory_space_probe(cx);
             cx.notify();
         });
         view
@@ -411,9 +494,13 @@ pub(crate) struct NewDownloadView {
     pub(crate) template_preview: Option<template::TemplatePreview>,
     pub(crate) submission_idempotency_key: uuid::Uuid,
     pub(crate) probe: Option<DownloadProbe>,
+    pub(crate) directory_available_bytes: Option<u64>,
+    directory_space_generation: u64,
     pub(crate) selected_hls_variant: Option<usize>,
     pub(crate) selected_dash_video_track: Option<usize>,
     pub(crate) selected_dash_audio_track: Option<usize>,
+    pub(crate) selected_remote_zip_entries: Option<Vec<String>>,
+    pub(crate) remote_zip_preview_window: Option<gpui_kit::AnyWindowHandle>,
     pub(crate) probing: bool,
     pub(crate) submitting: bool,
     pub(crate) probe_generation: u64,
@@ -422,6 +509,7 @@ pub(crate) struct NewDownloadView {
     pub(crate) confirmed_target_height: Option<gpui_kit::Pixels>,
     pub(crate) confirmed_gate_expired: bool,
     pub(crate) error: Option<String>,
+    pub(crate) last_probe_failure: Option<String>,
     pub(crate) _directory_subscription: Subscription,
     _file_name_subscription: Subscription,
     pub(crate) _category_search_subscription: Subscription,
@@ -511,9 +599,14 @@ impl NewDownloadView {
         });
         let category_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索分类名称、目录或扩展名"));
-        let url_subscription = cx.subscribe(&url, |this, _, event: &InputEvent, _| {
+        let url_subscription = cx.subscribe(&url, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) && !this.hydrating_stage {
                 this.url_edit_generation = this.url_edit_generation.wrapping_add(1);
+                let cleared_failure = this.last_probe_failure.take().is_some();
+                let cleared_error = this.error.take().is_some();
+                if cleared_failure || cleared_error {
+                    cx.notify();
+                }
             }
         });
         let file_name_subscription = cx.subscribe(&file_name, |this, _, event: &InputEvent, _| {
@@ -525,6 +618,7 @@ impl NewDownloadView {
             if matches!(event, InputEvent::Change) && !this.hydrating_stage {
                 this.save_directory_explicit = true;
                 this.directory_picker.edited();
+                this.schedule_directory_space_probe(cx);
                 let application = this.application.downgrade();
                 cx.defer(move |cx| {
                     let _ = application.update(cx, |application, cx| {
@@ -568,7 +662,7 @@ impl NewDownloadView {
                     // key dispatch; the same Enter is already owned here.
                     this.default_enter_held = true;
                     if let Some(choice) = choices.get(this.category_highlighted_index).cloned() {
-                        this.select_category_choice(choice);
+                        this.select_category_choice(choice, cx);
                         this.file_name.focus_handle(cx).focus(window, cx);
                     }
                     true
@@ -638,7 +732,7 @@ impl NewDownloadView {
                 true
             });
         }
-        Self {
+        let mut view = Self {
             handoff_staged: false,
             template_preview: None,
             handoff_pending: false,
@@ -685,15 +779,20 @@ impl NewDownloadView {
                 validator: nxtools_download::ResourceValidator::default(),
                 media: None,
             }),
+            directory_available_bytes: None,
+            directory_space_generation: 0,
             selected_hls_variant: None,
             selected_dash_video_track: None,
             selected_dash_audio_track: None,
+            selected_remote_zip_entries: None,
+            remote_zip_preview_window: None,
             probing: false,
             submitting: false,
             probe_generation: 0,
             confirmed_target_height: None,
             confirmed_gate_expired: false,
             error: None,
+            last_probe_failure: None,
             _directory_subscription: directory_subscription,
             _file_name_subscription: file_name_subscription,
             _category_search_subscription: category_search_subscription,
@@ -701,7 +800,9 @@ impl NewDownloadView {
             default_enter_held: false,
             _enter_activation_subscription: enter_activation_subscription,
             _bounds_subscription: bounds_subscription,
-        }
+        };
+        view.schedule_directory_space_probe(cx);
+        view
     }
 
     pub(super) fn clipboard_prefill_eligible(&self, cx: &App) -> bool {
@@ -842,10 +943,52 @@ impl NewDownloadView {
         category_choice_ids(&self.categories, &query)
     }
 
-    pub(crate) fn select_category_choice(&mut self, choice: Option<String>) {
+    pub(crate) fn select_category_choice(
+        &mut self,
+        choice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_category_id = choice;
         self.category_popover_open = false;
         self.error = None;
+        self.schedule_directory_space_probe(cx);
+    }
+
+    pub(crate) fn effective_space_directory(&self, cx: &App) -> PathBuf {
+        if !self.save_directory_explicit
+            && let Some(selected_id) = self.selected_category_id.as_deref()
+            && let Some(category) = self
+                .categories
+                .iter()
+                .find(|category| category.id.eq_ignore_ascii_case(selected_id))
+            && !category.save_directory.trim().is_empty()
+        {
+            return PathBuf::from(category.save_directory.trim());
+        }
+        PathBuf::from(self.directory.read(cx).value().trim())
+    }
+
+    pub(crate) fn schedule_directory_space_probe(&mut self, cx: &mut Context<Self>) {
+        let target = self.effective_space_directory(cx);
+        self.directory_space_generation = self.directory_space_generation.wrapping_add(1).max(1);
+        let generation = self.directory_space_generation;
+        if target.as_os_str().is_empty() {
+            self.directory_available_bytes = None;
+            return;
+        }
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let available = background
+                .spawn(async move { nxtools_download::available_storage_bytes(&target) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.directory_space_generation == generation {
+                    this.directory_available_bytes = available;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn request(&self, cx: &App) -> Result<DownloadRequest, String> {
@@ -858,6 +1001,12 @@ impl NewDownloadView {
         if url.is_empty() || directory.is_empty() {
             return Err("下载地址和保存目录不能为空".into());
         }
+        let url = if clipboard_prefill::is_legacy_download_scheme(&url) {
+            clipboard_prefill::decode_legacy_download_scheme(&url)
+                .ok_or_else(|| "私有下载链接格式无效或包含不受支持的协议".to_owned())?
+        } else {
+            url
+        };
         let scheduled_at_unix_ms =
             resolve_scheduled_start(self.committed_schedule, Local::now().timestamp_millis())?;
         let mut request = self.external_request.clone().unwrap_or(DownloadRequest {
@@ -995,6 +1144,7 @@ impl NewDownloadView {
         let correlation_id = uuid::Uuid::new_v4();
         // Validation failures also retire any old probe/handoff and layout.
         self.probe_generation = self.probe_generation.wrapping_add(1).max(1);
+        self.close_remote_zip_preview_window(cx);
         let owner = self.application.downgrade();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |owner, cx| owner.cleanup_new_download_handoff(cx));
@@ -1010,6 +1160,7 @@ impl NewDownloadView {
                 self.notify_validation_failure(humanize_download_fault(&error), cx);
                 self.confirmed_request = None;
                 self.probe = None;
+                self.selected_remote_zip_entries = None;
                 return;
             }
         };
@@ -1018,7 +1169,9 @@ impl NewDownloadView {
         let file_name_edit_generation = self.file_name_edit_generation;
         self.probing = true;
         self.error = None;
+        self.last_probe_failure = None;
         self.confirmed_request = None;
+        self.selected_remote_zip_entries = None;
         self.probe = None;
         self.confirmed_target_height = None;
         self.confirmed_gate_expired = false;
@@ -1073,6 +1226,14 @@ impl NewDownloadView {
                             // A newer draft must survive an older probe completion.
                             confirmed.file_name = current_name;
                             info!(event="download.filename.selected", %correlation_id, generation, source="current_user_edit");
+                        } else if matches!(
+                            confirmed.media,
+                            Some(nxtools_download::DownloadRequestMedia::PairedTracks(_))
+                        ) {
+                            if confirmed.file_name.is_none() {
+                                confirmed.file_name = probe_file_name.clone();
+                                resolved_file_name = probe_file_name;
+                            }
                         } else if confirmed.file_name.is_none()
                             || should_replace_media_manifest_name(
                                 confirmed.file_name.as_deref(),
@@ -1200,6 +1361,7 @@ impl NewDownloadView {
         self.abort_controlled_handoff("probe_failed", cx);
         self.probing = false;
         self.error = None;
+        self.last_probe_failure = Some(message.clone());
         let application = self.application.clone();
         cx.defer(move |cx| {
             let center = application.read(cx).notifications.clone();
@@ -1317,14 +1479,32 @@ impl NewDownloadView {
         let Some(mut request) = merge_confirmed_download_request(confirmed, current) else {
             self.confirmed_request = None;
             self.probe = None;
+            self.selected_remote_zip_entries = None;
             self.probe_generation = self.probe_generation.wrapping_add(1).max(1);
+            self.close_remote_zip_preview_window(cx);
             self.confirmed_target_height = None;
             self.confirmed_gate_expired = false;
             self.abort_controlled_handoff("confirmed_url_changed", cx);
             self.notify_validation_failure("下载地址已变更，请重新探测".into(), cx);
             return;
         };
-        request.media = media;
+        request.media = if media.is_some() {
+            media
+        } else if matches!(
+            request.media,
+            Some(nxtools_download::DownloadRequestMedia::PairedTracks(_))
+        ) {
+            request.media
+        } else {
+            self.selected_remote_zip_entries
+                .clone()
+                .filter(|entries| !entries.is_empty())
+                .map(|entry_paths| {
+                    nxtools_download::DownloadRequestMedia::RemoteZip(
+                        nxtools_download::RemoteZipDownloadRequest { entry_paths },
+                    )
+                })
+        };
         if let Err(error) = request.validate() {
             self.notify_validation_failure(error.to_string(), cx);
             return;
@@ -1333,11 +1513,6 @@ impl NewDownloadView {
             self.notify_validation_failure("保存位置不是文件夹，请重新选择".into(), cx);
             return;
         }
-        self.submitting = true;
-        self.error = None;
-        cx.notify();
-        let application = self.application.clone();
-        let idempotency_key = self.submission_idempotency_key;
         let resolution = self
             .probe
             .as_ref()
@@ -1346,6 +1521,76 @@ impl NewDownloadView {
                 operation_id: resolution.provenance.operation_id,
                 mode: nxtools_download::DownloadResolutionMode::Receipt(resolution.receipt),
             });
+        self.dispatch_validated_submission(request, mode, resolution, false, window, cx);
+    }
+
+    pub(crate) fn close_remote_zip_preview_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview_window) = self.remote_zip_preview_window.take() {
+            cx.defer(move |cx| {
+                let _ = preview_window.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+    }
+
+    pub(crate) fn submit_skipping_probe(
+        &mut self,
+        mode: DownloadSubmitMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.submitting
+            || self.probing
+            || self.confirmed_window_pending(window)
+            || self.external_blob.is_some()
+        {
+            return;
+        }
+        let mut request = match self.request(cx) {
+            Ok(request) => request,
+            Err(error) => {
+                self.notify_validation_failure(humanize_download_fault(&error), cx);
+                return;
+            }
+        };
+        if request.file_name.is_none() {
+            request.file_name = Some(infer_fallback_file_name_from_url(&request.source_url));
+        }
+        if let Err(error) = request.validate() {
+            self.notify_validation_failure(error.to_string(), cx);
+            return;
+        }
+        if request.save_directory.exists() && !request.save_directory.is_dir() {
+            self.notify_validation_failure("保存位置不是文件夹，请重新选择".into(), cx);
+            return;
+        }
+        self.abort_controlled_handoff("skip_probe_direct_submit", cx);
+        self.controlled_handoff = None;
+        self.close_remote_zip_preview_window(cx);
+        let bypass_resolution = Some(nxtools_download::DownloadResolutionOptions {
+            operation_id: uuid::Uuid::new_v4(),
+            mode: nxtools_download::DownloadResolutionMode::Bypass,
+        });
+        info!(
+            ?mode,
+            "submitting download directly after skipping failed probe"
+        );
+        self.dispatch_validated_submission(request, mode, bypass_resolution, true, window, cx);
+    }
+
+    fn dispatch_validated_submission(
+        &mut self,
+        request: DownloadRequest,
+        mode: DownloadSubmitMode,
+        resolution: Option<nxtools_download::DownloadResolutionOptions>,
+        skip_probe: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submitting = true;
+        self.error = None;
+        cx.notify();
+        let application = self.application.clone();
+        let idempotency_key = self.submission_idempotency_key;
         let source_window = window.window_handle();
         let source_native_handle = native_window_handle(window).unwrap_or_default();
         let view = cx.entity().downgrade();
@@ -1417,12 +1662,13 @@ impl NewDownloadView {
         cx.defer(move |cx| {
             let delayed = request.scheduled_at_unix_ms.is_some();
             let result = application.update(cx, |application, cx| {
-                if resolution.is_some() {
-                    application.submit_with_resolution_options(
+                if resolution.is_some() || skip_probe {
+                    application.submit_with_options(
                         request,
                         mode,
                         Some(idempotency_key),
                         resolution,
+                        skip_probe,
                         cx,
                     )
                 } else {
@@ -1853,12 +2099,16 @@ impl Render for NewDownloadView {
                 )
                 .into_any_element()
         };
+        let show_probe_recovery = !confirmed
+            && !probing
+            && !submitting
+            && self.external_blob.is_none()
+            && (self.last_probe_failure.is_some() || self.error.is_some());
         let footer_actions = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(footer_actions)
-            .when(self.error.is_some() && !probing && !submitting, |row| {
+            .when(show_probe_recovery, |row| {
                 row.child(
                     Button::new("download-extension-bypass")
                         .debug_selector(|| "download-extension-bypass".into())
@@ -1875,7 +2125,19 @@ impl Render for NewDownloadView {
                             );
                         })),
                 )
+                .child(
+                    Button::new("download-skip-probe-submit")
+                        .debug_selector(|| "download-skip-probe-submit".into())
+                        .label("跳过探测直接下载")
+                        .small()
+                        .outline()
+                        .tooltip("跳过前置探测，直接使用当前链接与保存设置加入下载")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_skipping_probe(DownloadSubmitMode::StartNow, window, cx);
+                        })),
+                )
             })
+            .child(footer_actions)
             .into_any_element();
         let selected_category_label = self
             .selected_category_id
@@ -1907,7 +2169,8 @@ impl Render for NewDownloadView {
                     .trigger_style(gpui_kit::StyleRefinement::default().w_full())
                     .open(self.category_popover_open)
                     .track_focus(&category_search_focus)
-                    .w(px(CATEGORY_POPOVER_WIDTH)).h(px(240.0))
+                    .w(px(CATEGORY_POPOVER_WIDTH))
+                    .h(px(CATEGORY_POPOVER_HEIGHT))
                     .overlay_closable(true)
                     .on_open_change(move |open, window, cx| {
                         let open = *open;
@@ -1929,8 +2192,12 @@ impl Render for NewDownloadView {
                                             })
                                         })
                                         .unwrap_or(0);
-                                    view.category_scroll
-                                        .scroll_to_item(view.category_highlighted_index);
+                                    if view.category_highlighted_index >= 3 {
+                                        view.category_scroll
+                                            .scroll_to_item(view.category_highlighted_index);
+                                    } else {
+                                        view.category_scroll.scroll_to_item(0);
+                                    }
                                 }
                                 cx.notify();
                             });
@@ -1943,6 +2210,7 @@ impl Render for NewDownloadView {
                         Button::new("download-new-category-trigger-button")
                             .debug_selector(|| "download-new-category-trigger".into())
                             .label(selected_category_label)
+                            .dropdown_caret(true)
                             .small()
                             .outline()
                             .w_full()
@@ -1984,7 +2252,7 @@ impl Render for NewDownloadView {
                                             automatic_return_focus.clone();
                                         window.defer(cx, move |window, cx| {
                                             let _ = automatic_view.update(cx, |view, cx| {
-                                                view.select_category_choice(None);
+                                                view.select_category_choice(None, cx);
                                                 cx.notify();
                                             });
                                             automatic_return_focus.focus(window, cx);
@@ -2069,7 +2337,10 @@ impl Render for NewDownloadView {
                                                 category_return_focus.clone();
                                             window.defer(cx, move |window, cx| {
                                                 let _ = view.update(cx, |view, cx| {
-                                                    view.select_category_choice(Some(category_id));
+                                                    view.select_category_choice(
+                                                        Some(category_id),
+                                                        cx,
+                                                    );
                                                     cx.notify();
                                                 });
                                                 category_return_focus.focus(window, cx);
@@ -2098,17 +2369,68 @@ impl Render for NewDownloadView {
                                 .min_h_0()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .child(div().flex_none().w_full().child(field_shell(
-                                    theme,
-                                    "download-new-category-search",
-                                    Input::new(&category_search),
-                                )))
-                                .child(list_box("download-new-category-list", category_scroll.clone(), rows))
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w_full()
+                                        .pb_1()
+                                        .border_b_1()
+                                        .border_color(theme.border_subtle)
+                                        .child(field_shell(
+                                            theme,
+                                            "download-new-category-search",
+                                            Input::new(&category_search),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .child(list_box(
+                                            "download-new-category-list",
+                                            category_scroll.clone(),
+                                            rows,
+                                        )),
+                                )
                                 .into_any_element())
                     }),
             )
             .into_any_element();
+        let remote_zip_preview_button = probe.as_ref().and_then(|probe| {
+            let current_file_name = self.file_name.read(cx).value();
+            let eligible = super::remote_zip_dialog::can_preview_remote_zip(
+                probe,
+                current_file_name.as_str(),
+                self.external_blob.is_some(),
+            );
+            eligible.then(|| {
+                let selected_count = self
+                    .selected_remote_zip_entries
+                    .as_ref()
+                    .map_or(0, Vec::len);
+                let label = if selected_count > 0 {
+                    format!("已选 {selected_count} 项")
+                } else {
+                    "包内文件…".to_owned()
+                };
+                Button::new("download-new-preview-zip")
+                    .debug_selector(|| "download-new-preview-zip".into())
+                    .icon(Icon::new(MaterialIcon::FolderZip).size(px(14.0)))
+                    .label(label)
+                    .small()
+                    .outline()
+                    .disabled(submitting || probing)
+                    .tooltip("在独立预览窗口中仅读取远端 ZIP 尾部目录并按需勾选解压其中文件")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        super::remote_zip_dialog::open_remote_zip_preview_dialog(this, window, cx);
+                    }))
+            })
+        });
         let (footer_leading_actions, footer_probe_actions) = if confirmed {
             (
                 Some(
@@ -2119,6 +2441,7 @@ impl Render for NewDownloadView {
                         .gap_2()
                         .child(schedule_control)
                         .child(footer_actions)
+                        .when_some(remote_zip_preview_button, |row, button| row.child(button))
                         .into_any_element(),
                 ),
                 None,
@@ -2188,20 +2511,28 @@ impl Render for NewDownloadView {
                 )),
                 _ => None,
             };
-            let size = match probe.media.as_ref() {
-                Some(nxtools_download::DownloadMediaProbe::Hls(hls)) if hls.is_master => {
-                    format!("{} 个清晰度", hls.variants.len())
+            let size = if let Some(selected) = self
+                .selected_remote_zip_entries
+                .as_ref()
+                .filter(|items| !items.is_empty())
+            {
+                format!("局部提取 · {} 项", selected.len())
+            } else {
+                match probe.media.as_ref() {
+                    Some(nxtools_download::DownloadMediaProbe::Hls(hls)) if hls.is_master => {
+                        format!("{} 个清晰度", hls.variants.len())
+                    }
+                    Some(nxtools_download::DownloadMediaProbe::Hls(_)) => "HLS 媒体列表".into(),
+                    Some(nxtools_download::DownloadMediaProbe::Dash(dash)) => format!(
+                        "{} 视频 · {} 音频",
+                        dash.video_tracks.len(),
+                        dash.audio_tracks.len()
+                    ),
+                    None => probe
+                        .total_bytes
+                        .map(format_download_size)
+                        .unwrap_or_else(|| "大小未知".into()),
                 }
-                Some(nxtools_download::DownloadMediaProbe::Hls(_)) => "HLS 媒体列表".into(),
-                Some(nxtools_download::DownloadMediaProbe::Dash(dash)) => format!(
-                    "{} 视频 · {} 音频",
-                    dash.video_tracks.len(),
-                    dash.audio_tracks.len()
-                ),
-                None => probe
-                    .total_bytes
-                    .map(format_download_size)
-                    .unwrap_or_else(|| "大小未知".into()),
             };
             div()
                 .id(("download-new-confirmed-form", self.probe_generation))
@@ -2317,6 +2648,7 @@ impl Render for NewDownloadView {
                             &probe,
                             is_blob,
                             size,
+                            self.directory_available_bytes,
                             self.probe_generation,
                             crate::ui::motion::motion_allowed(cx),
                         )),
@@ -2483,17 +2815,38 @@ impl Render for NewDownloadView {
 
 // Released Popover has 12px padding + 1px border per edge, and ListItem
 // owns 12px horizontal padding. Bound the public child slot, not its internals.
-const CATEGORY_POPOVER_WIDTH: f32 = 320.0;
+pub(super) const CATEGORY_POPOVER_WIDTH: f32 = 288.0;
+pub(super) const CATEGORY_POPOVER_HEIGHT: f32 = 188.0;
 const CATEGORY_ROW_HEIGHT: f32 = LINE_HEIGHT_BODY + LINE_HEIGHT_LABEL;
 
 pub(crate) const NEW_DOWNLOAD_PROBE_INSPECTOR_WIDTH: f32 = 120.0;
 pub(crate) const NEW_DOWNLOAD_PROBE_INSPECTOR_HEIGHT: f32 = 112.0;
+
+pub(crate) fn directory_space_indicator(
+    available_bytes: Option<u64>,
+    probe_total_bytes: Option<u64>,
+) -> Option<(String, bool)> {
+    let available = available_bytes?;
+    let formatted = format_download_size(available);
+    let insufficient = probe_total_bytes.is_some_and(|total| {
+        nxtools_download::DownloadStorageRequirement::for_transfer(total, 0)
+            .map(|requirement| requirement.ensure_available(available).is_err())
+            .unwrap_or(true)
+    });
+    let label = if insufficient {
+        format!("不足 · {formatted}")
+    } else {
+        format!("可用 {formatted}")
+    };
+    Some((label, insufficient))
+}
 
 pub(crate) fn new_download_probe_inspector(
     theme: Theme,
     probe: &DownloadProbe,
     is_blob: bool,
     size_label: String,
+    directory_available_bytes: Option<u64>,
     generation: u64,
     motion_allowed: bool,
 ) -> AnyElement {
@@ -2537,12 +2890,15 @@ pub(crate) fn new_download_probe_inspector(
         .flex_none()
         .min_w_0()
         .overflow_hidden()
-        .pl(measure(SPACING_12))
-        .border_l_1()
+        .px(measure(SPACING_8))
+        .py(measure(SPACING_8))
+        .rounded(px(RADIUS_FLOATING))
+        .bg(theme.surface)
+        .border_1()
         .border_color(theme.border_subtle)
         .flex()
         .flex_col()
-        .justify_center()
+        .justify_between()
         .gap(measure(SPACING_4))
         .child(
             div()
@@ -2585,7 +2941,8 @@ pub(crate) fn new_download_probe_inspector(
                 .truncate()
                 .text_size(measure(TEXT_BODY))
                 .line_height(measure(LINE_HEIGHT_BODY))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
                 .child(size_label)
                 .map(|text| {
                     #[cfg(test)]
@@ -2613,6 +2970,32 @@ pub(crate) fn new_download_probe_inspector(
                     let text = text.child(rem_tests::type_probe("capability"));
                     text
                 }),
+        )
+        .when_some(
+            directory_space_indicator(directory_available_bytes, probe.total_bytes),
+            |inspector, (space_label, insufficient)| {
+                inspector.child(
+                    div()
+                        .debug_selector(|| "download-new-probe-free-space".into())
+                        .w_full()
+                        .h(measure(LINE_HEIGHT_LABEL))
+                        .flex_none()
+                        .truncate()
+                        .text_size(measure(TEXT_LABEL))
+                        .line_height(measure(LINE_HEIGHT_LABEL))
+                        .font_weight(if insufficient {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if insufficient {
+                            theme.danger
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child(space_label),
+                )
+            },
         );
     let inspector = if let Some(resolution) = probe.resolution.as_ref() {
         let original = resolution.provenance.original_request.source_url.clone();
@@ -3253,18 +3636,28 @@ pub(crate) fn selected_download_request_media(
 ) -> Result<Option<nxtools_download::DownloadRequestMedia>, String> {
     match probe.and_then(|probe| probe.media.as_ref()) {
         Some(nxtools_download::DownloadMediaProbe::Hls(hls)) => {
-            let playlist_url = if hls.is_master {
-                hls.variants
+            let (playlist_url, audio_playlist_url) = if hls.is_master {
+                let variant = hls
+                    .variants
                     .get(selected_hls_variant.ok_or("请选择 HLS 清晰度")?)
-                    .map(|variant| variant.playlist_url.clone())
-                    .ok_or("所选 HLS 清晰度已失效，请重新探测")?
+                    .ok_or("所选 HLS 清晰度已失效，请重新探测")?;
+                let audio_url = hls
+                    .default_audio_track_for_variant(variant)
+                    .and_then(|track| track.playlist_url.clone());
+                (variant.playlist_url.clone(), audio_url)
             } else {
-                probe
-                    .map(|probe| probe.final_url.clone())
-                    .ok_or("HLS 探测结果已失效，请重新探测")?
+                (
+                    probe
+                        .map(|probe| probe.final_url.clone())
+                        .ok_or("HLS 探测结果已失效，请重新探测")?,
+                    None,
+                )
             };
             Ok(Some(nxtools_download::DownloadRequestMedia::Hls(
-                nxtools_download::HlsDownloadRequest { playlist_url },
+                nxtools_download::HlsDownloadRequest {
+                    playlist_url,
+                    audio_playlist_url,
+                },
             )))
         }
         Some(nxtools_download::DownloadMediaProbe::Dash(dash)) => {
@@ -3358,8 +3751,18 @@ pub(crate) fn resolved_probe_file_name(probe: &DownloadProbe) -> Option<String> 
         return Some(file_name.to_owned());
     }
     let stem = Path::new(file_name).file_stem()?.to_string_lossy();
-    (!stem.is_empty()).then(|| match probe.media {
-        Some(nxtools_download::DownloadMediaProbe::Hls(_)) => format!("{stem}.ts"),
+    (!stem.is_empty()).then(|| match probe.media.as_ref() {
+        Some(nxtools_download::DownloadMediaProbe::Hls(hls)) => {
+            if hls
+                .audio_tracks
+                .iter()
+                .any(|track| track.playlist_url.is_some())
+            {
+                format!("{stem}.mp4")
+            } else {
+                format!("{stem}.ts")
+            }
+        }
         Some(nxtools_download::DownloadMediaProbe::Dash(_)) => format!("{stem}.mp4"),
         None => file_name.to_owned(),
     })

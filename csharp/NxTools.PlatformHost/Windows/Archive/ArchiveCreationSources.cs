@@ -10,7 +10,8 @@ namespace NxTools.PlatformHost.Windows.Archive;
 // relative archive plan; this type exposes only IDs issued from held roots and never accepts paths.
 internal sealed class ArchiveCreationSources : IDisposable
 {
-    private const int MaximumRoots = 32;
+    private const int MaximumRoots = 4096;
+    private const int MaximumSourceRootsPageBytes = 200_000;
     private const int MaximumDepth = 64;
     private const int MaximumTrackedRecords = 65536;
     private const ulong DescendantMetadataReservation = 2048;
@@ -114,10 +115,16 @@ internal sealed class ArchiveCreationSources : IDisposable
         internal HeldChain Chain { get; } = chain;
     }
 
+    private readonly record struct FileIdentity(ulong Volume, ulong IdLow, ulong IdHigh);
+
     private readonly record struct Snapshot(ulong Volume, ulong IdLow, ulong IdHigh, ulong Size,
         long Modified, long ChangeTime, ushort[]? DosModified);
 
     private readonly List<RootState> roots = [];
+    private readonly HashSet<FileIdentity> rootIdentities = [];
+    private readonly HashSet<FileIdentity> rootPathIdentities = [];
+    private readonly HashSet<FileIdentity> directoryRootIdentities = [];
+    private readonly HashSet<FileIdentity> fileRootIdentities = [];
     private readonly Dictionary<Guid, SourceRecord> records = [];
     private readonly int maximumRecords;
     private readonly ulong maximumMetadata;
@@ -209,7 +216,7 @@ internal sealed class ArchiveCreationSources : IDisposable
             switch (action)
             {
                 case "source_roots":
-                    readData = SourceRoots();
+                    readData = SourceRoots(ReadOptionalOffset(call));
                     break;
                 case "source_next":
                     readData = SourceNext(ReadToken(call), ReadNextOffset(call));
@@ -274,12 +281,41 @@ internal sealed class ArchiveCreationSources : IDisposable
         return (category, failure.NativeCode);
     }
 
-    private string SourceRoots()
+    private static ulong? ReadOptionalOffset(JsonElement call)
+    {
+        if (!call.TryGetProperty("offset", out var offsetElement) || offsetElement.ValueKind == JsonValueKind.Null)
+            return null;
+        if (offsetElement.ValueKind != JsonValueKind.Number || !offsetElement.TryGetUInt64(out var parsed))
+            throw new ArchiveOutputException("invalid_source_call");
+        return parsed;
+    }
+
+    private string SourceRoots(ulong? offset)
     {
         foreach (var root in roots) VerifyRecord(root.Record, root.RootHandle);
-        var values = new object[roots.Count];
-        for (var index = 0; index < roots.Count; index++) values[index] = ToDto(roots[index].Record);
-        return JsonSerializer.Serialize(values);
+        if (offset is null)
+        {
+            var all = new object[roots.Count];
+            for (var index = 0; index < roots.Count; index++) all[index] = ToDto(roots[index].Record);
+            var fullJson = JsonSerializer.Serialize(all);
+            if (Encoding.UTF8.GetByteCount(fullJson) <= MaximumSourceRootsPageBytes) return fullJson;
+        }
+        var start = offset is null ? 0 : (int)Math.Min(offset.Value, (ulong)int.MaxValue);
+        if (start < 0 || start > roots.Count) throw new ArchiveOutputException("invalid_source_call");
+        var page = new List<object>();
+        var estimatedBytes = 64;
+        var next = start;
+        while (next < roots.Count)
+        {
+            var dto = ToDto(roots[next].Record);
+            var itemBytes = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(dto)) + 2;
+            if (page.Count > 0 && estimatedBytes + itemBytes > MaximumSourceRootsPageBytes) break;
+            page.Add(dto);
+            estimatedBytes += itemBytes;
+            next++;
+        }
+        ulong? nextOffset = next < roots.Count ? (ulong)next : null;
+        return JsonSerializer.Serialize(new { items = page, next_offset = nextOffset });
     }
 
     private string SourceNext(Guid token, ulong offset)
@@ -607,8 +643,17 @@ internal sealed class ArchiveCreationSources : IDisposable
                 ChangeTime = snapshot.ChangeTime,
                 DosModified = snapshot.DosModified,
             };
+            var rootIdentity = new FileIdentity(snapshot.Volume, snapshot.IdLow, snapshot.IdHigh);
+            var chainIdentities = new FileIdentity[handles.Count - 1];
+            for (var index = 1; index < handles.Count - 1; index++)
+                chainIdentities[index - 1] = ReadIdentity(handles[index]);
+            chainIdentities[^1] = rootIdentity;
             var state = new RootState(path, record, handles);
-            RejectRootOverlap(state);
+            RejectRootOverlap(rootIdentity, chainIdentities);
+            rootIdentities.Add(rootIdentity);
+            foreach (var identity in chainIdentities) rootPathIdentities.Add(identity);
+            if (finalDirectory) directoryRootIdentities.Add(rootIdentity);
+            else fileRootIdentities.Add(rootIdentity);
             records.Add(record.Id, record);
             roots.Add(state);
             recordReserved = false;
@@ -623,17 +668,13 @@ internal sealed class ArchiveCreationSources : IDisposable
         }
     }
 
-    private void RejectRootOverlap(RootState candidate)
+    private void RejectRootOverlap(FileIdentity candidateRoot, FileIdentity[] candidateChain)
     {
-        foreach (var existing in roots)
-        {
-            for (var index = 1; index < existing.Handles.Count; index++)
-                if (SameIdentity(candidate.Record, existing.Handles[index]))
-                    throw new ArchiveOutputException("invalid_source");
-            for (var index = 1; index < candidate.Handles.Count; index++)
-                if (SameIdentity(existing.Record, candidate.Handles[index]))
-                    throw new ArchiveOutputException("invalid_source");
-        }
+        if (rootPathIdentities.Contains(candidateRoot))
+            throw new ArchiveOutputException("invalid_source");
+        foreach (var identity in candidateChain)
+            if (rootIdentities.Contains(identity))
+                throw new ArchiveOutputException("invalid_source");
     }
 
     internal void RevalidateRoots()
@@ -663,8 +704,8 @@ internal sealed class ArchiveCreationSources : IDisposable
 
         if (heldOutput is not null) {
             heldOutput.CheckCreationCollisions(createName,
-                handle => roots.Any(root => root.Record.Directory && SameIdentity(root.Record, handle)),
-                handle => roots.Any(root => !root.Record.Directory && SameIdentity(root.Record, handle)));
+                handle => directoryRootIdentities.Contains(ReadIdentity(handle)),
+                handle => fileRootIdentities.Contains(ReadIdentity(handle)));
             return;
         }
         // Standalone native-source fixtures have no publishing session. Runner always supplies
@@ -681,9 +722,8 @@ internal sealed class ArchiveCreationSources : IDisposable
                 try { handle = OpenRelative(handles[^1], part, directory: true, observed: false); }
                 catch (ArchiveOutputException failure) when (failure.NativeCode is 2 or 3) { return; }
                 handles.Add(handle);
-                foreach (var root in roots)
-                    if (root.Record.Directory && SameIdentity(root.Record, handle))
-                        throw new ArchiveOutputException("source_output_collision");
+                if (directoryRootIdentities.Contains(ReadIdentity(handle)))
+                    throw new ArchiveOutputException("source_output_collision");
             }
 
             SafeFileHandle final;
@@ -691,9 +731,8 @@ internal sealed class ArchiveCreationSources : IDisposable
             catch (ArchiveOutputException failure) when (failure.NativeCode is 2 or 3) { return; }
             using (final)
             {
-                foreach (var root in roots)
-                    if (!root.Record.Directory && SameIdentity(root.Record, final))
-                        throw new ArchiveOutputException("source_output_collision");
+                if (fileRootIdentities.Contains(ReadIdentity(final)))
+                    throw new ArchiveOutputException("source_output_collision");
             }
         }
         finally
@@ -702,13 +741,12 @@ internal sealed class ArchiveCreationSources : IDisposable
         }
     }
 
-    private bool SameIdentity(SourceRecord record, SafeFileHandle handle)
+    private FileIdentity ReadIdentity(SafeFileHandle handle)
     {
         try
         {
             var identity = OutputNative.Identity(handle);
-            return record.Volume == identity.Volume && record.IdLow == identity.IdLow &&
-                record.IdHigh == identity.IdHigh;
+            return new FileIdentity(identity.Volume, identity.IdLow, identity.IdHigh);
         }
         catch (ArchiveOutputException failure)
         {

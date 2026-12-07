@@ -7,8 +7,15 @@ function collectDocumentLinks(mode, selectedText = "") {
   const selection = globalThis.getSelection?.();
   const add = (value) => {
     if (links.length >= 120 || typeof value !== "string" || value.length > 16 * 1024) return;
+    const trimmed = value.trim();
+    if (/^(?:thunder|flashget|qqdl):\/\//i.test(trimmed)) {
+      if (seen.has(trimmed)) return;
+      seen.add(trimmed);
+      links.push({ url: trimmed });
+      return;
+    }
     let address;
-    try { address = new URL(value, document.baseURI); } catch { return; }
+    try { address = new URL(trimmed, document.baseURI); } catch { return; }
     if (!/^https?:$/.test(address.protocol)) return;
     address.hash = "";
     const current = new URL(location.href);
@@ -19,12 +26,13 @@ function collectDocumentLinks(mode, selectedText = "") {
   };
   for (const anchor of document.querySelectorAll("a[href]")) {
     if (mode === "selection" && !selection?.containsNode(anchor, true)) continue;
-    add(anchor.href);
+    const rawHref = anchor.getAttribute("href") || "";
+    add(/^(?:thunder|flashget|qqdl):\/\//i.test(rawHref.trim()) ? rawHref : anchor.href);
     if (links.length >= 120) break;
   }
   if (mode === "selection") {
     const text = String(selectedText || selection || "").slice(0, 64 * 1024);
-    for (const match of text.matchAll(/https?:\/\/[^\s<>"`]+/gi)) {
+    for (const match of text.matchAll(/(?:https?|thunder|flashget|qqdl):\/\/[^\s<>"`]+/gi)) {
       let candidate = match[0].replace(/[.,;'"\u3002\uff0c\uff1b\uff01\uff1f\u3001\u3011\u300b\u300d\u300f\uff09]+$/, "");
       while (candidate.endsWith(")") && (candidate.split("(").length - 1) < (candidate.split(")").length - 1)) {
         candidate = candidate.slice(0, -1);
@@ -85,7 +93,7 @@ async function collectLinksForReview(tab, { mode = "page", frameId = 0, selectio
     if (!stillOwned() || !sameFrameDocument(originalFrame, await frameInfo(tab.id, frame))) throw new Error("page_changed");
     const urls = new Set();
     for (const link of result.links.slice(0, RESOURCE_LIMIT_PER_TAB * 2)) {
-      const url = boundedCapturedUrl(link?.url);
+      const url = boundedCapturedUrl(NxToolsCapturePolicy.resolveDownloadableUrl(link?.url));
       if (!isHttpUrl(url) || urls.has(normalizeResourceUrlKey(url))) continue;
       urls.add(normalizeResourceUrlKey(url));
       const snapshot = resolveHeaderSnapshot(url, { ...cookieSourceDetails(tab), tabId: tab.id });

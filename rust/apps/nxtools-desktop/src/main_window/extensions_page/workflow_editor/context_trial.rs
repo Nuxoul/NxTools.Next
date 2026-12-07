@@ -103,7 +103,7 @@ impl TrialForm {
         }
     }
     fn fields(&self) -> Form {
-        let mut form = Form::new().child(Field::new().description("填写入口样本；使用正式入口的类型校验。不订阅事件、不安装功能、不创建下载任务。记录／任务 ID 必须来自隔离 fixture 或明确选定身份。"));
+        let mut form = Form::new().child(Field::new().description("填写入口样本；使用正式入口的类型校验。不订阅事件、不安装功能、不创建下载任务。记录／任务 ID 请使用示例数据或明确选定对象。"));
         for (index, f) in self.fields.iter().enumerate() {
             if f.schema.optional {
                 let present = f.present.clone();
@@ -242,7 +242,8 @@ pub(super) fn input_from_fields(
             json!({"original_url":get(F::DownloadOriginalUrl), "stage":get(F::DownloadStage), "request":{"source_url":get(F::DownloadCurrentUrl), "save_directory":get(F::DownloadSaveDirectory), "file_name":get(F::DownloadFileName), "headers":headers, "cookie":get(F::DownloadCookie), "referrer":get(F::DownloadReferrer), "source_page":if fields.contains_key(&F::DownloadSourcePageUrl) { json!({"url":get(F::DownloadSourcePageUrl),"title":get(F::DownloadSourcePageTitle)}) } else { Value::Null }}})
         }
     };
-    WorkflowInput::from_host(role, &host).map_err(|error| format!("入口样本无效：{:?}", error.code))
+    WorkflowInput::from_host(role, &host)
+        .map_err(|error| format!("入口样本无效：{}", super::error_code_message(error.code)))
 }
 impl WorkflowEditor {
     pub(super) fn open_context_test(

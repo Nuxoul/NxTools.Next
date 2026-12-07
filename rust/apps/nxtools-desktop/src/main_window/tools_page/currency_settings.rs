@@ -9,7 +9,7 @@ pub(super) const CARD: ToolCard = ToolCard {
     id: "tool-currency",
     title: "汇率换算",
     summary: "复制金额或短列表时在本地即时换算为目标币种",
-    description: "复制独立金额或短列表后通知换算结果；仅本地计算，不改写剪贴板。$ 按 USD 处理。",
+    description: "复制独立金额或短列表后通知换算结果并支持一键复制结果；仅本地计算，不自动改写剪贴板。$ 按 USD 处理，¥/￥ 可配置默认币种。",
     icon: MaterialIcon::Calculate,
 };
 pub(super) fn render_card(
@@ -22,17 +22,6 @@ pub(super) fn render_card(
         .clipboard
         .upgrade()
         .is_some_and(|owner| owner.read(cx).currency_status().enabled);
-    let toggle = cx.listener(|this, _, _, cx| {
-        let clipboard = this.clipboard.clone();
-        cx.defer(move |cx| {
-            if let Some(owner) = clipboard.upgrade() {
-                owner.update(cx, |owner, cx| {
-                    let status = owner.currency_status();
-                    owner.set_currency_settings(!status.enabled, status.target, cx);
-                });
-            }
-        });
-    });
     let switch_toggle = cx.listener(|this, requested: &bool, _, cx| {
         let requested = *requested;
         let clipboard = this.clipboard.clone();
@@ -54,7 +43,6 @@ pub(super) fn render_card(
         theme,
         window,
         cx,
-        toggle,
         switch_toggle,
     )
 }
@@ -95,9 +83,21 @@ fn currency_choices(catalog: &CurrencyNames, selected: &str) -> Vec<CurrencyChoi
     });
     choices
 }
+#[derive(Clone, Copy)]
+struct YenSymbolChoice(nxtools_core::YenSymbolCurrency);
+impl SelectItem for YenSymbolChoice {
+    type Value = nxtools_core::YenSymbolCurrency;
+    fn title(&self) -> gpui_kit::SharedString {
+        self.0.label().into()
+    }
+    fn value(&self) -> &nxtools_core::YenSymbolCurrency {
+        &self.0
+    }
+}
 pub(super) struct CurrencySettingsBody {
     clipboard: gpui_kit::WeakEntity<ClipboardApplication>,
     target: Entity<SelectState<SearchableVec<CurrencyChoice>>>,
+    yen_symbol: Entity<SelectState<Vec<YenSymbolChoice>>>,
     catalog_revision: (u32, i64),
     _subscriptions: Vec<Subscription>,
 }
@@ -107,10 +107,13 @@ impl CurrencySettingsBody {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected = clipboard
+        let (selected, selected_yen) = clipboard
             .upgrade()
-            .map(|owner| owner.read(cx).currency_status().target)
-            .unwrap_or_else(|| "CNY".into());
+            .map(|owner| {
+                let status = owner.read(cx).currency_status();
+                (status.target, status.yen_symbol_currency)
+            })
+            .unwrap_or_else(|| ("CNY".into(), nxtools_core::YenSymbolCurrency::Cny));
         let (choices, catalog_revision) = clipboard
             .upgrade()
             .map(|owner| {
@@ -133,6 +136,15 @@ impl CurrencySettingsBody {
         let target = cx.new(|cx| {
             SelectState::new(SearchableVec::new(choices), index, window, cx).searchable(true)
         });
+        let yen_choices: Vec<YenSymbolChoice> = nxtools_core::YenSymbolCurrency::ALL
+            .into_iter()
+            .map(YenSymbolChoice)
+            .collect();
+        let yen_index = yen_choices
+            .iter()
+            .position(|choice| choice.0 == selected_yen)
+            .map(|index| IndexPath::default().row(index));
+        let yen_symbol = cx.new(|cx| SelectState::new(yen_choices, yen_index, window, cx));
         let confirmation = cx.subscribe(
             &target,
             |this, _, event: &SelectEvent<SearchableVec<CurrencyChoice>>, cx| {
@@ -150,11 +162,30 @@ impl CurrencySettingsBody {
                 });
             },
         );
-        let mut subscriptions = vec![confirmation];
+        let yen_confirmation = cx.subscribe(
+            &yen_symbol,
+            |this, _, event: &SelectEvent<Vec<YenSymbolChoice>>, cx| {
+                let SelectEvent::Confirm(Some(yen_currency)) = event else {
+                    return;
+                };
+                let yen_currency = *yen_currency;
+                let clipboard = this.clipboard.clone();
+                cx.defer(move |cx| {
+                    if let Some(owner) = clipboard.upgrade() {
+                        owner.update(cx, |owner, cx| {
+                            owner.set_currency_yen_symbol(yen_currency, cx)
+                        });
+                    }
+                });
+            },
+        );
+        let mut subscriptions = vec![confirmation, yen_confirmation];
         if let Some(owner) = clipboard.upgrade() {
             subscriptions.push(cx.observe_in(&owner, window, |this, owner, window, cx| {
                 let application = owner.read(cx);
-                let target = application.currency_status().target;
+                let status = application.currency_status();
+                let target = status.target;
+                let yen_currency = status.yen_symbol_currency;
                 let revision = application.currency_catalog_revision();
                 let choices = (revision != this.catalog_revision)
                     .then(|| currency_choices(application.currency_catalog(), &target));
@@ -168,6 +199,11 @@ impl CurrencySettingsBody {
                             state.set_selected_value(&target, window, cx);
                         }
                     });
+                    this.yen_symbol.update(cx, |state, cx| {
+                        if state.selected_value() != Some(&yen_currency) {
+                            state.set_selected_value(&yen_currency, window, cx);
+                        }
+                    });
                     this.catalog_revision = revision;
                     cx.notify();
                 });
@@ -176,6 +212,7 @@ impl CurrencySettingsBody {
         Self {
             clipboard,
             target,
+            yen_symbol,
             catalog_revision,
             _subscriptions: subscriptions,
         }
@@ -252,6 +289,23 @@ impl Render for CurrencySettingsBody {
                                     .menu_max_h(px(160.0))
                                     .search_placeholder("搜索币种代码或名称")
                                     .accessibility_label("目标币种"),
+                            ),
+                    ))
+                    .child(compact_tool_field(
+                        "currency-yen-label",
+                        "currency-yen-help",
+                        "currency-yen-control",
+                        "¥ 符号默认币种",
+                        "未出现显式币种线索（如 日元/円/JP¥/JPY 或 人民币/元/CN¥/RMB/CNY）时，¥ / ￥ 按此币种解析。",
+                        div()
+                            .debug_selector(|| "currency-yen-symbol".into())
+                            .w_full()
+                            .min_w_0()
+                            .max_w(ordinary_rem(164.0))
+                            .child(
+                                Select::new(&self.yen_symbol)
+                                    .w_full()
+                                    .accessibility_label("¥ 符号默认币种"),
                             ),
                     ))
                     .child(compact_tool_field(

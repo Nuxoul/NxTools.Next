@@ -33,6 +33,8 @@ mod usage;
 mod workflow_editor;
 #[path = "extensions_page/workflow_host.rs"]
 mod workflow_host;
+#[path = "extensions_page/workflow_starters.rs"]
+mod workflow_starters;
 #[path = "extensions_page/workflow_window.rs"]
 pub(super) mod workflow_window;
 #[cfg(test)]
@@ -260,6 +262,7 @@ impl ExtensionManagerView {
             self.settings_draft = Some(PackageSettingsDraft::new(&package, window, cx));
         }
         self.reconcile_detail_sheet(window, cx);
+        cx.notify();
     }
     fn open_package(&mut self, id: String) {
         if let Some(draft) = self.settings_draft.take() {
@@ -357,6 +360,17 @@ impl Render for ExtensionManagerView {
     }
 }
 
+fn script_program_label(program: nxtools_extensions::ScriptProgram) -> &'static str {
+    use nxtools_extensions::ScriptProgram;
+    match program {
+        ScriptProgram::Python => "Python",
+        ScriptProgram::Node => "Node.js",
+        ScriptProgram::Powershell => "Windows PowerShell",
+        ScriptProgram::Pwsh => "PowerShell 7 / pwsh",
+        ScriptProgram::Exe => "包内 EXE",
+    }
+}
+
 fn runtime_description(runtime: Option<&nxtools_extensions::ScriptRuntime>) -> String {
     runtime.map_or_else(
         || "运行时：声明式动作（不启动脚本）".into(),
@@ -365,7 +379,10 @@ fn runtime_description(runtime: Option<&nxtools_extensions::ScriptRuntime>) -> S
                 || "按入口默认：搜索 3000 / 解析 10000 / 动作与事件 30000 ms".into(),
                 |timeout| format!("声明超时 {timeout} ms（受入口上限约束）"),
             );
-            format!("运行时：{:?}；{timeout}；搜索上限 10s / 解析 30s / 动作 120s；每包 1 / 全局 4 / 排队 32；每次 512MiB / 8 进程；帧 256KiB / 输出 4MiB；需独立信任与启用", runtime.program)
+            format!(
+                "运行时：{}；{timeout}；搜索上限 10s / 解析 30s / 动作 120s；并发限制：单扩展 1 / 全局 4 / 排队 32；运行资源与输出限制：内存 512MiB / 最多 8 进程 / 单次消息 256KiB / 输出 4MiB；需独立信任与启用",
+                script_program_label(runtime.program)
+            )
         },
     )
 }
@@ -934,6 +951,31 @@ mod tests {
                 "cancel never stages an install"
             );
             previous = Some(identity);
+        }
+    }
+
+    #[test]
+    fn runtime_description_uses_friendly_program_labels_instead_of_debug_names() {
+        use nxtools_extensions::{ScriptProgram, ScriptRuntime};
+        for (program, expected) in [
+            (ScriptProgram::Python, "运行时：Python；"),
+            (ScriptProgram::Node, "运行时：Node.js；"),
+            (ScriptProgram::Powershell, "运行时：Windows PowerShell；"),
+            (ScriptProgram::Pwsh, "运行时：PowerShell 7 / pwsh；"),
+            (ScriptProgram::Exe, "运行时：包内 EXE；"),
+        ] {
+            let text = runtime_description(Some(&ScriptRuntime::once(program)));
+            assert!(
+                text.starts_with(expected),
+                "expected {expected:?} for {program:?}, got {text:?}"
+            );
+            assert!(
+                !text.contains("运行时：Powershell；")
+                    && !text.contains("运行时：Pwsh；")
+                    && !text.contains("运行时：Exe；")
+                    && !text.contains("运行时：Node；"),
+                "raw Rust enum Debug variant leaked into runtime description: {text:?}"
+            );
         }
     }
 

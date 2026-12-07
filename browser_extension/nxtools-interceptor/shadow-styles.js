@@ -29,7 +29,12 @@
     ${tokens}
     font: 13px/20px "Segoe UI", "Microsoft YaHei UI", sans-serif;
     position: fixed; width: 28px; height: 28px; overflow: visible;
+    transition: opacity 0.2s ease;
   }
+  :host([data-idle="1"]) { opacity: 0.35; }
+  :host(:hover), :host(:focus-within) { opacity: 1; }
+  :host([data-scale="80"]) .trigger { transform: scale(0.8); transform-origin: top right; }
+  :host([data-scale="120"]) .trigger { transform: scale(1.2); transform-origin: top right; }
   *, *::before, *::after { box-sizing: border-box; }
   .trigger {
     display: inline-flex; align-items: center; justify-content: center;

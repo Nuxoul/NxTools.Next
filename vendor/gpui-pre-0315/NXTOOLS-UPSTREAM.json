@@ -4,6 +4,7 @@
   "archive_sha256": "933811cd383807da1024c6804f7edc070075d2459c36b2f6981e159f11407086",
   "source": "https://static.crates.io/crates/gpui-pre/gpui-pre-0.3.15.crate",
   "modified_files": [
+    "Cargo.toml",
     "src/app.rs",
     "src/elements/list.rs",
     "src/scene.rs",

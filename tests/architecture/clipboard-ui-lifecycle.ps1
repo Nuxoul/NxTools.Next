@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $mainWindowPath = Join-Path $root 'rust\apps\nxtools-desktop\src\main_window.rs'
@@ -52,7 +52,7 @@ $historyRowSource = [regex]::Replace($historyRowSource, '(?m)^\s*//[^\r\n]*', ''
 foreach ($contract in @('ListItem::new(', '.selected(selected)', '.aria_selected(selected)',
     'focused_action(', '.use_keyed_state(("history-row-focus", self.entry.id as u64)',
     'focus.contains_focused(window, cx)', 'Toolbar::new(', '.content(management_button(', 'Label::new(',
-    'action_from_click(event, modifier_actions)', 'handler(action.clone(), event, window, cx)')) {
+    'action_from_click(effective, modifier_actions)', 'handler(action.clone(), event, window, cx)')) {
     if (-not $historyRowSource.Contains($contract)) { throw "Clipboard history component/owner missing: $contract" }
 }
 if ($historyRowSource.Contains('use crate::ui::components::list::compact_result_row')) {
@@ -228,16 +228,18 @@ foreach ($contract in @('ListItem::new(', 'StatusBar::new()', 'Label::new(', '.s
     if (-not $linkPanelContractSource.Contains(($contract -replace '\s+', ''))) { throw "Link component/original owner missing: $contract" }
 }
 $linkFooterSource = $linkPanelSource.Substring($linkPanelSource.IndexOf('link-panel-footer'))
-if ($linkFooterSource.Contains('.right(')) { throw 'Link panel footer must contain the link count only.' }
+foreach ($removedHint in @('点击操作', '可单独复制', '自动消失')) {
+    if ($linkFooterSource.Contains($removedHint)) { throw "Link panel footer must not reintroduce decorative prose: $removedHint" }
+}
 $linkPlacementSource = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\clipboard\link_placement.rs')
 $linkPlacementContractSource = $linkPlacementSource -replace '\s+', ''
-foreach ($contract in @('fn request_link_panel_expansion(', 'link_panel_height(total_rows, true,)', 'Phase::ExpandedBounds', '.to_device_pixels(placement.scale)')) {
+foreach ($contract in @('fn request_link_panel_expansion(', 'fn request_link_panel_collapse(', 'link_panel_height(total_rows, expanded,)', 'Phase::ExpandedBounds', '.to_device_pixels(placement.scale)')) {
     if (-not $linkPlacementContractSource.Contains(($contract -replace '\s+', ''))) { throw "Link expansion must retain the original native placement owner: $contract" }
 }
 $toolSource = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\main_window\tools_page.rs')
-foreach ($contract in @('ListItem::new("tool-link-detector-item")', 'focused_action(card.id,',
-    'Label::new(card.title)', '.bg(theme.surface)', '.text_xs()', 'let toggle_enabled = cx.listener(',
-    'application.set_link_detector_enabled(!application.link_detector_enabled(), cx)',
+foreach ($contract in @('id: "tool-link-detector"', 'ListItem::new(gpui_kit::SharedString::from(item_id))', 'focused_action(id,',
+    'Label::new(card.title)', '.bg(theme.surface)', '.text_xs()',
+    'application.set_link_detector_enabled(requested, cx)',
     'cx.stop_propagation();', 'open_tool_settings_window(this, card, cx);',
     'NumberInput::new(', 'Select::new(', 'Form::horizontal()')) {
     if (-not $toolSource.Contains($contract)) { throw "Tools presentation/original settings missing: $contract" }

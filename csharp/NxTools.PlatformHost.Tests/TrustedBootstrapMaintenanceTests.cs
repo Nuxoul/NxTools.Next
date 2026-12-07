@@ -97,10 +97,12 @@ internal static class TrustedBootstrapMaintenanceTests
             Directory.CreateDirectory(Path.GetDirectoryName(Bootstrap)!);
             Directory.CreateDirectory(Path.GetDirectoryName(StatePath)!);
             Directory.CreateDirectory(Path.Combine(Package, "browser_extension", "nxtools-interceptor"));
+            Directory.CreateDirectory(Path.Combine(Package, "fonts"));
+            Directory.CreateDirectory(Path.Combine(Package, "win11-shell", "Assets"));
             using var rsa = RSA.Create(2048); PublicKey = rsa.ExportSubjectPublicKeyInfo();
             var key = Path.Combine(Root, "temporary.pem"); File.WriteAllText(key, rsa.ExportPkcs8PrivateKeyPem());
-            foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" }.Concat(TrustedReleaseManifestTests.ArchiveMembers))
-                File.WriteAllText(Path.Combine(Package, name), "candidate " + name);
+            foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" }.Concat(TrustedReleaseManifestTests.FontMembers).Concat(TrustedReleaseManifestTests.Win11ShellMembers).Concat(TrustedReleaseManifestTests.ArchiveMembers))
+                File.WriteAllText(Path.Combine(Package, name.Replace('/', Path.DirectorySeparatorChar)), "candidate " + name);
             File.WriteAllBytes(Path.Combine(Package, "NxTools.PlatformHost.exe"), NewBytes);
             var active = Path.Combine(Root, "Releases", "active"); Directory.CreateDirectory(active);
             foreach (var source in Directory.GetFiles(Package, "*", SearchOption.AllDirectories))

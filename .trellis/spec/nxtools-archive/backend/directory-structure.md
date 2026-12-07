@@ -23,7 +23,7 @@ creation owns one public bounded source/plan seam; worker_zip_create composes it
 private rendezvous/native output for ZIP Store/Deflate/AES256. Source identities/Windows handles
 remain C# ArchiveCreationSources. Existing ZIP original-record preflight/stream_entry are reused
 crate-internally for complete output readback; reader behavior is unchanged. Native source limit
-65536observed records/32roots is not million-entry acceptance; no generic UI create advertisement.
+65536observed records/4096roots is not million-entry acceptance; no generic UI create advertisement.
 
 Continuation: worker_sources extracts only the private ID-source adapter from worker_zip_create;
 its lazy Reader supplies sequential protected reads/EOF/hash/close for tree codecs.

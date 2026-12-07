@@ -193,7 +193,9 @@ internal static class TrustedUpdateTransactionTests
         {
             var directory = Path.Combine(root, "package-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path.Combine(directory, "browser_extension", "nxtools-interceptor"));
-            foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" })
+            Directory.CreateDirectory(Path.Combine(directory, "fonts"));
+            Directory.CreateDirectory(Path.Combine(directory, "win11-shell", "Assets"));
+            foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" }.Concat(TrustedReleaseManifestTests.FontMembers).Concat(TrustedReleaseManifestTests.Win11ShellMembers))
                 File.WriteAllText(Path.Combine(directory, name.Replace('/', Path.DirectorySeparatorChar)), "synthetic " + sequence + " " + name);
             foreach (var name in TrustedReleaseManifestTests.ArchiveMembers)
                 File.WriteAllText(Path.Combine(directory, name), "synthetic " + sequence + " " + name);

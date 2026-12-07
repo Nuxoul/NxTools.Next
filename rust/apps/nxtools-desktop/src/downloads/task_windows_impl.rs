@@ -212,6 +212,32 @@ impl DownloadApplication {
         };
         self.apply_task_window_directive(task_id, directive, cx);
     }
+
+    pub(crate) fn request_task_url_refresh(
+        &mut self,
+        task_id: DownloadTaskId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.task(task_id) else {
+            return;
+        };
+        if !paused_url::can_replace_task_url(task) {
+            return;
+        }
+        self.request_task_window(task_id, cx);
+        let Some(entry) = self.task_windows.get(&task_id) else {
+            return;
+        };
+        let window = entry.window;
+        let view = entry.view.downgrade();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.open_source_draft(window, cx);
+                });
+            });
+        });
+    }
     pub(crate) fn apply_task_window_directive(
         &mut self,
         task_id: DownloadTaskId,
@@ -221,6 +247,25 @@ impl DownloadApplication {
         if let DownloadWindowDirective::Open(phase) = directive
             && phase != DownloadWindowPhase::Progress
         {
+            if self.is_fullscreen_quiet_active(cx) {
+                if !self
+                    .deferred_fullscreen_task_windows
+                    .iter()
+                    .any(|(id, _)| *id == task_id)
+                    && self.deferred_fullscreen_task_windows.len() < 16
+                {
+                    self.deferred_fullscreen_task_windows.push((task_id, phase));
+                }
+                self.task_window_lifecycle.window_closed(task_id);
+                info!(
+                    event = "download.task_window.deferred_fullscreen",
+                    task_id = %task_id.as_uuid(),
+                    ?phase,
+                    deferred_count = self.deferred_fullscreen_task_windows.len(),
+                    "passive terminal download window deferred during fullscreen quiet mode"
+                );
+                return;
+            }
             let attempt = self.engine.completion_snapshot().ok().and_then(|snapshot| {
                 snapshot
                     .tasks

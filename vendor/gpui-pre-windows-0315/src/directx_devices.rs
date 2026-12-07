@@ -15,7 +15,7 @@ use windows::Win32::{
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            IDXGIAdapter1, IDXGIDevice3, IDXGIFactory6,
         },
     },
 };
@@ -69,6 +69,13 @@ impl DirectXDevices {
             device,
             device_context,
         })
+    }
+
+    pub(crate) fn trim(&self) {
+        if let Ok(dxgi_device) = self.device.cast::<IDXGIDevice3>() {
+            // SAFETY: `dxgi_device` is a valid `IDXGIDevice3` bound to `self.device`.
+            unsafe { dxgi_device.Trim() };
+        }
     }
 }
 

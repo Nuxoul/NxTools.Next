@@ -575,9 +575,23 @@ fn ref18_archive_menu_opens_reuses_and_retires_real_window(cx: &mut TestAppConte
     let mut tools_surface = VisualTestContext::from_window(tools_handle, cx);
     draw(&mut tools_surface);
     click(&mut tools_surface, "main-module-其他工具");
+    tools_surface.simulate_resize(size(px(1060.), px(720.)));
+    draw(&mut tools_surface);
     assert!(
-        tools_surface.debug_bounds("tool-raw-join-tile").is_none(),
-        "the ordinary numbered join is no longer an Other Tools tile"
+        tools_surface.debug_bounds("tool-raw-join-card").is_none(),
+        "Raw Join must stay in Archive Browser menus rather than appearing as an Other Tools card"
+    );
+    assert!(
+        tools_surface
+            .debug_bounds("tool-markdown-reader-open")
+            .is_some(),
+        "Markdown reader card must expose a direct Open button"
+    );
+    let windows_before_md = tools_surface.update(|_, cx| cx.windows().len());
+    click(&mut tools_surface, "tool-markdown-reader-open");
+    assert!(
+        tools_surface.update(|_, cx| cx.windows().len()) > windows_before_md,
+        "clicking Markdown reader Open button opens the reader window directly"
     );
 
     let (bridge, _server) = platform_bridge(32);

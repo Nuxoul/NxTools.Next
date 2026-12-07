@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -58,6 +59,39 @@ internal sealed class ForegroundContextProvider
         return Capture(NativeMethods.GetForegroundWindow());
     }
 
+    public string CaptureClipboardOwnerProcessName() =>
+        TryCaptureProcessName(NativeMethods.GetClipboardOwner());
+
+    internal static string TryCaptureProcessName(IntPtr window)
+    {
+        if (window == IntPtr.Zero)
+        {
+            return string.Empty;
+        }
+        _ = NativeMethods.GetWindowThreadProcessId(window, out var processId);
+        if (processId == 0)
+        {
+            return string.Empty;
+        }
+        try
+        {
+            using var process = Process.GetProcessById(checked((int)processId));
+            return process.ProcessName;
+        }
+        catch (ArgumentException)
+        {
+            return string.Empty;
+        }
+        catch (InvalidOperationException)
+        {
+            return string.Empty;
+        }
+        catch (Win32Exception)
+        {
+            return string.Empty;
+        }
+    }
+
     public ForegroundContext Capture(IntPtr window)
     {
         if (window == IntPtr.Zero)
@@ -104,6 +138,9 @@ internal sealed class ForegroundContextProvider
     {
         [DllImport("user32.dll")]
         internal static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetClipboardOwner();
 
         [DllImport("user32.dll")]
         internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);

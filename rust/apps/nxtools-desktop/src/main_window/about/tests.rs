@@ -581,3 +581,56 @@ fn material_about_uses_selected_public_surface_roles(cx: &mut gpui_kit::TestAppC
         }
     }
 }
+
+#[test]
+fn about_update_client_honors_global_and_site_network_policy() {
+    use nxtools_core::{
+        NetworkProxyMode, NetworkProxySettings, NetworkSettings, NetworkSiteProxyAction,
+        NetworkSiteProxyRule,
+    };
+    use nxtools_network::{NetworkPolicy, ResolvedSiteRoute};
+
+    let settings = NetworkSettings {
+        proxy: NetworkProxySettings {
+            mode: NetworkProxyMode::ManualHttp,
+            host: "127.0.0.1".into(),
+            port: 7890,
+        },
+        ..Default::default()
+    };
+    let policy = NetworkPolicy::new(settings).expect("manual proxy policy");
+    let snapshot = policy.snapshot().expect("snapshot");
+    assert_eq!(
+        snapshot.resolve_route_for_url_str(LATEST_RELEASE),
+        ResolvedSiteRoute::ManualHttp {
+            endpoint: "http://127.0.0.1:7890".into(),
+        }
+    );
+    assert!(
+        build_update_client(Some(&snapshot)).is_ok(),
+        "manual HTTP proxy policy must build update reqwest client cleanly"
+    );
+
+    let direct_rule_settings = NetworkSettings {
+        proxy: NetworkProxySettings {
+            mode: NetworkProxyMode::ManualHttp,
+            host: "127.0.0.1".into(),
+            port: 7890,
+        },
+        site_rules: vec![NetworkSiteProxyRule {
+            pattern: "api.github.com".into(),
+            action: NetworkSiteProxyAction::Direct,
+            enabled: true,
+        }],
+    };
+    let rule_policy = NetworkPolicy::new(direct_rule_settings).expect("site rule policy");
+    let rule_snapshot = rule_policy.snapshot().expect("rule snapshot");
+    assert_eq!(
+        rule_snapshot.resolve_route_for_url_str(LATEST_RELEASE),
+        ResolvedSiteRoute::Direct
+    );
+    assert!(
+        build_update_client(Some(&rule_snapshot)).is_ok(),
+        "site-rule policy must build update reqwest client cleanly"
+    );
+}

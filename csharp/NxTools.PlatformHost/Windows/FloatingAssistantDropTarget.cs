@@ -182,13 +182,35 @@ internal sealed class FloatingAssistantDropTarget : IFloatingAssistantDropTarget
         return new(text, url, html, image, imageFormat, files);
     }
 
-    private static string? Decode(byte[]? bytes, bool unicode)
+    internal static string? Decode(byte[]? bytes, bool unicode)
     {
         if (bytes is null) return null;
-        if (unicode && bytes.Length % 2 != 0) throw new InvalidDataException("drop_utf16");
+        int length;
+        if (unicode)
+        {
+            length = -1;
+            for (var index = 0; index + 1 < bytes.Length; index += 2)
+            {
+                if (bytes[index] == 0 && bytes[index + 1] == 0)
+                {
+                    length = index;
+                    break;
+                }
+            }
+            if (length < 0)
+            {
+                if (bytes.Length % 2 != 0) throw new InvalidDataException("drop_utf16");
+                length = bytes.Length;
+            }
+        }
+        else
+        {
+            var nul = Array.IndexOf(bytes, (byte)0);
+            length = nul >= 0 ? nul : bytes.Length;
+        }
+        if (length == 0) return null;
         Encoding encoding = unicode ? new UnicodeEncoding(false, false, true) : new UTF8Encoding(false, true);
-        var value = encoding.GetString(bytes).TrimEnd('\0');
-        if (value.Contains('\0')) throw new InvalidDataException("drop_embedded_nul");
+        var value = encoding.GetString(bytes, 0, length);
         return value.Length == 0 ? null : value;
     }
 

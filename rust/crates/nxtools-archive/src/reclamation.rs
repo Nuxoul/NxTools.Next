@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 const MAX_JOURNAL: usize = 32 << 20;
 const MAX_RECORD: usize = 65536;
+/// HZ5 whole-file Stored ZIP reclamation intentionally caps tracked files at 4096
+/// to bound durable recovery-journal growth and sparse-range release metadata,
+/// independent of ordinary extraction's `job_large_count` ceiling.
 const MAX_FILES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

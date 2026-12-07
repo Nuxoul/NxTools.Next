@@ -183,8 +183,8 @@ fn audit06_overlay_category_rows_and_search_follow_root(cx: &mut TestAppContext)
             .surface
             .debug_bounds("download-new-category-popover-content")
             .expect("bounded category content");
-        assert_eq!(shell.size.width + px(24.0 * ratio), px(320.0));
-        assert_eq!(shell.size.height + px(24.0 * ratio), px(240.0));
+        assert_eq!(shell.size.width + px(24.0 * ratio), px(CATEGORY_POPOVER_WIDTH));
+        assert_eq!(shell.size.height + px(24.0 * ratio), px(CATEGORY_POPOVER_HEIGHT));
         assert!(
             (row.size.height - px(34.0 * ratio)).abs() < px(0.5),
             "ordinary category row base={base}: {row:?}"
@@ -281,6 +281,7 @@ fn hls(count: usize) -> nxtools_download::DownloadMediaProbe {
                 subtitles_group: None,
             })
             .collect(),
+        audio_tracks: Vec::new(),
     })
 }
 

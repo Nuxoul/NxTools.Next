@@ -1,5 +1,9 @@
 use super::*;
 use crate::data_directory::{DataMigration, MigrationSlot};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::label::Label;
 
 #[derive(Clone)]
 pub(super) struct PendingDataPicker {
@@ -318,21 +322,174 @@ impl NetworkSettingsApplication {
                     self.release_data_picker(pending.view, Some("迁移运行环境不可用。".into()), cx);
                     return;
                 };
-                let Ok(mut slot) = slot.0.lock() else {
-                    self.release_data_picker(pending.view, Some("迁移状态不可用。".into()), cx);
-                    return;
-                };
-                if slot.is_some() {
-                    self.release_data_picker(
-                        pending.view,
-                        Some("已有数据迁移正在进行。".into()),
-                        cx,
-                    );
-                    return;
+                {
+                    let Ok(guard) = slot.0.lock() else {
+                        self.release_data_picker(pending.view, Some("迁移状态不可用。".into()), cx);
+                        return;
+                    };
+                    if guard.is_some() {
+                        self.release_data_picker(
+                            pending.view,
+                            Some("已有数据迁移正在进行。".into()),
+                            cx,
+                        );
+                        return;
+                    }
                 }
-                info!(event = "data_directory.migration.accepted", correlation_id = %id, "software data migration admitted; normal shutdown requested");
-                *slot = Some(migration);
-                cx.defer(|cx| cx.quit());
+                let destination_text = migration
+                    .destination
+                    .display()
+                    .to_string()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned();
+                let pending_migration = Rc::new(RefCell::new(Some(migration)));
+                let ok_migration = Rc::clone(&pending_migration);
+                let cancel_migration = Rc::clone(&pending_migration);
+                let app_handle = cx.entity().downgrade();
+                let cancel_app = app_handle.clone();
+                let ok_view = pending.view.clone();
+                let cancel_view = pending.view.clone();
+                let target_window = pending.window;
+                info!(
+                    event = "data_directory.migration.confirm_opened",
+                    correlation_id = %id,
+                    "software data destination validated; awaiting user confirmation"
+                );
+                cx.defer(move |cx| {
+                    let fallback_app = cancel_app.clone();
+                    let fallback_view = cancel_view.clone();
+                    let opened = target_window.update(cx, |_, window, cx| {
+                        window.open_dialog(cx, move |dialog, _, cx| {
+                            let dialog = dialog.bg(crate::theme::overlay_background(cx));
+                            let ok_migration = Rc::clone(&ok_migration);
+                            let cancel_migration = Rc::clone(&cancel_migration);
+                            let ok_app = app_handle.clone();
+                            let cancel_app = cancel_app.clone();
+                            let ok_view = ok_view.clone();
+                            let cancel_view = cancel_view.clone();
+                            let destination = destination_text.clone();
+                            dialog
+                                .title("确认迁移软件数据目录")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            Label::new(
+                                                "确认后 NxTools 将立即退出并在重启时迁移软件数据目录，未应用的全局设置草稿不会保存。",
+                                            )
+                                            .whitespace_normal(),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .font_family(
+                                                    crate::ui::typography::UI_MONO_FONT_FAMILY,
+                                                )
+                                                .text_xs()
+                                                .whitespace_normal()
+                                                .child(format!("目标目录：{destination}")),
+                                        )
+                                        .child(
+                                            Label::new(
+                                                "下载文件、独立剪贴板目录和索引服务数据不会移动，原目录将保留为备份。",
+                                            )
+                                            .text_xs()
+                                            .whitespace_normal(),
+                                        ),
+                                )
+                                .footer(
+                                    DialogFooter::new()
+                                        .child(
+                                            DialogClose::new().trigger(|button| {
+                                                button
+                                                    .debug_selector(|| {
+                                                        "data-directory-confirm-cancel".into()
+                                                    })
+                                                    .label("取消")
+                                            }),
+                                        )
+                                        .child(DialogAction::new().child(
+                                            Button::new("data-directory-confirm-ok")
+                                                .debug_selector(|| {
+                                                    "data-directory-confirm-ok".into()
+                                                })
+                                                .primary()
+                                                .label("确认迁移并退出"),
+                                        )),
+                                )
+                                .on_close(move |_, _, cx| {
+                                    if cancel_migration.borrow_mut().take().is_some() {
+                                        let cancel_app = cancel_app.clone();
+                                        let cancel_view = cancel_view.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = cancel_app.update(cx, |app, cx| {
+                                                info!(
+                                                    event = "data_directory.migration.confirm_cancelled",
+                                                    correlation_id = %id,
+                                                    "user cancelled software data migration confirmation"
+                                                );
+                                                app.release_data_picker(cancel_view, None, cx);
+                                            });
+                                        });
+                                    }
+                                })
+                                .on_ok(move |_, _, cx| {
+                                    let Some(migration) = ok_migration.borrow_mut().take() else {
+                                        return true;
+                                    };
+                                    let ok_app = ok_app.clone();
+                                    let ok_view = ok_view.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = ok_app.update(cx, |app, cx| {
+                                            let Some(slot) =
+                                                cx.try_global::<MigrationSlot>().cloned()
+                                            else {
+                                                app.release_data_picker(
+                                                    ok_view,
+                                                    Some("迁移运行环境不可用。".into()),
+                                                    cx,
+                                                );
+                                                return;
+                                            };
+                                            let Ok(mut guard) = slot.0.lock() else {
+                                                app.release_data_picker(
+                                                    ok_view,
+                                                    Some("迁移状态不可用。".into()),
+                                                    cx,
+                                                );
+                                                return;
+                                            };
+                                            if guard.is_some() {
+                                                app.release_data_picker(
+                                                    ok_view,
+                                                    Some("已有数据迁移正在进行。".into()),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            info!(
+                                                event = "data_directory.migration.accepted",
+                                                correlation_id = %id,
+                                                "software data migration confirmed; normal shutdown requested"
+                                            );
+                                            *guard = Some(migration);
+                                            cx.defer(|cx| cx.quit());
+                                        });
+                                    });
+                                    true
+                                })
+                        });
+                    });
+                    if opened.is_err() {
+                        let _ = fallback_app.update(cx, |app, cx| {
+                            app.release_data_picker(fallback_view, None, cx);
+                        });
+                    }
+                });
             }
             Err(message) => {
                 warn!(event = "data_directory.validation.failed", correlation_id = %id, "software data destination validation failed");
@@ -450,6 +607,87 @@ mod tests {
         );
         assert!(root.join("config.json").is_file());
         assert!(!root.join("cache/data-location.json").exists());
+        app.update(&mut surface, |app, cx| app.close_window(cx));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[gpui_kit::test]
+    fn data_directory_validation_opens_confirmation_dialog_before_quitting(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::apply_component_theme);
+        let slot = MigrationSlot::default();
+        cx.update(|cx| cx.set_global(slot.clone()));
+        let (app, root, _) = super::super::tests::application_fixture(cx, "data-dir-confirm");
+        let target_temp = tempfile::tempdir().expect("target tempdir");
+        let install_temp = tempfile::tempdir().expect("install tempdir");
+        let target_dir = target_temp.path().join("migrated-target");
+        let install_dir = install_temp.path().join("install");
+        std::fs::create_dir_all(&target_dir).expect("empty target");
+        std::fs::create_dir_all(&install_dir).expect("install dir");
+        let source_paths = nxtools_core::AppPaths {
+            config_dir: root.clone(),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            log_dir: root.join("logs"),
+        };
+        std::fs::create_dir_all(&source_paths.data_dir).expect("data dir");
+        std::fs::create_dir_all(&source_paths.cache_dir).expect("cache dir");
+        std::fs::create_dir_all(&source_paths.log_dir).expect("log dir");
+        app.update(cx, |app, cx| {
+            app.data_paths = Some(source_paths.clone());
+            app.open_window(cx);
+        });
+        cx.run_until_parked();
+        let (handle, view) = cx.read(|cx| {
+            let app = app.read(cx);
+            (
+                app.window.expect("window"),
+                app.settings_view.clone().expect("view"),
+            )
+        });
+        let mut surface = VisualTestContext::from_window(handle, cx);
+        surface.simulate_resize(size(px(720.0), px(480.0)));
+        let pending = PendingDataPicker {
+            id: uuid::Uuid::new_v4(),
+            view: view.downgrade(),
+            window: handle,
+            started_at: Instant::now(),
+            validating: true,
+        };
+        let migration = DataMigration::prepare(source_paths, &target_dir, &install_dir, pending.id)
+            .expect("prepared migration");
+        app.update(&mut surface, |app, cx| {
+            app.pending_data_directory = Some(pending.clone());
+            app.draft_busy.set(true);
+            app.complete_data_validation(pending, Ok(migration), cx);
+        });
+        surface.run_until_parked();
+        surface.refresh().expect("render confirmation dialog");
+
+        // Must NOT immediately commit migration or quit before user confirms.
+        assert!(
+            slot.0.lock().expect("slot").is_none(),
+            "migration slot must remain empty until user clicks confirm"
+        );
+        let cancel_bounds = surface
+            .debug_bounds("data-directory-confirm-cancel")
+            .expect("confirmation dialog cancel button");
+        assert!(
+            surface.debug_bounds("data-directory-confirm-ok").is_some(),
+            "confirmation dialog confirm button"
+        );
+        surface.simulate_click(cancel_bounds.center(), Default::default());
+        surface.run_until_parked();
+        assert!(
+            slot.0.lock().expect("slot").is_none(),
+            "cancelling dialog must leave migration slot empty"
+        );
+        assert!(
+            !view.read_with(&surface, |view, _| view.saving || view.draft_busy.get()),
+            "cancelling dialog releases busy state"
+        );
         app.update(&mut surface, |app, cx| app.close_window(cx));
         std::fs::remove_dir_all(root).expect("cleanup");
     }

@@ -46,6 +46,26 @@ pub(super) fn options(prepare_material: bool, cx: &App) -> WindowOptions {
     }
 }
 
+pub(super) fn open_from_template(
+    application: Entity<ExtensionApplication>,
+    template: nxtools_extensions::Handler,
+    name: String,
+    description: String,
+    cx: &mut App,
+) -> anyhow::Result<AnyWindowHandle> {
+    open_target(
+        application,
+        None,
+        None,
+        Some(super::workflow_editor::StarterSeed {
+            handler: template,
+            name,
+            description,
+        }),
+        cx,
+    )
+}
+
 pub(in crate::main_window) fn open(
     application: Entity<ExtensionApplication>,
     package: Option<InstalledPackage>,
@@ -65,7 +85,7 @@ pub(in crate::main_window) fn open(
     } else {
         None
     };
-    open_target(application, package, handler_id, cx)
+    open_target(application, package, handler_id, None, cx)
 }
 
 pub(in crate::main_window) fn open_for_handler(
@@ -84,13 +104,14 @@ pub(in crate::main_window) fn open_for_handler(
                     && matches!(handler.action, DeclarativeAction::Workflow { .. })),
         "workflow editor target is unavailable"
     );
-    open_target(application, Some(package), Some(handler_id), cx)
+    open_target(application, Some(package), Some(handler_id), None, cx)
 }
 
 fn open_target(
     application: Entity<ExtensionApplication>,
     package: Option<InstalledPackage>,
     handler_id: Option<String>,
+    starter: Option<super::workflow_editor::StarterSeed>,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
     let target = package
@@ -113,7 +134,17 @@ fn open_target(
     let platform = application.read(cx).window_platform();
     let handle = cx.open_window(options(platform.is_some(), cx), move |window, cx| {
         window.set_window_title("功能编辑器 — NxTools");
-        let surface = cx.new(|cx| Surface::new(application, package, handler_id, correlation, window, cx));
+        let surface = cx.new(|cx| {
+            Surface::new(
+                application,
+                package,
+                handler_id,
+                starter,
+                correlation,
+                window,
+                cx,
+            )
+        });
         let editor = surface.read(cx).editor.downgrade();
         window.on_window_should_close(cx, move |window, cx| native_close_requested(editor.clone(), window, cx));
         cx.new(|cx| gpui_kit::base::Root::new(surface, window, cx))
@@ -200,12 +231,20 @@ impl Surface {
         application: Entity<ExtensionApplication>,
         package: Option<InstalledPackage>,
         handler_id: Option<String>,
+        starter: Option<super::workflow_editor::StarterSeed>,
         correlation: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| {
-            WorkflowEditor::new_for_handler(application.clone(), package, handler_id, window, cx)
+            WorkflowEditor::new_with_seed(
+                application.clone(),
+                package,
+                handler_id,
+                starter,
+                window,
+                cx,
+            )
         });
         let events = cx.subscribe_in(
             &editor,

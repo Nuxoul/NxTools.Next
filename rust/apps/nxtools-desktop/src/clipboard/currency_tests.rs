@@ -232,3 +232,158 @@ fn currency_catalog_clipboard_won_and_dollar_aliases_share_one_local_notice(
     });
     worker.shutdown().expect("shutdown");
 }
+
+#[gpui_kit::test]
+fn currency_tool_copy_result_action_and_yen_config_prevent_popup_loop(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().expect("currency copy fixture");
+    let worker = ClipboardCaptureWorkerHandle::spawn(
+        dir.path().join("history.db"),
+        dir.path().join("images"),
+        nxtools_clipboard::ClipboardRetentionPolicy {
+            max_items: 100,
+            retention_days: 30,
+        },
+        1_000,
+    )
+    .expect("worker");
+    let (platform, endpoint) = nxtools_ipc::platform_bridge(64);
+    endpoint.set_connected_for_contract_test(true);
+    let notifications = cx.update(|cx| cx.new(|_| NotificationCenter::default()));
+    let mut config = AppConfig::default();
+    config.clipboard.currency_conversion.enabled = true;
+    config.clipboard.currency_conversion.target = "CNY".into();
+    config.clipboard.currency_conversion.yen_symbol_currency = nxtools_core::YenSymbolCurrency::Jpy;
+    let path = dir.path().join("config.json");
+    config.save_to(&path).expect("config");
+    let owner = cx.update(|cx| {
+        cx.new(|cx| {
+            ClipboardApplication::new(
+                worker.clone(),
+                Rc::new(platform),
+                config,
+                path,
+                notifications.clone(),
+                cx,
+            )
+        })
+    });
+    let now = nxtools_ipc::unix_time_ms();
+    cx.update(|cx| {
+        owner.update(cx, |owner, _| {
+            owner.currency.rates = Some(RateSnapshot {
+                version: 2,
+                provider: "fawazahmed0 Currency API".into(),
+                date: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                fetched_at: now,
+                names: [
+                    ("CNY".into(), "Chinese Yuan".into()),
+                    ("JPY".into(), "Japanese Yen".into()),
+                    ("USD".into(), "US Dollar".into()),
+                ]
+                .into(),
+                rates: [("CNY".into(), 1.0), ("JPY".into(), 20.0), ("USD".into(), 0.14)].into(),
+            });
+        });
+    });
+
+    // With yen_symbol_currency=JPY, "¥12,800" converts 12800 JPY -> 640.00 CNY and exposes "复制结果" action.
+    cx.update(|cx| {
+        owner.update(cx, |owner, cx| {
+            owner.handle_platform_event(PlatformEvent::ClipboardCaptured(capture("¥12,800")), cx);
+        });
+    });
+    cx.run_until_parked();
+    let (notice_id, notice_gen) = cx.read(|cx| {
+        let items = notifications.read(cx).items();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].message.contains("12800 JPY ≈ 640.00 CNY"));
+        assert_eq!(
+            items[0].action.as_ref().map(|action| action.label.as_ref()),
+            Some("复制结果")
+        );
+        (items[0].id.clone(), items[0].generation())
+    });
+
+    // Invoke "复制结果" via NotificationCenter -> dispatches PasteTextCommand without triggering a second popup.
+    let action = cx
+        .update(|cx| {
+            notifications.update(cx, |center, cx| {
+                center.invoke_action(notice_id.as_ref(), notice_gen, 0, cx)
+            })
+        })
+        .expect("copy result action");
+    let window = cx.add_empty_window();
+    window.update(|window, cx| action.invoke(window, cx));
+    window.run_until_parked();
+
+    let mut copied_text = None;
+    while let Ok(env) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(PlatformCommand::PasteText(cmd)) =
+            env.message
+        {
+            assert!(!cmd.paste_after_write);
+            copied_text = Some(cmd.text);
+        }
+    }
+    let copied_text = copied_text.expect("PasteText command for copied currency result");
+    assert_eq!(copied_text, "640.00 CNY");
+
+    // Simulate clipboard echo of the copied result (even after changing target to USD) -> must NOT re-trigger popup loop!
+    cx.update(|cx| {
+        owner.update(cx, |owner, cx| {
+            owner.config.clipboard.currency_conversion.target = "USD".into();
+            owner.handle_platform_event(
+                PlatformEvent::ClipboardCaptured(capture(&copied_text)),
+                cx,
+            );
+            owner.handle_currency_capture(&copied_text, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let active_items = notifications
+            .read(cx)
+            .items()
+            .iter()
+            .filter(|item| !item.exiting)
+            .count();
+        assert_eq!(active_items, 0, "copied result must not re-trigger currency popup");
+    });
+
+    worker.shutdown().expect("shutdown");
+}
+
+#[gpui_kit::test]
+fn currency_tool_copy_result_failure_rolls_back_capture_suppression(cx: &mut TestAppContext) {
+    let (_dir, owner, notifications, worker) = fixture(cx);
+    cx.update(|cx| {
+        owner.update(cx, |owner, cx| {
+            // Platform bridge in fixture(cx) is disconnected, so send_command_with_id_correlated fails.
+            owner.copy_currency_result("640.00 CNY".into(), cx);
+            assert!(
+                owner.capture_suppression.is_none(),
+                "failed copy_currency_result must roll back capture_suppression"
+            );
+            assert!(
+                owner.currency.suppressed_copy.is_none(),
+                "failed copy_currency_result must clear suppressed_copy"
+            );
+
+            // Subsequent normal clipboard capture must not be swallowed for 10 seconds.
+            owner.handle_platform_event(PlatformEvent::ClipboardCaptured(capture("5CAD")), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let notices = notifications.read(cx).items();
+        assert_eq!(
+            notices.len(),
+            1,
+            "normal clipboard copy after failed copy_currency_result must not be swallowed"
+        );
+        assert!(notices[0].message.contains("25.00 CNY"));
+    });
+    worker.shutdown().expect("shutdown");
+}

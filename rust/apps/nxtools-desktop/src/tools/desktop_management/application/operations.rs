@@ -30,6 +30,7 @@ impl PendingItemAction {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct OriginUpdate {
     pub basket: Uuid,
     pub add: Vec<(String, PathBuf)>,
@@ -87,6 +88,7 @@ impl DesktopManagementApplication {
             self.picker_receipt = None;
             self.directory_selection = Some((id, None));
             self.fail("Windows 平台未连接或繁忙，无法打开目录选择器。", cx);
+            self.flush_pending_metadata_edits(cx);
         }
         cx.notify();
     }
@@ -259,6 +261,7 @@ impl DesktopManagementApplication {
                 }
                 owner.restore_scan = None;
                 if !owner.settings.baskets.iter().any(|item| item.id == basket) {
+                    owner.flush_pending_metadata_edits(cx);
                     return;
                 }
                 match result {
@@ -274,7 +277,10 @@ impl DesktopManagementApplication {
                         });
                         owner.begin_move(paths, destination, source_hwnd, Some(basket), cx);
                     }
-                    Err(_) => owner.fail("无法读取收纳目录，收纳筐已保留。", cx),
+                    Err(_) => {
+                        owner.fail("无法读取收纳目录，收纳筐已保留。", cx);
+                        owner.flush_pending_metadata_edits(cx);
+                    }
                 }
             });
         })
@@ -487,6 +493,7 @@ impl DesktopManagementApplication {
                     );
                     self.fail("重命名未能完成，请重试。", cx);
                     self.refresh(basket, cx);
+                    self.flush_pending_metadata_edits(cx);
                     self.resume_drawer_retracts(cx);
                     return true;
                 };
@@ -502,17 +509,15 @@ impl DesktopManagementApplication {
                     DesktopItemActionOutcome::Completed => {
                         self.error = None;
                         let new_name = command.new_name;
-                        if self.editing.is_none() {
-                            self.edit(
-                                Edit::ItemRenamed {
-                                    basket,
-                                    old_name,
-                                    new_name,
-                                },
-                                Uuid::new_v4(),
-                                cx,
-                            );
-                        }
+                        self.edit(
+                            Edit::ItemRenamed {
+                                basket,
+                                old_name,
+                                new_name,
+                            },
+                            Uuid::new_v4(),
+                            cx,
+                        );
                         self.refresh(basket, cx);
                     }
                     DesktopItemActionOutcome::AlreadyExists => {
@@ -562,6 +567,7 @@ impl DesktopManagementApplication {
                     );
                     self.fail("删除未能完成，请重试。", cx);
                     self.refresh(basket, cx);
+                    self.flush_pending_metadata_edits(cx);
                     self.resume_drawer_retracts(cx);
                     return true;
                 };
@@ -607,6 +613,7 @@ impl DesktopManagementApplication {
                 self.refresh(basket, cx);
             }
         }
+        self.flush_pending_metadata_edits(cx);
         self.resume_drawer_retracts(cx);
         cx.notify();
         true
@@ -957,9 +964,10 @@ impl DesktopManagementApplication {
             } else {
                 self.restore_plan = None;
             }
-        } else if !origin_updates.is_empty() && self.editing.is_none() {
+        } else if !origin_updates.is_empty() {
             self.edit(Edit::RecordOrigins(origin_updates), Uuid::new_v4(), cx);
         }
+        self.flush_pending_metadata_edits(cx);
         self.resume_drawer_retracts(cx);
         self.pump_dirty_shortcut_sync(cx);
         cx.notify();
@@ -974,6 +982,7 @@ impl DesktopManagementApplication {
         self.restore_plan = None;
         self.progress = None;
         self.fail(message, cx);
+        self.flush_pending_metadata_edits(cx);
         self.resume_drawer_retracts(cx);
     }
 }

@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use aes::Aes128;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit, generic_array::GenericArray};
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE,
-    ETAG, HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE, REFERER,
+    ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, COOKIE, ETAG, HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE, REFERER,
+    USER_AGENT,
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use thiserror::Error;
@@ -32,6 +33,7 @@ use nxtools_core::{NetworkProxyMode, NetworkSettings};
 
 pub(crate) mod segmented;
 mod web_page;
+pub(crate) use web_page::probe_returns_unexpected_web_page;
 
 const PROBE_RANGE: &str = "bytes=0-0";
 const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,6 +42,127 @@ const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A usable response may briefly collect complementary headers, never wait a full stalled request.
 const PROBE_COMPANION_GRACE: Duration = Duration::from_millis(350);
+const BROWSER_FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn request_has_header(request: &DownloadRequest, name: &str) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case(name))
+}
+
+fn should_retry_with_browser_headers(request: &DownloadRequest, status: StatusCode) -> bool {
+    if !matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED
+    ) {
+        return false;
+    }
+    if request_has_header(request, "sec-fetch-mode")
+        && request_has_header(request, "sec-fetch-dest")
+    {
+        return false;
+    }
+    status == StatusCode::PRECONDITION_FAILED
+        || request.referrer.is_some()
+        || request.source_page.is_some()
+        || !request_has_header(request, "user-agent")
+}
+
+fn infer_sec_fetch_site(target_url: &str, referrer: Option<&str>) -> &'static str {
+    let Some(referrer) = referrer else {
+        return "none";
+    };
+    let (Ok(target), Ok(origin)) = (url::Url::parse(target_url), url::Url::parse(referrer)) else {
+        return "cross-site";
+    };
+    if target.scheme() == origin.scheme()
+        && target.host_str() == origin.host_str()
+        && target.port_or_known_default() == origin.port_or_known_default()
+    {
+        return "same-origin";
+    }
+    if let (Some(target_host), Some(origin_host)) = (target.host_str(), origin.host_str()) {
+        let same_site = target_host
+            .rsplit('.')
+            .take(2)
+            .eq(origin_host.rsplit('.').take(2));
+        if same_site {
+            return "same-site";
+        }
+    }
+    "cross-site"
+}
+
+fn infer_sec_fetch_dest_mode(
+    target_url: &str,
+    file_name: Option<&str>,
+) -> (&'static str, &'static str) {
+    let candidate = file_name
+        .map(str::to_owned)
+        .or_else(|| {
+            url::Url::parse(target_url)
+                .ok()
+                .and_then(|parsed| parsed.path_segments()?.next_back().map(str::to_owned))
+        })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ext = std::path::Path::new(&candidate)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    match ext {
+        "mp4" | "m4v" | "webm" | "mkv" | "mov" | "ts" | "m4s" | "m3u8" | "mpd" => {
+            ("video", "no-cors")
+        }
+        "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wav" | "opus" => ("audio", "no-cors"),
+        _ => ("document", "navigate"),
+    }
+}
+
+fn apply_browser_fallback_headers(
+    mut builder: reqwest::RequestBuilder,
+    request: &DownloadRequest,
+    target_url: &str,
+) -> reqwest::RequestBuilder {
+    let fallback_referrer = request.referrer.as_deref().or_else(|| {
+        request
+            .source_page
+            .as_ref()
+            .map(|page| page.url.trim())
+            .filter(|url| !url.is_empty())
+    });
+    if request.referrer.is_none()
+        && let Some(referrer) = fallback_referrer
+        && let Ok(mut parsed) = url::Url::parse(referrer)
+    {
+        parsed.set_fragment(None);
+        builder = builder.header(REFERER, parsed.as_str());
+    }
+    if !request_has_header(request, "user-agent") {
+        builder = builder.header(USER_AGENT, BROWSER_FALLBACK_USER_AGENT);
+    }
+    if !request_has_header(request, "accept") {
+        builder = builder.header(ACCEPT, "*/*");
+    }
+    if !request_has_header(request, "accept-language") {
+        builder = builder.header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8");
+    }
+    let (dest, mode) = infer_sec_fetch_dest_mode(target_url, request.file_name.as_deref());
+    if !request_has_header(request, "sec-fetch-dest") {
+        builder = builder.header("Sec-Fetch-Dest", dest);
+    }
+    if !request_has_header(request, "sec-fetch-mode") {
+        builder = builder.header("Sec-Fetch-Mode", mode);
+    }
+    if !request_has_header(request, "sec-fetch-site") {
+        builder = builder.header(
+            "Sec-Fetch-Site",
+            infer_sec_fetch_site(target_url, fallback_referrer),
+        );
+    }
+    builder
+}
 
 /// Publish a completed artifact without replacing a destination created after admission.
 #[cfg(windows)]
@@ -104,6 +227,7 @@ pub(crate) struct HttpConnectionScope {
 pub struct HttpDownloadClient {
     client: Client,
     stall_timeout: Duration,
+    network_snapshot: NetworkOperationSnapshot,
     network_proxy_mode: NetworkProxyMode,
     network_proxy_source: &'static str,
     certificate_policy: DownloadCertificatePolicy,
@@ -197,6 +321,7 @@ impl HttpDownloadClient {
         Ok(Self {
             client,
             stall_timeout,
+            network_snapshot: network.clone(),
             network_proxy_mode: network.mode(),
             network_proxy_source: network.source(),
             certificate_policy,
@@ -204,8 +329,7 @@ impl HttpDownloadClient {
                 generation: 0,
                 route: network.route_key(),
                 certificate_invalid: certificate_policy == DownloadCertificatePolicy::AcceptInvalid,
-                system_client: (network.mode() == NetworkProxyMode::System)
-                    .then(uuid::Uuid::new_v4),
+                system_client: network.uses_system_proxy().then(uuid::Uuid::new_v4),
             },
             #[cfg(test)]
             injected_artifact_fault: None,
@@ -281,6 +405,10 @@ impl HttpDownloadClient {
     }
 
     fn observe_response(&self, response: &Response, response_ms: u64) -> DownloadServerObservation {
+        let effective_mode = self
+            .network_snapshot
+            .resolve_route_for_url(response.url())
+            .mode();
         DownloadServerObservation {
             host: response
                 .url()
@@ -288,9 +416,11 @@ impl HttpDownloadClient {
                 .expect("HTTP response host")
                 .to_owned(),
             peer_ip: response.remote_addr().map(|peer| peer.ip()),
-            route_kind: match self.network_proxy_mode {
+            route_kind: match effective_mode {
                 NetworkProxyMode::Direct => DownloadRouteKind::Direct,
-                NetworkProxyMode::ManualHttp => DownloadRouteKind::ManualProxy,
+                NetworkProxyMode::ManualHttp | NetworkProxyMode::ManualSocks5 => {
+                    DownloadRouteKind::ManualProxy
+                }
                 NetworkProxyMode::System => DownloadRouteKind::SystemPolicy,
             },
             response_ms,
@@ -355,6 +485,7 @@ impl HttpDownloadClient {
             }
             None => None,
         };
+        let ranged_probe_timed_out = ranged_result.is_none();
         let mut ranged_failure = None;
         let ranged = match ranged_result {
             Some((result, elapsed_ms)) => {
@@ -396,10 +527,20 @@ impl HttpDownloadClient {
             return Err(ranged_failure
                 .unwrap_or(HttpDownloadError::Status(StatusCode::BAD_GATEWAY.as_u16())));
         }
-        let valid_range = ranged.as_ref().is_some_and(valid_probe_range);
+        let range_confirmed = ranged.as_ref().is_some_and(valid_probe_range);
         let range_metadata = ranged.as_ref().map(ProbeMetadata::from_response);
         let fallback_metadata = fallback.as_ref().map(ProbeMetadata::from_response);
         let head_metadata = head.as_ref().map(ProbeMetadata::from_response);
+        // When the companion Range GET exceeded the grace window (rather than returning 200 or an
+        // explicit error), honor an explicit HEAD `Accept-Ranges: bytes` + non-zero Content-Length
+        // instead of silently downgrading to non-resumable single-stream.
+        let head_advertises_ranges = ranged_probe_timed_out
+            && head_metadata.as_ref().is_some_and(|meta| {
+                meta.advertises_ranges
+                    && !meta.denies_ranges
+                    && meta.content_length.is_some_and(|length| length > 0)
+            });
+        let supports_ranges = range_confirmed || head_advertises_ranges;
         let metadata = [head_metadata, range_metadata, fallback_metadata]
             .into_iter()
             .flatten()
@@ -442,8 +583,8 @@ impl HttpDownloadClient {
                 metadata.content_disposition.as_deref(),
                 &final_url,
             )),
-            total_bytes: metadata.total_bytes(valid_range),
-            supports_ranges: valid_range,
+            total_bytes: metadata.total_bytes(supports_ranges),
+            supports_ranges,
             content_type: metadata.content_type,
             validator: ResourceValidator {
                 etag: metadata.etag,
@@ -645,15 +786,38 @@ impl HttpDownloadClient {
         segment_url: &str,
         staging_path: &PathBuf,
         control: &DownloadTransferControl,
+        on_progress: F,
+    ) -> Result<HlsSegmentDownloadOutcome, HttpDownloadError>
+    where
+        F: FnMut(u64),
+    {
+        self.download_hls_resource(
+            request,
+            segment_url,
+            None,
+            staging_path,
+            control,
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn download_hls_resource<F>(
+        &self,
+        request: &DownloadRequest,
+        resource_url: &str,
+        byte_range: Option<crate::hls::HlsByteRange>,
+        staging_path: &PathBuf,
+        control: &DownloadTransferControl,
         mut on_progress: F,
     ) -> Result<HlsSegmentDownloadOutcome, HttpDownloadError>
     where
         F: FnMut(u64),
     {
-        let mut segment_request = request.clone();
-        segment_request.source_url = segment_url.to_owned();
-        segment_request.media = None;
-        segment_request.validate()?;
+        let mut resource_request = request.clone();
+        resource_request.source_url = resource_url.to_owned();
+        resource_request.media = None;
+        resource_request.validate()?;
         remove_file_if_exists(staging_path).await?;
         let mut directives = control.subscribe();
         match *directives.borrow() {
@@ -662,27 +826,78 @@ impl HttpDownloadClient {
             TransferDirective::Cancel => return Ok(HlsSegmentDownloadOutcome::Cancelled),
         }
         let _active_transfer = control.statistics.worker();
-        let response_request = self.send(Method::GET, &segment_request, false);
-        tokio::pin!(response_request);
-        let mut response = tokio::select! {
-            biased;
-            changed = directives.changed() => {
-                let _ = changed;
-                return Ok(match *directives.borrow() {
-                    TransferDirective::Cancel => HlsSegmentDownloadOutcome::Cancelled,
-                    TransferDirective::Pause | TransferDirective::Running => HlsSegmentDownloadOutcome::Paused,
-                });
-            }
-            result = &mut response_request => result?,
-            _ = tokio::time::sleep(self.stall_timeout) => {
-                return Err(HttpDownloadError::Stalled {
-                    timeout_ms: duration_millis(self.stall_timeout),
-                });
+        let mut response = {
+            let response_request = async {
+                match byte_range {
+                    Some(range) => {
+                        let end_byte = range
+                            .offset
+                            .checked_add(range.length.saturating_sub(1))
+                            .ok_or(HttpDownloadError::LengthOverflow)?;
+                        self.send_range(
+                            &resource_request,
+                            resource_url,
+                            range.offset,
+                            end_byte,
+                            &ResourceValidator::default(),
+                            false,
+                        )
+                        .await
+                    }
+                    None => self.send(Method::GET, &resource_request, false).await,
+                }
+            };
+            tokio::pin!(response_request);
+            tokio::select! {
+                biased;
+                changed = directives.changed() => {
+                    let _ = changed;
+                    return Ok(match *directives.borrow() {
+                        TransferDirective::Cancel => HlsSegmentDownloadOutcome::Cancelled,
+                        TransferDirective::Pause | TransferDirective::Running => HlsSegmentDownloadOutcome::Paused,
+                    });
+                }
+                result = &mut response_request => result?,
+                _ = tokio::time::sleep(self.stall_timeout) => {
+                    return Err(HttpDownloadError::Stalled {
+                        timeout_ms: duration_millis(self.stall_timeout),
+                    });
+                }
             }
         };
-        if !response.status().is_success() {
-            return Err(HttpDownloadError::Status(response.status().as_u16()));
+        let status = response.status();
+        if !status.is_success() {
+            return Err(HttpDownloadError::Status(status.as_u16()));
         }
+        let mut skip_prefix = match (byte_range, status) {
+            (Some(range), StatusCode::PARTIAL_CONTENT) => {
+                if let Some(raw_content_range) = response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                {
+                    let (actual_start, actual_end, _) = parse_content_range(raw_content_range)
+                        .ok_or_else(|| {
+                            HttpDownloadError::MalformedContentRange(raw_content_range.to_owned())
+                        })?;
+                    let expected_end = range.offset + range.length - 1;
+                    if actual_start != range.offset || actual_end != expected_end {
+                        return Err(HttpDownloadError::ContentRangeMismatch {
+                            expected_start: range.offset,
+                            expected_end,
+                            expected_total: actual_end + 1,
+                            actual_start,
+                            actual_end,
+                            actual_total: actual_end + 1,
+                        });
+                    }
+                }
+                0_u64
+            }
+            (Some(range), _) => range.offset,
+            (None, _) => 0_u64,
+        };
+        let target_bytes = byte_range.map(|range| range.length);
         let mut output = tokio::io::BufWriter::with_capacity(
             256 * 1024,
             tokio::fs::OpenOptions::new()
@@ -693,6 +908,9 @@ impl HttpDownloadClient {
         );
         let mut downloaded_bytes = 0_u64;
         loop {
+            if target_bytes.is_some_and(|expected| downloaded_bytes >= expected) {
+                break;
+            }
             let next_chunk = response.chunk();
             tokio::pin!(next_chunk);
             let chunk = tokio::select! {
@@ -718,9 +936,28 @@ impl HttpDownloadClient {
             let Some(chunk) = chunk else {
                 break;
             };
-            let chunk_len =
-                u64::try_from(chunk.len()).map_err(|_| HttpDownloadError::LengthOverflow)?;
-            let bandwidth = control.acquire_bandwidth(chunk_len);
+            let mut slice = chunk.as_ref();
+            if skip_prefix > 0 {
+                let to_skip =
+                    usize::try_from(skip_prefix.min(slice.len() as u64)).unwrap_or(slice.len());
+                skip_prefix -= to_skip as u64;
+                slice = &slice[to_skip..];
+                if slice.is_empty() {
+                    continue;
+                }
+            }
+            if let Some(expected) = target_bytes {
+                let remaining = expected.saturating_sub(downloaded_bytes);
+                let keep =
+                    usize::try_from(remaining.min(slice.len() as u64)).unwrap_or(slice.len());
+                slice = &slice[..keep];
+            }
+            if slice.is_empty() {
+                continue;
+            }
+            let slice_len =
+                u64::try_from(slice.len()).map_err(|_| HttpDownloadError::LengthOverflow)?;
+            let bandwidth = control.acquire_bandwidth(slice_len);
             tokio::pin!(bandwidth);
             tokio::select! {
                 biased;
@@ -737,16 +974,26 @@ impl HttpDownloadClient {
                 }
                 () = &mut bandwidth => {}
             }
-            output.write_all(&chunk).await?;
-            control.statistics.add_bytes(chunk.len() as u64);
+            output.write_all(slice).await?;
+            control.statistics.add_bytes(slice_len);
             // Flush per chunk: cancellation and checkpoint cleanup observe the
             // staging file on disk, so buffered bytes must reach the filesystem
             // as they arrive rather than waiting for segment completion.
             output.flush().await?;
             downloaded_bytes = downloaded_bytes
-                .checked_add(chunk_len)
+                .checked_add(slice_len)
                 .ok_or(HttpDownloadError::LengthOverflow)?;
             on_progress(downloaded_bytes);
+        }
+        if let Some(expected) = target_bytes
+            && downloaded_bytes != expected
+        {
+            drop(output);
+            remove_file_if_exists(staging_path).await?;
+            return Err(HttpDownloadError::LengthMismatch {
+                expected_bytes: expected,
+                downloaded_bytes,
+            });
         }
         if downloaded_bytes == 0 {
             drop(output);
@@ -1194,11 +1441,12 @@ impl HttpDownloadClient {
         }
     }
 
-    async fn send(
+    async fn send_once(
         &self,
         method: Method,
         request: &DownloadRequest,
         range_probe: bool,
+        browser_fallback: bool,
     ) -> Result<Response, HttpDownloadError> {
         #[cfg(test)]
         let fixture_started = Instant::now();
@@ -1216,6 +1464,9 @@ impl HttpDownloadClient {
         if let Some(referrer) = request.referrer.as_deref() {
             builder = builder.header(REFERER, referrer);
         }
+        if browser_fallback {
+            builder = apply_browser_fallback_headers(builder, request, &request.source_url);
+        }
         if range_probe {
             builder = builder.header(RANGE, PROBE_RANGE);
         }
@@ -1230,7 +1481,34 @@ impl HttpDownloadClient {
         Ok(response)
     }
 
-    async fn send_range(
+    async fn send(
+        &self,
+        method: Method,
+        request: &DownloadRequest,
+        range_probe: bool,
+    ) -> Result<Response, HttpDownloadError> {
+        let response = self
+            .send_once(method.clone(), request, range_probe, false)
+            .await?;
+        let status = response.status();
+        if !should_retry_with_browser_headers(request, status) {
+            return Ok(response);
+        }
+        drop(response);
+        let retry = self.send_once(method, request, range_probe, true).await?;
+        info!(
+            event = "download.http.browser_header_fallback",
+            initial_status = status.as_u16(),
+            retry_status = retry.status().as_u16(),
+            succeeded = retry.status().is_success(),
+            ranged = range_probe,
+            "retried refused download request with browser-style headers"
+        );
+        Ok(retry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_range_once(
         &self,
         request: &DownloadRequest,
         final_url: &str,
@@ -1238,6 +1516,7 @@ impl HttpDownloadClient {
         end_byte: u64,
         validator: &ResourceValidator,
         use_if_range: bool,
+        browser_fallback: bool,
     ) -> Result<Response, HttpDownloadError> {
         let mut builder = self.client.get(final_url);
         for header in &request.headers {
@@ -1253,6 +1532,9 @@ impl HttpDownloadClient {
         if let Some(referrer) = request.referrer.as_deref() {
             builder = builder.header(REFERER, referrer);
         }
+        if browser_fallback {
+            builder = apply_browser_fallback_headers(builder, request, final_url);
+        }
         builder = builder
             .header(ACCEPT_ENCODING, "identity")
             .header(RANGE, format!("bytes={start_byte}-{end_byte}"));
@@ -1263,6 +1545,149 @@ impl HttpDownloadClient {
             .send()
             .await
             .map_err(|error| self.client_error(error))
+    }
+
+    async fn send_range(
+        &self,
+        request: &DownloadRequest,
+        final_url: &str,
+        start_byte: u64,
+        end_byte: u64,
+        validator: &ResourceValidator,
+        use_if_range: bool,
+    ) -> Result<Response, HttpDownloadError> {
+        let response = self
+            .send_range_once(
+                request,
+                final_url,
+                start_byte,
+                end_byte,
+                validator,
+                use_if_range,
+                false,
+            )
+            .await?;
+        let status = response.status();
+        if !should_retry_with_browser_headers(request, status) {
+            return Ok(response);
+        }
+        drop(response);
+        let retry = self
+            .send_range_once(
+                request,
+                final_url,
+                start_byte,
+                end_byte,
+                validator,
+                use_if_range,
+                true,
+            )
+            .await?;
+        info!(
+            event = "download.http.browser_header_fallback",
+            initial_status = status.as_u16(),
+            retry_status = retry.status().as_u16(),
+            succeeded = retry.status().is_success(),
+            ranged = true,
+            "retried refused range request with browser-style headers"
+        );
+        Ok(retry)
+    }
+
+    pub(crate) fn stall_timeout_duration(&self) -> Duration {
+        self.stall_timeout
+    }
+
+    pub(crate) fn client_error_pub(&self, error: reqwest::Error) -> HttpDownloadError {
+        self.client_error(error)
+    }
+
+    pub(crate) async fn send_validated_range_stream(
+        &self,
+        request: &DownloadRequest,
+        final_url: &str,
+        start_byte: u64,
+        end_byte: u64,
+        expected_total: u64,
+        validator: &ResourceValidator,
+    ) -> Result<Response, HttpDownloadError> {
+        let use_if_range = validator.if_range().is_some();
+        let response = tokio::time::timeout(
+            self.stall_timeout,
+            self.send_range(
+                request,
+                final_url,
+                start_byte,
+                end_byte,
+                validator,
+                use_if_range,
+            ),
+        )
+        .await
+        .map_err(|_| HttpDownloadError::Stalled {
+            timeout_ms: duration_millis(self.stall_timeout),
+        })??;
+        validate_segment_response(
+            &response,
+            start_byte,
+            end_byte,
+            expected_total,
+            validator,
+            use_if_range,
+        )?;
+        Ok(response)
+    }
+
+    pub(crate) async fn fetch_validated_range_bytes(
+        &self,
+        request: &DownloadRequest,
+        final_url: &str,
+        start_byte: u64,
+        end_byte: u64,
+        expected_total: u64,
+        validator: &ResourceValidator,
+    ) -> Result<Vec<u8>, HttpDownloadError> {
+        let expected_len = end_byte
+            .checked_sub(start_byte)
+            .and_then(|diff| diff.checked_add(1))
+            .ok_or(HttpDownloadError::LengthOverflow)?;
+        let mut response = self
+            .send_validated_range_stream(
+                request,
+                final_url,
+                start_byte,
+                end_byte,
+                expected_total,
+                validator,
+            )
+            .await?;
+        let mut buffer =
+            Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(262_144));
+        while let Some(chunk) = tokio::time::timeout(self.stall_timeout, response.chunk())
+            .await
+            .map_err(|_| HttpDownloadError::Stalled {
+                timeout_ms: duration_millis(self.stall_timeout),
+            })?
+            .map_err(|error| self.client_error(error))?
+        {
+            let next_len = (buffer.len() as u64)
+                .checked_add(chunk.len() as u64)
+                .ok_or(HttpDownloadError::LengthOverflow)?;
+            if next_len > expected_len {
+                return Err(HttpDownloadError::LengthMismatch {
+                    expected_bytes: expected_len,
+                    downloaded_bytes: next_len,
+                });
+            }
+            buffer.extend_from_slice(&chunk);
+        }
+        if buffer.len() as u64 != expected_len {
+            return Err(HttpDownloadError::LengthMismatch {
+                expected_bytes: expected_len,
+                downloaded_bytes: buffer.len() as u64,
+            });
+        }
+        Ok(buffer)
     }
 
     fn client_error(&self, error: reqwest::Error) -> HttpDownloadError {
@@ -1354,7 +1779,8 @@ pub(crate) async fn decrypt_hls_aes128_segment(
     let cleanup_plaintext_path = plaintext_path.clone();
     let control = control.clone();
     let result = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
+        use std::io::{BufReader, BufWriter, Read, Write};
+        const HLS_DECRYPT_IO_BUFFER_BYTES: usize = 64 * 1024;
 
         let ciphertext_bytes = std::fs::metadata(&ciphertext_path)?.len();
         if ciphertext_bytes == 0 || ciphertext_bytes % 16 != 0 {
@@ -1362,11 +1788,15 @@ pub(crate) async fn decrypt_hls_aes128_segment(
                 actual_bytes: ciphertext_bytes,
             });
         }
-        let mut input = std::fs::File::open(&ciphertext_path)?;
-        let mut output = std::fs::OpenOptions::new()
+        let mut input = BufReader::with_capacity(
+            HLS_DECRYPT_IO_BUFFER_BYTES,
+            std::fs::File::open(&ciphertext_path)?,
+        );
+        let output_file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&plaintext_path)?;
+        let mut output = BufWriter::with_capacity(HLS_DECRYPT_IO_BUFFER_BYTES, output_file);
         let mut decryptor = cbc::Decryptor::<Aes128>::new((&key).into(), (&iv).into());
         let block_count = ciphertext_bytes / 16;
         let mut plaintext_bytes = 0_u64;
@@ -1413,7 +1843,8 @@ pub(crate) async fn decrypt_hls_aes128_segment(
             return Err(HttpDownloadError::EmptyHlsSegment);
         }
         output.flush()?;
-        output.sync_all()?;
+        let output_file = output.into_inner().map_err(|error| error.into_error())?;
+        output_file.sync_all()?;
         Ok(HlsSegmentDownloadOutcome::Completed {
             downloaded_bytes: plaintext_bytes,
         })
@@ -1515,6 +1946,10 @@ impl DownloadTransferControl {
             self.global_rate_limiter.acquire(byte_count),
             self.task_rate_limiter.acquire(byte_count)
         );
+    }
+
+    pub(crate) async fn acquire_bandwidth_pub(&self, byte_count: u64) {
+        self.acquire_bandwidth(byte_count).await;
     }
 
     pub(crate) async fn wait_for_stop_or_timeout(
@@ -1708,11 +2143,25 @@ struct ProbeMetadata {
     etag: Option<String>,
     last_modified: Option<String>,
     advertises_ranges: bool,
+    denies_ranges: bool,
 }
 
 impl ProbeMetadata {
     fn from_response(response: &Response) -> Self {
         let headers = response.headers();
+        let mut advertises_ranges = false;
+        let mut denies_ranges = false;
+        for value in headers.get_all(reqwest::header::ACCEPT_RANGES) {
+            if let Ok(text) = value.to_str() {
+                for token in text.split(',').map(str::trim) {
+                    if token.eq_ignore_ascii_case("none") {
+                        denies_ranges = true;
+                    } else if token.eq_ignore_ascii_case("bytes") {
+                        advertises_ranges = true;
+                    }
+                }
+            }
+        }
         Self {
             content_length: header_u64(headers.get(CONTENT_LENGTH)),
             content_range_total: headers
@@ -1723,14 +2172,13 @@ impl ProbeMetadata {
             content_disposition: header_string(headers.get(CONTENT_DISPOSITION)),
             etag: header_string(headers.get(ETAG)),
             last_modified: header_string(headers.get(LAST_MODIFIED)),
-            advertises_ranges: headers
-                .get(reqwest::header::ACCEPT_RANGES)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case("bytes")),
+            advertises_ranges: advertises_ranges && !denies_ranges,
+            denies_ranges,
         }
     }
 
     fn merge(self, fallback: Self) -> Self {
+        let denies_ranges = self.denies_ranges || fallback.denies_ranges;
         Self {
             content_length: self.content_length.or(fallback.content_length),
             content_range_total: self.content_range_total.or(fallback.content_range_total),
@@ -1738,7 +2186,9 @@ impl ProbeMetadata {
             content_disposition: self.content_disposition.or(fallback.content_disposition),
             etag: self.etag.or(fallback.etag),
             last_modified: self.last_modified.or(fallback.last_modified),
-            advertises_ranges: self.advertises_ranges || fallback.advertises_ranges,
+            advertises_ranges: !denies_ranges
+                && (self.advertises_ranges || fallback.advertises_ranges),
+            denies_ranges,
         }
     }
 
@@ -1938,6 +2388,81 @@ mod tests {
 
         assert_eq!(outcome, HlsSegmentDownloadOutcome::Paused);
         assert!(!plaintext_path.exists());
+    }
+
+    #[tokio::test]
+    async fn aes128_cbc_buffered_io_decrypts_multi_buffer_payloads_and_rejects_bad_padding() {
+        use cbc::cipher::BlockEncryptMut;
+
+        let directory = tempfile::tempdir().expect("create buffered AES fixture directory");
+        let key = [0x11_u8; 16];
+        let iv = hls_sequence_iv(42);
+        // Test both 1-byte PKCS#7 padding and full 16-byte PKCS#7 padding across >128KiB payloads.
+        for plaintext_len in [140 * 1024 + 15, 140 * 1024] {
+            let plaintext = (0..plaintext_len)
+                .map(|index| u8::try_from((index * 31 + 7) % 251).expect("byte"))
+                .collect::<Vec<_>>();
+            let padding = 16 - (plaintext.len() % 16);
+            let mut padded = plaintext.clone();
+            padded.resize(
+                plaintext.len() + padding,
+                u8::try_from(padding).expect("pad"),
+            );
+            let mut encryptor = cbc::Encryptor::<Aes128>::new((&key).into(), (&iv).into());
+            let mut ciphertext = Vec::with_capacity(padded.len());
+            for chunk in padded.chunks_exact(16) {
+                let mut block = GenericArray::clone_from_slice(chunk);
+                encryptor.encrypt_block_mut(&mut block);
+                ciphertext.extend_from_slice(&block);
+            }
+            let ciphertext_path = directory.path().join(format!("multi-{plaintext_len}.enc"));
+            let plaintext_path = directory
+                .path()
+                .join(format!("multi-{plaintext_len}.plain"));
+            tokio::fs::write(&ciphertext_path, &ciphertext)
+                .await
+                .expect("write multi-block ciphertext");
+
+            let outcome = decrypt_hls_aes128_segment(
+                &ciphertext_path,
+                &plaintext_path,
+                key,
+                iv,
+                &DownloadTransferControl::new(),
+            )
+            .await
+            .expect("buffered AES-128 decryption must succeed");
+            assert_eq!(
+                outcome,
+                HlsSegmentDownloadOutcome::Completed {
+                    downloaded_bytes: u64::try_from(plaintext.len()).expect("length")
+                }
+            );
+            let actual = tokio::fs::read(&plaintext_path)
+                .await
+                .expect("read decrypted multi-block plaintext");
+            assert_eq!(actual, plaintext);
+
+            // Corrupt the last ciphertext block so PKCS#7 padding validation fails.
+            let mut bad_ciphertext = ciphertext;
+            *bad_ciphertext.last_mut().expect("non-empty ciphertext") ^= 0xFF;
+            let bad_cipher_path = directory.path().join(format!("bad-{plaintext_len}.enc"));
+            let bad_plain_path = directory.path().join(format!("bad-{plaintext_len}.plain"));
+            tokio::fs::write(&bad_cipher_path, &bad_ciphertext)
+                .await
+                .expect("write bad ciphertext");
+            let error = decrypt_hls_aes128_segment(
+                &bad_cipher_path,
+                &bad_plain_path,
+                key,
+                iv,
+                &DownloadTransferControl::new(),
+            )
+            .await
+            .expect_err("corrupted PKCS#7 padding must fail");
+            assert!(matches!(error, HttpDownloadError::InvalidHlsPadding));
+            assert!(!bad_plain_path.exists());
+        }
     }
 
     #[test]
@@ -2189,7 +2714,13 @@ fn validate_segment_response(
         });
     }
     let expected_length = expected_end - expected_start + 1;
-    if let Some(actual_length) = response.content_length()
+    let actual_length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .or_else(|| response.content_length());
+    if let Some(actual_length) = actual_length
         && actual_length != expected_length
     {
         return Err(HttpDownloadError::ContentLengthMismatch {
@@ -2217,16 +2748,7 @@ fn validate_response_validator(
     response: &Response,
     expected: &ResourceValidator,
 ) -> Result<(), HttpDownloadError> {
-    let selected = expected
-        .if_range()
-        .or_else(|| expected.etag.as_deref().map(|value| ("etag", value)))
-        .or_else(|| {
-            expected
-                .last_modified
-                .as_deref()
-                .map(|value| ("last_modified", value))
-        });
-    if let Some((validator, value)) = selected {
+    if let Some((validator, value)) = expected.if_range() {
         let name = if validator == "etag" {
             ETAG
         } else {

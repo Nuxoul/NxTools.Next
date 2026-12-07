@@ -18,8 +18,12 @@ internal sealed record ArchivePickerCommand {
     }
 }
 internal sealed record ArchiveOwnedPickerResult(uint Version,Guid OperationId,Guid SessionId,ulong Generation,string[] Paths,bool Cancelled,string? Code=null,int? NativeErrorCode=null) {
-    internal const int MaxPaths=32;
-    internal const int MaxPathBytes=131072;
-    internal static bool SelectionValid(string[] paths)=>paths.Length<=MaxPaths && paths.All(ArchiveJobWire.PathValid) && paths.Sum(System.Text.Encoding.UTF8.GetByteCount)<=MaxPathBytes;
+    internal const int MaxPaths=4096;
+    internal const int MaxPathBytes=262144;
+    internal static bool SelectionValid(string[] paths) {
+        if(paths.Length>MaxPaths || !paths.All(ArchiveJobWire.PathValid) || paths.Sum(System.Text.Encoding.UTF8.GetByteCount)>MaxPathBytes)return false;
+        var probe=new ArchiveOwnedPickerResult(1,Guid.Empty,Guid.Empty,ulong.MaxValue,paths,false).Envelope();
+        return JsonSerializer.SerializeToUtf8Bytes(probe,JsonDefaults.Options).Length<=ProtocolConstants.MaxFrameBytes;
+    }
     internal ProtocolEnvelope Envelope()=>ProtocolEnvelope.Create("platform_event",new{@event="archive_picker",data=this},OperationId);
 }

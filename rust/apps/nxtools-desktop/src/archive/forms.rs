@@ -1338,10 +1338,13 @@ impl OperationForm {
         }
         if result.validate().is_err()
             || result.paths.is_empty()
-            || result.paths.len() > 32
+            || result.paths.len() > nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
             || result.paths.iter().any(|p| !valid_job_path(p))
         {
-            self.error = Some("选择结果无效或超过 32 个来源；未丢弃或添加任何输入。".into());
+            self.error = Some(format!(
+                "选择结果无效或超过 {} 个来源；未丢弃或添加任何输入。",
+                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
+            ));
             cx.notify();
             return;
         }
@@ -1418,22 +1421,20 @@ impl OperationForm {
         cx.notify();
     }
     pub(super) fn enumerate_sources(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let max_sources = nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS;
         let within_limit = match &self.draft {
-            Draft::Create(draft) => draft.sources.len() + paths.len() <= 32,
+            Draft::Create(draft) => draft.sources.len() + paths.len() <= max_sources,
             Draft::Modify(draft) if draft.action == ArchiveJobModifyAction::ReplaceContent => {
                 paths.len() == 1
             }
             _ => return,
         };
         if !within_limit {
-            self.error = Some(
-                if matches!(self.draft, Draft::Create(_)) {
-                    "最多选择 32 个来源；本次未添加任何来源，未静默截断。请分批选择。"
-                } else {
-                    "替换内容只能选择一个普通文件；未更改任何来源。"
-                }
-                .into(),
-            );
+            self.error = Some(if matches!(self.draft, Draft::Create(_)) {
+                format!("最多选择 {max_sources} 个来源；本次未添加任何来源，未静默截断。请分批选择。")
+            } else {
+                "替换内容只能选择一个普通文件；未更改任何来源。".into()
+            });
             return;
         }
         self.enumeration_cancel.store(true, Ordering::Release);
@@ -1455,7 +1456,11 @@ impl OperationForm {
                     Ok(sources) => {
                         if let Draft::Create(draft)=&mut form.draft {
                             let roots = draft.sources.iter().chain(&sources).map(|source| source.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
-                            if !intake::valid_source_roots(roots.iter().map(String::as_str), 32, None) {form.error=Some("来源重复、重叠或超出预算；本次未添加任何输入。".into());}
+                            if !intake::valid_source_roots(
+                                roots.iter().map(String::as_str),
+                                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS,
+                                None,
+                            ) {form.error=Some("来源重复、重叠或超出预算；本次未添加任何输入。".into());}
                             else {draft.sources.extend(sources);form.revalidate(cx);}
                         }
                         else if let Draft::Modify(draft) = &mut form.draft {
@@ -1708,11 +1713,23 @@ impl OperationForm {
                     Field::new()
                         .label("添加文件或文件夹")
                         .description(if draft.browser.format == "SevenZ" {
-                            format!("已选 {} / 31 个来源；总大小未知。仅添加到当前目录，保留原压缩包支持的加密设置。", draft.added.len())
+                            format!(
+                                "已选 {} / {} 个来源；总大小未知。仅添加到当前目录，保留原压缩包支持的加密设置。",
+                                draft.added.len(),
+                                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
+                            )
                         } else if matches!(draft.browser.format.as_str(), "Tar" | "TarGz" | "TarXz") {
-                            format!("已选 {} / 31 个来源；总大小未知。仅添加到当前目录。新增项使用上方说明的规范化元数据，不加密。", draft.added.len())
+                            format!(
+                                "已选 {} / {} 个来源；总大小未知。仅添加到当前目录。新增项使用上方说明的规范化元数据，不加密。",
+                                draft.added.len(),
+                                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
+                            )
                         } else {
-                            format!("已选 {} / 31 个来源；总大小未知。仅添加到当前目录。新增文件使用 Deflate，不加密；原有条目的压缩与加密记录保持不变。", draft.added.len())
+                            format!(
+                                "已选 {} / {} 个来源；总大小未知。仅添加到当前目录。普通 ZIP 新增文件使用 Deflate；加密 ZIP 新增文件沿用原密码以 AES-256 加密，原有条目的压缩与加密记录保持不变。",
+                                draft.added.len(),
+                                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
+                            )
                         })
                         .child(
                             div()
@@ -1988,8 +2005,9 @@ fn choice(
     })
 }
 fn source_metadata(paths: Vec<String>, cancel: &AtomicBool) -> Result<Vec<DraftSource>, String> {
-    if !intake::valid_source_roots(paths.iter().map(String::as_str), 32, None) {
-        return Err("请选择 1–32 个来源。".into());
+    let max_sources = nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS;
+    if !intake::valid_source_roots(paths.iter().map(String::as_str), max_sources, None) {
+        return Err(format!("请选择 1–{max_sources} 个来源。"));
     }
     let mut sources = Vec::with_capacity(paths.len());
     let mut names = std::collections::HashSet::new();

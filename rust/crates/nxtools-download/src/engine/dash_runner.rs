@@ -953,6 +953,16 @@ pub(crate) async fn run_dash_task(
         },
         true,
     );
+    let final_path = {
+        let mut tasks = inner.lock_tasks()?;
+        let state = tasks
+            .get_mut(&task_id)
+            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+        let resolved = super::task_mutation::resolve_commit_final_path(state, final_path);
+        state.transfer.final_path = Some(resolved.clone());
+        inner.persist(state)?;
+        resolved
+    };
     info!(event = "download.dash_finalize.stage", %correlation_id, ?task_id, stage = "publishing", "DASH finalization stage changed");
     if let Err(error) = http
         .commit_prepared(PreparedDownload {

@@ -1,23 +1,44 @@
 // HLS media transfer runner: playlist planning/compatibility, per-segment
 // workers with keyed retry, encryption handling and cancel-artifact cleanup.
 use super::*;
+use crate::DownloadServerObservation;
 
-pub(crate) async fn run_hls_task(
-    inner: Arc<DownloadEngineInner>,
+struct HlsTrackTransferOutcome {
+    completed_segments: usize,
+    paused: bool,
+    cancelled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_hls_playlist_plan(
+    inner: &Arc<DownloadEngineInner>,
     task_id: DownloadTaskId,
     correlation_id: uuid::Uuid,
     request: &DownloadRequest,
     playlist_url: &str,
+    is_audio: bool,
     http: &HttpDownloadClient,
-) -> Result<(), DownloadEngineError> {
-    let started_at = Instant::now();
-    let stored_plan = match inner.store.load_hls_transfer_plan(task_id) {
+    started_at: Instant,
+) -> Result<
+    (
+        crate::hls::HlsMediaPlaylist,
+        DownloadServerObservation,
+        Option<crate::storage::StoredHlsTransferPlan>,
+    ),
+    DownloadEngineError,
+> {
+    let stored_plan = match if is_audio {
+        inner.store.load_hls_audio_transfer_plan(task_id)
+    } else {
+        inner.store.load_hls_transfer_plan(task_id)
+    } {
         Ok(plan) => plan,
         Err(error) => {
             info!(
                 event = "download.hls_playlist.started",
                 %correlation_id,
                 ?task_id,
+                is_audio,
                 source = "checkpoint",
                 "HLS media playlist resolution started"
             );
@@ -25,6 +46,7 @@ pub(crate) async fn run_hls_task(
                 event = "download.hls_playlist.failed",
                 %correlation_id,
                 ?task_id,
+                is_audio,
                 source = "checkpoint",
                 error_kind = "storage",
                 elapsed_ms = started_at.elapsed().as_millis(),
@@ -42,6 +64,7 @@ pub(crate) async fn run_hls_task(
         event = "download.hls_playlist.started",
         %correlation_id,
         ?task_id,
+        is_audio,
         source = playlist_source,
         "HLS media playlist resolution started"
     );
@@ -53,6 +76,7 @@ pub(crate) async fn run_hls_task(
             event = "download.hls_playlist.failed",
             %correlation_id,
             ?task_id,
+            is_audio,
             source = playlist_source,
             error_kind = "invalid_checkpoint",
             elapsed_ms = started_at.elapsed().as_millis(),
@@ -68,6 +92,7 @@ pub(crate) async fn run_hls_task(
                     event = "download.hls_playlist.failed",
                     %correlation_id,
                     ?task_id,
+                    is_audio,
                     source = playlist_source,
                     error_kind = error.kind(),
                     retryable = error.is_retryable_transfer(),
@@ -83,6 +108,7 @@ pub(crate) async fn run_hls_task(
                 event = "download.hls_playlist.failed",
                 %correlation_id,
                 ?task_id,
+                is_audio,
                 source = "network_revalidation",
                 error_kind = "hls_resource_changed",
                 elapsed_ms = started_at.elapsed().as_millis(),
@@ -90,14 +116,21 @@ pub(crate) async fn run_hls_task(
             );
             return Err(HttpDownloadError::HlsResourceChanged.into());
         }
-        if let Err(error) = inner
-            .store
-            .refresh_hls_transfer_plan_urls(task_id, &playlist)
-        {
+        let refreshed = if is_audio {
+            inner
+                .store
+                .refresh_hls_audio_transfer_plan_urls(task_id, &playlist)
+        } else {
+            inner
+                .store
+                .refresh_hls_transfer_plan_urls(task_id, &playlist)
+        };
+        if let Err(error) = refreshed {
             warn!(
                 event = "download.hls_playlist.failed",
                 %correlation_id,
                 ?task_id,
+                is_audio,
                 source = "network_revalidation",
                 error_kind = "storage",
                 elapsed_ms = started_at.elapsed().as_millis(),
@@ -107,11 +140,17 @@ pub(crate) async fn run_hls_task(
         }
         "network_revalidation"
     } else {
-        if let Err(error) = inner.store.save_hls_transfer_plan(task_id, &playlist) {
+        let saved = if is_audio {
+            inner.store.save_hls_audio_transfer_plan(task_id, &playlist)
+        } else {
+            inner.store.save_hls_transfer_plan(task_id, &playlist)
+        };
+        if let Err(error) = saved {
             warn!(
                 event = "download.hls_playlist.failed",
                 %correlation_id,
                 ?task_id,
+                is_audio,
                 source = "network",
                 error_kind = "storage",
                 elapsed_ms = started_at.elapsed().as_millis(),
@@ -123,6 +162,7 @@ pub(crate) async fn run_hls_task(
             event = "download.hls_transfer_plan.created",
             %correlation_id,
             ?task_id,
+            is_audio,
             segment_count = playlist.segments.len(),
             "HLS media transfer plan persisted"
         );
@@ -132,6 +172,7 @@ pub(crate) async fn run_hls_task(
         event = "download.hls_playlist.completed",
         %correlation_id,
         ?task_id,
+        is_audio,
         source,
         segment_count = playlist.segments.len(),
         route_kind = server_observation.route_kind.diagnostic_name(),
@@ -140,6 +181,714 @@ pub(crate) async fn run_hls_task(
         elapsed_ms = started_at.elapsed().as_millis(),
         "HLS media playlist resolved and persisted"
     );
+    Ok((playlist, server_observation, stored_plan))
+}
+
+fn save_hls_checkpoint(
+    inner: &DownloadEngineInner,
+    task_id: DownloadTaskId,
+    is_audio: bool,
+    segment_index: u32,
+    state: DownloadSegmentState,
+    downloaded_bytes: u64,
+) -> Result<(), DownloadEngineError> {
+    if is_audio {
+        inner.store.save_hls_audio_segment_checkpoint(
+            task_id,
+            segment_index,
+            state,
+            downloaded_bytes,
+        )?;
+    } else {
+        inner
+            .store
+            .save_hls_segment_checkpoint(task_id, segment_index, state, downloaded_bytes)?;
+    }
+    Ok(())
+}
+
+fn hls_init_segment_path(working_directory: &Path, is_audio: bool, map_slot: u32) -> PathBuf {
+    let prefix = if is_audio { "audio-" } else { "" };
+    working_directory.join(format!("{prefix}init-{map_slot:04}.mp4"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_hls_map_artifacts(
+    http: &HttpDownloadClient,
+    inner: &Arc<DownloadEngineInner>,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    request: &DownloadRequest,
+    control: &DownloadTransferControl,
+    working_directory: &Path,
+    playlist: &crate::hls::HlsMediaPlaylist,
+    is_audio: bool,
+    durable_completed_bytes: &Arc<AtomicU64>,
+    key_cache: &HlsKeyCache,
+) -> Result<Option<TransferDirective>, DownloadEngineError> {
+    let prefix = if is_audio { "audio-" } else { "" };
+    let mut seen_slots = HashSet::new();
+    let mut unique_maps = Vec::new();
+    for segment in &playlist.segments {
+        if let Some(map) = segment.map.as_ref()
+            && seen_slots.insert(map.map_slot)
+        {
+            unique_maps.push(map);
+        }
+    }
+    for map in unique_maps {
+        if let Some(directive) = hls_stop_directive(control) {
+            return Ok(Some(directive));
+        }
+        let is_encrypted = !map.encryption.is_none();
+        let target_path = hls_init_segment_path(working_directory, is_audio, map.map_slot);
+        match tokio::fs::metadata(&target_path).await {
+            Ok(metadata)
+                if metadata.len() > 0
+                    && map.byte_range.is_none_or(|range| {
+                        if is_encrypted {
+                            range.length >= metadata.len() && range.length - metadata.len() <= 16
+                        } else {
+                            metadata.len() == range.length
+                        }
+                    }) =>
+            {
+                let total_bytes = durable_completed_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        current.checked_add(metadata.len())
+                    })
+                    .map(|previous| previous + metadata.len())
+                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                let mut tasks = inner.lock_tasks()?;
+                let state = tasks
+                    .get_mut(&task_id)
+                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                state.transfer.downloaded_bytes = total_bytes;
+                inner.persist(state)?;
+                continue;
+            }
+            Ok(_) => {
+                remove_async_file_if_exists(&target_path).await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let staging_path = working_directory.join(format!("{prefix}init-{:04}.part", map.map_slot));
+        let ciphertext_path =
+            working_directory.join(format!("{prefix}init-{:04}.enc", map.map_slot));
+        let mut attempt = 1_u32;
+        let outcome = loop {
+            let result = download_hls_map_attempt(
+                http,
+                request,
+                map,
+                &staging_path,
+                &ciphertext_path,
+                control,
+                key_cache,
+            )
+            .await;
+            match result {
+                Err(error) if should_retry_transfer(attempt, &error) => {
+                    let delay = transfer_retry_delay(attempt);
+                    let _ = remove_async_file_if_exists(&staging_path).await;
+                    let _ = remove_async_file_if_exists(&ciphertext_path).await;
+                    warn!(
+                        event = "download.hls_map_retry.scheduled",
+                        %correlation_id,
+                        ?task_id,
+                        is_audio,
+                        map_slot = map.map_slot,
+                        failed_attempt = attempt,
+                        next_attempt = attempt + 1,
+                        delay_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "transient HLS initialization map failure scheduled for retry"
+                    );
+                    attempt += 1;
+                    let _ = control.wait_for_stop_or_timeout(delay).await;
+                }
+                other => break other,
+            }
+        };
+        match outcome {
+            Ok(HlsSegmentDownloadOutcome::Completed { downloaded_bytes }) => {
+                let _ = remove_async_file_if_exists(&ciphertext_path).await;
+                tokio::fs::rename(&staging_path, &target_path).await?;
+                let total_bytes = durable_completed_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        current.checked_add(downloaded_bytes)
+                    })
+                    .map(|previous| previous + downloaded_bytes)
+                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                let mut tasks = inner.lock_tasks()?;
+                let state = tasks
+                    .get_mut(&task_id)
+                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                state.transfer.downloaded_bytes = total_bytes;
+                inner.persist(state)?;
+            }
+            Ok(HlsSegmentDownloadOutcome::Paused) => {
+                let _ = remove_async_file_if_exists(&staging_path).await;
+                let _ = remove_async_file_if_exists(&ciphertext_path).await;
+                return Ok(Some(TransferDirective::Pause));
+            }
+            Ok(HlsSegmentDownloadOutcome::Cancelled) => {
+                let _ = remove_async_file_if_exists(&staging_path).await;
+                let _ = remove_async_file_if_exists(&ciphertext_path).await;
+                return Ok(Some(TransferDirective::Cancel));
+            }
+            Err(error) => {
+                let _ = remove_async_file_if_exists(&staging_path).await;
+                let _ = remove_async_file_if_exists(&ciphertext_path).await;
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn download_hls_map_attempt(
+    http: &HttpDownloadClient,
+    request: &DownloadRequest,
+    map: &crate::hls::HlsMapSegment,
+    staging_path: &PathBuf,
+    ciphertext_path: &PathBuf,
+    control: &DownloadTransferControl,
+    key_cache: &HlsKeyCache,
+) -> Result<HlsSegmentDownloadOutcome, HttpDownloadError> {
+    let crate::hls::HlsSegmentEncryption::Aes128 {
+        key_url,
+        key_slot,
+        explicit_iv,
+    } = &map.encryption
+    else {
+        return http
+            .download_hls_resource(
+                request,
+                &map.url,
+                map.byte_range,
+                staging_path,
+                control,
+                |_| {},
+            )
+            .await;
+    };
+    let iv = explicit_iv.ok_or(HttpDownloadError::HlsResourceChanged)?;
+    let cache = key_cache
+        .get(key_slot)
+        .ok_or(HttpDownloadError::HlsResourceChanged)?;
+    let key = {
+        let mut cached = cache.lock().await;
+        if let Some(key) = *cached {
+            key
+        } else {
+            match http.fetch_hls_aes128_key(request, key_url, control).await? {
+                HlsKeyFetchOutcome::Loaded(key) => {
+                    *cached = Some(key);
+                    key
+                }
+                HlsKeyFetchOutcome::Paused => return Ok(HlsSegmentDownloadOutcome::Paused),
+                HlsKeyFetchOutcome::Cancelled => {
+                    return Ok(HlsSegmentDownloadOutcome::Cancelled);
+                }
+            }
+        }
+    };
+    let downloaded = http
+        .download_hls_resource(
+            request,
+            &map.url,
+            map.byte_range,
+            ciphertext_path,
+            control,
+            |_| {},
+        )
+        .await?;
+    if !matches!(downloaded, HlsSegmentDownloadOutcome::Completed { .. }) {
+        return Ok(downloaded);
+    }
+    let decrypted =
+        decrypt_hls_aes128_segment(ciphertext_path, staging_path, key, iv, control).await;
+    match tokio::fs::remove_file(ciphertext_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    decrypted
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transfer_hls_track(
+    inner: &Arc<DownloadEngineInner>,
+    http: &HttpDownloadClient,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    request: &DownloadRequest,
+    control: &DownloadTransferControl,
+    working_directory: &Path,
+    playlist: &crate::hls::HlsMediaPlaylist,
+    stored_plan: Option<&crate::storage::StoredHlsTransferPlan>,
+    is_audio: bool,
+    durable_completed_bytes: &Arc<AtomicU64>,
+) -> Result<HlsTrackTransferOutcome, DownloadEngineError> {
+    let key_cache = Arc::new(
+        playlist
+            .segments
+            .iter()
+            .flat_map(|segment| {
+                let seg_slot = match segment.encryption {
+                    crate::hls::HlsSegmentEncryption::Aes128 { key_slot, .. } => Some(key_slot),
+                    crate::hls::HlsSegmentEncryption::None => None,
+                };
+                let map_slot = segment.map.as_ref().and_then(|map| match map.encryption {
+                    crate::hls::HlsSegmentEncryption::Aes128 { key_slot, .. } => Some(key_slot),
+                    crate::hls::HlsSegmentEncryption::None => None,
+                });
+                seg_slot.into_iter().chain(map_slot)
+            })
+            .map(|key_slot| {
+                (
+                    key_slot,
+                    Arc::new(tokio::sync::Mutex::new(None::<[u8; 16]>)),
+                )
+            })
+            .collect::<HashMap<_, _>>(),
+    );
+    if let Some(directive) = ensure_hls_map_artifacts(
+        http,
+        inner,
+        task_id,
+        correlation_id,
+        request,
+        control,
+        working_directory,
+        playlist,
+        is_audio,
+        durable_completed_bytes,
+        &key_cache,
+    )
+    .await?
+    {
+        return Ok(HlsTrackTransferOutcome {
+            completed_segments: 0,
+            paused: directive == TransferDirective::Pause,
+            cancelled: directive == TransferDirective::Cancel,
+        });
+    }
+    let track_prefix: &'static str = if is_audio { "audio-" } else { "" };
+    let stored_segments = stored_plan
+        .map(|plan| {
+            plan.segments
+                .iter()
+                .map(|segment| (segment.media.index, segment.clone()))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_else(|| {
+            playlist
+                .segments
+                .iter()
+                .map(|segment| {
+                    (
+                        segment.index,
+                        crate::storage::StoredHlsSegment {
+                            media: segment.clone(),
+                            downloaded_bytes: 0,
+                            state: DownloadSegmentState::Waiting,
+                        },
+                    )
+                })
+                .collect()
+        });
+    let mut completed_segments = 0_usize;
+    let mut adopted_segments = 0_usize;
+    let mut reset_segments = 0_usize;
+    let mut pending_segments = VecDeque::new();
+    for segment in &playlist.segments {
+        let checkpoint = stored_segments.get(&segment.index).ok_or_else(|| {
+            DownloadEngineError::Runtime(format!(
+                "persisted HLS segment {} is missing",
+                segment.index
+            ))
+        })?;
+        let completed_path =
+            working_directory.join(format!("{track_prefix}{:08}.segment", segment.index));
+        match tokio::fs::metadata(&completed_path).await {
+            Ok(metadata)
+                if metadata.len() > 0
+                    && (checkpoint.state != DownloadSegmentState::Completed
+                        || checkpoint.downloaded_bytes == metadata.len()) =>
+            {
+                durable_completed_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        current.checked_add(metadata.len())
+                    })
+                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                completed_segments = completed_segments.saturating_add(1);
+                if checkpoint.state != DownloadSegmentState::Completed
+                    || checkpoint.downloaded_bytes != metadata.len()
+                {
+                    save_hls_checkpoint(
+                        inner,
+                        task_id,
+                        is_audio,
+                        segment.index,
+                        DownloadSegmentState::Completed,
+                        metadata.len(),
+                    )?;
+                    adopted_segments = adopted_segments.saturating_add(1);
+                }
+                continue;
+            }
+            Ok(_) => {
+                tokio::fs::remove_file(&completed_path).await?;
+                reset_segments = reset_segments.saturating_add(1);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        save_hls_checkpoint(
+            inner,
+            task_id,
+            is_audio,
+            segment.index,
+            DownloadSegmentState::Waiting,
+            0,
+        )?;
+        pending_segments.push_back(segment.clone());
+    }
+    if adopted_segments > 0 {
+        control.statistics.invalidate();
+    }
+    if adopted_segments > 0 || reset_segments > 0 {
+        info!(
+            event = "download.hls_checkpoints.reconciled",
+            %correlation_id,
+            ?task_id,
+            is_audio,
+            adopted_segments,
+            reset_segments,
+            segment_count = playlist.segments.len(),
+            "HLS segment checkpoints reconciled with durable artifacts"
+        );
+    }
+    let active_progress = Arc::new(Mutex::new(HashMap::<u32, u64>::new()));
+    let active_connections = Arc::new(AtomicU16::new(0));
+    let max_connections = usize::from(request.connection_limit.unwrap_or(1).clamp(1, 64));
+    let mut transfers = tokio::task::JoinSet::new();
+    while transfers.len() < max_connections
+        && let Some(segment) = pending_segments.pop_front()
+    {
+        save_hls_checkpoint(
+            inner,
+            task_id,
+            is_audio,
+            segment.index,
+            DownloadSegmentState::Active,
+            0,
+        )?;
+        spawn_hls_segment_transfer(
+            &mut transfers,
+            inner,
+            http,
+            task_id,
+            correlation_id,
+            request,
+            control,
+            working_directory,
+            track_prefix,
+            durable_completed_bytes,
+            &active_progress,
+            &active_connections,
+            &key_cache,
+            segment,
+        );
+    }
+    let mut paused = false;
+    let mut cancelled = false;
+    let mut first_error = None;
+    while let Some(joined) = transfers.join_next().await {
+        let (segment, staging_path, completed_path, outcome) =
+            joined.map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
+        active_progress
+            .lock()
+            .map_err(|_| DownloadEngineError::LockPoisoned)?
+            .remove(&segment.index);
+        match outcome {
+            Ok(HlsSegmentDownloadOutcome::Completed { downloaded_bytes }) => {
+                tokio::fs::rename(&staging_path, &completed_path).await?;
+                save_hls_checkpoint(
+                    inner,
+                    task_id,
+                    is_audio,
+                    segment.index,
+                    DownloadSegmentState::Completed,
+                    downloaded_bytes,
+                )?;
+                let completed_bytes = durable_completed_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        current.checked_add(downloaded_bytes)
+                    })
+                    .map(|previous| previous + downloaded_bytes)
+                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                completed_segments = completed_segments.saturating_add(1);
+                let mut tasks = inner.lock_tasks()?;
+                let state = tasks
+                    .get_mut(&task_id)
+                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                state.transfer.downloaded_bytes = completed_bytes;
+                inner.persist(state)?;
+            }
+            Ok(HlsSegmentDownloadOutcome::Paused) => {
+                save_hls_checkpoint(
+                    inner,
+                    task_id,
+                    is_audio,
+                    segment.index,
+                    DownloadSegmentState::Waiting,
+                    0,
+                )?;
+                paused = true;
+            }
+            Ok(HlsSegmentDownloadOutcome::Cancelled) => {
+                save_hls_checkpoint(
+                    inner,
+                    task_id,
+                    is_audio,
+                    segment.index,
+                    DownloadSegmentState::Waiting,
+                    0,
+                )?;
+                cancelled = true;
+            }
+            Err(error) => {
+                save_hls_checkpoint(
+                    inner,
+                    task_id,
+                    is_audio,
+                    segment.index,
+                    DownloadSegmentState::Waiting,
+                    0,
+                )?;
+                first_error.get_or_insert(error);
+            }
+        }
+        if !paused
+            && !cancelled
+            && first_error.is_none()
+            && let Some(next) = pending_segments.pop_front()
+        {
+            save_hls_checkpoint(
+                inner,
+                task_id,
+                is_audio,
+                next.index,
+                DownloadSegmentState::Active,
+                0,
+            )?;
+            spawn_hls_segment_transfer(
+                &mut transfers,
+                inner,
+                http,
+                task_id,
+                correlation_id,
+                request,
+                control,
+                working_directory,
+                track_prefix,
+                durable_completed_bytes,
+                &active_progress,
+                &active_connections,
+                &key_cache,
+                next,
+            );
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error.into());
+    }
+    Ok(HlsTrackTransferOutcome {
+        completed_segments,
+        paused,
+        cancelled,
+    })
+}
+
+async fn compute_hls_track_assembly_bytes(
+    playlist: &crate::hls::HlsMediaPlaylist,
+    working_directory: &Path,
+    is_audio: bool,
+) -> Result<u64, DownloadEngineError> {
+    let prefix = if is_audio { "audio-" } else { "" };
+    let mut total = 0_u64;
+    let mut current_map_slot: Option<u32> = None;
+    for segment in &playlist.segments {
+        if let Some(map) = segment.map.as_ref()
+            && current_map_slot != Some(map.map_slot)
+        {
+            current_map_slot = Some(map.map_slot);
+            total = total
+                .checked_add(
+                    tokio::fs::metadata(hls_init_segment_path(
+                        working_directory,
+                        is_audio,
+                        map.map_slot,
+                    ))
+                    .await?
+                    .len(),
+                )
+                .ok_or(HttpDownloadError::LengthOverflow)?;
+        }
+        total = total
+            .checked_add(
+                tokio::fs::metadata(
+                    working_directory.join(format!("{prefix}{:08}.segment", segment.index)),
+                )
+                .await?
+                .len(),
+            )
+            .ok_or(HttpDownloadError::LengthOverflow)?;
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assemble_hls_track_file(
+    inner: &Arc<DownloadEngineInner>,
+    task_id: DownloadTaskId,
+    control: &DownloadTransferControl,
+    playlist: &crate::hls::HlsMediaPlaylist,
+    working_directory: &Path,
+    is_audio: bool,
+    output_path: &Path,
+    initial_copied: u64,
+    total: u64,
+) -> Result<(bool, bool, u64), DownloadEngineError> {
+    let prefix = if is_audio { "audio-" } else { "" };
+    let mut output = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(output_path)
+        .await?;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut copied = initial_copied;
+    let mut paused = false;
+    let mut cancelled = false;
+    let mut current_map_slot: Option<u32> = None;
+    'merge: for segment in &playlist.segments {
+        if let Some(map) = segment.map.as_ref()
+            && current_map_slot != Some(map.map_slot)
+        {
+            current_map_slot = Some(map.map_slot);
+            let init_path = hls_init_segment_path(working_directory, is_audio, map.map_slot);
+            let mut init_input = tokio::fs::File::open(init_path).await?;
+            loop {
+                if let Some(directive) = hls_stop_directive(control) {
+                    paused = directive == TransferDirective::Pause;
+                    cancelled = directive == TransferDirective::Cancel;
+                    break 'merge;
+                }
+                let count = init_input.read(&mut buffer).await?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..count]).await?;
+                copied += count as u64;
+                publish_finishing_progress(
+                    inner,
+                    task_id,
+                    DownloadFinishingProgress {
+                        stage: DownloadFinishingStage::Concatenating,
+                        completed: copied,
+                        total: Some(total),
+                    },
+                    false,
+                );
+            }
+        }
+        let completed_path =
+            working_directory.join(format!("{prefix}{:08}.segment", segment.index));
+        let mut input = tokio::fs::File::open(completed_path).await?;
+        loop {
+            if let Some(directive) = hls_stop_directive(control) {
+                paused = directive == TransferDirective::Pause;
+                cancelled = directive == TransferDirective::Cancel;
+                break 'merge;
+            }
+            let count = input.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            if let Some(directive) = hls_stop_directive(control) {
+                paused = directive == TransferDirective::Pause;
+                cancelled = directive == TransferDirective::Cancel;
+                break 'merge;
+            }
+            output.write_all(&buffer[..count]).await?;
+            copied += count as u64;
+            publish_finishing_progress(
+                inner,
+                task_id,
+                DownloadFinishingProgress {
+                    stage: DownloadFinishingStage::Concatenating,
+                    completed: copied,
+                    total: Some(total),
+                },
+                false,
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    if !paused && !cancelled {
+        output.flush().await?;
+        output.sync_all().await?;
+    }
+    drop(output);
+    if let Some(directive) = hls_stop_directive(control) {
+        paused = directive == TransferDirective::Pause;
+        cancelled = directive == TransferDirective::Cancel;
+    }
+    Ok((paused, cancelled, copied))
+}
+
+pub(crate) async fn run_hls_task(
+    inner: Arc<DownloadEngineInner>,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    request: &DownloadRequest,
+    hls: &crate::HlsDownloadRequest,
+    http: &HttpDownloadClient,
+) -> Result<(), DownloadEngineError> {
+    let started_at = Instant::now();
+    let (playlist, server_observation, stored_plan) = resolve_hls_playlist_plan(
+        &inner,
+        task_id,
+        correlation_id,
+        request,
+        &hls.playlist_url,
+        false,
+        http,
+        started_at,
+    )
+    .await?;
+    let (audio_playlist, stored_audio_plan) = match hls.audio_playlist_url.as_deref() {
+        Some(audio_url) => {
+            let (audio_pl, _, stored_audio) = resolve_hls_playlist_plan(
+                &inner,
+                task_id,
+                correlation_id,
+                request,
+                audio_url,
+                true,
+                http,
+                started_at,
+            )
+            .await?;
+            (Some(audio_pl), stored_audio)
+        }
+        None => (None, None),
+    };
     let encrypted_segment_count = playlist
         .segments
         .iter()
@@ -183,14 +932,26 @@ pub(crate) async fn run_hls_task(
             "HLS AES-128 transfer configuration accepted"
         );
     }
+    let has_map_segments = playlist
+        .segments
+        .iter()
+        .any(|segment| segment.map.is_some())
+        || audio_playlist
+            .as_ref()
+            .is_some_and(|audio| audio.segments.iter().any(|segment| segment.map.is_some()));
+    let default_extension = if audio_playlist.is_some() || has_map_segments {
+        "mp4"
+    } else {
+        "ts"
+    };
     let fallback_file_name = url::Url::parse(&playlist.final_url)
         .ok()
         .and_then(|url| {
             Path::new(url.path())
                 .file_stem()
-                .map(|stem| format!("{}.ts", stem.to_string_lossy()))
+                .map(|stem| format!("{}.{default_extension}", stem.to_string_lossy()))
         })
-        .unwrap_or_else(|| "video.ts".into());
+        .unwrap_or_else(|| format!("video.{default_extension}"));
     let mut probe = DownloadProbe {
         final_url: playlist.final_url.clone(),
         file_name: Some(fallback_file_name),
@@ -201,10 +962,33 @@ pub(crate) async fn run_hls_task(
         media: Some(crate::DownloadMediaProbe::Hls(crate::HlsProbe {
             is_master: false,
             variants: Vec::new(),
+            audio_tracks: Vec::new(),
         })),
         resolution: None,
         server_observation: Some(server_observation),
     };
+    let effective_request = if has_map_segments
+        && stored_plan.is_none()
+        && audio_playlist.is_none()
+        && let Some(current_name) = request.file_name.as_deref()
+        && Path::new(current_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+    {
+        let mut updated_name = PathBuf::from(current_name);
+        updated_name.set_extension("mp4");
+        let new_name = updated_name.to_string_lossy().into_owned();
+        let mut tasks = inner.lock_tasks()?;
+        let state = tasks
+            .get_mut(&task_id)
+            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+        state.task.set_file_name(new_name, now_unix_ms());
+        inner.persist(state)?;
+        state.task.request().clone()
+    } else {
+        request.clone()
+    };
+    let request = &effective_request;
     let (derived_temporary, final_path) =
         HttpDownloadClient::artifact_paths(request, &probe, task_id)?;
     let temporary_path = inner
@@ -250,135 +1034,51 @@ pub(crate) async fn run_hls_task(
         });
         control
     };
+    let total_segment_count = playlist.segments.len()
+        + audio_playlist
+            .as_ref()
+            .map_or(0, |audio| audio.segments.len());
     info!(
         event = "download.hls_transfer.started",
         %correlation_id,
         ?task_id,
         proxy_mode = proxy_mode_name(http.network_proxy_mode()),
         proxy_source = http.network_proxy_source(),
-        segment_count = playlist.segments.len(),
+        segment_count = total_segment_count,
+        dual_track = audio_playlist.is_some(),
+        has_map_segments,
         requested_connections = request.connection_limit.unwrap_or(1),
         "HLS media transfer started"
     );
 
-    let stored_segments = stored_plan
-        .map(|plan| {
-            plan.segments
-                .into_iter()
-                .map(|segment| (segment.media.index, segment))
-                .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_else(|| {
-            playlist
-                .segments
-                .iter()
-                .map(|segment| {
-                    (
-                        segment.index,
-                        crate::storage::StoredHlsSegment {
-                            media: segment.clone(),
-                            downloaded_bytes: 0,
-                            state: DownloadSegmentState::Waiting,
-                        },
-                    )
-                })
-                .collect()
-        });
-    let mut completed_bytes = 0_u64;
+    let durable_completed_bytes = Arc::new(AtomicU64::new(0));
     let mut completed_segments = 0_usize;
-    let mut adopted_segments = 0_usize;
-    let mut reset_segments = 0_usize;
-    let mut pending_segments = VecDeque::new();
-    for segment in &playlist.segments {
-        let checkpoint = stored_segments.get(&segment.index).ok_or_else(|| {
-            DownloadEngineError::Runtime(format!(
-                "persisted HLS segment {} is missing",
-                segment.index
-            ))
-        })?;
-        let completed_path = working_directory.join(format!("{:08}.segment", segment.index));
-        match tokio::fs::metadata(&completed_path).await {
-            Ok(metadata)
-                if metadata.len() > 0
-                    && (checkpoint.state != DownloadSegmentState::Completed
-                        || checkpoint.downloaded_bytes == metadata.len()) =>
-            {
-                completed_bytes = completed_bytes
-                    .checked_add(metadata.len())
-                    .ok_or(HttpDownloadError::LengthOverflow)?;
-                completed_segments = completed_segments.saturating_add(1);
-                if checkpoint.state != DownloadSegmentState::Completed
-                    || checkpoint.downloaded_bytes != metadata.len()
-                {
-                    inner.store.save_hls_segment_checkpoint(
-                        task_id,
-                        segment.index,
-                        DownloadSegmentState::Completed,
-                        metadata.len(),
-                    )?;
-                    adopted_segments = adopted_segments.saturating_add(1);
-                }
-                continue;
-            }
-            Ok(_) => {
-                tokio::fs::remove_file(&completed_path).await?;
-                reset_segments = reset_segments.saturating_add(1);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        inner.store.save_hls_segment_checkpoint(
-            task_id,
-            segment.index,
-            DownloadSegmentState::Waiting,
-            0,
-        )?;
-        pending_segments.push_back(segment.clone());
-    }
-    if adopted_segments > 0 {
-        // Crash-window adoption has bytes but no matching durable time.
-        control.statistics.invalidate();
-    }
-    if adopted_segments > 0 || reset_segments > 0 {
-        info!(
-            event = "download.hls_checkpoints.reconciled",
-            %correlation_id,
-            ?task_id,
-            adopted_segments,
-            reset_segments,
-            segment_count = playlist.segments.len(),
-            "HLS segment checkpoints reconciled with durable artifacts"
-        );
-    }
-    let durable_completed_bytes = Arc::new(AtomicU64::new(completed_bytes));
-    let active_progress = Arc::new(Mutex::new(HashMap::<u32, u64>::new()));
-    let active_connections = Arc::new(AtomicU16::new(0));
-    let key_cache = Arc::new(
-        playlist
-            .segments
-            .iter()
-            .filter_map(|segment| match segment.encryption {
-                crate::hls::HlsSegmentEncryption::Aes128 { key_slot, .. } => Some((
-                    key_slot,
-                    Arc::new(tokio::sync::Mutex::new(None::<[u8; 16]>)),
-                )),
-                crate::hls::HlsSegmentEncryption::None => None,
-            })
-            .collect::<HashMap<_, _>>(),
-    );
-    let max_connections = usize::from(request.connection_limit.unwrap_or(1).clamp(1, 64));
-    let mut transfers = tokio::task::JoinSet::new();
-    while transfers.len() < max_connections
-        && let Some(segment) = pending_segments.pop_front()
+    let mut paused = false;
+    let mut cancelled = false;
+
+    let video_outcome = transfer_hls_track(
+        &inner,
+        http,
+        task_id,
+        correlation_id,
+        request,
+        &control,
+        &working_directory,
+        &playlist,
+        stored_plan.as_ref(),
+        false,
+        &durable_completed_bytes,
+    )
+    .await?;
+    completed_segments = completed_segments.saturating_add(video_outcome.completed_segments);
+    paused |= video_outcome.paused;
+    cancelled |= video_outcome.cancelled;
+
+    if !paused
+        && !cancelled
+        && let Some(audio_pl) = audio_playlist.as_ref()
     {
-        inner.store.save_hls_segment_checkpoint(
-            task_id,
-            segment.index,
-            DownloadSegmentState::Active,
-            0,
-        )?;
-        spawn_hls_segment_transfer(
-            &mut transfers,
+        let audio_outcome = transfer_hls_track(
             &inner,
             http,
             task_id,
@@ -386,106 +1086,18 @@ pub(crate) async fn run_hls_task(
             request,
             &control,
             &working_directory,
+            audio_pl,
+            stored_audio_plan.as_ref(),
+            true,
             &durable_completed_bytes,
-            &active_progress,
-            &active_connections,
-            &key_cache,
-            segment,
-        );
+        )
+        .await?;
+        completed_segments = completed_segments.saturating_add(audio_outcome.completed_segments);
+        paused |= audio_outcome.paused;
+        cancelled |= audio_outcome.cancelled;
     }
-    let mut paused = false;
-    let mut cancelled = false;
-    let mut first_error = None;
-    while let Some(joined) = transfers.join_next().await {
-        let (segment, staging_path, completed_path, outcome) =
-            joined.map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
-        active_progress
-            .lock()
-            .map_err(|_| DownloadEngineError::LockPoisoned)?
-            .remove(&segment.index);
-        match outcome {
-            Ok(HlsSegmentDownloadOutcome::Completed { downloaded_bytes }) => {
-                tokio::fs::rename(&staging_path, &completed_path).await?;
-                inner.store.save_hls_segment_checkpoint(
-                    task_id,
-                    segment.index,
-                    DownloadSegmentState::Completed,
-                    downloaded_bytes,
-                )?;
-                completed_bytes = durable_completed_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                        current.checked_add(downloaded_bytes)
-                    })
-                    .map(|previous| previous + downloaded_bytes)
-                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
-                completed_segments = completed_segments.saturating_add(1);
-                let mut tasks = inner.lock_tasks()?;
-                let state = tasks
-                    .get_mut(&task_id)
-                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
-                state.transfer.downloaded_bytes = completed_bytes;
-                inner.persist(state)?;
-            }
-            Ok(HlsSegmentDownloadOutcome::Paused) => {
-                inner.store.save_hls_segment_checkpoint(
-                    task_id,
-                    segment.index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                paused = true;
-            }
-            Ok(HlsSegmentDownloadOutcome::Cancelled) => {
-                inner.store.save_hls_segment_checkpoint(
-                    task_id,
-                    segment.index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                cancelled = true;
-            }
-            Err(error) => {
-                inner.store.save_hls_segment_checkpoint(
-                    task_id,
-                    segment.index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                first_error.get_or_insert(error);
-            }
-        }
-        if !paused
-            && !cancelled
-            && first_error.is_none()
-            && let Some(next) = pending_segments.pop_front()
-        {
-            inner.store.save_hls_segment_checkpoint(
-                task_id,
-                next.index,
-                DownloadSegmentState::Active,
-                0,
-            )?;
-            spawn_hls_segment_transfer(
-                &mut transfers,
-                &inner,
-                http,
-                task_id,
-                correlation_id,
-                request,
-                &control,
-                &working_directory,
-                &durable_completed_bytes,
-                &active_progress,
-                &active_connections,
-                &key_cache,
-                next,
-            );
-        }
-    }
-    completed_bytes = durable_completed_bytes.load(Ordering::Acquire);
-    if let Some(error) = first_error {
-        return Err(error.into());
-    }
+
+    let mut completed_bytes = durable_completed_bytes.load(Ordering::Acquire);
     if !paused && !cancelled {
         let mut tasks = inner.lock_tasks()?;
         let state = tasks
@@ -509,13 +1121,14 @@ pub(crate) async fn run_hls_task(
         }
     }
     if !paused && !cancelled {
-        let mut total = 0_u64;
-        for segment in &playlist.segments {
-            total += tokio::fs::metadata(
-                working_directory.join(format!("{:08}.segment", segment.index)),
-            )
-            .await?
-            .len();
+        let mut total =
+            compute_hls_track_assembly_bytes(&playlist, &working_directory, false).await?;
+        if let Some(audio_pl) = audio_playlist.as_ref() {
+            total = total
+                .checked_add(
+                    compute_hls_track_assembly_bytes(audio_pl, &working_directory, true).await?,
+                )
+                .ok_or(HttpDownloadError::LengthOverflow)?;
         }
         let mut copied = 0_u64;
         publish_finishing_progress(
@@ -529,61 +1142,147 @@ pub(crate) async fn run_hls_task(
             true,
         );
         info!(event = "download.hls_finalize.stage", %correlation_id, ?task_id, stage = "concatenating", "HLS finalization stage changed");
-        let mut output = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
+        if let Some(audio_pl) = audio_playlist.as_ref() {
+            let video_track_path = working_directory.join("video.track");
+            let audio_track_path = working_directory.join("audio.track");
+            let (v_paused, v_cancelled, next_copied) = assemble_hls_track_file(
+                &inner,
+                task_id,
+                &control,
+                &playlist,
+                &working_directory,
+                false,
+                &video_track_path,
+                copied,
+                total,
+            )
             .await?;
-        let mut buffer = vec![0_u8; 1024 * 1024];
-        'merge: for segment in &playlist.segments {
-            let completed_path = working_directory.join(format!("{:08}.segment", segment.index));
-            let mut input = tokio::fs::File::open(completed_path).await?;
-            loop {
-                if let Some(directive) = hls_stop_directive(&control) {
-                    paused = directive == TransferDirective::Pause;
-                    cancelled = directive == TransferDirective::Cancel;
-                    break 'merge;
-                }
-                let count = input.read(&mut buffer).await?;
-                if count == 0 {
-                    break;
-                }
-                if let Some(directive) = hls_stop_directive(&control) {
-                    paused = directive == TransferDirective::Pause;
-                    cancelled = directive == TransferDirective::Cancel;
-                    break 'merge;
-                }
-                output.write_all(&buffer[..count]).await?;
-                copied += count as u64;
-                publish_finishing_progress(
+            copied = next_copied;
+            paused |= v_paused;
+            cancelled |= v_cancelled;
+            if !paused && !cancelled {
+                let (a_paused, a_cancelled, _) = assemble_hls_track_file(
                     &inner,
                     task_id,
-                    DownloadFinishingProgress {
-                        stage: DownloadFinishingStage::Concatenating,
-                        completed: copied,
-                        total: Some(total),
-                    },
-                    false,
-                );
-                tokio::task::yield_now().await;
+                    &control,
+                    audio_pl,
+                    &working_directory,
+                    true,
+                    &audio_track_path,
+                    copied,
+                    total,
+                )
+                .await?;
+                paused |= a_paused;
+                cancelled |= a_cancelled;
             }
+            if !paused && !cancelled {
+                let finalize_started_at = Instant::now();
+                let configured_ffmpeg = inner
+                    .ffmpeg_executable
+                    .lock()
+                    .map_err(|_| DownloadEngineError::LockPoisoned)?
+                    .clone();
+                let ffmpeg_resolution =
+                    crate::media::resolve_ffmpeg_executable(configured_ffmpeg.as_deref())
+                        .ok_or(DownloadEngineError::FfmpegUnavailable)?;
+                match crate::media::detect_ffmpeg_version(&ffmpeg_resolution.executable, &control)
+                    .await
+                {
+                    Ok(crate::media::MediaProcessOutcome::Completed) => {}
+                    Ok(crate::media::MediaProcessOutcome::Paused) => paused = true,
+                    Ok(crate::media::MediaProcessOutcome::Cancelled) => cancelled = true,
+                    Err(error) => return Err(DownloadEngineError::media_process(error)),
+                }
+                if !paused && !cancelled {
+                    let mux_micros = playlist
+                        .segments
+                        .iter()
+                        .map(|segment| segment.duration_millis)
+                        .sum::<u64>();
+                    let mux_total = (mux_micros > 0).then_some(mux_micros.saturating_mul(1000));
+                    publish_finishing_progress(
+                        &inner,
+                        task_id,
+                        DownloadFinishingProgress {
+                            stage: DownloadFinishingStage::Muxing,
+                            completed: 0,
+                            total: mux_total,
+                        },
+                        true,
+                    );
+                    info!(event = "download.hls_finalize.stage", %correlation_id, ?task_id, stage = "muxing", "HLS finalization stage changed");
+                    let mux_inner = inner.clone();
+                    match crate::media::mux_dash_tracks(
+                        &ffmpeg_resolution.executable,
+                        &video_track_path,
+                        &audio_track_path,
+                        &temporary_path,
+                        &control,
+                        move |micros, force| {
+                            publish_finishing_progress(
+                                &mux_inner,
+                                task_id,
+                                DownloadFinishingProgress {
+                                    stage: DownloadFinishingStage::Muxing,
+                                    completed: micros,
+                                    total: mux_total,
+                                },
+                                force,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(crate::media::MediaProcessOutcome::Completed) => {}
+                        Ok(crate::media::MediaProcessOutcome::Paused) => paused = true,
+                        Ok(crate::media::MediaProcessOutcome::Cancelled) => cancelled = true,
+                        Err(error) => {
+                            let _ = remove_async_file_if_exists(&temporary_path).await;
+                            warn!(
+                                event = "download.hls_finalize.failed",
+                                %correlation_id,
+                                ?task_id,
+                                error_kind = error.kind(),
+                                exit_code = error.exit_code(),
+                                native_error_code = error.native_error_code(),
+                                elapsed_ms = finalize_started_at.elapsed().as_millis(),
+                                "HLS dual-track FFmpeg stream-copy mux failed"
+                            );
+                            return Err(DownloadEngineError::media_process(error));
+                        }
+                    }
+                }
+            }
+        } else {
+            let (track_paused, track_cancelled, _) = assemble_hls_track_file(
+                &inner,
+                task_id,
+                &control,
+                &playlist,
+                &working_directory,
+                false,
+                &temporary_path,
+                copied,
+                total,
+            )
+            .await?;
+            paused |= track_paused;
+            cancelled |= track_cancelled;
         }
         if !paused && !cancelled {
-            output.flush().await?;
-            output.sync_all().await?;
             publish_finishing_progress(
                 &inner,
                 task_id,
                 DownloadFinishingProgress {
                     stage: DownloadFinishingStage::Concatenating,
-                    completed: copied,
+                    completed: total,
                     total: Some(total),
                 },
                 true,
             );
+            completed_bytes = tokio::fs::metadata(&temporary_path).await?.len();
         }
-        drop(output);
         if let Some(directive) = hls_stop_directive(&control) {
             paused = directive == TransferDirective::Pause;
             cancelled = directive == TransferDirective::Cancel;
@@ -726,6 +1425,16 @@ pub(crate) async fn run_hls_task(
         },
         true,
     );
+    let final_path = {
+        let mut tasks = inner.lock_tasks()?;
+        let state = tasks
+            .get_mut(&task_id)
+            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+        let resolved = super::task_mutation::resolve_commit_final_path(state, final_path);
+        state.transfer.final_path = Some(resolved.clone());
+        inner.persist(state)?;
+        resolved
+    };
     info!(event = "download.hls_finalize.stage", %correlation_id, ?task_id, stage = "publishing", "HLS finalization stage changed");
     http.commit_prepared(PreparedDownload {
         temporary_path,
@@ -779,7 +1488,23 @@ pub(crate) fn hls_plan_is_compatible(
                     && stored.media.sequence == current.sequence
                     && stored.media.duration_millis == current.duration_millis
                     && hls_encryption_is_compatible(&stored.media.encryption, &current.encryption)
+                    && hls_map_is_compatible(stored.media.map.as_ref(), current.map.as_ref())
             })
+}
+
+pub(crate) fn hls_map_is_compatible(
+    stored: Option<&crate::hls::HlsMapSegment>,
+    current: Option<&crate::hls::HlsMapSegment>,
+) -> bool {
+    match (stored, current) {
+        (None, None) => true,
+        (Some(stored), Some(current)) => {
+            stored.map_slot == current.map_slot
+                && stored.byte_range == current.byte_range
+                && hls_encryption_is_compatible(&stored.encryption, &current.encryption)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn hls_encryption_is_compatible(
@@ -816,6 +1541,7 @@ pub(crate) fn stored_hls_plan_is_valid(plan: &crate::storage::StoredHlsTransferP
     }
     let mut aggregate_url_bytes = 0_usize;
     let mut key_slots = HashMap::<u32, (&str, Option<[u8; 16]>)>::new();
+    let mut map_slots = HashMap::<u32, (&str, Option<crate::hls::HlsByteRange>)>::new();
     plan.segments
         .iter()
         .enumerate()
@@ -840,7 +1566,23 @@ pub(crate) fn stored_hls_plan_is_valid(plan: &crate::storage::StoredHlsTransferP
                     }
                 }
             };
+            let map_is_valid = match &segment.media.map {
+                None => true,
+                Some(map) => {
+                    aggregate_url_bytes = aggregate_url_bytes.saturating_add(map.url.len());
+                    if let Some((known_url, known_range)) = map_slots.get(&map.map_slot) {
+                        *known_url == map.url && *known_range == map.byte_range
+                    } else {
+                        map_slots.insert(map.map_slot, (&map.url, map.byte_range));
+                        map.url.len() <= crate::MAX_HLS_VARIANT_URL_BYTES
+                            && url::Url::parse(&map.url)
+                                .ok()
+                                .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+                    }
+                }
+            };
             encryption_is_valid
+                && map_is_valid
                 && usize::try_from(segment.media.index).ok() == Some(expected_index)
                 && plan
                     .media_sequence
@@ -1002,6 +1744,7 @@ pub(crate) fn spawn_hls_segment_transfer(
     request: &DownloadRequest,
     control: &DownloadTransferControl,
     working_directory: &Path,
+    track_prefix: &'static str,
     durable_completed_bytes: &Arc<AtomicU64>,
     active_progress: &Arc<Mutex<HashMap<u32, u64>>>,
     active_connections: &Arc<AtomicU16>,
@@ -1016,9 +1759,11 @@ pub(crate) fn spawn_hls_segment_transfer(
     let active_progress = Arc::clone(active_progress);
     let active_connections = Arc::clone(active_connections);
     let key_cache = Arc::clone(key_cache);
-    let staging_path = working_directory.join(format!("{:08}.part", segment.index));
-    let ciphertext_path = working_directory.join(format!("{:08}.encrypted.part", segment.index));
-    let completed_path = working_directory.join(format!("{:08}.segment", segment.index));
+    let staging_path = working_directory.join(format!("{track_prefix}{:08}.part", segment.index));
+    let ciphertext_path =
+        working_directory.join(format!("{track_prefix}{:08}.encrypted.part", segment.index));
+    let completed_path =
+        working_directory.join(format!("{track_prefix}{:08}.segment", segment.index));
     active_connections.fetch_add(1, Ordering::AcqRel);
     transfers.spawn(async move {
         let mut attempt = 1_u32;

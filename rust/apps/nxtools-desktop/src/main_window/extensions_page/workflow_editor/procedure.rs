@@ -226,11 +226,20 @@ impl WorkflowEditor {
                         .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
                         .child(
                             Button::new(format!("workflow-palette-help-{}", kind.as_str()))
+                                .debug_selector(move || {
+                                    format!("workflow-palette-help-{}", kind.as_str())
+                                })
                                 .icon(Icon::new(MaterialIcon::Info).size(px(12.)))
                                 .tooltip(help)
                                 .ghost()
                                 .compact()
-                                .with_size(Size::XSmall),
+                                .with_size(Size::XSmall)
+                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                }),
                         ),
                 )
                 .on_click(click)

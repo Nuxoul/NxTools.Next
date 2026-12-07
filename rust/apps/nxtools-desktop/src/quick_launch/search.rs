@@ -8,6 +8,117 @@ pub(crate) fn recent_modified_filter(query: &str) -> Option<&str> {
         .map(|_| query[7..].trim())
 }
 
+pub(crate) fn window_switcher_filter(query: &str) -> Option<&str> {
+    let query = query.trim();
+    let rest = if query
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("window:"))
+    {
+        &query[7..]
+    } else if query
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("win:"))
+    {
+        &query[4..]
+    } else if query
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("w:"))
+    {
+        let after = &query[2..];
+        if after.starts_with(['\\', '/']) {
+            return None;
+        }
+        after
+    } else {
+        return None;
+    };
+    Some(rest.trim())
+}
+
+pub(crate) fn indexed_search_items(
+    items: &[IndexSearchItem],
+) -> Vec<nxtools_finder::ExternalSearchItem> {
+    items
+        .iter()
+        .map(|item| {
+            let normalized_path = item.path.replace('/', "\\").to_lowercase();
+            nxtools_finder::ExternalSearchItem {
+                id: format!("indexed:{normalized_path}"),
+                name: item.name.clone(),
+                target: item.path.clone(),
+                source: if item.is_directory {
+                    ApplicationSource::IndexedDirectory
+                } else {
+                    ApplicationSource::IndexedFile
+                },
+                is_directory: item.is_directory,
+                size_bytes: item.size_bytes,
+                modified_at_unix_ms: item.modified_at_unix_ms,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn window_switcher_results(
+    windows: &[nxtools_protocol::SwitchableWindowEntry],
+    filter: &str,
+    own_window_handle: Option<i64>,
+) -> Vec<SearchResult> {
+    let terms: Vec<String> = filter
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .collect();
+    windows
+        .iter()
+        .filter(|entry| own_window_handle.is_none_or(|own| own != entry.window_handle))
+        .filter(|entry| {
+            if terms.is_empty() {
+                return true;
+            }
+            let title_lower = entry.title.to_lowercase();
+            let proc_lower = entry.process_name.to_lowercase();
+            terms
+                .iter()
+                .all(|term| title_lower.contains(term) || proc_lower.contains(term))
+        })
+        .enumerate()
+        .take(RESULT_LIMIT)
+        .map(|(index, entry)| {
+            let state_badge = if entry.is_minimized {
+                "已最小化"
+            } else if entry.is_foreground {
+                "当前前台"
+            } else {
+                "运行中"
+            };
+            let subtitle = if entry.process_name.is_empty() {
+                format!("窗口 · {state_badge}")
+            } else {
+                format!("{} · {state_badge}", entry.process_name)
+            };
+            SearchResult {
+                entry: nxtools_finder::ApplicationEntry {
+                    id: format!(
+                        "switchable-window:{}:{}",
+                        entry.window_handle,
+                        u8::from(entry.is_minimized)
+                    ),
+                    name: entry.title.clone(),
+                    target: entry.executable_path.clone().unwrap_or_default(),
+                    source: ApplicationSource::System,
+                },
+                action: SearchResultAction::OpenTarget,
+                subtitle: Some(subtitle),
+                score: 10_000_i64.saturating_sub(index as i64),
+                activation_count: 0,
+                last_activated_at_unix_ms: None,
+                query_activation_count: 0,
+                last_query_activation_at_unix_ms: None,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn recent_modified_results(items: &[IndexSearchItem]) -> Vec<SearchResult> {
     items
         .iter()
@@ -458,7 +569,9 @@ impl ImeEnterGate {
     }
 
     pub(crate) fn consume_enter(&mut self) -> bool {
-        !std::mem::take(&mut self.pending_confirmation_enter)
+        let pending = std::mem::take(&mut self.pending_confirmation_enter);
+        let seen = std::mem::take(&mut self.composition_seen);
+        !(pending || seen)
     }
 }
 
@@ -505,8 +618,33 @@ pub(crate) fn should_hide_for_pointer(
         && pointer_process_id != desktop_process_id
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct IndexGenerationCounter(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl IndexGenerationCounter {
+    pub(crate) fn next_after(&self, current: u64) -> u64 {
+        loop {
+            let observed = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            let next = observed.max(current).wrapping_add(1).max(1);
+            if self
+                .0
+                .compare_exchange_weak(
+                    observed,
+                    next,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IndexSearchSession {
+    generation_counter: IndexGenerationCounter,
     pub(crate) generation: u64,
     pub(crate) query: String,
     pub(crate) items: Vec<IndexSearchItem>,
@@ -553,6 +691,13 @@ impl IndexerServiceBootstrap {
 }
 
 impl IndexSearchSession {
+    pub(crate) fn with_generation_counter(generation_counter: IndexGenerationCounter) -> Self {
+        Self {
+            generation_counter,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn begin(&mut self, query: impl Into<String>, limit: usize) -> IndexSearchRequest {
         self.invalidate();
         self.query = query.into();
@@ -573,7 +718,7 @@ impl IndexSearchSession {
     }
 
     pub(crate) fn invalidate(&mut self) {
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = self.generation_counter.next_after(self.generation);
         self.query.clear();
         self.items.clear();
         self.deadline_elapsed = false;
@@ -584,7 +729,7 @@ impl IndexSearchSession {
     }
 
     pub(crate) fn apply(&mut self, batch: IndexSearchBatch) -> bool {
-        if batch.generation != self.generation {
+        if batch.generation == 0 || batch.generation != self.generation {
             return false;
         }
         self.items.extend(batch.items);

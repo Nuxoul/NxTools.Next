@@ -98,7 +98,10 @@ fn opt03_paste_full_batch_empty_overflow_timeout_close_and_late(cx: &mut gpui_ki
     );
     for incoming in [
         vec![],
-        vec![r"C:\too-many.txt".into(); 33],
+        vec![
+            r"C:\too-many.txt".into();
+            nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS + 1
+        ],
         vec![r"C:\valid.txt".into(), String::new()],
     ] {
         let command = paste_request(&mut surface, &endpoint);
@@ -878,7 +881,7 @@ fn opt07_add_folder_vectors_preserve_combined_overlap_and_31_root_budget(
         &owner,
         &command,
         (0..14)
-            .map(|i| format!(r"C:\owned\long-a-{i}-{}", "界".repeat(1600)))
+            .map(|i| format!(r"C:\owned\long-a-{i}-{}", "界".repeat(4500)))
             .collect(),
         cx,
     );
@@ -891,7 +894,7 @@ fn opt07_add_folder_vectors_preserve_combined_overlap_and_31_root_budget(
         &owner,
         &command,
         (0..14)
-            .map(|i| format!(r"C:\owned\long-b-{i}-{}", "界".repeat(1600)))
+            .map(|i| format!(r"C:\owned\long-b-{i}-{}", "界".repeat(4500)))
             .collect(),
         cx,
     );
@@ -901,22 +904,21 @@ fn opt07_add_folder_vectors_preserve_combined_overlap_and_31_root_budget(
         budget_before
     );
     let command = folder_request(&mut surface, &endpoint);
-    folder_reply(
-        &owner,
-        &command,
-        (0..14).map(|i| format!(r"C:\owned\more-{i:02}")).collect(),
-        cx,
-    );
-    let full = view
+    let batch_64: Vec<String> = (0..64).map(|i| format!(r"C:\owned\more-{i:03}")).collect();
+    folder_reply(&owner, &command, batch_64, cx);
+    let extended = view
         .read_with(cx, |form, _| form.sources_for_test().1)
-        .expect("31 roots");
-    assert_eq!(full.len(), 31);
+        .expect("beyond legacy 31 roots");
+    assert_eq!(extended.len(), 81);
     let command = folder_request(&mut surface, &endpoint);
-    folder_reply(&owner, &command, vec![r"C:\owned\overflow".into()], cx);
+    let overflow: Vec<String> = (0..nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS)
+        .map(|i| format!(r"C:\owned\ov-{i:04}"))
+        .collect();
+    folder_reply(&owner, &command, overflow, cx);
     assert_eq!(
         view.read_with(cx, |form, _| form.sources_for_test().1)
             .expect("root budget refusal"),
-        full
+        extended
     );
     assert!(!view.read_with(cx, |form, _| form.busy()).expect("settled"));
     assert!(owner.read_with(cx, |app, _| app.jobs.records.is_empty()
@@ -974,7 +976,7 @@ fn opt07_create_folder_vectors_enforce_combined_utf8_budget_before_mutation(
     let mut surface = gpui_kit::VisualTestContext::from_window(window, cx);
     let command = folder_request(&mut surface, &endpoint);
     let paths = (0..32)
-        .map(|i| format!(r"C:\owned\root-{i}-{}", "界".repeat(1500)))
+        .map(|i| format!(r"C:\owned\root-{i}-{}", "界".repeat(6000)))
         .collect::<Vec<_>>();
     let result = ArchivePickerResult {
         version: 1,

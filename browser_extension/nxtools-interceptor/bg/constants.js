@@ -10,12 +10,16 @@ const MAX_NATIVE_REQUEST_BYTES = 256 * 1024;
 
 const DEFAULT_SETTINGS = {
   interceptDownloads: true,
+  contextMenuEnabled: true,
+  bypassShortcut: "alt",
   openDialog: true,
   eraseBrowserHistory: true,
   includeRequestHeaders: true,
   includeCookies: true,
   captureResources: true,
   mediaOverlayEnabled: true,
+  mediaOverlayHideInFullscreen: true,
+  mediaOverlayScale: 100,
   dropTargetEnabled: true,
   dropTargetPosition: "right-bottom",
   dropTargetWidth: 188,
@@ -27,6 +31,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const CAPTURE_PAUSE_STORAGE_KEY = "nxtools_capture_paused";
+const BYPASS_HINT_TTL_MS = 2500;
 const RECENT_REQUEST_TTL_MS = 180000;
 const RESOURCE_TTL_MS = 20 * 60 * 1000;
 const REQUEST_CACHE_LIMIT = 800;
@@ -84,6 +89,15 @@ const VIDEO_EXTENSIONS = new Set(["3g2", "3gp", "asf", "avi", "cmfv", "divx", "f
 const AUDIO_EXTENSIONS = new Set(["aac", "acc", "ac3", "adts", "aif", "aiff", "alac", "ape", "cmfa", "f4a", "f4b", "flac", "m4s", "m4a", "mp3", "mp4a", "mpa", "oga", "ogg", "opus", "wav", "weba", "wma"]);
 const MEDIA_EXTENSIONS = new Set([...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS, "m3u", "m3u8", "mpd"]);
 const IMAGE_EXTENSIONS = new Set(["avif", "bmp", "gif", "jpeg", "jpg", "png", "svg", "webp"]);
+const SUBTITLE_EXTENSIONS = new Set(["ass", "srt", "ssa", "ttml", "vtt"]);
+const SUBTITLE_MIME_TYPES = new Set([
+  "text/vtt",
+  "text/srt",
+  "application/x-subrip",
+  "text/x-ssa",
+  "text/x-ass",
+  "application/ttml+xml"
+]);
 const DOWNLOAD_EXTENSIONS = new Set([
   "7z", "apk", "app", "bat", "bin", "bz2", "csv", "deb", "dmg", "doc", "docx", "exe", "gz",
   "iso", "jar", "msi", "pdf", "pkg", "ppt", "pptx", "rar", "rpm", "sh", "tar", "tgz", "txt",
@@ -150,7 +164,13 @@ const MIME_EXTENSIONS = {
   "application/xml": "xml",
   "text/plain": "txt",
   "text/csv": "csv",
-  "text/markdown": "md"
+  "text/markdown": "md",
+  "text/vtt": "vtt",
+  "text/srt": "srt",
+  "application/x-subrip": "srt",
+  "text/x-ssa": "ssa",
+  "text/x-ass": "ass",
+  "application/ttml+xml": "ttml"
 };
 
 const ASSET_TYPE_MEDIA_HINTS = {

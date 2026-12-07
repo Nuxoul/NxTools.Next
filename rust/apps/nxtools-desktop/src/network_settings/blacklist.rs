@@ -372,13 +372,34 @@ impl NetworkSettingsView {
                                 .label("移除")
                                 .disabled(pending)
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         if this.saving {
                                             return;
                                         }
                                         this.observe_picker_page(0, cx);
-                                        this.rules.remove(index);
-                                        this.editing_rule = None;
+                                        let removed = this.rules.remove(index);
+                                        let was_editing_removed = this.editing_rule == Some(index);
+                                        let input_matches_removed = ProcessBlacklistRule::new(
+                                            &this.process_input.read(cx).value(),
+                                            true,
+                                            false,
+                                        )
+                                        .ok()
+                                        .is_some_and(|parsed| parsed.process == removed.process);
+                                        if was_editing_removed {
+                                            this.editing_rule = None;
+                                            this.new_disable_clipboard = true;
+                                            this.new_disable_quick_launch = false;
+                                        } else if let Some(editing) = this.editing_rule.as_mut()
+                                            && *editing > index
+                                        {
+                                            *editing -= 1;
+                                        }
+                                        if was_editing_removed || input_matches_removed {
+                                            this.process_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx);
+                                            });
+                                        }
                                         info!(
                                             event = "global.blacklist.draft_removed",
                                             correlation_id = %uuid::Uuid::new_v4(),

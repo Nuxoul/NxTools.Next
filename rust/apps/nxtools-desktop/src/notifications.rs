@@ -130,6 +130,7 @@ pub(crate) struct NotificationCenter {
     next_generation: u64,
     position: NotificationPosition,
     duration_seconds: u32,
+    suppress_in_fullscreen: bool,
     copy: copy::CopyRuntime,
 }
 impl Default for NotificationCenter {
@@ -139,11 +140,21 @@ impl Default for NotificationCenter {
             next_generation: 0,
             position: NotificationPosition::default(),
             duration_seconds: nxtools_core::default_notification_duration(),
+            suppress_in_fullscreen: true,
             copy: copy::CopyRuntime::default(),
         }
     }
 }
 impl NotificationCenter {
+    pub(crate) fn suppress_in_fullscreen(&self) -> bool {
+        self.suppress_in_fullscreen
+    }
+    pub(crate) fn set_suppress_in_fullscreen(&mut self, suppress: bool, cx: &mut Context<Self>) {
+        if self.suppress_in_fullscreen != suppress {
+            self.suppress_in_fullscreen = suppress;
+            cx.notify();
+        }
+    }
     pub(crate) fn set_duration_seconds(&mut self, seconds: u32, cx: &mut Context<Self>) {
         let seconds = seconds.clamp(1, 60);
         if self.duration_seconds() != seconds {

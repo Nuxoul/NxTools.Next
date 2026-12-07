@@ -83,6 +83,7 @@ struct ScreenHost {
     pending: Option<Pending>,
     dirty: bool,
     visible: bool,
+    fullscreen_quiet: bool,
     measured_height: Option<f32>,
     queued_height: Option<f32>,
     _center: Subscription,
@@ -109,6 +110,7 @@ impl ScreenHost {
             pending: None,
             dirty: false,
             visible: false,
+            fullscreen_quiet: false,
             measured_height: None,
             queued_height: None,
             _center: subscription,
@@ -116,6 +118,9 @@ impl ScreenHost {
     }
     fn snapshot(&self, cx: &App) -> Option<Projection> {
         let center = self.center.read(cx);
+        if self.fullscreen_quiet && center.suppress_in_fullscreen() {
+            return None;
+        }
         let items = center.items().iter().collect::<Vec<_>>();
         let items = items
             .into_iter()
@@ -286,7 +291,24 @@ impl ScreenHost {
     }
     fn handle(&mut self, notification: PlatformNotification, cx: &mut Context<Self>) {
         if matches!(notification, PlatformNotification::Disconnected { .. }) {
+            self.fullscreen_quiet = false;
             self.retire("disconnected", cx);
+            return;
+        }
+        if let PlatformNotification::Event(
+            nxtools_protocol::PlatformEvent::FullscreenStateChanged(state),
+        ) = &notification
+        {
+            if self.fullscreen_quiet != state.is_fullscreen {
+                self.fullscreen_quiet = state.is_fullscreen;
+                tracing::info!(
+                    event = "ui.notification.fullscreen_quiet_changed",
+                    is_fullscreen = state.is_fullscreen,
+                    reason = state.reason.as_str(),
+                    "screen notification fullscreen quiet state updated"
+                );
+                self.changed(cx);
+            }
             return;
         }
         if matches!(notification, PlatformNotification::Connected) {

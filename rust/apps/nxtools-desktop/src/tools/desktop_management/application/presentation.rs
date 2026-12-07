@@ -110,7 +110,11 @@ impl DesktopManagementApplication {
                     .update(cx, |_, window, _| window.remove_window());
             }
         }
-        if !self.settings.enabled || !self.platform.is_connected() || self.environment.is_none() {
+        if !self.settings.enabled {
+            self.destroy_drawers(cx);
+            return;
+        }
+        if !self.platform.is_connected() || self.environment.is_none() {
             self.hide_drawers(cx);
             return;
         }
@@ -551,6 +555,32 @@ impl DesktopManagementApplication {
                 ));
         }
         self.fail(message, cx);
+    }
+    pub(super) fn destroy_drawers(&mut self, cx: &mut Context<Self>) {
+        self.drawer_openings.clear();
+        self.drawer_bounds_queue.clear();
+        if !self.platform.is_connected() {
+            self.drawer_bounds_active = None;
+        }
+        let surfaces = std::mem::take(&mut self.surfaces);
+        for (_, mut surface) in surfaces {
+            surface.timer = None;
+            surface.motion = None;
+            surface.pending = None;
+            if self.platform.is_connected() {
+                let _ = self
+                    .platform
+                    .send_command(PlatformCommand::SetWindowVisibility(
+                        SetWindowVisibilityCommand {
+                            window_handle: surface.hwnd,
+                            visible: false,
+                        },
+                    ));
+            }
+            let _ = surface
+                .window
+                .update(cx, |_, window, _| window.remove_window());
+        }
     }
     pub(super) fn hide_drawers(&mut self, _cx: &mut Context<Self>) {
         self.drawer_openings.clear();
@@ -1300,6 +1330,7 @@ impl DesktopManagementApplication {
                 self.restore_drawer_placement(drag.basket, cx);
             }
         }
+        self.flush_pending_metadata_edits(cx);
         self.resume_drawer_retracts(cx);
         cx.notify();
     }

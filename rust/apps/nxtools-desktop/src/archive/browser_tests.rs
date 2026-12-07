@@ -3145,3 +3145,119 @@ fn opt07_find_can_locate_original_warning_row_without_executing(cx: &mut TestApp
     );
     assert!(view.read_with(&surface, |v, _| v.open_dispatches.is_empty()));
 }
+
+#[gpui_kit::test]
+fn browser_uncertain_encoding_edit_shows_explicit_guidance_dialog(cx: &mut TestAppContext) {
+    let (view, mut surface) = mount(cx, 0);
+    let snapshot = Uuid::new_v4();
+    surface.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let mut uncertain = entry(11, "说明.pdf".into());
+            uncertain.warning_codes = vec!["UncertainEncoding".into()];
+            uncertain.provenance = "HeuristicGbk".into();
+            v.install(snapshot, vec![uncertain], "Zip".into(), window, cx);
+            v.edit_eligibility = Some(Ok(()));
+            v.edit_source = Some(capability_source());
+            v.model
+                .as_mut()
+                .expect("catalog")
+                .select(RowId::Entry(snapshot, 11), false, false);
+        })
+    });
+    draw(&mut surface);
+    surface.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.command(Command::Edit(ArchiveJobModifyAction::Delete), window, cx);
+        });
+    });
+    draw(&mut surface);
+    assert!(
+        surface.update(|window, cx| window.has_active_dialog(cx)),
+        "refused edit on UncertainEncoding entry must display explicit guidance dialog"
+    );
+    let has_guidance = surface.update(|window, _| {
+        gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .any(|node| {
+                node.label().is_some_and(|label| {
+                    label.contains("编码不确定")
+                        && label.contains("查看")
+                        && label.contains("文件名编码")
+                })
+            })
+    });
+    assert!(
+        has_guidance,
+        "guidance dialog must direct user to the View menu filename encoding selector"
+    );
+}
+
+#[gpui_kit::test]
+fn browser_explicit_directory_with_uncertain_encoding_child_shows_guidance_dialog(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut surface) = mount(cx, 0);
+    let snapshot = Uuid::new_v4();
+    surface.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let mut explicit_dir = entry(10, "docs/".into());
+            explicit_dir.kind = "Directory".into();
+            explicit_dir.size = Some(0);
+            let mut uncertain_child = entry(11, "docs/说明.pdf".into());
+            uncertain_child.warning_codes = vec!["UncertainEncoding".into()];
+            uncertain_child.provenance = "HeuristicGbk".into();
+            v.install(
+                snapshot,
+                vec![explicit_dir, uncertain_child],
+                "Zip".into(),
+                window,
+                cx,
+            );
+            v.edit_eligibility = Some(Ok(()));
+            v.edit_source = Some(capability_source());
+            let dir_row = v
+                .model
+                .as_ref()
+                .expect("catalog")
+                .visible()
+                .iter()
+                .find(|row| row.directory && row.path == "docs")
+                .expect("explicit directory row");
+            assert!(
+                dir_row.ordinal == Some(10),
+                "explicit directory must carry its own ordinal"
+            );
+            let dir_id = dir_row.id.clone();
+            v.model
+                .as_mut()
+                .expect("catalog")
+                .select(dir_id, false, false);
+        })
+    });
+    draw(&mut surface);
+    surface.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.command(Command::Edit(ArchiveJobModifyAction::Delete), window, cx);
+        });
+    });
+    draw(&mut surface);
+    assert!(
+        surface.update(|window, cx| window.has_active_dialog(cx)),
+        "deleting explicit directory containing UncertainEncoding child must display guidance dialog"
+    );
+    let has_guidance = surface.update(|window, _| {
+        gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .any(|node| {
+                node.label().is_some_and(|label| {
+                    label.contains("编码不确定")
+                        && label.contains("查看")
+                        && label.contains("文件名编码")
+                })
+            })
+    });
+    assert!(
+        has_guidance,
+        "explicit directory guidance dialog must reference View menu filename encoding option"
+    );
+}

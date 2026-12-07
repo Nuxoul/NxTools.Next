@@ -10,7 +10,9 @@ namespace NxTools.PlatformHost.Tests;
 // No CoRegisterClassObject, Registry, CLSID registration, Explorer, process launch or GUI.
 internal static class ArchiveShellSelectionTests
 {
-    internal static Task QuickCreateTitlesAndCompleteSelectionUseExplorerCommand() => OnSta(() =>
+    internal static async Task QuickCreateTitlesAndCompleteSelectionUseExplorerCommand()
+    {
+        await OnSta(() =>
     {
         foreach (var (name, extension) in new[] { ("CompressZip", "zip"), ("CompressSevenZ", "7z") })
         {
@@ -76,7 +78,9 @@ internal static class ArchiveShellSelectionTests
                 finally { Marshal.Release(selectedArray); Marshal.Release(executePointer); }
             }
         }
-    });
+        });
+        await ArchiveWin11ContextMenuTests.GroupedRootExplorerCommandAndSubCommandsLifecycle();
+    }
 
     internal static Task QuickCreateRecommendationsAndPlans()
     {

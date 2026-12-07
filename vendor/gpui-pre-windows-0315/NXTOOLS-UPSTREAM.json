@@ -4,8 +4,11 @@
   "archive_sha256": "b0613af77cece0b3ed9086a77a4f799010ff9f0ce2be32766e5eea738a7c1858",
   "source": "https://static.crates.io/crates/gpui-pre-windows/gpui-pre-windows-0.3.15.crate",
   "modified_files": [
+    "Cargo.toml",
+    "src/directx_devices.rs",
     "src/directx_renderer.rs",
     "src/events.rs",
+    "src/platform.rs",
     "src/shaders.hlsl",
     "src/window.rs"
   ],

@@ -48,6 +48,7 @@ pub(super) enum ViewingMode {
 
 pub(super) struct PreparedText {
     pub mode: ViewingMode,
+    pub can_toggle: bool,
     pub markdown: Option<Entity<MarkdownDocument>>,
     pub code: Option<Entity<MarkdownDocument>>,
 }
@@ -66,13 +67,16 @@ impl PreparedText {
             ""
         };
         let budget = preview_text::within_budget(original);
-        let kind = if item.kind != ClipboardKind::Text || !budget || mode == ViewingMode::Source {
+        let detected_kind = if item.kind == ClipboardKind::Text && budget {
+            preview_text::classify(original)
+        } else {
+            TextKind::Plain
+        };
+        let can_toggle = matches!(detected_kind, TextKind::Markdown | TextKind::Code(_));
+        let kind = if mode == ViewingMode::Source {
             TextKind::Plain
         } else {
-            match preview_text::classify(original) {
-                TextKind::Code(language) => TextKind::Code(language),
-                _ => TextKind::Markdown,
-            }
+            detected_kind
         };
         let presentation = match kind {
             TextKind::Code(language) => DocumentMode::Literal(Some(language)),
@@ -93,6 +97,7 @@ impl PreparedText {
         }
         Self {
             mode,
+            can_toggle,
             markdown,
             code,
         }

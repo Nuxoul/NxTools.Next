@@ -19,18 +19,32 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-fn addition_options(directory: bool, size: u64) -> zip::write::SimpleFileOptions {
+fn addition_options<'a>(
+    directory: bool,
+    size: u64,
+    dos_modified: Option<(u16, u16)>,
+    password: Option<&'a str>,
+) -> Result<zip::write::FileOptions<'a, ()>> {
     let large = size
         .checked_add(size / 1000)
         .and_then(|value| value.checked_add(65536))
         .is_none_or(|value| value >= u32::MAX as u64);
-    zip::write::SimpleFileOptions::default()
+    let mut options = zip::write::FileOptions::<()>::default()
         .compression_method(if directory {
             zip::CompressionMethod::Stored
         } else {
             zip::CompressionMethod::Deflated
         })
-        .large_file(large)
+        .large_file(large);
+    if let Some((date, time)) = dos_modified {
+        options = options.last_modified_time(
+            zip::DateTime::try_from_msdos(date, time).map_err(|_| ArchiveError::SourceChanged)?,
+        );
+    }
+    if !directory && let Some(secret) = password {
+        options = options.with_aes_encryption(zip::AesMode::Aes256, secret);
+    }
+    Ok(options)
 }
 
 type AdditionPlan = (
@@ -47,6 +61,17 @@ fn additions<W: Write + Send>(
     snapshot: &crate::ArchiveSnapshot,
     interaction: &InteractionPort,
 ) -> Result<AdditionPlan> {
+    let archive_encrypted = snapshot.entries().iter().any(|entry| entry.encrypted());
+    let addition_password = if archive_encrypted {
+        Some(
+            request
+                .password
+                .as_deref()
+                .ok_or(ArchiveError::PasswordRequired)?,
+        )
+    } else {
+        None
+    };
     let shared = RefCell::new(native);
     let mut source = Sources::new(&shared);
     let limits = request.limits.into();
@@ -96,7 +121,12 @@ fn additions<W: Write + Send>(
             let item = &plan.entries[selected.input];
             let name = selected.name;
             control.checkpoint()?;
-            let options = addition_options(item.is_directory(), item.size());
+            let options = addition_options(
+                item.is_directory(),
+                item.size(),
+                item.source.dos_modified,
+                addition_password,
+            )?;
             zip.start_file(&name, options).map_err(ArchiveError::from)?;
             if !item.is_directory() {
                 source.open_file(item.source.id)?;
@@ -289,9 +319,7 @@ pub(crate) fn execute<W: Write + Send>(
             digest.update(&bytes[..count]);
             native.write_file(token, &bytes[..count])?;
         }
-        candidate.rewind()?;
         let expected_hash: [u8; 32] = digest.finalize().into();
-        let mut readback = tempfile::tempfile()?;
         let mut offset = 0u64;
         let mut actual = Sha256::new();
         loop {
@@ -307,14 +335,12 @@ pub(crate) fn execute<W: Write + Send>(
                 return Err(ArchiveError::CorruptArchive);
             }
             actual.update(&bytes);
-            readback.write_all(&bytes)?;
         }
         if offset != length || <[u8; 32]>::from(actual.finalize()) != expected_hash {
             return Err(ArchiveError::CorruptArchive);
         }
         // Full candidate validation was performed by the same original codec before token staging;
         // byte-exact held-token readback proves that complete verified encoded candidate survived.
-        drop(readback);
         drop(candidate);
         drop(snapshot);
         control.checkpoint()?;
@@ -358,7 +384,10 @@ mod tests {
         ] {
             let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
             writer
-                .start_file("incoming.txt", addition_options(false, size))
+                .start_file(
+                    "incoming.txt",
+                    addition_options(false, size, None, None).expect("plain addition options"),
+                )
                 .expect("start incoming ZIP record");
             writer.write_all(b"x").expect("write tiny boundary payload");
             let bytes = writer
@@ -380,5 +409,55 @@ mod tests {
                 zip::CompressionMethod::Deflated
             );
         }
+    }
+
+    #[test]
+    fn add_to_encrypted_zip_uses_aes256_and_preserves_dos_mtime() {
+        let dos = (0x5A21u16, 0x6248u16); // 2025-01-01 12:18:16
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "dir/",
+                addition_options(true, 0, Some(dos), Some("secret-pass"))
+                    .expect("dir addition options"),
+            )
+            .expect("start dir");
+        writer
+            .start_file(
+                "dir/secret.txt",
+                addition_options(false, 11, Some(dos), Some("secret-pass"))
+                    .expect("encrypted file options"),
+            )
+            .expect("start encrypted file");
+        writer.write_all(b"hello world").expect("write payload");
+        let bytes = writer.finish().expect("finish").into_inner();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("open archive");
+        let dir = archive.by_index(0).expect("dir entry");
+        assert!(!dir.encrypted(), "directories remain unencrypted");
+        assert_eq!(
+            dir.last_modified().map(|dt| (dt.datepart(), dt.timepart())),
+            Some(dos)
+        );
+        drop(dir);
+
+        assert!(
+            matches!(
+                archive.by_index(1),
+                Err(zip::result::ZipError::UnsupportedArchive(_))
+            ),
+            "added file in encrypted ZIP must not be readable as plaintext"
+        );
+        let mut file = archive
+            .by_index_decrypt(1, b"secret-pass")
+            .expect("decrypt with archive password");
+        assert!(file.encrypted(), "added file must be AES-256 encrypted");
+        assert_eq!(
+            file.last_modified().map(|dt| (dt.datepart(), dt.timepart())),
+            Some(dos)
+        );
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut plain).expect("read decrypted bytes");
+        assert_eq!(plain, b"hello world");
     }
 }

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,9 +30,9 @@ use super::actions::{QuickLaunchActionTrigger, quick_launch_primary_action};
 use super::panel::source_icon;
 use super::retained_text::QuickLaunchResults;
 use super::search::{
-    IndexSearchSession, elapsed_microseconds, index_status_has_searchable_snapshot,
-    is_navigable_directory_target, quick_launch_match_ranges, should_search_indexer,
-    stable_indexed_results,
+    IndexGenerationCounter, IndexSearchSession, elapsed_microseconds,
+    index_status_has_searchable_snapshot, is_navigable_directory_target, quick_launch_match_ranges,
+    should_search_indexer, stable_indexed_results,
 };
 use super::{
     ICON_PREFETCH_LIMIT, INDEX_CANDIDATE_LIMIT, ImeEnterGate, QuickLaunchApplication,
@@ -57,7 +57,7 @@ const SEARCH_HORIZONTAL_MARGIN: f32 = 16.0;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(65);
 const INDEX_FIRST_PUBLISH_DEADLINE: Duration = Duration::from_millis(150);
 const SEARCH_APPEAR_DURATION: Duration = Duration::from_millis(80);
-const FILE_DIALOG_SEARCH_GENERATION_MASK: u64 = 1 << 63;
+const FILE_DIALOG_SEARCH_RECENT_GENERATION_LIMIT: usize = 64;
 
 #[path = "file_dialog_material.rs"]
 mod material;
@@ -145,14 +145,14 @@ pub(super) fn file_dialog_search_bounds(
 }
 
 /// The dialog sends the launcher's ordinary index request. Its current folder only ranks
-/// results, `recent:` stays ordinary text, and every generation carries the dialog routing bit.
+/// results, and `recent:` stays ordinary text. Generations come from the launcher's shared
+/// monotonic counter so dialog and launcher searches stay ordered on the indexer.
 fn file_dialog_search_request(
     index: &mut IndexSearchSession,
     host: &QuickLaunchFileDialogSearchHost,
     query: &str,
     local_results_empty: bool,
 ) -> IndexSearchRequest {
-    index.generation |= FILE_DIALOG_SEARCH_GENERATION_MASK;
     let mut request = index.begin(query, INDEX_CANDIDATE_LIMIT);
     request.context.preferred_directory = host.current_directory.clone();
     request.context.recent_modified = false;
@@ -211,14 +211,49 @@ pub(super) struct FileDialogSearchSession {
     window: Option<FileDialogSearchWindow>,
     index: IndexSearchSession,
     pending_index_search: Option<IndexSearchCancel>,
+    issued_generations: VecDeque<u64>,
     last_placement: Option<FileDialogSearchPlacementKey>,
     material: material::MaterialAdmission,
 }
 
 impl FileDialogSearchSession {
+    pub(super) fn with_generation_counter(counter: IndexGenerationCounter) -> Self {
+        Self {
+            index: IndexSearchSession::with_generation_counter(counter),
+            ..Self::default()
+        }
+    }
+
+    fn begin_request(
+        &mut self,
+        host: &QuickLaunchFileDialogSearchHost,
+        query: &str,
+        local_results_empty: bool,
+    ) -> IndexSearchRequest {
+        let request = file_dialog_search_request(&mut self.index, host, query, local_results_empty);
+        self.record_generation(request.generation);
+        request
+    }
+
+    fn record_generation(&mut self, generation: u64) {
+        if generation == 0 || self.issued_generations.contains(&generation) {
+            return;
+        }
+        if self.issued_generations.len() >= FILE_DIALOG_SEARCH_RECENT_GENERATION_LIMIT {
+            self.issued_generations.pop_front();
+        }
+        self.issued_generations.push_back(generation);
+    }
+
+    fn owns_generation(&self, generation: u64) -> bool {
+        generation != 0
+            && (self.index.generation == generation
+                || self.issued_generations.contains(&generation))
+    }
+
     fn invalidate_index(&mut self) {
-        self.index.generation |= FILE_DIALOG_SEARCH_GENERATION_MASK;
         self.index.invalidate();
+        self.record_generation(self.index.generation);
     }
 }
 
@@ -262,7 +297,7 @@ impl FileDialogSearchPanel {
         let change_subscription = cx.subscribe_in(
             &search_input,
             window,
-            |this, state, event: &InputEvent, _window, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
                     let expanded = !query.trim().is_empty();
@@ -289,7 +324,11 @@ impl FileDialogSearchPanel {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    if this.ime_enter_gate.consume_enter() {
+                    let composing = state.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_some()
+                    });
+                    this.ime_enter_gate.observe_composition(composing);
+                    if !composing && this.ime_enter_gate.consume_enter() {
                         this.activate_selected(QuickLaunchActionTrigger::Enter, cx);
                     }
                 }
@@ -305,6 +344,13 @@ impl FileDialogSearchPanel {
             });
         let key_listener = cx.listener(|this, event: &gpui_kit::KeystrokeEvent, window, cx| {
             if !this.visible || !this.search_input.focus_handle(cx).is_focused(window) {
+                return;
+            }
+            let composing = this.search_input.update(cx, |state, cx| {
+                state.marked_text_range(window, cx).is_some()
+            });
+            this.ime_enter_gate.observe_composition(composing);
+            if composing {
                 return;
             }
             let key = event.keystroke.key.as_str();
@@ -493,7 +539,9 @@ impl FileDialogSearchPanel {
             return;
         }
         let Some(result) = self.results.get(self.selected).cloned() else {
-            self.activate_default_source(cx);
+            if !self.expanded && self.search_input.read(cx).value().trim().is_empty() {
+                self.activate_default_source(cx);
+            }
             return;
         };
         let query = self.committed_query.clone();
@@ -872,6 +920,16 @@ impl Render for FileDialogSearchPanel {
         let root = div()
             .id("file-dialog-search-window")
             .debug_selector(|| "file-dialog-search-window".into())
+            .on_key_up(cx.listener(|this, _event, window, cx| {
+                if this.search_input.focus_handle(cx).is_focused(window) {
+                    let composing = this.search_input.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_some()
+                    });
+                    if !composing {
+                        this.ime_enter_gate.reset();
+                    }
+                }
+            }))
             .size_full()
             .overflow_hidden()
             .bg(theme.canvas)
@@ -1280,12 +1338,9 @@ impl QuickLaunchApplication {
             return;
         }
         let local_results = self.unified_catalog_results(&query, &[], true);
-        let request = file_dialog_search_request(
-            &mut self.file_dialog_search.index,
-            &host,
-            &query,
-            local_results.is_empty(),
-        );
+        let request = self
+            .file_dialog_search
+            .begin_request(&host, &query, local_results.is_empty());
         let generation = request.generation;
         let indexer_connected = self.indexer.is_connected();
         let index_available = index_status_has_searchable_snapshot(self.index_status.as_ref());
@@ -1387,7 +1442,7 @@ impl QuickLaunchApplication {
         batch: &IndexSearchBatch,
         cx: &mut Context<Self>,
     ) -> bool {
-        if batch.generation & FILE_DIALOG_SEARCH_GENERATION_MASK == 0 {
+        if !self.file_dialog_search.owns_generation(batch.generation) {
             return false;
         }
         if batch.complete
@@ -1414,7 +1469,7 @@ impl QuickLaunchApplication {
         generation: u64,
         cx: &mut Context<Self>,
     ) -> bool {
-        if generation & FILE_DIALOG_SEARCH_GENERATION_MASK == 0 {
+        if !self.file_dialog_search.owns_generation(generation) {
             return false;
         }
         if self
@@ -1755,10 +1810,19 @@ mod tests {
         let (_temporary, application, _endpoint) =
             super::super::tests::quick_launch_application_fixture(cx);
         let test_host = host(96);
-        let mut index = IndexSearchSession::default();
-        let request = file_dialog_search_request(&mut index, &test_host, "recent:", false);
+        let (stale_generation, request) = application.update(cx, |app, _| {
+            let stale = app
+                .file_dialog_search
+                .begin_request(&test_host, "older", false)
+                .generation;
+            let request = app
+                .file_dialog_search
+                .begin_request(&test_host, "recent:", false);
+            (stale, request)
+        });
         let generation = request.generation;
-        assert_ne!(generation & FILE_DIALOG_SEARCH_GENERATION_MASK, 0);
+        assert!(stale_generation >= 1);
+        assert!(generation > stale_generation);
         assert!(!request.context.recent_modified);
         assert!(!request.context.allow_homophone_fallback);
         assert_eq!(request.query, "recent:");
@@ -1779,8 +1843,6 @@ mod tests {
         let panel = retained.borrow().clone().expect("panel");
         window.update(|window, cx| {
             application.update(cx, |app, _| {
-                app.file_dialog_search.index.generation = generation;
-                app.file_dialog_search.index.query = "recent:".into();
                 app.file_dialog_search.window = Some(FileDialogSearchWindow {
                     window: window.window_handle(),
                     panel: panel.downgrade(),
@@ -1788,7 +1850,7 @@ mod tests {
                 });
             })
         });
-        for batch_generation in [generation - 1, generation] {
+        for batch_generation in [stale_generation, generation] {
             window.update(|_, cx| {
                 application.update(cx, |app, cx| {
                     app.handle_indexer_notification(
@@ -2144,9 +2206,10 @@ mod tests {
 
     #[test]
     fn dialog_request_matches_the_launcher_index_request() {
-        let mut launcher = IndexSearchSession::default();
+        let counter = IndexGenerationCounter::default();
+        let mut launcher = IndexSearchSession::with_generation_counter(counter.clone());
         let launcher_request = launcher.begin("report", INDEX_CANDIDATE_LIMIT);
-        let mut dialog = IndexSearchSession::default();
+        let mut dialog = IndexSearchSession::with_generation_counter(counter);
         let first = file_dialog_search_request(&mut dialog, &host(96), "report", true);
         assert_eq!(first.limit, launcher_request.limit);
         assert_eq!(
@@ -2154,8 +2217,8 @@ mod tests {
             launcher_request.context.retain_kinds_apart
         );
         assert!(first.context.allow_homophone_fallback);
+        assert!(first.generation > launcher_request.generation);
         let next = file_dialog_search_request(&mut dialog, &host(96), "report", false);
-        assert_ne!(next.generation & FILE_DIALOG_SEARCH_GENERATION_MASK, 0);
         assert!(next.generation > first.generation);
         assert!(!next.context.allow_homophone_fallback);
     }
@@ -2225,6 +2288,410 @@ mod tests {
         assert!(
             !event_router.contains("self.handle_file_dialog_search_foreground(&foreground, cx);"),
             "the generic foreground event must not race the C# file-dialog host visibility event"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn file_dialog_and_launcher_share_monotonic_generations_without_cross_talk(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (_temporary, application, _platform) =
+            super::super::tests::quick_launch_application_fixture(cx);
+        let (bridge, endpoint) = crate::runtime::indexer_bridge(16);
+        endpoint.connect_for_test();
+        let test_host = host(96);
+        application.update(cx, |app, _| {
+            app.indexer = Rc::new(bridge);
+            app.index_status = Some(nxtools_protocol::IndexStatus {
+                phase: nxtools_protocol::IndexPhase::Ready,
+                indexed_items: 4,
+                drives: Vec::new(),
+                last_error: None,
+            });
+            app.file_dialog_search.host = Some(test_host.clone());
+        });
+
+        let retained_dialog_panel = Rc::new(RefCell::new(None));
+        let dialog_slot = retained_dialog_panel.clone();
+        let dialog_owner = application.downgrade();
+        let host_for_panel = test_host.clone();
+        let dialog_window = cx.add_window(move |window, cx| {
+            let panel = cx.new(|cx| {
+                FileDialogSearchPanel::new(&host_for_panel, dialog_owner, window, cx)
+            });
+            *dialog_slot.borrow_mut() = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let dialog_panel = retained_dialog_panel
+            .borrow()
+            .clone()
+            .expect("dialog panel");
+
+        let retained_launcher_panel = Rc::new(RefCell::new(None));
+        let launcher_slot = retained_launcher_panel.clone();
+        let launcher_owner = application.downgrade();
+        let launcher_window = cx.add_window(move |window, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = super::super::QuickLaunchPanel::new(
+                    Vec::new(),
+                    nxtools_protocol::ForegroundContext {
+                        window_handle: 1,
+                        focus_window_handle: 1,
+                        process_id: 1,
+                        process_name: "editor".into(),
+                        window_title: "document".into(),
+                    },
+                    None,
+                    Vec::new(),
+                    launcher_owner,
+                    window,
+                    cx,
+                );
+                panel.results_visible = true;
+                panel
+            });
+            *launcher_slot.borrow_mut() = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let launcher_panel = retained_launcher_panel
+            .borrow()
+            .clone()
+            .expect("launcher panel");
+
+        application.update(cx, |app, _| {
+            app.file_dialog_search.window = Some(FileDialogSearchWindow {
+                window: dialog_window.into(),
+                panel: dialog_panel.downgrade(),
+                native_window_handle: 11,
+            });
+            app.popup = Some(super::super::QuickLaunchWindow {
+                window: launcher_window.into(),
+                panel: launcher_panel.downgrade(),
+                native_window_handle: 12,
+            });
+        });
+
+        let recv_search = || loop {
+            let envelope = endpoint
+                .try_recv_command_for_test()
+                .expect("expected indexer search command");
+            if let nxtools_protocol::Message::IndexerCommand(IndexerCommand::Search(request)) =
+                envelope.message
+            {
+                return request;
+            }
+        };
+
+        // 1. File-dialog search
+        cx.update_window(dialog_window.into(), |_, window, cx| {
+            dialog_panel.update(cx, |panel, cx| {
+                panel
+                    .search_input
+                    .update(cx, |state, cx| state.set_value("alpha", window, cx));
+                panel.expanded = true;
+                panel.search_pending = true;
+            });
+            application.update(cx, |app, cx| {
+                app.begin_file_dialog_search("alpha".into(), cx);
+            });
+        })
+        .expect("begin first file-dialog search");
+        let dialog_first = recv_search();
+
+        // 2. Ordinary Quick Launch search
+        cx.update_window(launcher_window.into(), |_, window, cx| {
+            launcher_panel.update(cx, |panel, cx| {
+                panel
+                    .search_input
+                    .update(cx, |state, cx| state.set_value("beta", window, cx));
+                panel.is_open = true;
+                panel.search_pending = true;
+            });
+            application.update(cx, |app, cx| {
+                let _ = app.search_and_request_icons("beta", cx);
+            });
+        })
+        .expect("begin ordinary Quick Launch search");
+        let launcher_req = recv_search();
+
+        // 3. Second file-dialog search
+        cx.update_window(dialog_window.into(), |_, window, cx| {
+            dialog_panel.update(cx, |panel, cx| {
+                panel
+                    .search_input
+                    .update(cx, |state, cx| state.set_value("gamma", window, cx));
+                panel.expanded = true;
+                panel.search_pending = true;
+            });
+            application.update(cx, |app, cx| {
+                app.begin_file_dialog_search("gamma".into(), cx);
+            });
+        })
+        .expect("begin second file-dialog search");
+        let dialog_second = recv_search();
+
+        // Mirrors nxtools-indexer accept_search_generation: generation < active_generation is dropped.
+        assert!(dialog_first.generation >= 1);
+        assert!(
+            launcher_req.generation > dialog_first.generation,
+            "ordinary Quick Launch generation ({}) must exceed prior file-dialog generation ({})",
+            launcher_req.generation,
+            dialog_first.generation
+        );
+        assert!(
+            dialog_second.generation > launcher_req.generation,
+            "next file-dialog generation ({}) must exceed prior Quick Launch generation ({})",
+            dialog_second.generation,
+            launcher_req.generation
+        );
+        let mut active_generation: Option<u64> = None;
+        for generation in [
+            dialog_first.generation,
+            launcher_req.generation,
+            dialog_second.generation,
+        ] {
+            assert!(
+                active_generation.is_none_or(|active| generation >= active),
+                "indexer would drop generation {generation} after active {active_generation:?}"
+            );
+            active_generation = Some(generation);
+        }
+
+        let item = |name: &str, path: &str| nxtools_protocol::IndexSearchItem {
+            name: name.into(),
+            path: path.into(),
+            is_directory: false,
+            score: 10,
+            size_bytes: None,
+            modified_at_unix_ms: None,
+        };
+
+        // Late stale batch and failure from first file-dialog search must be intercepted without
+        // disturbing either Quick Launch ("beta") or the newer file-dialog search ("gamma").
+        application.update(cx, |app, cx| {
+            app.handle_indexer_notification(
+                crate::runtime::IndexerNotification::Event(
+                    nxtools_protocol::IndexerEvent::SearchBatch(IndexSearchBatch {
+                        generation: dialog_first.generation,
+                        items: vec![item("alpha-stale.txt", r"C:\Work\alpha-stale.txt")],
+                        complete: true,
+                        elapsed_us: 5,
+                    }),
+                ),
+                cx,
+            );
+            app.handle_indexer_notification(
+                crate::runtime::IndexerNotification::Event(
+                    nxtools_protocol::IndexerEvent::SearchFailed(
+                        nxtools_protocol::IndexSearchFailure {
+                            generation: dialog_first.generation,
+                            reason: "stale".into(),
+                        },
+                    ),
+                ),
+                cx,
+            );
+        });
+        application.read_with(cx, |app, _| {
+            assert!(app.index_search.items.is_empty());
+            assert!(!app.index_search.failed);
+            assert!(app.file_dialog_search.index.items.is_empty());
+            assert!(!app.file_dialog_search.index.complete);
+        });
+
+        // Normal Quick Launch batch updates only Quick Launch.
+        application.update(cx, |app, cx| {
+            app.handle_indexer_notification(
+                crate::runtime::IndexerNotification::Event(
+                    nxtools_protocol::IndexerEvent::SearchBatch(IndexSearchBatch {
+                        generation: launcher_req.generation,
+                        items: vec![item("beta-hit.txt", r"C:\Work\beta-hit.txt")],
+                        complete: true,
+                        elapsed_us: 8,
+                    }),
+                ),
+                cx,
+            );
+        });
+        application.read_with(cx, |app, _| {
+            assert_eq!(app.index_search.items.len(), 1);
+            assert_eq!(app.index_search.items[0].name, "beta-hit.txt");
+            assert!(app.index_search.complete);
+            assert!(app.file_dialog_search.index.items.is_empty());
+            assert!(!app.file_dialog_search.index.complete);
+        });
+
+        // Normal second file-dialog batch updates only file-dialog search.
+        application.update(cx, |app, cx| {
+            app.handle_indexer_notification(
+                crate::runtime::IndexerNotification::Event(
+                    nxtools_protocol::IndexerEvent::SearchBatch(IndexSearchBatch {
+                        generation: dialog_second.generation,
+                        items: vec![item("gamma-hit.txt", r"C:\Work\gamma-hit.txt")],
+                        complete: true,
+                        elapsed_us: 9,
+                    }),
+                ),
+                cx,
+            );
+        });
+        application.read_with(cx, |app, _| {
+            assert_eq!(app.file_dialog_search.index.items.len(), 1);
+            assert_eq!(app.file_dialog_search.index.items[0].name, "gamma-hit.txt");
+            assert!(app.file_dialog_search.index.complete);
+            assert_eq!(app.index_search.items.len(), 1);
+            assert_eq!(app.index_search.items[0].name, "beta-hit.txt");
+        });
+
+        // Late stale batch from superseded Quick Launch query must not leak into either session.
+        cx.update_window(launcher_window.into(), |_, window, cx| {
+            launcher_panel.update(cx, |panel, cx| {
+                panel
+                    .search_input
+                    .update(cx, |state, cx| state.set_value("delta", window, cx));
+                panel.search_pending = true;
+            });
+            application.update(cx, |app, cx| {
+                let _ = app.search_and_request_icons("delta", cx);
+            });
+        })
+        .expect("begin next Quick Launch search");
+        let launcher_next = recv_search();
+        assert!(launcher_next.generation > dialog_second.generation);
+        application.update(cx, |app, cx| {
+            app.handle_indexer_notification(
+                crate::runtime::IndexerNotification::Event(
+                    nxtools_protocol::IndexerEvent::SearchBatch(IndexSearchBatch {
+                        generation: launcher_req.generation,
+                        items: vec![item("beta-late.txt", r"C:\Work\beta-late.txt")],
+                        complete: true,
+                        elapsed_us: 4,
+                    }),
+                ),
+                cx,
+            );
+        });
+        application.read_with(cx, |app, _| {
+            assert!(app.index_search.items.is_empty());
+            assert!(!app.index_search.complete);
+            assert_eq!(app.file_dialog_search.index.items.len(), 1);
+            assert_eq!(app.file_dialog_search.index.items[0].name, "gamma-hit.txt");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn file_dialog_enter_blocks_ime_composition_and_does_not_jump_on_zero_results(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (_dir, application, endpoint) =
+            super::super::tests::quick_launch_application_fixture(cx);
+        let h = host(96);
+        let app_weak = application.downgrade();
+        let (panel, window) = cx.add_window_view(|window, cx| {
+            FileDialogSearchPanel::new(&h, app_weak, window, cx)
+        });
+        application.update(window, |app, _| {
+            app.file_dialog_search.host = Some(h.clone());
+        });
+        while endpoint.try_receive_command_for_contract_test().is_ok() {}
+
+        // Case 1: Non-empty query with 0 results must NOT jump to default_source on Enter.
+        panel.update_in(window, |panel, window, cx| {
+            panel.default_source = Some(FileDialogDefaultSource {
+                name: "ExplorerActive".into(),
+                path: r"C:\ExplorerActive".into(),
+            });
+            panel.expanded = true;
+            panel.search_pending = false;
+            panel.results.clear();
+            panel
+                .search_input
+                .update(cx, |state, cx| state.set_value("no-match-xyz", window, cx));
+            panel.activate_selected(QuickLaunchActionTrigger::Enter, cx);
+        });
+        window.run_until_parked();
+        assert!(
+            endpoint.try_receive_command_for_contract_test().is_err(),
+            "Enter with non-empty query and 0 results must not invoke default source switch"
+        );
+
+        // Case 2: Live IME composition blocks PressEnter even when a result is present.
+        let hit = file_dialog_test_result(r"C:\Work\report.txt", ApplicationSource::IndexedFile);
+        panel.update_in(window, |panel, window, cx| {
+            panel.results = vec![hit].into();
+            panel.selected = 0;
+            panel.search_pending = false;
+            panel.search_input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+                assert!(
+                    state.marked_text_range(window, cx).is_some(),
+                    "preedit must be active"
+                );
+            });
+            panel.polish_focus_search(window, cx);
+        });
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert!(
+            endpoint.try_receive_command_for_contract_test().is_err(),
+            "PressEnter during active IME composition must not activate or switch directory"
+        );
+
+        // Case 3: ImeEnterGate::consume_enter clears both pending_confirmation_enter and
+        // composition_seen in a single Enter so it never swallows a second normal Enter.
+        let mut gate = ImeEnterGate {
+            composition_seen: true,
+            pending_confirmation_enter: true,
+        };
+        assert!(!gate.consume_enter(), "first confirmation Enter is suppressed");
+        assert!(
+            gate.consume_enter(),
+            "second Enter must pass immediately instead of being swallowed by || short-circuit"
+        );
+
+        // Case 4: After IME candidate commit / cancel ends composition and key-up fires,
+        // the very next Enter activates the selected result immediately.
+        panel.update_in(window, |panel, window, cx| {
+            panel.search_input.update(cx, |state, cx| {
+                state.set_value("report", window, cx);
+                assert!(
+                    state.marked_text_range(window, cx).is_none(),
+                    "preedit cleared after commit/cancel"
+                );
+            });
+            panel.results = vec![file_dialog_test_result(
+                r"C:\Work\report.txt",
+                ApplicationSource::IndexedFile,
+            )]
+            .into();
+            panel.selected = 0;
+            panel.search_pending = false;
+            panel.polish_focus_search(window, cx);
+        });
+        window.refresh().expect("render file dialog panel for key-up reset");
+        window.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse("space").expect("space keyup"),
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let mut activated = false;
+        while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+            if matches!(
+                envelope.message,
+                nxtools_protocol::Message::PlatformCommand(
+                    nxtools_protocol::PlatformCommand::OpenFileInDialog(_)
+                        | nxtools_protocol::PlatformCommand::NavigateDirectory(_)
+                )
+            ) {
+                activated = true;
+            }
+        }
+        assert!(
+            activated,
+            "Enter immediately after IME commit/cancel key-up must activate selected result"
         );
     }
 }

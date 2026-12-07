@@ -2,9 +2,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nxtools_ocr::{
@@ -20,6 +21,10 @@ pub(crate) const WORKER_ARGUMENT: &str = "--clipboard-ocr-worker";
 const WORKER_PACK_DIR_FLAG: &str = "--pack-dir";
 const WORKER_IMAGE_FLAG: &str = "--image";
 const OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const OCR_QUIT_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const OCR_WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const OCR_WORKER_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const OCR_WORKER_MAX_STDERR_BYTES: usize = 64 * 1024;
 const OCR_RESULT_CACHE_CAPACITY: usize = 4;
 
 #[cfg(windows)]
@@ -32,6 +37,32 @@ const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 enum WorkerOutput {
     Ok { recognition: OcrRecognition },
     Error { message: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum OcrWorkerOutcome {
+    Completed(OcrRecognition),
+    Cancelled,
+    Failed(String),
+}
+
+pub(crate) struct OcrWorkerSignal {
+    cancel: Arc<AtomicBool>,
+    _done: async_channel::Sender<()>,
+}
+
+impl OcrWorkerSignal {
+    pub(crate) fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
+}
+
+struct ActiveOcrWorker {
+    correlation_id: Uuid,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    done: async_channel::Receiver<()>,
+    started: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,7 +122,17 @@ pub(crate) struct ClipboardOcrState {
     pub(crate) install_generation: u64,
     pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) active_workers: usize,
+    active_worker_tokens: Vec<ActiveOcrWorker>,
     result_cache: VecDeque<(OcrCacheKey, OcrRecognition)>,
+}
+
+impl Drop for ClipboardOcrState {
+    fn drop(&mut self) {
+        self.cancel_active_workers("state_dropped");
+        if let Some(flag) = self.cancel_flag.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ClipboardOcrState {
@@ -105,12 +146,70 @@ impl ClipboardOcrState {
             install_generation: 0,
             cancel_flag: None,
             active_workers: 0,
+            active_worker_tokens: Vec::new(),
             result_cache: VecDeque::with_capacity(OCR_RESULT_CACHE_CAPACITY),
         }
     }
 
     pub(crate) fn has_active_worker(&self) -> bool {
         self.active_workers > 0
+    }
+
+    pub(crate) fn begin_worker(&mut self, correlation_id: Uuid, generation: u64) -> OcrWorkerSignal {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        self.active_workers = self.active_workers.saturating_add(1);
+        self.active_worker_tokens.push(ActiveOcrWorker {
+            correlation_id,
+            generation,
+            cancel: Arc::clone(&cancel),
+            done: done_rx,
+            started: Instant::now(),
+        });
+        OcrWorkerSignal {
+            cancel,
+            _done: done_tx,
+        }
+    }
+
+    pub(crate) fn finish_worker(&mut self, correlation_id: Uuid) {
+        self.active_workers = self.active_workers.saturating_sub(1);
+        if let Some(pos) = self
+            .active_worker_tokens
+            .iter()
+            .position(|worker| worker.correlation_id == correlation_id)
+        {
+            self.active_worker_tokens.swap_remove(pos);
+        }
+    }
+
+    pub(crate) fn cancel_active_workers(&mut self, reason: &'static str) -> usize {
+        let mut cancelled = 0;
+        for worker in &self.active_worker_tokens {
+            if !worker.cancel.swap(true, Ordering::SeqCst) {
+                cancelled += 1;
+                info!(
+                    event = "clipboard.ocr.run.cancel_requested",
+                    correlation_id = %worker.correlation_id,
+                    generation = worker.generation,
+                    reason,
+                    elapsed_ms = worker.started.elapsed().as_millis() as u64,
+                    "clipboard image OCR worker cancellation requested"
+                );
+            }
+        }
+        cancelled
+    }
+
+    pub(crate) fn cancel_and_collect_waiters(
+        &mut self,
+        reason: &'static str,
+    ) -> Vec<async_channel::Receiver<()>> {
+        self.cancel_active_workers(reason);
+        self.active_worker_tokens
+            .iter()
+            .map(|worker| worker.done.clone())
+            .collect()
     }
 
     pub(crate) fn lookup_cached_recognition(
@@ -282,16 +381,60 @@ pub(crate) fn run_worker(arguments: &[OsString]) -> i32 {
     }
 }
 
+pub(crate) async fn wait_for_workers_shutdown(
+    waiters: Vec<async_channel::Receiver<()>>,
+    executor: &gpui_kit::BackgroundExecutor,
+    timeout: Duration,
+) -> bool {
+    if waiters.is_empty() {
+        return true;
+    }
+    let worker_count = waiters.len();
+    let started = Instant::now();
+    let (race_tx, race_rx) = async_channel::bounded::<bool>(1);
+    let done_tx = race_tx.clone();
+    let wait_task = executor.spawn(async move {
+        for waiter in waiters {
+            let _ = waiter.recv().await;
+        }
+        let _ = done_tx.try_send(true);
+    });
+    let timer_executor = executor.clone();
+    let timer_task = executor.spawn(async move {
+        timer_executor.timer(timeout).await;
+        let _ = race_tx.try_send(false);
+    });
+    let completed = race_rx.recv().await.unwrap_or(false);
+    drop(wait_task);
+    drop(timer_task);
+    info!(
+        event = "clipboard.ocr.quit_drain.completed",
+        worker_count,
+        completed,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "clipboard image OCR quit shutdown drain finished"
+    );
+    completed
+}
+
 pub(crate) fn spawn_image_ocr_worker(
     pack_dir: PathBuf,
     image_path: PathBuf,
     correlation_id: Uuid,
-) -> async_channel::Receiver<Result<OcrRecognition, String>> {
+    signal: OcrWorkerSignal,
+) -> async_channel::Receiver<OcrWorkerOutcome> {
     let (tx, rx) = async_channel::bounded(1);
     std::thread::Builder::new()
         .name("nxtools-clipboard-ocr-run".to_owned())
         .spawn(move || {
-            let result = run_image_ocr_subprocess(&pack_dir, &image_path, correlation_id);
+            let result = run_image_ocr_subprocess(
+                &pack_dir,
+                &image_path,
+                correlation_id,
+                signal.cancel_flag(),
+            );
+            // Signal quit waiters only after child.kill() + child.wait() and pipe drain threads finish.
+            drop(signal);
             let _ = tx.send_blocking(result);
         })
         .expect("spawn OCR worker supervisor thread");
@@ -302,15 +445,30 @@ fn run_image_ocr_subprocess(
     pack_dir: &Path,
     image_path: &Path,
     correlation_id: Uuid,
-) -> Result<OcrRecognition, String> {
+    cancel: &AtomicBool,
+) -> OcrWorkerOutcome {
     let started = Instant::now();
+    if cancel.load(Ordering::Relaxed) {
+        info!(
+            event = "clipboard.ocr.run.cancelled",
+            %correlation_id,
+            elapsed_ms = 0_u64,
+            "clipboard image OCR worker cancelled before spawn"
+        );
+        return OcrWorkerOutcome::Cancelled;
+    }
     if !is_pack_installed(pack_dir) {
-        return Err("OCR 扩展包未安装或不完整，请在剪贴板设置中重新下载".to_owned());
+        return OcrWorkerOutcome::Failed(
+            "OCR 扩展包未安装或不完整，请在剪贴板设置中重新下载".to_owned(),
+        );
     }
     if !image_path.is_file() {
-        return Err("剪贴板图片文件不存在".to_owned());
+        return OcrWorkerOutcome::Failed("剪贴板图片文件不存在".to_owned());
     }
-    let exe = std::env::current_exe().map_err(|error| format!("无法定位主程序：{error}"))?;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return OcrWorkerOutcome::Failed(format!("无法定位主程序：{error}")),
+    };
     info!(
         event = "clipboard.ocr.run.started",
         %correlation_id,
@@ -333,25 +491,126 @@ fn run_image_ocr_subprocess(
         command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动 OCR 工作进程：{error}"))?;
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return OcrWorkerOutcome::Failed(format!("无法启动 OCR 工作进程：{error}")),
+    };
 
-    let status = wait_child_with_timeout(&mut child, OCR_WORKER_TIMEOUT).map_err(|error| {
+    run_ocr_child(child, OCR_WORKER_TIMEOUT, cancel, correlation_id, started)
+}
+
+enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    Cancelled,
+    TimedOut,
+    Failed(std::io::Error),
+}
+
+fn drain_pipe_bounded<R: Read>(mut reader: R, max_retained_bytes: usize) -> (Vec<u8>, bool) {
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let remaining = max_retained_bytes.saturating_sub(retained.len());
+                let to_copy = read.min(remaining);
+                if to_copy > 0 {
+                    retained.extend_from_slice(&chunk[..to_copy]);
+                }
+                if to_copy < read {
+                    truncated = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (retained, truncated)
+}
+
+fn run_ocr_child(
+    mut child: std::process::Child,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    correlation_id: Uuid,
+    started: Instant,
+) -> OcrWorkerOutcome {
+    // Drain both anonymous pipes concurrently before waiting so dense OCR JSON (> 4 KiB on
+    // Windows) and ONNX Runtime stderr chatter can never deadlock the child in WriteFile.
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::Builder::new()
+            .name("nxtools-ocr-stdout".to_owned())
+            .spawn(move || drain_pipe_bounded(out, OCR_WORKER_MAX_STDOUT_BYTES))
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::Builder::new()
+            .name("nxtools-ocr-stderr".to_owned())
+            .spawn(move || drain_pipe_bounded(err, OCR_WORKER_MAX_STDERR_BYTES))
+    });
+
+    let wait_outcome = wait_child_with_timeout(&mut child, timeout, cancel);
+
+    let (stdout, stdout_truncated) = match stdout_handle {
+        Some(Ok(handle)) => handle.join().unwrap_or_else(|_| (Vec::new(), false)),
+        _ => (Vec::new(), false),
+    };
+    let (stderr, stderr_truncated) = match stderr_handle {
+        Some(Ok(handle)) => handle.join().unwrap_or_else(|_| (Vec::new(), false)),
+        _ => (Vec::new(), false),
+    };
+
+    let status = match wait_outcome {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::Cancelled => {
+            info!(
+                event = "clipboard.ocr.run.cancelled",
+                %correlation_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "clipboard image OCR worker terminated after cancellation"
+            );
+            return OcrWorkerOutcome::Cancelled;
+        }
+        WaitOutcome::TimedOut => {
+            warn!(
+                event = "clipboard.ocr.run.failed",
+                %correlation_id,
+                reason = "timeout",
+                stdout_bytes = stdout.len(),
+                stderr_bytes = stderr.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "clipboard image OCR worker timed out"
+            );
+            return OcrWorkerOutcome::Failed("图片文字识别超时，请重试".to_owned());
+        }
+        WaitOutcome::Failed(error) => {
+            warn!(
+                event = "clipboard.ocr.run.failed",
+                %correlation_id,
+                reason = "wait_failed",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "clipboard image OCR worker wait failed"
+            );
+            return OcrWorkerOutcome::Failed(format!("等待 OCR 工作进程失败：{error}"));
+        }
+    };
+
+    if stdout_truncated {
         warn!(
             event = "clipboard.ocr.run.failed",
             %correlation_id,
-            reason = "timeout",
+            reason = "stdout_limit_exceeded",
+            exit_code = ?status.code(),
+            stdout_bytes = stdout.len(),
+            stderr_bytes = stderr.len(),
+            stderr_truncated,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "clipboard image OCR worker timed out"
+            "clipboard image OCR worker output exceeded safe limit"
         );
-        error
-    })?;
-
-    let mut stdout = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = std::io::Read::read_to_end(&mut out, &mut stdout);
+        return OcrWorkerOutcome::Failed("OCR 工作进程输出超出大小上限".to_owned());
     }
+
     let parsed = parse_worker_output(&stdout);
     match parsed {
         Ok(WorkerOutput::Ok { recognition }) => {
@@ -360,11 +619,14 @@ fn run_image_ocr_subprocess(
                 %correlation_id,
                 line_count = recognition.lines.len(),
                 char_count = recognition.text.chars().count(),
+                stdout_bytes = stdout.len(),
+                stderr_bytes = stderr.len(),
+                stderr_truncated,
                 worker_elapsed_ms = recognition.elapsed_ms,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "clipboard image OCR completed"
             );
-            Ok(recognition)
+            OcrWorkerOutcome::Completed(recognition)
         }
         Ok(WorkerOutput::Error { message }) => {
             warn!(
@@ -372,10 +634,12 @@ fn run_image_ocr_subprocess(
                 %correlation_id,
                 reason = "worker_error",
                 exit_code = ?status.code(),
+                stderr_bytes = stderr.len(),
+                stderr_truncated,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "clipboard image OCR worker returned an error"
             );
-            Err(message)
+            OcrWorkerOutcome::Failed(message)
         }
         Err(parse_err) => {
             warn!(
@@ -383,10 +647,13 @@ fn run_image_ocr_subprocess(
                 %correlation_id,
                 reason = "invalid_output",
                 exit_code = ?status.code(),
+                stdout_bytes = stdout.len(),
+                stderr_bytes = stderr.len(),
+                stderr_truncated,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "clipboard image OCR worker produced unexpected output"
             );
-            Err(if status.success() {
+            OcrWorkerOutcome::Failed(if status.success() {
                 parse_err
             } else {
                 format!("OCR 工作进程异常退出（退出码：{:?}）", status.code())
@@ -398,20 +665,30 @@ fn run_image_ocr_subprocess(
 fn wait_child_with_timeout(
     child: &mut std::process::Child,
     timeout: Duration,
-) -> Result<std::process::ExitStatus, String> {
+    cancel: &AtomicBool,
+) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return WaitOutcome::Cancelled;
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => return WaitOutcome::Exited(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("图片文字识别超时，请重试".to_owned());
+                    return WaitOutcome::TimedOut;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(OCR_WORKER_POLL_INTERVAL);
             }
-            Err(error) => return Err(format!("等待 OCR 工作进程失败：{error}")),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return WaitOutcome::Failed(error);
+            }
         }
     }
 }
@@ -603,8 +880,8 @@ mod tests {
             paths.push(p);
         }
 
-        for idx in 0..4 {
-            state.store_cached_recognition(&paths[idx], make_rec(&format!("line-{idx}")));
+        for (idx, path) in paths.iter().enumerate().take(4) {
+            state.store_cached_recognition(path, make_rec(&format!("line-{idx}")));
         }
         // Touch img_0 so img_1 becomes the least recently used entry.
         assert_eq!(
@@ -625,5 +902,243 @@ mod tests {
 
         state.clear_recognition_cache();
         assert!(state.lookup_cached_recognition(&paths[4]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ocr_subprocess_drains_large_stdout_and_stderr_without_pipe_deadlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lines: Vec<nxtools_ocr::OcrLine> = (0..600)
+            .map(|idx| nxtools_ocr::OcrLine {
+                text: format!(
+                    "Dense OCR line {idx:04} with enough text to exceed Windows 4KB pipe buffer"
+                ),
+                score: 0.98,
+                quad: [
+                    [10.0, idx as f32 * 18.0],
+                    [920.0, idx as f32 * 18.0],
+                    [920.0, idx as f32 * 18.0 + 16.0],
+                    [10.0, idx as f32 * 18.0 + 16.0],
+                ],
+            })
+            .collect();
+        let expected = OcrRecognition {
+            text: lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            lines,
+            image_width: 1920,
+            image_height: 10800,
+            elapsed_ms: 123,
+        };
+        let payload = serde_json::to_string(&WorkerOutput::Ok {
+            recognition: expected.clone(),
+        })
+        .expect("serialize large worker output");
+        assert!(
+            payload.len() > 64 * 1024,
+            "test JSON payload must exceed 64 KiB (got {} bytes)",
+            payload.len()
+        );
+        let payload_path = dir.path().join("ocr_payload.json");
+        std::fs::write(&payload_path, &payload).expect("write payload json");
+
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Command")
+            .arg(
+                "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); \
+                 $err=('E'*24576); \
+                 [Console]::Error.Write($err); \
+                 [Console]::Error.Flush(); \
+                 $json=[System.IO.File]::ReadAllText($env:OCR_TEST_JSON, [System.Text.UTF8Encoding]::new($false)); \
+                 [Console]::Out.WriteLine($json); \
+                 [Console]::Out.Flush()",
+            )
+            .env("OCR_TEST_JSON", &payload_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().expect("spawn powershell pipe fixture");
+        let cancel = AtomicBool::new(false);
+        let outcome = run_ocr_child(
+            child,
+            Duration::from_secs(15),
+            &cancel,
+            Uuid::new_v4(),
+            Instant::now(),
+        );
+        match outcome {
+            OcrWorkerOutcome::Completed(recognition) => {
+                assert_eq!(recognition.lines.len(), 600);
+                assert_eq!(recognition.text, expected.text);
+                assert_eq!(recognition.image_width, 1920);
+                assert_eq!(recognition.image_height, 10800);
+            }
+            other => panic!("expected completed large OCR output without deadlock, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ocr_subprocess_cancellation_kills_child_promptly_and_releases_active_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = ClipboardOcrState::new(&dir.path().join("config").join("config.json"));
+        let correlation_id = Uuid::new_v4();
+        let signal = state.begin_worker(correlation_id, 1);
+        assert!(state.has_active_worker());
+        assert_eq!(state.active_workers, 1);
+
+        let mut command = std::process::Command::new("ping.exe");
+        command
+            .arg("-n")
+            .arg("30")
+            .arg("127.0.0.1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().expect("spawn sleeping child process");
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let outcome = run_ocr_child(
+                child,
+                Duration::from_secs(20),
+                signal.cancel_flag(),
+                correlation_id,
+                started,
+            );
+            drop(signal);
+            outcome
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        let cancel_started = Instant::now();
+        assert_eq!(state.cancel_active_workers("overlay_closed"), 1);
+
+        let outcome = handle.join().expect("join supervisor thread");
+        let cancel_elapsed = cancel_started.elapsed();
+        assert_eq!(outcome, OcrWorkerOutcome::Cancelled);
+        assert!(
+            cancel_elapsed < Duration::from_secs(3),
+            "cancelled child should exit promptly, took {cancel_elapsed:?}"
+        );
+
+        state.finish_worker(correlation_id);
+        assert!(!state.has_active_worker());
+        assert_eq!(state.active_workers, 0);
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn quit_shutdown_drain_waits_for_active_child_and_bounds_stuck_workers(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = ClipboardOcrState::new(&dir.path().join("config").join("config.json"));
+
+        // 1. Active child process is killed and reaped before wait_for_workers_shutdown returns true.
+        let correlation_id = Uuid::new_v4();
+        let signal = state.begin_worker(correlation_id, 1);
+        let mut command = std::process::Command::new("ping.exe");
+        command
+            .arg("-n")
+            .arg("30")
+            .arg("127.0.0.1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().expect("spawn quit-drain child");
+        let started = Instant::now();
+        let supervisor = std::thread::spawn(move || {
+            let outcome = run_ocr_child(
+                child,
+                Duration::from_secs(20),
+                signal.cancel_flag(),
+                correlation_id,
+                started,
+            );
+            drop(signal);
+            outcome
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        let waiters = state.cancel_and_collect_waiters("app_quit");
+        assert_eq!(waiters.len(), 1);
+
+        let completed = Rc::new(RefCell::new(None));
+        let completed_slot = Rc::clone(&completed);
+        let executor = cx.background_executor.clone();
+        cx.spawn(async move |_| {
+            let drained = wait_for_workers_shutdown(waiters, &executor, OCR_QUIT_WAIT_TIMEOUT).await;
+            *completed_slot.borrow_mut() = Some(drained);
+        })
+        .detach();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while completed.borrow().is_none() && Instant::now() < deadline {
+            cx.run_until_parked();
+            if completed.borrow().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            *completed.borrow(),
+            Some(true),
+            "quit drain must observe real child termination"
+        );
+        assert_eq!(
+            supervisor.join().expect("join supervisor"),
+            OcrWorkerOutcome::Cancelled
+        );
+        state.finish_worker(correlation_id);
+
+        // 2. An unresponsive worker is still bounded by OCR_QUIT_WAIT_TIMEOUT so app exit never hangs.
+        let stuck_id = Uuid::new_v4();
+        let _stuck_signal = state.begin_worker(stuck_id, 2);
+        let stuck_waiters = state.cancel_and_collect_waiters("app_quit");
+        assert_eq!(stuck_waiters.len(), 1);
+        let bounded = Rc::new(RefCell::new(None));
+        let bounded_slot = Rc::clone(&bounded);
+        let executor = cx.background_executor.clone();
+        cx.spawn(async move |_| {
+            let drained =
+                wait_for_workers_shutdown(stuck_waiters, &executor, OCR_QUIT_WAIT_TIMEOUT).await;
+            *bounded_slot.borrow_mut() = Some(drained);
+        })
+        .detach();
+
+        cx.run_until_parked();
+        assert_eq!(
+            *bounded.borrow(),
+            None,
+            "quit drain should remain waiting before timeout elapses"
+        );
+        cx.executor().advance_clock(OCR_QUIT_WAIT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(
+            *bounded.borrow(),
+            Some(false),
+            "quit drain must return false once bounded timeout elapses"
+        );
     }
 }

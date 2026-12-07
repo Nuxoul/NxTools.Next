@@ -435,6 +435,12 @@ impl WindowsWindowInner {
         } else if wparam.0 == CLOAK_REVEAL_TIMER_ID {
             unsafe { KillTimer(Some(handle), CLOAK_REVEAL_TIMER_ID).log_err() };
             set_cloaked(handle, false);
+            self.state.frame_demand.store(true, Ordering::Release);
+            unsafe {
+                RedrawWindow(Some(handle), None, None, RDW_INVALIDATE)
+                    .ok()
+                    .log_err();
+            }
             Some(0)
         } else {
             None
@@ -1547,6 +1553,7 @@ impl WindowsWindowInner {
             && self.state.background_appearance.get() != WindowBackgroundAppearance::Opaque
             && set_cloaked(handle, true)
         {
+            self.state.frame_demand.store(true, Ordering::Release);
             let timer = unsafe {
                 SetTimer(
                     Some(handle),
@@ -1643,6 +1650,7 @@ impl WindowsWindowInner {
             if force_render {
                 self.state.force_render_pending.set(true);
             }
+            self.state.frame_demand.store(true, Ordering::Release);
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
             // loop until the in-progress draw unwinds. The vsync thread

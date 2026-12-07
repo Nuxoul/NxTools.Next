@@ -363,9 +363,23 @@ impl ExtensionManagerView {
             usage::is_event(handler)
                 || (handler.feature == "quick_launch" && handler.entry == "provider")
         });
+        let is_v2_runtime = package
+            .manifest
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.protocol_version == 2);
+        let settings_tab_label = if package.manifest.settings.is_empty() {
+            "数据"
+        } else {
+            "设置"
+        };
         let routes = [
             (0, "使用", true),
-            (2, "设置", !package.manifest.settings.is_empty()),
+            (
+                2,
+                settings_tab_label,
+                !package.manifest.settings.is_empty() || is_v2_runtime,
+            ),
             (3, "触发方式", has_automation),
             (4, "来源", true),
         ]
@@ -4092,5 +4106,104 @@ pub(super) mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[gpui_kit::test]
+    fn v2_extension_without_declared_settings_exposes_storage_management_while_v1_omits_it(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("v2 no-settings fixture");
+        let packages_dir = temp.path().join("packages");
+        let make_pkg = |id: &str, name: &str, version: u32| {
+            let dir = temp.path().join(id);
+            std::fs::create_dir_all(&dir).expect("pkg dir");
+            std::fs::write(
+                dir.join("fixture.exe"),
+                b"owned identity only; never execute",
+            )
+            .expect("entry binary");
+            let mut runtime = serde_json::json!({ "program": "exe" });
+            if version != 1 {
+                runtime["protocol_version"] = serde_json::json!(version);
+            }
+            let manifest = serde_json::json!({
+                "schema_version": 1,
+                "id": id,
+                "name": name,
+                "version": "1.0.0",
+                "runtime": runtime,
+                "files": ["fixture.exe"],
+                "permissions": [{ "id": "network", "reason": "Test storage access" }],
+                "settings": [],
+                "handlers": [{
+                    "id": "run",
+                    "title": "运行",
+                    "feature": "downloads",
+                    "entry": "resolve",
+                    "action": { "type": "script", "entry_file": "fixture.exe" }
+                }]
+            });
+            std::fs::write(
+                dir.join("extension.json"),
+                serde_json::to_vec(&manifest).expect("manifest json"),
+            )
+            .expect("write manifest");
+            nxtools_extensions::ImportPreview::from_directory(&dir)
+                .expect("preview")
+                .stage_into(&packages_dir)
+                .expect("stage")
+        };
+        let mut config = nxtools_core::AppConfig::default();
+        config
+            .extensions
+            .install(
+                make_pkg("fixture.v2_nostg", "V2无设置扩展", 2),
+                "v2".into(),
+                false,
+            )
+            .expect("install v2");
+        config
+            .extensions
+            .install(
+                make_pkg("fixture.v1_nostg", "V1无设置扩展", 1),
+                "v1".into(),
+                false,
+            )
+            .expect("install v1");
+        let path = temp.path().join("config.json");
+        config.save_to(&path).expect("save config");
+        let (_owner, view, window) = mount(config, path, cx);
+
+        // v2 extension with empty settings still exposes storage management entry.
+        view.update_in(window, |view, window, cx| {
+            view.open_settings("fixture.v2_nostg".into(), window, cx);
+        });
+        window.run_until_parked();
+        window.refresh().expect("v2 detail sheet");
+        assert!(
+            window
+                .debug_bounds("extension-package-storage-open")
+                .is_some(),
+            "v2 extension without declared settings must keep persistent storage management reachable"
+        );
+        click(window, "extension-package-storage-open");
+        assert!(
+            view.read_with(window, |view, _| view.storage_open),
+            "clicking storage entry opens storage management page"
+        );
+        click(window, "extension-storage-back");
+
+        // v1 extension with empty settings must NOT advertise persistent storage controls.
+        view.update_in(window, |view, window, cx| {
+            view.open_settings("fixture.v1_nostg".into(), window, cx);
+        });
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            window
+                .debug_bounds("extension-package-storage-open")
+                .is_none(),
+            "v1 extension without declared settings must not expose v2 persistent storage controls"
+        );
     }
 }

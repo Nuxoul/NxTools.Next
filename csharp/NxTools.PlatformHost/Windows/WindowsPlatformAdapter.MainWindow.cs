@@ -8,8 +8,12 @@ namespace NxTools.PlatformHost.Windows;
 
 internal sealed partial class WindowsPlatformAdapter
 {
-    internal Task<WindowsCommandResult> PrepareMainWindowAsync(PrepareMainWindowCommand command, Guid correlation, CancellationToken cancellation) =>
-        PrepareMainWindowCoreAsync(command, correlation, _log, cancellation);
+    internal async Task<WindowsCommandResult> PrepareMainWindowAsync(PrepareMainWindowCommand command, Guid correlation, CancellationToken cancellation)
+    {
+        var result = await PrepareMainWindowCoreAsync(command, correlation, _log, cancellation).ConfigureAwait(false);
+        if (result.Success) _window?.RegisterNonPointerMonitoredWindow(command.WindowHandle);
+        return result;
+    }
     internal static Task<WindowsCommandResult> PrepareMainWindowCoreAsync(PrepareMainWindowCommand command, Guid correlation,
         IPlatformLog log, CancellationToken cancellation, IMainWindowNative? native = null)
     {

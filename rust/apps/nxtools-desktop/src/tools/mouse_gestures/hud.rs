@@ -393,6 +393,19 @@ impl HudSurface {
             }),
         ));
     }
+
+    pub(crate) fn destroy(self, platform: &PlatformBridge, cx: &mut App) {
+        if self.visible {
+            let _ = platform.send_command(PlatformCommand::MouseGestures(
+                MouseGestureCommand::HideOverlay(MouseGestureHideOverlayCommand {
+                    window_handle: self.hwnd,
+                }),
+            ));
+        }
+        let _ = self
+            .window
+            .update(cx, |_, window, _| window.remove_window());
+    }
 }
 
 pub(crate) fn compute_overlay_bounds(placement: HudPlacement) -> (i32, i32, i32, i32) {

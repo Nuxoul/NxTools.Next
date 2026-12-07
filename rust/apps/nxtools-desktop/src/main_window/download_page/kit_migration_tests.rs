@@ -838,6 +838,7 @@ impl Render for FollowupTimelineFixture {
                     drag_start_y: Rc::new(std::cell::Cell::new(px(0.0))),
                     scroll: self.scroll.clone(),
                     main_window: self.owner.clone(),
+                    file_hash: None,
                 },
             ))
             .child(
@@ -1582,6 +1583,7 @@ impl Render for Audit06BitmapRow {
             &self.task,
             None,
             Some(self.icon.clone()),
+            DownloadListColumnConfig::default(),
         ))
     }
 }

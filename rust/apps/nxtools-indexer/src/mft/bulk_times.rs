@@ -40,6 +40,12 @@ pub(super) trait Source {
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()>;
     fn extents(&mut self) -> Result<Vec<Extent>>;
     fn current_time(&mut self, reference: u64) -> Option<i64>;
+    fn current_metadata(&mut self, reference: u64) -> super::time_metadata::FileMetadata {
+        super::time_metadata::FileMetadata {
+            modified_at_unix_ms: self.current_time(reference),
+            size_bytes: None,
+        }
+    }
 }
 
 pub(super) struct BulkTimes<S> {
@@ -96,7 +102,16 @@ impl<S: Source> BulkTimes<S> {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn last_write(&mut self, reference: u64, latest_usn: i64) -> Result<Option<i64>> {
+        Ok(self.read_metadata(reference, latest_usn)?.modified_at_unix_ms)
+    }
+
+    pub(super) fn read_metadata(
+        &mut self,
+        reference: u64,
+        latest_usn: i64,
+    ) -> Result<super::time_metadata::FileMetadata> {
         let number = reference & ((1_u64 << 48) - 1);
         let start = number
             .checked_mul(self.geometry.record as u64)
@@ -120,11 +135,11 @@ impl<S: Source> BulkTimes<S> {
                 .partition_point(|extent| extent.end <= position);
             let Some(extent) = self.extents.get(index).copied() else {
                 self.unknown += 1;
-                return Ok(None);
+                return Ok(super::time_metadata::FileMetadata::default());
             };
             let Some(physical_start) = extent.physical else {
                 self.unknown += 1;
-                return Ok(None);
+                return Ok(super::time_metadata::FileMetadata::default());
             };
             let (cache_start, cache_len) = match self.cached {
                 Some((cache_start, cache_len))
@@ -157,16 +172,21 @@ impl<S: Source> BulkTimes<S> {
             copied += count;
         }
         let value = match record_metadata(&mut self.record, self.geometry.sector, reference) {
-            Some(metadata) if metadata.usn == Some(latest_usn) => metadata.modified,
+            Some(metadata) if metadata.usn == Some(latest_usn) => {
+                super::time_metadata::FileMetadata {
+                    modified_at_unix_ms: metadata.modified,
+                    size_bytes: metadata.size_bytes,
+                }
+            }
             Some(_) => {
                 // Raw volume bytes can precede a cached NTFS metadata change that is
-                // already before the replay cursor. Never persist that older time.
+                // already before the replay cursor. Never persist that older metadata.
                 self.fallback_reads += 1;
-                self.source.current_time(reference)
+                self.source.current_metadata(reference)
             }
-            None => None,
+            None => super::time_metadata::FileMetadata::default(),
         };
-        if value.is_none() {
+        if value.modified_at_unix_ms.is_none() {
             self.unknown += 1;
         }
         Ok(value)
@@ -211,6 +231,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
 struct TimeMetadata {
     modified: Option<i64>,
     usn: Option<i64>,
+    size_bytes: Option<u64>,
 }
 
 #[cfg(test)]
@@ -219,14 +240,16 @@ fn record_last_write(record: &mut [u8], sector: usize, reference: u64) -> Option
 }
 
 fn record_metadata(record: &mut [u8], sector: usize, reference: u64) -> Option<TimeMetadata> {
+    let flags = u16_at(record, 22)?;
     if record.get(..4)? != b"FILE"
         || u16_at(record, 16)? != (reference >> 48) as u16
-        || u16_at(record, 22)? & 1 == 0
+        || flags & 1 == 0
         || u64_at(record, 32)? != 0
         || u32_at(record, 44)? != reference as u32
     {
         return None;
     }
+    let is_directory = flags & 2 != 0;
     let used = u32_at(record, 24)? as usize;
     let mut attribute = u16_at(record, 20)? as usize;
     let usa = u16_at(record, 4)? as usize;
@@ -251,18 +274,23 @@ fn record_metadata(record: &mut [u8], sector: usize, reference: u64) -> Option<T
         let replacement = u16_at(record, usa + index * 2)?.to_le_bytes();
         record[index * sector - 2..index * sector].copy_from_slice(&replacement);
     }
+    let mut std_info: Option<(Option<i64>, Option<i64>)> = None;
+    let mut data_size: Option<u64> = None;
+    let mut file_name_size: Option<u64> = None;
     while attribute.checked_add(8)? <= used {
         let kind = u32_at(record, attribute)?;
         if kind == u32::MAX {
-            return None;
+            break;
         }
         let length = u32_at(record, attribute + 4)? as usize;
         let end = attribute.checked_add(length)?;
         if length < 24 || !length.is_multiple_of(8) || end > used {
-            return None;
+            break;
         }
-        if kind == 0x10 {
-            if record[attribute + 8] != 0 || record[attribute + 9] != 0 {
+        let non_resident = record[attribute + 8];
+        let name_length = record[attribute + 9];
+        if kind == 0x10 && std_info.is_none() {
+            if non_resident != 0 || name_length != 0 {
                 return None;
             }
             let value_len = u32_at(record, attribute + 16)? as usize;
@@ -272,17 +300,54 @@ fn record_metadata(record: &mut [u8], sector: usize, reference: u64) -> Option<T
                 return None;
             }
             let ticks = u64_at(record, attribute + value_offset + 8)?;
-            return Some(TimeMetadata {
-                modified: super::time_metadata::filetime_to_unix_ms(ticks as i64),
-                usn: (value_len >= 72)
+            std_info = Some((
+                super::time_metadata::filetime_to_unix_ms(ticks as i64),
+                (value_len >= 72)
                     .then(|| u64_at(record, attribute + value_offset + 64))
                     .flatten()
                     .map(|usn| usn as i64),
-            });
+            ));
+        } else if !is_directory && kind == 0x80 && name_length == 0 && data_size.is_none() {
+            if non_resident == 0 {
+                if let Some(value_len) = u32_at(record, attribute + 16)
+                    && let Some(value_offset) = u16_at(record, attribute + 20)
+                    && value_offset >= 24
+                    && (value_offset as usize)
+                        .checked_add(value_len as usize)
+                        .is_some_and(|v_end| v_end <= length)
+                {
+                    data_size = Some(u64::from(value_len));
+                }
+            } else if length >= 56 && u64_at(record, attribute + 16) == Some(0) {
+                data_size = u64_at(record, attribute + 48);
+            }
+        } else if !is_directory
+            && kind == 0x30
+            && non_resident == 0
+            && name_length == 0
+            && file_name_size.is_none()
+            && let Some(value_len) = u32_at(record, attribute + 16).map(|v| v as usize)
+            && let Some(value_offset) = u16_at(record, attribute + 20).map(|v| v as usize)
+            && value_offset >= 24
+            && value_len >= 56
+            && value_offset
+                .checked_add(value_len)
+                .is_some_and(|v_end| v_end <= length)
+        {
+            file_name_size = u64_at(record, attribute + value_offset + 48);
         }
         attribute = end;
     }
-    None
+    let (modified, usn) = std_info?;
+    Some(TimeMetadata {
+        modified,
+        usn,
+        size_bytes: if is_directory {
+            None
+        } else {
+            data_size.or(file_name_size)
+        },
+    })
 }
 
 #[cfg(test)]

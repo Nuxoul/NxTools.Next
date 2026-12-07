@@ -58,6 +58,74 @@ internal interface IExplorerCommand
     [PreserveSig] int EnumSubCommands(out IntPtr commands);
 }
 
+[ComImport, Guid("A88826F8-186F-4987-AADE-EA0CEF8FBFE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IEnumExplorerCommand
+{
+    [PreserveSig] int Next(uint celt, IntPtr commands, IntPtr fetched);
+    [PreserveSig] int Skip(uint celt);
+    [PreserveSig] int Reset();
+    [PreserveSig] int Clone(out IntPtr enumerator);
+}
+
+internal sealed record Win11MenuProfile(
+    bool Enabled,
+    IReadOnlyList<string> Extensions,
+    IReadOnlyList<string> MenuCommands)
+{
+    private const int MaxProfileBytes = 64 * 1024;
+    internal static readonly string[] DefaultExtensions =
+        [".zip", ".7z", ".rar", ".tar", ".tgz", ".txz", ".gz", ".xz", ".bz2", ".tbz", ".tbz2", ".zst", ".tzst"];
+    internal static readonly string[] DefaultMenuCommands =
+        ["open", "extract_smart", "extract_here", "extract_name", "test", "create_zip", "create_7z", "create"];
+
+    internal static string DefaultPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "NxTools", "NxTools.Next", "data", "archive-win11-menu-profile.json");
+
+    internal static Win11MenuProfile DefaultRecommended { get; } =
+        new(true, DefaultExtensions, DefaultMenuCommands);
+
+    internal static Win11MenuProfile? TryLoadDefault() => TryLoad(DefaultPath);
+
+    internal static Win11MenuProfile? TryLoad(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length <= 0 || info.Length > MaxProfileBytes) return null;
+            using var stream = File.OpenRead(path);
+            using var doc = System.Text.Json.JsonDocument.Parse(stream);
+            var root = doc.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+            if (!root.TryGetProperty("version", out var version) || version.GetInt32() != 1) return null;
+            var enabled = root.TryGetProperty("enabled", out var enabledElement) && enabledElement.GetBoolean();
+            var extensions = new List<string>();
+            if (root.TryGetProperty("extensions", out var extElement) && extElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var item in extElement.EnumerateArray())
+                {
+                    if (item.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        extensions.Add(item.GetString()!);
+                }
+            }
+            var commands = new List<string>();
+            if (root.TryGetProperty("menu_commands", out var cmdElement) && cmdElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var item in cmdElement.EnumerateArray())
+                {
+                    if (item.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        commands.Add(item.GetString()!);
+                }
+            }
+            return new Win11MenuProfile(enabled, extensions, commands);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+}
+
 [ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IClassFactory
 {
@@ -213,6 +281,9 @@ internal sealed partial class ArchiveSelectionCommand : IExecuteCommand, IObject
     private readonly IHelperLog _log;
     private readonly CancellationToken _cancellation;
     private readonly Action _released;
+    private readonly bool _isRoot;
+    private readonly Func<Win11MenuProfile?> _profileProvider;
+    private readonly Func<ShellVerb, ArchiveSelectionCommand?>? _subCommandFactory;
     private IShellItemArray? _selection;
     private int _executed;
     private int _retired;
@@ -222,14 +293,22 @@ internal sealed partial class ArchiveSelectionCommand : IExecuteCommand, IObject
         ISelectionForwarder forwarder,
         IHelperLog log,
         CancellationToken cancellation,
-        Action released)
+        Action released,
+        bool isRoot = false,
+        Func<Win11MenuProfile?>? profileProvider = null,
+        Func<ShellVerb, ArchiveSelectionCommand?>? subCommandFactory = null)
     {
         _verb = verb;
         _forwarder = forwarder;
         _log = log;
         _cancellation = cancellation;
         _released = released;
+        _isRoot = isRoot;
+        _profileProvider = profileProvider ?? Win11MenuProfile.TryLoadDefault;
+        _subCommandFactory = subCommandFactory;
     }
+
+    internal bool IsRoot => _isRoot;
 
     internal Guid CorrelationId { get; } = Guid.NewGuid();
     internal IShellItemArray? Selection => Volatile.Read(ref _selection);
@@ -373,13 +452,23 @@ internal sealed class ArchiveSelectionClassFactory : IClassFactory
     private readonly ISelectionForwarder _forwarder;
     private readonly IHelperLog _log;
     private readonly ServerLifetime _lifetime;
+    private readonly bool _isRoot;
+    private readonly Func<Win11MenuProfile?>? _profileProvider;
 
-    internal ArchiveSelectionClassFactory(ShellVerb verb, ISelectionForwarder forwarder, IHelperLog log, ServerLifetime lifetime)
+    internal ArchiveSelectionClassFactory(
+        ShellVerb verb,
+        ISelectionForwarder forwarder,
+        IHelperLog log,
+        ServerLifetime lifetime,
+        bool isRoot = false,
+        Func<Win11MenuProfile?>? profileProvider = null)
     {
         _verb = verb;
         _forwarder = forwarder;
         _log = log;
         _lifetime = lifetime;
+        _isRoot = isRoot;
+        _profileProvider = profileProvider;
     }
 
     public int CreateInstance(IntPtr outer, ref Guid iid, out IntPtr result)
@@ -389,7 +478,15 @@ internal sealed class ArchiveSelectionClassFactory : IClassFactory
         if (iid != IidIUnknown && iid != IidIExecuteCommand && iid != IidIObjectWithSelection && iid != typeof(IExplorerCommand).GUID)
             return ArchiveSelectionCommand.ENoInterface;
         if (!_lifetime.TryAddObject()) return ArchiveSelectionCommand.EFail;
-        var command = new ArchiveSelectionCommand(_verb, _forwarder, _log, _lifetime.Cancellation, _lifetime.ReleaseObject);
+        var command = new ArchiveSelectionCommand(
+            _verb,
+            _forwarder,
+            _log,
+            _lifetime.Cancellation,
+            _lifetime.ReleaseObject,
+            _isRoot,
+            _profileProvider,
+            _isRoot ? CreateSubCommand : null);
         // Explicit identity: the final IUnknown::Release (including this creation reference when QI
         // fails) retires the command synchronously; see SelectionCommandIdentity.
         var unknown = SelectionCommandIdentity.Create(command);
@@ -403,6 +500,13 @@ internal sealed class ArchiveSelectionClassFactory : IClassFactory
         }
     }
 
+    private ArchiveSelectionCommand? CreateSubCommand(ShellVerb verb)
+    {
+        if (!_lifetime.TryAddSubObject()) return null;
+        return new ArchiveSelectionCommand(verb, _forwarder, _log, _lifetime.Cancellation, _lifetime.ReleaseSubObject,
+            isRoot: false, profileProvider: _profileProvider);
+    }
+
     public int LockServer(bool lockServer)
     {
         if (lockServer) _lifetime.Lock(); else _lifetime.Unlock();
@@ -414,16 +518,19 @@ internal sealed class ArchiveSelectionClassFactory : IClassFactory
 internal sealed class ServerLifetime : IDisposable
 {
     internal const int MaxLiveObjects = 8;
+    internal const int MaxLiveSubObjects = 64;
     /// <summary>Explicit hard server bound (e.g. a client that never releases an object or lock).</summary>
     internal static readonly TimeSpan MaxServerLifetime = TimeSpan.FromMinutes(2);
     private readonly CancellationTokenSource _cancellation = new();
     private readonly ManualResetEventSlim _idle = new(false);
     private int _objects;
+    private int _subObjects;
     private int _locks;
     private int _shutdown;
 
     internal CancellationToken Cancellation => _cancellation.Token;
     internal int LiveObjects => Volatile.Read(ref _objects);
+    internal int LiveSubObjects => Volatile.Read(ref _subObjects);
     internal int ServerLocks => Volatile.Read(ref _locks);
     internal WaitHandle Idle => _idle.WaitHandle;
 
@@ -441,7 +548,28 @@ internal sealed class ServerLifetime : IDisposable
 
     internal void ReleaseObject()
     {
-        if (Interlocked.Decrement(ref _objects) <= 0 && Volatile.Read(ref _locks) <= 0) _idle.Set();
+        if (Interlocked.Decrement(ref _objects) <= 0 &&
+            Volatile.Read(ref _subObjects) <= 0 &&
+            Volatile.Read(ref _locks) <= 0) _idle.Set();
+    }
+
+    internal bool TryAddSubObject()
+    {
+        if (Volatile.Read(ref _shutdown) != 0) return false;
+        if (Interlocked.Increment(ref _subObjects) > MaxLiveSubObjects)
+        {
+            ReleaseSubObject();
+            return false;
+        }
+        _idle.Reset();
+        return true;
+    }
+
+    internal void ReleaseSubObject()
+    {
+        if (Interlocked.Decrement(ref _subObjects) <= 0 &&
+            Volatile.Read(ref _objects) <= 0 &&
+            Volatile.Read(ref _locks) <= 0) _idle.Set();
     }
 
     internal void Lock()
@@ -452,7 +580,9 @@ internal sealed class ServerLifetime : IDisposable
 
     internal void Unlock()
     {
-        if (Interlocked.Decrement(ref _locks) <= 0 && Volatile.Read(ref _objects) <= 0) _idle.Set();
+        if (Interlocked.Decrement(ref _locks) <= 0 &&
+            Volatile.Read(ref _objects) <= 0 &&
+            Volatile.Read(ref _subObjects) <= 0) _idle.Set();
     }
 
     internal void Shutdown()

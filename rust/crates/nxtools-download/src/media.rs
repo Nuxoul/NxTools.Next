@@ -11,7 +11,9 @@ use crate::http::TransferDirective;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MUX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const MAX_CHILD_OUTPUT_BYTES: usize = 4 * 1024;
+const MAX_VERSION_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_MUX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+const MAX_VERSION_TOKEN_BYTES: usize = 128;
 
 pub const FFMPEG_GYAN_DOWNLOAD_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
@@ -40,9 +42,80 @@ pub struct FfmpegResolution {
     pub source: FfmpegResolutionSource,
 }
 
-struct BoundedChildOutput {
-    bytes: Vec<u8>,
-    overflowed: bool,
+fn new_ffmpeg_command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn is_valid_ffmpeg_version_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_VERSION_TOKEN_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+~:/-".contains(&byte))
+}
+
+async fn drain_bounded_head(
+    mut reader: impl AsyncRead + Unpin,
+    limit: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut bytes = Vec::with_capacity(limit.min(4 * 1024));
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(bytes.len());
+        if remaining > 0 {
+            bytes.extend_from_slice(&buffer[..read.min(remaining)]);
+        }
+    }
+    Ok(bytes)
+}
+
+async fn drain_bounded_tail(
+    mut reader: impl AsyncRead + Unpin,
+    limit: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut tail = std::collections::VecDeque::with_capacity(limit.min(4 * 1024));
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        if limit == 0 {
+            continue;
+        }
+        let chunk = &buffer[..read];
+        if chunk.len() >= limit {
+            tail.clear();
+            tail.extend(&chunk[chunk.len() - limit..]);
+        } else {
+            let overflow = tail.len().saturating_add(chunk.len()).saturating_sub(limit);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend(chunk);
+        }
+    }
+    Ok(tail.into_iter().collect())
+}
+
+fn format_stderr_tail(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -179,23 +252,7 @@ mod resolution_tests {
     }
 }
 
-async fn drain_bounded_output(
-    mut reader: impl AsyncRead + Unpin,
-) -> Result<BoundedChildOutput, std::io::Error> {
-    let mut bytes = Vec::with_capacity(MAX_CHILD_OUTPUT_BYTES);
-    let mut overflowed = false;
-    let mut buffer = [0_u8; 1024];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        let remaining = MAX_CHILD_OUTPUT_BYTES.saturating_sub(bytes.len());
-        bytes.extend_from_slice(&buffer[..read.min(remaining)]);
-        overflowed |= read > remaining;
-    }
-    Ok(BoundedChildOutput { bytes, overflowed })
-}
+// Bounded head/tail stream drainers are defined above.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaProcessOutcome {
@@ -265,7 +322,7 @@ pub(crate) async fn detect_ffmpeg_version(
     executable: &Path,
     control: &DownloadTransferControl,
 ) -> Result<MediaProcessOutcome, MediaProcessError> {
-    let mut child = Command::new(executable)
+    let mut child = new_ffmpeg_command(executable)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -277,7 +334,7 @@ pub(crate) async fn detect_ffmpeg_version(
         .stdout
         .take()
         .ok_or(MediaProcessError::MissingOutput)?;
-    let output_reader = tokio::spawn(drain_bounded_output(stdout));
+    let output_reader = tokio::spawn(drain_bounded_head(stdout, MAX_VERSION_CAPTURE_BYTES));
     let deadline = Instant::now() + VERSION_TIMEOUT;
     let status = loop {
         if Instant::now() >= deadline {
@@ -317,26 +374,22 @@ pub(crate) async fn detect_ffmpeg_version(
         return Err(MediaProcessError::Exit {
             operation: "version",
             code: status.code(),
+            stderr_tail: None,
         });
     }
-    if output.overflowed {
-        return Err(MediaProcessError::OutputTooLarge);
-    }
-    let first_line = std::str::from_utf8(&output.bytes)
-        .map_err(|_| MediaProcessError::InvalidVersion)?
-        .lines()
-        .next()
-        .ok_or(MediaProcessError::InvalidVersion)?;
+    let first_line_end = output
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(output.len());
+    let first_line_bytes = output[..first_line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&output[..first_line_end]);
+    let first_line =
+        std::str::from_utf8(first_line_bytes).map_err(|_| MediaProcessError::InvalidVersion)?;
     first_line
         .strip_prefix("ffmpeg version ")
         .and_then(|line| line.split_whitespace().next())
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        })
+        .filter(|value| is_valid_ffmpeg_version_token(value))
         .ok_or(MediaProcessError::InvalidVersion)?;
     Ok(MediaProcessOutcome::Completed)
 }
@@ -370,7 +423,7 @@ async fn mux_dash_tracks_with_timeout(
     timeout: Duration,
     progress: impl Fn(u64, bool) + Send + 'static,
 ) -> Result<MediaProcessOutcome, MediaProcessError> {
-    let mut child = Command::new(executable)
+    let mut child = new_ffmpeg_command(executable)
         .args([
             "-nostdin",
             "-hide_banner",
@@ -401,7 +454,7 @@ async fn mux_dash_tracks_with_timeout(
         .stdout
         .take()
         .ok_or(MediaProcessError::MissingOutput)?;
-    let error_reader = tokio::spawn(drain_bounded_output(stderr));
+    let error_reader = tokio::spawn(drain_bounded_tail(stderr, MAX_MUX_STDERR_TAIL_BYTES));
     let progress_reader = tokio::spawn(read_mux_progress(stdout, progress));
     let deadline = Instant::now() + timeout;
     let outcome = loop {
@@ -412,7 +465,11 @@ async fn mux_dash_tracks_with_timeout(
             status = child.wait() => {
                 break match status {
                     Ok(status) if status.success() => Ok(MediaProcessOutcome::Completed),
-                    Ok(status) => Err(MediaProcessError::Exit { operation: "mux", code: status.code() }),
+                    Ok(status) => Err(MediaProcessError::Exit {
+                        operation: "mux",
+                        code: status.code(),
+                        stderr_tail: None,
+                    }),
                     Err(error) => Err(MediaProcessError::Wait(error)),
                 };
             }
@@ -432,17 +489,18 @@ async fn mux_dash_tracks_with_timeout(
     let (error_result, progress_result) = tokio::join!(error_reader, progress_reader);
     let error_result = error_result.map_err(|_| MediaProcessError::OutputReader)?;
     let progress_result = progress_result.map_err(|_| MediaProcessError::OutputReader)?;
-    let error_output = error_result.map_err(MediaProcessError::Wait)?;
+    let stderr_tail_bytes = error_result.map_err(MediaProcessError::Wait)?;
     progress_result.map_err(MediaProcessError::Wait)?;
-    match outcome? {
-        MediaProcessOutcome::Completed => {
-            if error_output.overflowed {
-                Err(MediaProcessError::OutputTooLarge)
-            } else {
-                Ok(MediaProcessOutcome::Completed)
-            }
-        }
-        stopped => Ok(stopped),
+    match outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(MediaProcessError::Exit {
+            operation, code, ..
+        }) => Err(MediaProcessError::Exit {
+            operation,
+            code,
+            stderr_tail: format_stderr_tail(&stderr_tail_bytes),
+        }),
+        Err(error) => Err(error),
     }
 }
 
@@ -582,7 +640,8 @@ exit /b 7
             error,
             MediaProcessError::Exit {
                 operation: "mux",
-                code: Some(7)
+                code: Some(7),
+                stderr_tail: Some(_),
             }
         ));
     }
@@ -606,9 +665,110 @@ exit /b 6
             error,
             MediaProcessError::Exit {
                 operation: "version",
-                code: Some(6)
+                code: Some(6),
+                ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn version_detection_accepts_extended_build_tokens_and_large_output() {
+        let directory = tempfile::tempdir().expect("create FFmpeg extended version directory");
+        let padding = "x".repeat(80);
+        for (index, version_token) in [
+            "n7.1+20241001",
+            "7:6.1.1-3ubuntu5",
+            "2024-11-18-git-abc~1",
+            "n7.1/custom-build_01",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let executable = directory.path().join(format!("ffmpeg-ver-{index}.cmd"));
+            let script = format!(
+                "@echo off\r\necho ffmpeg version {version_token} Copyright (c) FFmpeg\r\nfor /L %%i in (1,1,260) do echo {padding}\r\nexit /b 0\r\n"
+            );
+            std::fs::write(&executable, script).expect("write FFmpeg version fixture");
+            let outcome = detect_ffmpeg_version(&executable, &DownloadTransferControl::new())
+                .await
+                .unwrap_or_else(|error| panic!("version {version_token} should succeed: {error}"));
+            assert_eq!(outcome, MediaProcessOutcome::Completed);
+        }
+
+        assert!(!is_valid_ffmpeg_version_token(""));
+        assert!(!is_valid_ffmpeg_version_token("bad token"));
+        assert!(!is_valid_ffmpeg_version_token("bad\x07token"));
+        assert!(!is_valid_ffmpeg_version_token(
+            &"a".repeat(MAX_VERSION_TOKEN_BYTES + 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mux_succeeds_with_large_stderr_and_retains_tail_diagnostic_on_failure() {
+        let directory = tempfile::tempdir().expect("create FFmpeg large stderr directory");
+        let padding = "w".repeat(80);
+        let ok_executable = directory.path().join("ffmpeg-mux-large-ok.cmd");
+        std::fs::write(
+            &ok_executable,
+            format!(
+                "@echo off\r\nfor /L %%i in (1,1,260) do echo {padding} 1>&2\r\necho out_time_us=100000\r\necho progress=end\r\nexit /b 0\r\n"
+            ),
+        )
+        .expect("write FFmpeg large-stderr success fixture");
+        let video = directory.path().join("video.track");
+        let audio = directory.path().join("audio.track");
+        let output = directory.path().join("output.part");
+        std::fs::write(&video, b"video").expect("write video fixture");
+        std::fs::write(&audio, b"audio").expect("write audio fixture");
+
+        let outcome = mux_dash_tracks_with_timeout(
+            &ok_executable,
+            &video,
+            &audio,
+            &output,
+            &DownloadTransferControl::new(),
+            Duration::from_secs(5),
+            |_, _| {},
+        )
+        .await
+        .expect("mux with >16KiB stderr and exit 0 must succeed");
+        assert_eq!(outcome, MediaProcessOutcome::Completed);
+
+        let fail_executable = directory.path().join("ffmpeg-mux-large-fail.cmd");
+        std::fs::write(
+            &fail_executable,
+            format!(
+                "@echo off\r\nfor /L %%i in (1,1,260) do echo {padding} 1>&2\r\necho TAIL_DIAGNOSTIC_ERROR 1>&2\r\nexit /b 9\r\n"
+            ),
+        )
+        .expect("write FFmpeg large-stderr failure fixture");
+        let error = mux_dash_tracks_with_timeout(
+            &fail_executable,
+            &video,
+            &audio,
+            &output,
+            &DownloadTransferControl::new(),
+            Duration::from_secs(5),
+            |_, _| {},
+        )
+        .await
+        .expect_err("nonzero mux exit must fail");
+        match &error {
+            MediaProcessError::Exit {
+                operation: "mux",
+                code: Some(9),
+                stderr_tail: Some(tail),
+            } => {
+                assert!(tail.contains("TAIL_DIAGNOSTIC_ERROR"));
+                assert!(tail.len() <= MAX_MUX_STDERR_TAIL_BYTES);
+            }
+            other => panic!("expected mux exit 9 with tail diagnostic, got {other:?}"),
+        }
+        assert!(
+            error
+                .stderr_tail()
+                .is_some_and(|tail| tail.contains("TAIL_DIAGNOSTIC_ERROR"))
+        );
     }
 }
 
@@ -622,8 +782,6 @@ pub(crate) enum MediaProcessError {
     MissingOutput,
     #[error("FFmpeg version output reader failed")]
     OutputReader,
-    #[error("FFmpeg child output exceeded its bounded capture limit")]
-    OutputTooLarge,
     #[error("FFmpeg version output was invalid")]
     InvalidVersion,
     #[error("FFmpeg {operation} exceeded its time limit")]
@@ -632,6 +790,7 @@ pub(crate) enum MediaProcessError {
     Exit {
         operation: &'static str,
         code: Option<i32>,
+        stderr_tail: Option<String>,
     },
 }
 
@@ -641,7 +800,6 @@ impl MediaProcessError {
             Self::Spawn(_) => "spawn",
             Self::Wait(_) | Self::OutputReader => "io",
             Self::MissingOutput | Self::InvalidVersion => "version",
-            Self::OutputTooLarge => "output",
             Self::Timeout { .. } => "timeout",
             Self::Exit { .. } => "exit",
         }
@@ -657,6 +815,14 @@ impl MediaProcessError {
     pub(crate) fn exit_code(&self) -> Option<i32> {
         match self {
             Self::Exit { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stderr_tail(&self) -> Option<&str> {
+        match self {
+            Self::Exit { stderr_tail, .. } => stderr_tail.as_deref(),
             _ => None,
         }
     }

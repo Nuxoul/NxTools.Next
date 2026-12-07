@@ -179,6 +179,7 @@ impl NetworkSettingsView {
                                         let _ = owner.update(cx, |view, cx| {
                                             if !view.saving {
                                                 view.theme_preference = preference;
+                                                view.sync_appearance_preview(cx);
                                                 cx.notify();
                                             }
                                         });
@@ -200,12 +201,9 @@ impl NetworkSettingsView {
             .flex_col()
             .gap_2()
             .child(div().text_sm().child("颜色主题"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(self.theme.text_secondary)
-                    .child("选择预览，应用后统一生效。默认、雾蓝、松石、暖砂为 NxTools 配色。"),
-            )
+            .child(div().text_xs().text_color(self.theme.text_secondary).child(
+                "选择可实时预览，点击「应用」后保存生效。默认、雾蓝、松石、暖砂为 NxTools 配色。",
+            ))
             .child(
                 div()
                     .w_full()
@@ -236,6 +234,7 @@ impl NetworkSettingsView {
                                     let _ = owner.update(cx, |view, cx| {
                                         if !view.saving {
                                             view.theme_preference = ThemePreference::System;
+                                            view.sync_appearance_preview(cx);
                                             cx.notify();
                                         }
                                     });

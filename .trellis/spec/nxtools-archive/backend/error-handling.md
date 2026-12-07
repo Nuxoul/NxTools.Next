@@ -8,7 +8,7 @@ Private native results preserve explicit budget categories: `worker_output::Priv
 
 Browser-selected member output has a distinct fixed `SelectedOutputLimit` / `selected_output_limit` category at known-size selected admission and the original native cumulative output quota. Its general decoder entry/output work ceilings remain finite and independent; source acquisition, metadata, compound spool, solid work and working-memory exhaustion remain ResourceLimit. Preview maps only SelectedOutputLimit to its configured member-size message and keeps ResourceLimit as ReadLimit. Ordinary output retains its existing `write_limit` category. See [preview budget contract](../../nxtools-desktop/backend/archive-preview.md).
 
-Keep unsafe/duplicate records visible; no sanitization/IndexMap swallowing. Authoritative UTF8/valid Unicode extra precedes explicit codepage; Auto uncertain names stay manual. Names are not implicitly NFC-normalized by native output; any requested normalization must rerun collision validation. Lexical policy is not junction safety: C# handle-relative no-reparse fixture and real ZIP output chain provide only their scoped evidence. WrongPassword is used only for native UnRAR's explicit code24; older RAR/7z ambiguous auth/data stays AuthenticationOrDataError. Native replacement32 is preserved as an in-scope failure, never pretend success or unsafe retry.
+Keep unsafe/duplicate records visible; no sanitization/IndexMap swallowing. Authoritative UTF8/valid Unicode extra precedes explicit codepage; Auto uncertain names stay manual. Names are not implicitly NFC-normalized by native output; any requested normalization must rerun collision validation. Lexical policy is not junction safety: C# handle-relative no-reparse fixture and real ZIP output chain provide only their scoped evidence. WrongPassword covers explicit password-verification failures across RAR(code24), ZIP(AES verifier/ZipCrypto check byte), 7z(MaybeBadPassword or unverified first-encrypted-member failure), and ALZ/EGG(check byte/verifier/EUC-KR); post-verifier HMAC/data damage and ambiguous encrypted RAR corruption remain AuthenticationOrDataError. Native replacement32 is preserved as an in-scope failure, never pretend success or unsafe retry.
 
 ## Creation-verifier I/O provenance
 
@@ -31,9 +31,16 @@ ZIP names without authoritative Unicode, or a changed manual page. Other formats
 `ExtractionPlan::build` then `ArchiveEngine::extract`. Background/worker calls only, like open.
 ### 3. Contracts
 UTF8 flag/valid CRC-bound Unicode extra precede explicit page, then ZIP Auto. Auto considers
-only strict UTF8/GBK/ShiftJIS; at least four non-ASCII letters, script checks, and one plausible
-candidate. ShiftJIS needs two full-width kana to select; all-Han/half-width-only alternatives
-can still veto another candidate. Short/multiple candidates retain UncertainCp437/manual choice.
+only strict UTF8/GBK/ShiftJIS; each candidate must satisfy its own script evidence before
+entering contention: GBK auto detection requires every non-ASCII byte pair to fall in GB2312
+double-high-byte range (Hanzi lead `0xB0..=0xF7` or common CJK punctuation lead `0xA1..=0xA9`
+with trail `0xA1..=0xFE`, rejecting ASCII trails and `0x81..=0xA0` extension leads so CP437
+European names and all-Kanji Shift-JIS names never match GBK) plus 1+ Han characters; UTF8
+requires 1+ Latin diacritic letter (`U+00C0..=U+017F` excluding `×`/`÷`), 4+ non-ASCII letters,
+or 1+ Han with optional CJK/fullwidth punctuation (ensuring short unflagged European UTF8 names
+compete against GBK rather than being hijacked); ShiftJIS requires 2+ full-width kana (half-width
+katakana alone cannot select or veto GBK). Competing valid candidates retain UncertainCp437/manual
+choice; scripts are not ranked.
 Heuristic(page) retains UncertainEncoding, never Unicode authority or numeric confidence.
 Worker/product existing provenance/codepage fields admit Heuristic only65001/936/932; C# only
 for Auto. No DTO shape, version, helper trust or product limit change. Candidate scratch is
@@ -84,8 +91,10 @@ ZIP open cannot verify payload key;7z/RAR open may only validate headers. Existi
 the no-output boundary for all encrypted extraction: same authentication/CRC/size/budgets/source
 checks,zero partials/publications. Success cost is one full test plus one extraction payload decode;
 RAR extraction keeps existing metadata-only first pass. No third full verification decode added.
-ZIP ZipCrypto/AES failures remain AuthenticationOrDataError;7z MaybeBadPassword stays ambiguous;
-RAR explicit ERAR_BAD_PASSWORD24 alone maps WrongPassword,encrypted BAD_DATA stays ambiguous.
+ZIP AES verifier/ZipCrypto check-byte mismatches, 7z MaybeBadPassword/unverified first-encrypted-member
+failures, ALZ/EGG check-byte/verifier/EUC-KR mismatches, and RAR explicit ERAR_BAD_PASSWORD24 map to
+WrongPassword for bounded retries (max3 attempts); post-verifier HMAC/data damage and encrypted RAR
+BAD_DATA stay AuthenticationOrDataError.
 ### 4. Validation & Error Matrix
 WrongPassword -> awaiting_password retry; AuthenticationOrDataError -> terminal, no loop.
 Third password failure -> same typed failure, no fourth attempt. Cancel/EOF -> original cleanup,

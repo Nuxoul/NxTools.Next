@@ -19,7 +19,8 @@ pub(crate) mod visual_preview;
 pub(crate) use application::settings_updated;
 pub(crate) use application::shell_integration;
 pub(crate) use application::{
-    ArchiveApplication, clear_recent, extract_from_window, handle, new_from_window, open_internal,
-    open_recent, pick_from_window, pick_temp_directory, recent_owner, recent_snapshot, register,
-    save_settings, saved_settings_updated, set_config_path,
+    ArchiveApplication, DownloadArchiveDispatch, clear_recent, dispatch_from_download,
+    extract_from_window, handle, has_active_jobs, new_from_window, open_internal, open_recent,
+    pick_from_window, pick_temp_directory, recent_owner, recent_snapshot, register, save_settings,
+    saved_settings_updated, set_config_path,
 };

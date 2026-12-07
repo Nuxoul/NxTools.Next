@@ -12,6 +12,7 @@ namespace NxTools.PlatformHost.Windows.Archive;
 internal sealed partial class ArchiveEntryCache : IDisposable
 {
     internal static readonly TimeSpan Retention = TimeSpan.FromHours(24);
+    private const int MaxLocalBusyRetries = 32;
     private readonly string cacheRoot;
     private readonly TimeProvider clock;
     private readonly IPlatformLog? log;
@@ -19,16 +20,31 @@ internal sealed partial class ArchiveEntryCache : IDisposable
     private readonly HashSet<Guid> released = [];
     private readonly Queue<Guid> releasedOrder = new();
     private readonly Queue<Guid> localRetirements = new();
+    private readonly HashSet<Guid> localRetirementQueued = [];
+    private readonly Dictionary<Guid, int> localBusyRetries = [];
+    private readonly HashSet<Guid> deferredModifiedLeases = [];
+    private readonly Dictionary<Guid, DateTimeOffset> deferredDiskExpiry = [];
+    private readonly HashSet<Guid> incompleteRetiredLeases = [];
+    private readonly HashSet<Guid> unsafeRetirementSkips = [];
     private readonly Dictionary<Guid, int> externalHolds = [];
     private readonly Dictionary<Guid, (Guid Operation, Guid Session, ulong Generation)> releasedOwners = [];
     private readonly Dictionary<string, IEnumerator<string>> sweeps = new(StringComparer.OrdinalIgnoreCase);
     private int nextSweepRoot;
+    private long totalReleaseHashBytes;
+    private long totalReleaseChecks;
     private bool disposed;
     internal Task StartupCleanup { get; }
     internal readonly record struct VerificationCounts(long SealHashBytes, long CursorHashBytes, long CursorChecks, long CursorOpens);
+    internal readonly record struct RetirementCounts(long HashBytes, long Checks);
     internal VerificationCounts VerificationForFixture {
         get { lock (this) return new(leases.Values.Sum(lease => lease.sealHashBytes), leases.Values.Sum(lease => lease.cursorHashBytes),
             leases.Values.Sum(lease => lease.cursorChecks), leases.Values.Sum(lease => lease.cursorOpens)); }
+    }
+    internal RetirementCounts RetirementForFixture {
+        get { lock (this) return new(totalReleaseHashBytes, totalReleaseChecks); }
+    }
+    internal int ActiveLeaseCountForFixture {
+        get { lock (this) return leases.Count; }
     }
 
     private ArchiveEntryCache(string root, TimeProvider? clock = null, IPlatformLog? log = null)
@@ -76,6 +92,8 @@ internal sealed partial class ArchiveEntryCache : IDisposable
         private bool disposed;
         private ArchiveSourceActivity.Reservation? sourceActivity;
         internal long sealHashBytes, cursorHashBytes, cursorChecks, cursorOpens;
+        internal long releaseHashBytes, releaseChecks;
+        internal enum ReleaseResult { Completed, Busy, DeferredModified, UnsafeOrForeign }
         internal long? SealedSize => !disposed && !record.Retired ? record.Output?.Size : null;
         internal void BindSourceActivity(ArchiveSourceActivity.Reservation reservation) {
             if (disposed || sourceActivity is not null) throw new ArchiveOutputException("source_unavailable");
@@ -255,10 +273,12 @@ internal sealed partial class ArchiveEntryCache : IDisposable
         [System.Runtime.InteropServices.DllImport("shlwapi.dll",EntryPoint="SHCreateStreamOnFileEx",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
         private static extern int OpenNativeVirtualStream(string path,uint mode,uint attributes,[System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]bool create,IntPtr template,out IntPtr stream);
         internal bool Eligible(DateTimeOffset now) => record.Retired || record.ExpiresUtcTicks <= now.UtcTicks;
-        internal bool Release()
+        internal bool Release() => ReleaseDetailed(allowExpiredModified: false, out _) == ReleaseResult.Completed;
+        internal ReleaseResult ReleaseDetailed(bool allowExpiredModified, out string? diagnosticReason)
         {
+            diagnosticReason = null;
             try {
-                if (!MatchesManifest()) return false;
+                if (!MatchesManifest()) { diagnosticReason = "manifest_mismatch"; return ReleaseResult.UnsafeOrForeign; }
                 if (!record.Retired) { record = record with { Retired = true }; Persist(); }
                 if (!record.OutputRemoved && retirementRecord && root is null)
                     record = record with { OutputRemoved = true };
@@ -267,26 +287,94 @@ internal sealed partial class ArchiveEntryCache : IDisposable
                     try { handle = OpenOutput(output.Relative, false); }
                     catch (ArchiveOutputException missing) when (missing.NativeCode is 2 or 3) {
                         // The exact owned manifest records the only output; no replacement is followed.
-                        record = record with { OutputRemoved = true }; return RetireEmpty();
+                        record = record with { OutputRemoved = true }; return FinishRetireEmpty(ref diagnosticReason);
+                    }
+                    catch (ArchiveOutputException unsafeFailure) when (unsafeFailure.Stage is "source_changed" or "reparse_component") {
+                        diagnosticReason = unsafeFailure.Stage;
+                        return ReleaseResult.UnsafeOrForeign;
+                    }
+                    catch (ArchiveOutputException busyFailure) when (busyFailure.NativeCode is 32 or 33) {
+                        diagnosticReason = "sharing_violation";
+                        return ReleaseResult.Busy;
+                    }
+                    catch (Exception busy) when (busy is IOException or UnauthorizedAccessException) {
+                        diagnosticReason = "io_busy";
+                        return ReleaseResult.Busy;
                     }
                     using (handle) {
+                        releaseChecks++;
                         var baseline = OutputNative.Identity(handle);
-                        if (new FileId(baseline.Volume, baseline.IdLow, baseline.IdHigh) != output.Identity || baseline.Size != output.Size ||
-                            baseline.Modified != output.Modified || ArchiveMetadataNative.Attributes(handle) != output.Attributes) return false;
-                        var mark = ArchiveMotw.Read(handle, shareDelete: true);
-                        try { if ((mark is not null) != output.ZonePresent || mark is not null && !CryptographicOperations.FixedTimeEquals(SHA256.HashData(mark), Convert.FromHexString(output.ZoneDigest!))) return false; }
-                        finally { if (mark is not null) CryptographicOperations.ZeroMemory(mark); }
-                        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                        var bytes = new byte[65536]; long offset = 0;
-                        while (offset < output.Size) { var read = RandomAccess.Read(handle, bytes, offset); if (read == 0) return false; hash.AppendData(bytes, 0, read); offset += read; }
-                        if (!CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(output.Digest)) || OutputNative.Identity(handle) != baseline) return false;
-                        ArchiveMetadataNative.ClearOwnedReadOnly(handle); OutputNative.DeleteHandle(handle);
+                        if (new FileId(baseline.Volume, baseline.IdLow, baseline.IdHigh) != output.Identity) {
+                            diagnosticReason = "file_id_mismatch";
+                            return ReleaseResult.UnsafeOrForeign;
+                        }
+                        var metadataMatches = baseline.Size == output.Size &&
+                            baseline.Modified == output.Modified &&
+                            ArchiveMetadataNative.Attributes(handle) == output.Attributes;
+                        if (allowExpiredModified) {
+                            // RootIdentity, every ancestor directory FileId, no-reparse, manifest bytes,
+                            // and output FileId all match our owned cache file; safe to reclaim on expiry.
+                            if (!metadataMatches) diagnosticReason = "expired_owned_modified";
+                            ArchiveMetadataNative.ClearOwnedReadOnly(handle);
+                            OutputNative.DeleteHandle(handle);
+                        } else {
+                            if (!metadataMatches) {
+                                diagnosticReason = "owned_modified_unexpired";
+                                return ReleaseResult.DeferredModified;
+                            }
+                            var mark = ArchiveMotw.Read(handle, shareDelete: true);
+                            try {
+                                if ((mark is not null) != output.ZonePresent || mark is not null && !CryptographicOperations.FixedTimeEquals(SHA256.HashData(mark), Convert.FromHexString(output.ZoneDigest!))) {
+                                    diagnosticReason = "owned_modified_unexpired";
+                                    return ReleaseResult.DeferredModified;
+                                }
+                            }
+                            finally { if (mark is not null) CryptographicOperations.ZeroMemory(mark); }
+                            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                            var bytes = new byte[65536]; long offset = 0;
+                            while (offset < output.Size) {
+                                var read = RandomAccess.Read(handle, bytes, offset);
+                                if (read == 0) { diagnosticReason = "owned_modified_unexpired"; return ReleaseResult.DeferredModified; }
+                                hash.AppendData(bytes, 0, read);
+                                offset += read;
+                                releaseHashBytes += read;
+                            }
+                            if (!CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(output.Digest)) || OutputNative.Identity(handle) != baseline) {
+                                diagnosticReason = "owned_modified_unexpired";
+                                return ReleaseResult.DeferredModified;
+                            }
+                            ArchiveMetadataNative.ClearOwnedReadOnly(handle); OutputNative.DeleteHandle(handle);
+                        }
                     }
                 }
                 // Recovery rechecks the durable retired stamp if deletion preceded a restart.
                 if (!record.OutputRemoved) record = record with { OutputRemoved = true };
-                return RetireEmpty();
-            } catch (Exception failure) when (Recoverable(failure)) { return false; }
+                return FinishRetireEmpty(ref diagnosticReason);
+            }
+            catch (ArchiveOutputException unsafeFailure) when (unsafeFailure.Stage is "source_changed" or "reparse_component") {
+                diagnosticReason = unsafeFailure.Stage;
+                return ReleaseResult.UnsafeOrForeign;
+            }
+            catch (Exception failure) when (Recoverable(failure)) {
+                diagnosticReason = "recoverable_busy";
+                return ReleaseResult.Busy;
+            }
+        }
+        private ReleaseResult FinishRetireEmpty(ref string? diagnosticReason)
+        {
+            try {
+                if (RetireEmpty()) return ReleaseResult.Completed;
+                diagnosticReason = "retire_incomplete";
+                return ReleaseResult.Busy;
+            }
+            catch (ArchiveOutputException unsafeFailure) when (unsafeFailure.Stage is "source_changed" or "reparse_component") {
+                diagnosticReason = unsafeFailure.Stage;
+                return ReleaseResult.UnsafeOrForeign;
+            }
+            catch (Exception failure) when (Recoverable(failure)) {
+                diagnosticReason = "directory_busy";
+                return ReleaseResult.Busy;
+            }
         }
         internal bool Abort() => Release();
         private bool RetireEmpty()
@@ -345,20 +433,94 @@ internal sealed partial class ArchiveEntryCache : IDisposable
     }
     private static bool Recoverable(Exception failure) => failure is IOException or InvalidDataException or UnauthorizedAccessException or ArchiveOutputException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException or OverflowException or ArgumentException;
 
+    private void EnqueueLocalRetirement(Guid id)
+    {
+        if (leases.ContainsKey(id) && localRetirementQueued.Add(id)) localRetirements.Enqueue(id);
+    }
+
+    private Lease.ReleaseResult TryRetireLease(Lease lease, bool allowExpiredModified, out string? reason)
+    {
+        var hashBefore = lease.releaseHashBytes;
+        var checksBefore = lease.releaseChecks;
+        var outcome = lease.ReleaseDetailed(allowExpiredModified, out reason);
+        totalReleaseHashBytes += lease.releaseHashBytes - hashBefore;
+        totalReleaseChecks += lease.releaseChecks - checksBefore;
+        if (outcome == Lease.ReleaseResult.Completed && reason == "expired_owned_modified")
+        {
+            try { log?.Write("info", "archive.cache.expired_modified_reclaimed", lease.Operation, new Dictionary<string, object?> { ["reason"] = reason }); } catch { }
+        }
+        return outcome;
+    }
+
+    private void RemoveRetiredLease(Guid id, Lease lease)
+    {
+        leases.Remove(id);
+        localBusyRetries.Remove(id);
+        deferredModifiedLeases.Remove(id);
+        localRetirementQueued.Remove(id);
+        lease.Dispose();
+    }
+
+    private void HandleIncompleteLocalRetirement(Guid id, Lease lease, Lease.ReleaseResult outcome, string? reason)
+    {
+        switch (outcome)
+        {
+            case Lease.ReleaseResult.Busy:
+                var retries = localBusyRetries.GetValueOrDefault(id) + 1;
+                localBusyRetries[id] = retries;
+                if (retries < MaxLocalBusyRetries) EnqueueLocalRetirement(id);
+                else
+                {
+                    if (incompleteRetiredLeases.Count < 4096) incompleteRetiredLeases.Add(id);
+                    try { log?.Write("info", "archive.cache.retirement_deferred", lease.Operation, new Dictionary<string, object?> { ["reason"] = "busy_retry_limit", ["retries"] = retries }); } catch { }
+                    RemoveRetiredLease(id, lease);
+                }
+                break;
+            case Lease.ReleaseResult.DeferredModified:
+                localBusyRetries.Remove(id);
+                if (deferredModifiedLeases.Add(id))
+                {
+                    try { log?.Write("info", "archive.cache.retirement_deferred", lease.Operation, new Dictionary<string, object?> { ["reason"] = reason ?? "owned_modified_unexpired" }); } catch { }
+                }
+                break;
+            case Lease.ReleaseResult.UnsafeOrForeign:
+                if (unsafeRetirementSkips.Count < 4096 && unsafeRetirementSkips.Add(id))
+                {
+                    try { log?.Write("warn", "archive.cache.retirement_skipped", lease.Operation, new Dictionary<string, object?> { ["reason"] = reason ?? "identity_mismatch" }); } catch { }
+                }
+                RemoveRetiredLease(id, lease);
+                break;
+        }
+    }
+
     // One startup/admission batch, max8 filesystem entries; no timer or replacement worker.
     internal void Sweep()
     {
         lock (this) {
             if (disposed) return;
             var timer = Stopwatch.StartNew(); var inspected = 0; var removed = 0; var eligible = 0;
+            var now = clock.GetUtcNow();
             try {
+                if (deferredModifiedLeases.Count > 0) {
+                    List<Guid>? newlyExpired = null;
+                    foreach (var deferredId in deferredModifiedLeases) {
+                        if (!leases.TryGetValue(deferredId, out var deferredLease)) { (newlyExpired ??= []).Add(deferredId); continue; }
+                        if (deferredLease.Expires <= now && !externalHolds.ContainsKey(deferredId) && !consumerHolds.ContainsKey(deferredId)) {
+                            (newlyExpired ??= []).Add(deferredId);
+                            EnqueueLocalRetirement(deferredId);
+                        }
+                    }
+                    if (newlyExpired is not null) foreach (var deferredId in newlyExpired) deferredModifiedLeases.Remove(deferredId);
+                }
                 var localBatchSize = Math.Min(8, localRetirements.Count);
                 for (var index = 0; index < localBatchSize; index++) {
                     var id = localRetirements.Dequeue();
+                    localRetirementQueued.Remove(id);
                     if (!leases.TryGetValue(id, out var inactive)) continue;
-                    if (externalHolds.ContainsKey(id) || consumerHolds.ContainsKey(id)) { localRetirements.Enqueue(id); continue; }
-                    if (inactive.Release()) { leases.Remove(id); inactive.Dispose(); removed++; }
-                    else localRetirements.Enqueue(id);
+                    if (externalHolds.ContainsKey(id) || consumerHolds.ContainsKey(id)) { EnqueueLocalRetirement(id); continue; }
+                    var outcome = TryRetireLease(inactive, inactive.Expires <= now, out var reason);
+                    if (outcome == Lease.ReleaseResult.Completed) { RemoveRetiredLease(id, inactive); removed++; }
+                    else HandleIncompleteLocalRetirement(id, inactive, outcome, reason);
                 }
                 var roots = InventoryRoots();
                 // One entry from each root per turn: a busy/default root cannot starve old bases.
@@ -373,11 +535,34 @@ internal sealed partial class ArchiveEntryCache : IDisposable
                         inspected++; var name = Path.GetFileName(iterator.Current);
                         var retired = name.EndsWith(".retire.json", StringComparison.Ordinal);
                         var rawId = retired ? name[..^12] : name;
-                        if (!Guid.TryParseExact(rawId, "D", out var id) || leases.ContainsKey(id)) continue;
+                        if (!Guid.TryParseExact(rawId, "D", out var id) || leases.ContainsKey(id) || unsafeRetirementSkips.Contains(id)) continue;
+                        if (deferredDiskExpiry.TryGetValue(id, out var deferredUntil))
+                        {
+                            if (deferredUntil > now) continue;
+                            deferredDiskExpiry.Remove(id);
+                        }
                         try {
                             using var inactive = Lease.Reopen(baseRoot, id, retired);
-                            if (!inactive.Eligible(clock.GetUtcNow())) continue;
-                            eligible++; if (inactive.Release()) removed++;
+                            if (!inactive.Eligible(now)) continue;
+                            eligible++;
+                            var outcome = TryRetireLease(inactive, inactive.Expires <= now, out var reason);
+                            if (outcome == Lease.ReleaseResult.Completed) {
+                                removed++;
+                                deferredDiskExpiry.Remove(id);
+                                incompleteRetiredLeases.Remove(id);
+                            }
+                            else if (outcome == Lease.ReleaseResult.DeferredModified)
+                            {
+                                if (deferredDiskExpiry.Count < 4096) deferredDiskExpiry[id] = inactive.Expires;
+                            }
+                            else if (outcome == Lease.ReleaseResult.UnsafeOrForeign)
+                            {
+                                incompleteRetiredLeases.Remove(id);
+                                if (unsafeRetirementSkips.Count < 4096 && unsafeRetirementSkips.Add(id))
+                                {
+                                    try { log?.Write("warn", "archive.cache.retirement_skipped", inactive.Operation, new Dictionary<string, object?> { ["reason"] = reason ?? "identity_mismatch" }); } catch { }
+                                }
+                            }
                         } catch (Exception failure) when (Recoverable(failure)) { }
                     } catch (Exception failure) when (Recoverable(failure)) {
                         if (sweeps.Remove(baseRoot, out var iterator)) iterator.Dispose();
@@ -430,25 +615,32 @@ internal sealed partial class ArchiveEntryCache : IDisposable
     internal bool Release(Guid id)
     {
         lock (this) {
-            if (!leases.TryGetValue(id, out var lease)) return releasedOwners.ContainsKey(id);
-            RememberReleased(id);
-            if (externalHolds.ContainsKey(id) || consumerHolds.ContainsKey(id) || !lease.Release()) return false;
-            leases.Remove(id); lease.Dispose(); return true;
+            if (!leases.TryGetValue(id, out var lease))
+                return releasedOwners.ContainsKey(id) && !unsafeRetirementSkips.Contains(id) && !incompleteRetiredLeases.Contains(id);
+            RememberReleased(id, enqueueLocal: false);
+            if (externalHolds.ContainsKey(id) || consumerHolds.ContainsKey(id)) { EnqueueLocalRetirement(id); return false; }
+            var outcome = TryRetireLease(lease, lease.Expires <= clock.GetUtcNow(), out var reason);
+            if (outcome == Lease.ReleaseResult.Completed) { RemoveRetiredLease(id, lease); return true; }
+            HandleIncompleteLocalRetirement(id, lease, outcome, reason);
+            return false;
         }
     }
-    private void RememberReleased(Guid id)
+    private void RememberReleased(Guid id, bool enqueueLocal = true)
     {
         if (!released.Add(id)) return;
         if (leases.TryGetValue(id, out var lease)) releasedOwners[id] = (lease.Operation, lease.Session, lease.Generation);
         releasedOrder.Enqueue(id);
-        if (leases.ContainsKey(id)) localRetirements.Enqueue(id);
+        if (enqueueLocal) EnqueueLocalRetirement(id);
         if (releasedOrder.Count > 4096) { var oldest = releasedOrder.Dequeue(); if (!leases.ContainsKey(oldest)) { released.Remove(oldest); releasedOwners.Remove(oldest); } }
     }
     internal bool Abort(Guid id)
     {
         lock (this) {
             if (!leases.Remove(id, out var lease)) return false;
-            RememberReleased(id); var removed = lease.Abort(); lease.Dispose(); return removed;
+            localBusyRetries.Remove(id);
+            deferredModifiedLeases.Remove(id);
+            localRetirementQueued.Remove(id);
+            RememberReleased(id, enqueueLocal: false); var removed = lease.Abort(); lease.Dispose(); return removed;
         }
     }
     public void Dispose()
@@ -456,8 +648,18 @@ internal sealed partial class ArchiveEntryCache : IDisposable
         lock (this) {
             if (disposed) return; disposed = true;
             foreach (var iterator in sweeps.Values) iterator.Dispose(); sweeps.Clear();
-            foreach (var lease in leases.Values) { if (released.Contains(lease.Id) && !externalHolds.ContainsKey(lease.Id) && !consumerHolds.ContainsKey(lease.Id)) lease.Release(); lease.Dispose(); }
+            var now = clock.GetUtcNow();
+            foreach (var lease in leases.Values) {
+                if (released.Contains(lease.Id) && !externalHolds.ContainsKey(lease.Id) && !consumerHolds.ContainsKey(lease.Id))
+                    TryRetireLease(lease, lease.Expires <= now, out _);
+                lease.Dispose();
+            }
             leases.Clear();
+            localBusyRetries.Clear();
+            deferredModifiedLeases.Clear();
+            deferredDiskExpiry.Clear();
+            incompleteRetiredLeases.Clear();
+            localRetirementQueued.Clear();
         }
     }
 }

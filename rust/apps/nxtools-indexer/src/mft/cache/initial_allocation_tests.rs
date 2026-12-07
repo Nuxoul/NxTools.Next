@@ -14,6 +14,7 @@ fn records() -> Vec<RawMftRecord> {
             parent_reference: 5,
             name: format!("folder-{directory:02}"),
             is_directory: true,
+            size_bytes: None,
             modified_at_unix_ms: Some(1000 + directory as i64),
         });
         for item in 0..64 {
@@ -25,6 +26,7 @@ fn records() -> Vec<RawMftRecord> {
                 parent_reference: 100 + directory,
                 name: format!("document-{:03}.txt", (item + directory * 4) % 256),
                 is_directory: false,
+                size_bytes: None,
                 modified_at_unix_ms: Some(reference as i64),
             });
         }
@@ -164,6 +166,7 @@ fn initial_path_cache_preserves_roots_full_ids_orphans_cycles_and_last_duplicate
         parent_reference: parent,
         name: name.into(),
         is_directory: true,
+        size_bytes: None,
         modified_at_unix_ms: Some(reference as i64),
     };
     let entries = entries_from_records(

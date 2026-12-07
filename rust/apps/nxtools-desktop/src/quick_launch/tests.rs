@@ -6951,3 +6951,224 @@ fn indexed_ready_retry_keeps_retained_rows_inert_until_complete_replacement(
 
 #[path = "normal_search_tests.rs"]
 mod normal_search_tests;
+
+#[test]
+fn window_switcher_prefix_and_structured_filters_preserve_normal_queries() {
+    assert_eq!(window_switcher_filter("w:"), Some(""));
+    assert_eq!(window_switcher_filter("WIN: code"), Some("code"));
+    assert_eq!(window_switcher_filter("window:terminal"), Some("terminal"));
+    assert_eq!(window_switcher_filter(r"W:\work\file.txt"), None);
+    assert_eq!(window_switcher_filter("notepad"), None);
+
+    let windows = vec![
+        SwitchableWindowEntry {
+            window_handle: 1001,
+            process_id: 42,
+            title: "NxTools Panel".into(),
+            process_name: "nxtools".into(),
+            executable_path: None,
+            is_minimized: false,
+            is_foreground: false,
+        },
+        SwitchableWindowEntry {
+            window_handle: 2002,
+            process_id: 50,
+            title: "Main.rs - Visual Studio Code".into(),
+            process_name: "Code".into(),
+            executable_path: Some(r"C:\Apps\Code.exe".into()),
+            is_minimized: true,
+            is_foreground: false,
+        },
+        SwitchableWindowEntry {
+            window_handle: 3003,
+            process_id: 60,
+            title: "Windows PowerShell".into(),
+            process_name: "pwsh".into(),
+            executable_path: Some(r"C:\Apps\pwsh.exe".into()),
+            is_minimized: false,
+            is_foreground: true,
+        },
+    ];
+
+    let results = window_switcher_results(&windows, "code", Some(1001));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].entry.name, "Main.rs - Visual Studio Code");
+    let action = quick_launch_primary_action(&results[0], false, false);
+    assert_eq!(
+        action,
+        QuickLaunchAction::SwitchWindow {
+            window_handle: 2002,
+            restore_minimized: true,
+        }
+    );
+    assert_eq!(
+        platform_command_for_action(&results[0], &action, 1001),
+        Some(PlatformCommand::SwitchToWindow(
+            nxtools_protocol::SwitchToWindowCommand {
+                window_handle: 2002,
+                restore_minimized: true,
+            }
+        ))
+    );
+    let caps = quick_launch_result_capabilities(&results[0]);
+    assert!(!caps.preview);
+    assert!(!caps.shell_actions);
+    assert!(caps.shell_icon);
+}
+
+#[gpui_kit::test]
+fn window_switcher_async_enumeration_never_fires_on_normal_search(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (_temporary, application, platform) = quick_launch_application_fixture(cx);
+    let (indexer, endpoint) = crate::runtime::indexer_bridge(8);
+    endpoint.connect_for_test();
+    application.update(cx, |application, _| {
+        application.indexer = Rc::new(indexer);
+    });
+    let (panel, window) = quick_launch_panel_fixture(cx, Vec::new());
+    window.update(|window, cx| {
+        application.update(cx, |application, _| {
+            application.popup = Some(QuickLaunchWindow {
+                window: window.window_handle(),
+                panel: panel.downgrade(),
+                native_window_handle: 1,
+            });
+        });
+    });
+    panel.update_in(window, |panel, window, cx| {
+        panel.application = application.downgrade();
+        panel.focus_search(window, cx);
+    });
+    let input = panel.read_with(window, |panel, _| panel.search_input.clone());
+
+    // Normal search must not send QuerySwitchableWindows.
+    input.update_in(window, |input, window, cx| {
+        input.replace_all("normalquery", window, cx);
+    });
+    window.run_until_parked();
+    while let Ok(envelope) = platform.try_receive_command_for_contract_test() {
+        assert!(
+            !matches!(
+                envelope.message,
+                nxtools_protocol::Message::PlatformCommand(PlatformCommand::QuerySwitchableWindows)
+            ),
+            "normal search must never wait on or emit QuerySwitchableWindows"
+        );
+    }
+
+    // Switching to w: prefix triggers non-blocking QuerySwitchableWindows.
+    input.update_in(window, |input, window, cx| {
+        input.replace_all("w: code", window, cx);
+    });
+    window.run_until_parked();
+    let mut query_envelope = None;
+    while let Ok(envelope) = platform.try_receive_command_for_contract_test() {
+        if matches!(
+            envelope.message,
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::QuerySwitchableWindows)
+        ) {
+            query_envelope = Some(envelope);
+        }
+    }
+    let query_envelope = query_envelope.expect("w: prefix must queue QuerySwitchableWindows");
+    assert!(
+        endpoint.try_recv_command_for_test().is_none(),
+        "w: mode must not dispatch an MFT index search"
+    );
+
+    let payload = serde_json::to_string(&nxtools_protocol::SwitchableWindowList {
+        items: vec![SwitchableWindowEntry {
+            window_handle: 8888,
+            process_id: 901,
+            title: "Design Doc - Code".into(),
+            process_name: "Code".into(),
+            executable_path: None,
+            is_minimized: true,
+            is_foreground: false,
+        }],
+    })
+    .expect("serialize window list");
+    application.update(window, |app, cx| {
+        app.handle_command_result(
+            query_envelope.id,
+            PlatformCommandResult {
+                success: true,
+                error: None,
+                native_error_code: None,
+                data: Some(payload),
+            },
+            cx,
+        );
+    });
+    window.run_until_parked();
+
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.search_pending);
+        assert_eq!(panel.results.len(), 1);
+        assert_eq!(panel.results[0].entry.name, "Design Doc - Code");
+    });
+
+    panel.update_in(window, |panel, _, cx| {
+        panel.activate_selected(QuickLaunchAction::Open, QuickLaunchActionTrigger::Enter, cx);
+    });
+    window.run_until_parked();
+    let mut switch_commands = Vec::new();
+    while let Ok(envelope) = platform.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(PlatformCommand::SwitchToWindow(cmd)) =
+            envelope.message
+        {
+            switch_commands.push(cmd);
+        }
+    }
+    assert_eq!(
+        switch_commands,
+        vec![nxtools_protocol::SwitchToWindowCommand {
+            window_handle: 8888,
+            restore_minimized: true,
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn quick_launch_combined_results_apply_ext_size_dm_filters_to_indexed_items(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (_temporary, application, _platform) = quick_launch_application_fixture(cx);
+    let now_ms = chrono::Local::now().timestamp_millis();
+    application.update(cx, |app, _| {
+        app.index_search.query = "ext:pdf size:>1mb dm:today".into();
+        app.index_search.complete = true;
+        app.index_search.items = vec![
+            IndexSearchItem {
+                path: r"D:\Docs\spec.pdf".into(),
+                name: "spec.pdf".into(),
+                is_directory: false,
+                size_bytes: Some(2_500_000),
+                modified_at_unix_ms: Some(now_ms),
+                score: 5_000,
+            },
+            IndexSearchItem {
+                path: r"D:\Docs\tiny.pdf".into(),
+                name: "tiny.pdf".into(),
+                is_directory: false,
+                size_bytes: Some(20_000),
+                modified_at_unix_ms: Some(now_ms),
+                score: 5_000,
+            },
+            IndexSearchItem {
+                path: r"D:\Docs\old.pdf".into(),
+                name: "old.pdf".into(),
+                is_directory: false,
+                size_bytes: Some(2_500_000),
+                modified_at_unix_ms: Some(now_ms - 5 * 86_400_000),
+                score: 5_000,
+            },
+        ];
+        let results = app.combined_results("ext:pdf size:>1mb dm:today");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.name, "spec.pdf");
+    });
+}

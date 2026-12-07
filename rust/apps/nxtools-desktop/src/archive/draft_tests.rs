@@ -119,9 +119,11 @@ fn secret_confirmation_exclusions_name_and_native_source_bounds_are_real_validat
     draft.name = "../escape.zip".into();
     assert!(draft.options().is_err());
     draft.name = "safe.zip".into();
-    draft.sources = (0..33)
+    draft.sources = (0..nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS)
         .map(|n| file(&format!(r"C:\owned\{n}.txt")))
         .collect();
+    assert!(draft.options().is_ok());
+    draft.sources.push(file(r"C:\owned\overflow.txt"));
     assert!(draft.options().is_err());
 }
 #[test]

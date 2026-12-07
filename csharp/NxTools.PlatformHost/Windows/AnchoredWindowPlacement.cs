@@ -34,6 +34,7 @@ internal static class AnchoredWindowPlacement
     private const int DwmExtendedFrameBounds = 9;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
+    private const uint MonitorDefaultToNearest = 0x00000002;
     private static readonly ConcurrentDictionary<IntPtr, NativeWindowInsets> FrameInsets = new();
 
     public static NativeWindowRectangle Calculate(
@@ -69,6 +70,21 @@ internal static class AnchoredWindowPlacement
         int visibleWidth,
         int visibleHeight,
         int bottomOverlap)
+        => Calculate(
+            ownerVisibleBounds,
+            frameInsets,
+            visibleWidth,
+            visibleHeight,
+            bottomOverlap,
+            workArea: null);
+
+    public static NativeWindowRectangle Calculate(
+        NativeWindowRectangle ownerVisibleBounds,
+        NativeWindowInsets frameInsets,
+        int visibleWidth,
+        int visibleHeight,
+        int bottomOverlap,
+        NativeWindowRectangle? workArea)
     {
         if (ownerVisibleBounds.Width <= 0 ||
             ownerVisibleBounds.Height <= 0 ||
@@ -84,6 +100,15 @@ internal static class AnchoredWindowPlacement
         var visibleLeft = ownerVisibleBounds.Left +
             (ownerVisibleBounds.Width - visibleWidth) / 2;
         var visibleTop = ownerVisibleBounds.Bottom - bottomOverlap;
+
+        if (workArea is { Width: > 0, Height: > 0 } area)
+        {
+            var maxLeft = Math.Max(area.Left, area.Right - visibleWidth);
+            visibleLeft = Math.Clamp(visibleLeft, area.Left, maxLeft);
+
+            var maxTop = Math.Max(area.Top, area.Bottom - visibleHeight);
+            visibleTop = Math.Clamp(visibleTop, area.Top, maxTop);
+        }
 
         return new NativeWindowRectangle(
             visibleLeft - frameInsets.Left,
@@ -131,13 +156,17 @@ internal static class AnchoredWindowPlacement
             windowVisible = windowBounds;
         }
 
+        var workArea = TryGetMonitorWorkArea(owner, out var monitorWorkArea)
+            ? monitorWorkArea
+            : (NativeWindowRectangle?)null;
         var frameInsets = NativeWindowInsets.From(windowBounds, windowVisible);
         var placement = Calculate(
             ownerVisible,
             frameInsets,
             visibleWidth,
             visibleHeight,
-            bottomOverlap);
+            bottomOverlap,
+            workArea);
         if (!Apply(window, placement))
         {
             return new WindowsCommandResult(
@@ -157,18 +186,19 @@ internal static class AnchoredWindowPlacement
                 frameInsets,
                 visibleWidth,
                 visibleHeight,
-                bottomOverlap);
+                bottomOverlap,
+                workArea);
             if (corrected != appliedWindow && !Apply(window, corrected))
             {
                 return new WindowsCommandResult(
                     false,
                     $"SetWindowPos(visible-bounds correction) failed with Win32={Marshal.GetLastWin32Error()}.");
             }
+            placement = corrected;
         }
         FrameInsets[window] = frameInsets;
-        var expectedVisibleLeft = ownerVisible.Left +
-            (ownerVisible.Width - visibleWidth) / 2;
-        var expectedVisibleTop = ownerVisible.Bottom - bottomOverlap;
+        var expectedVisibleLeft = placement.Left + frameInsets.Left;
+        var expectedVisibleTop = placement.Top + frameInsets.Top;
         return new WindowsCommandResult(
             true,
             Data:
@@ -223,12 +253,16 @@ internal static class AnchoredWindowPlacement
             FrameInsets[window] = frameInsets;
         }
 
+        var workArea = TryGetMonitorWorkArea(owner, out var monitorWorkArea)
+            ? monitorWorkArea
+            : (NativeWindowRectangle?)null;
         var placement = Calculate(
             ownerVisible,
             frameInsets,
             visibleWidth,
             visibleHeight,
-            bottomOverlap);
+            bottomOverlap,
+            workArea);
         return Apply(window, placement)
             ? new WindowsCommandResult(true)
             : new WindowsCommandResult(
@@ -282,6 +316,41 @@ internal static class AnchoredWindowPlacement
         IntPtr window,
         out NativeWindowRectangle bounds)
         => GetWindowRect(window, out bounds);
+
+    internal static bool TryGetMonitorWorkArea(
+        IntPtr window,
+        out NativeWindowRectangle workArea)
+    {
+        workArea = default;
+        var monitor = MonitorFromWindow(window, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero)
+        {
+            return false;
+        }
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfoW(monitor, ref info))
+        {
+            return false;
+        }
+        workArea = info.WorkArea;
+        return workArea.Width > 0 && workArea.Height > 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public NativeWindowRectangle MonitorArea;
+        public NativeWindowRectangle WorkArea;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

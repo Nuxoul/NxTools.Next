@@ -444,7 +444,8 @@ internal static class ArchiveAlzegProductTests
                         if (stage == "before_cleanup") { cleanup = true; RejectWriter(paths[0]); }
                     });
                     var terminal = await PasswordJob(jobs, Request("extract", paths[0], root), root, paths[0], mode == "cancel" ? null : mode == "wrong" ? "wrong-alz-password" : "test1234");
-                    Require(terminal.Outcome == (mode == "cancel" ? "cancelled" : "failed") && terminal.Code == (mode == "cancel" ? "cancelled" : "authentication_or_data_error"), "truthful password/ciphertext terminal " + terminal.Code);
+                    var expectedCode = mode == "cancel" ? "cancelled" : mode == "wrong" ? "wrong_password" : "authentication_or_data_error";
+                    Require(terminal.Outcome == (mode == "cancel" ? "cancelled" : "failed") && terminal.Code == expectedCode, "truthful password/ciphertext terminal " + terminal.Code);
                     Require(terminal.FilesCommitted == 0 && terminal.CleanupComplete && cleanup && writes == 0 && !Directory.GetFiles(Path.Combine(root, "output"), "*", SearchOption.AllDirectories).Any(), "failed preparation never writes; actual cleanup");
                 });
     }
@@ -497,7 +498,8 @@ internal static class ArchiveAlzegProductTests
                         if (stage == "before_cleanup") { cleanup = true; RejectWriter(paths[0]); }
                     });
                     var terminal = await PasswordJob(jobs, Request("extract", paths[0], root), root, paths[0], mode == "cancel" ? null : mode == "wrong" ? "wrong-alz-password" : "test1234");
-                    Require(terminal.Outcome == (mode == "cancel" ? "cancelled" : "failed") && terminal.Code == (mode == "cancel" ? "cancelled" : "authentication_or_data_error"), "truthful EGG password/authentication outcome " + terminal.Code);
+                    var expectedEggCode = mode == "cancel" ? "cancelled" : mode == "wrong" || (mode == "tag" && fixture == "enc_zip20.egg") ? "wrong_password" : "authentication_or_data_error";
+                    Require(terminal.Outcome == (mode == "cancel" ? "cancelled" : "failed") && terminal.Code == expectedEggCode, "truthful EGG password/authentication outcome " + terminal.Code);
                     Require(terminal.FilesCommitted == 0 && terminal.CleanupComplete && cleanup && writes == 0 && !Directory.GetFiles(Path.Combine(root, "output"), "*", SearchOption.AllDirectories).Any(), "EGG failed preparation never writes and actual cleanup completes");
                 });
     }
@@ -511,14 +513,15 @@ internal static class ArchiveAlzegProductTests
             Require(frame.OperationId == command.OperationId, "original password Job correlation");
             if (frame.Prompt is { } prompt)
             {
-                Require(++prompts == 1 && prompt.Kind == "password" && prompt.ErrorCode == "PasswordRequired", "one original password ticket before output");
+                var expectedPromptError = ++prompts == 1 ? "PasswordRequired" : "WrongPassword";
+                Require(prompts <= 2 && prompt.Kind == "password" && prompt.ErrorCode == expectedPromptError, "bounded password ticket before output");
                 Require(!Directory.GetFiles(Path.Combine(root, "output"), "*", SearchOption.AllDirectories).Any(), "password wait has no output");
                 RejectWriter(source); RejectWriter(Path.Combine(root, ArchiveReadHelper.DeploymentName));
                 var answer = new ArchiveJobReply { Ticket = prompt.Ticket, Kind = "password", ApplyToAll = false, Password = password is null ? null : Encoding.UTF8.GetBytes(password) };
                 Require(!jobs.Dispatch(Wire(command with { Action = "reply", Request = null, Reply = answer with { Ticket = prompt.Ticket with { Generation = 99 } } })).Success, "stale ticket rejected");
                 Require(jobs.Dispatch(Wire(command with { Action = "reply", Request = null, Reply = answer })).Success, "private current password answer");
             }
-            if (frame.Terminal is { } terminal) { Require(prompts == 1, "actual encrypted Job reaches original password session " + terminal.Code); return terminal; }
+            if (frame.Terminal is { } terminal) { Require(prompts == (terminal.Code == "wrong_password" ? 2 : 1), "actual encrypted Job reaches original password session " + terminal.Code); return terminal; }
         }
     }
     private static Dictionary<string, byte[]> EncryptedExpected(string fixture, string profile = "encrypted")

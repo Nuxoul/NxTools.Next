@@ -85,6 +85,44 @@ for (const browser of ["chrome", "firefox"]) {
     assert.equal(bg.desktop.requestsOfType("prepare_browser_handoff").length, 1);
   });
 
+  test(`P0 ${browser} wildcard site exclusion matches subdomains without matching bare apex`, async () => {
+    const bg = fixture(browser, { storage: { captureExcludedSites: "*.example.test" } });
+    await bg.settle();
+    excluded(bg, await fire(bg, browser));
+
+    const apexBg = fixture(browser, { storage: { captureExcludedSites: "*.example.test" } });
+    await apexBg.settle();
+    const apexState = await fire(apexBg, browser, {
+      url: "https://example.test/file.zip",
+      finalUrl: "https://example.test/file.zip",
+      referrer: "https://example.test/page"
+    });
+    assert.equal(apexState.state, "transferred");
+  });
+
+  test(`P0 ${browser} bypass shortcut hint skips automatic capture for browser`, async () => {
+    const bg = fixture(browser, { storage: { bypassShortcut: "alt" } });
+    await bg.settle();
+    const sender = bg.senders.content({ id: 7, url: download.referrer });
+    const hint = await bg.sendRuntimeMessage({ type: "content_bypass_hint" }, sender);
+    assert.equal(hint?.ok, true);
+    excluded(bg, await fire(bg, browser), "bypass_hotkey");
+  });
+
+  test(`P0 ${browser} disabling context menu removes items and skips recreation`, async () => {
+    const bg = fixture(browser);
+    await bg.settle();
+    const beforeCreate = bg.chrome.callsNamed("contextMenus.create").length;
+    const saved = await bg.sendRuntimeMessage({
+      type: "popup_save_settings",
+      currentView: "settings",
+      settings: { interceptDownloads: true, contextMenuEnabled: false }
+    }, bg.senders.popup());
+    assert.equal(saved?.settings?.contextMenuEnabled, false);
+    assert.ok(bg.chrome.callsNamed("contextMenus.removeAll").length >= 1);
+    assert.equal(bg.chrome.callsNamed("contextMenus.create").length, beforeCreate);
+  });
+
   test(`B2 ${browser} restored session pause precedes exclusions and matching rules`, async () => {
     const bg = fixture(browser, {
       storage: { captureFileTypes: "pdf", captureExcludedSites: "page.example.test" },

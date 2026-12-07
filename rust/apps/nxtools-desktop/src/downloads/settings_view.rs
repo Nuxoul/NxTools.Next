@@ -158,6 +158,7 @@ pub(crate) fn parse_download_settings_draft(
         duplicate_strategy: DownloadDuplicateStrategySettings::AddNumbered,
         task_list_sort: None,
         task_list_sort_descending: None,
+        task_list_visible_columns: None,
         double_click_action: DownloadRowDoubleClickActionSettings::OpenFile,
         ffmpeg_executable_path: String::new(),
         default_request_headers: String::new(),
@@ -171,6 +172,7 @@ pub(crate) fn parse_download_settings_draft(
         show_completion_window,
         completion_sound_enabled,
         open_directory_on_completion,
+        auto_extract_archives_on_completion: false,
         task_removal_deletes_file,
         taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings {
             enabled: taskbar_overlay_enabled,
@@ -187,6 +189,7 @@ pub(crate) fn parse_download_settings_draft(
             show_active_connections: taskbar_overlay_show_active_connections,
             show_transferred_bytes: taskbar_overlay_show_transferred_bytes,
         },
+        aria2_rpc: DownloadAria2RpcSettings::default(),
     })
 }
 
@@ -358,11 +361,13 @@ pub(crate) struct DownloadSettingsView {
     pub(crate) show_completion_window: bool,
     pub(crate) completion_sound_enabled: bool,
     pub(crate) open_directory_on_completion: bool,
+    pub(crate) auto_extract_archives_on_completion: bool,
     pub(super) completion_queues:
         Vec<(DownloadQueue, nxtools_download::DownloadCompletionIntention)>,
     pub(crate) task_removal_deletes_file: bool,
     pub(crate) task_list_sort: Option<String>,
     pub(crate) task_list_sort_descending: Option<bool>,
+    pub(crate) task_list_visible_columns: Option<Vec<String>>,
     pub(crate) automatic_categories_enabled: bool,
     pub(crate) categories: Vec<DownloadCategoryEditor>,
     category_select: Entity<SelectState<Vec<DownloadCategorySelectItem>>>,
@@ -370,6 +375,12 @@ pub(crate) struct DownloadSettingsView {
     pub(crate) duplicate_strategy: DownloadDuplicateStrategySettings,
     pub(crate) double_click_action: DownloadRowDoubleClickActionSettings,
     pub(crate) accept_invalid_certificates: bool,
+    pub(crate) aria2_rpc_enabled: bool,
+    pub(crate) aria2_rpc_port: Entity<InputState>,
+    aria2_rpc_saved_port: u16,
+    pub(crate) aria2_rpc_secret: Entity<InputState>,
+    pub(crate) aria2_rpc_allow_origin_all: bool,
+    pub(crate) aria2_rpc_status: Aria2RpcRuntimeStatus,
     pub(crate) taskbar_overlay_enabled: bool,
     pub(crate) taskbar_overlay_anchor: DownloadTaskbarOverlayAnchor,
     pub(crate) taskbar_overlay_progress_mode: DownloadTaskbarProgressMode,
@@ -433,6 +444,7 @@ impl DownloadSettingsView {
             database_path,
             ffmpeg_install_state,
             completion_queues,
+            aria2_rpc_status,
         } = initial;
         let directory = cx.new(|cx| {
             InputState::new(window, cx)
@@ -458,6 +470,17 @@ impl DownloadSettingsView {
             InputState::new(window, cx)
                 .default_value(snapshot.default_cookie.clone())
                 .placeholder("Cookie: a=b; c=d")
+        });
+        let aria2_rpc_port = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(snapshot.aria2_rpc.port.to_string())
+                .placeholder("6800")
+        });
+        let aria2_rpc_secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .default_value(snapshot.aria2_rpc.secret.clone())
+                .placeholder("开启时自动生成 32 位高熵密钥")
         });
         let categories = snapshot
             .categories
@@ -605,7 +628,8 @@ impl DownloadSettingsView {
             window,
             |this, _application, event: &DownloadApplicationEvent, window, cx| {
                 match event {
-                    DownloadApplicationEvent::SelectBatchFailures { .. } => return,
+                    DownloadApplicationEvent::SelectBatchFailures { .. }
+                    | DownloadApplicationEvent::TaskProgressUpdated { .. } => return,
                     DownloadApplicationEvent::FfmpegExecutablePicked {
                         path,
                         picker_origin,
@@ -657,6 +681,9 @@ impl DownloadSettingsView {
                             input.set_value(settings.height.to_string(), window, cx);
                         });
                         this.taskbar_overlay_editing = true;
+                    }
+                    DownloadApplicationEvent::Aria2RpcStatusChanged { status } => {
+                        this.aria2_rpc_status = status.clone();
                     }
                 }
                 cx.notify();
@@ -744,7 +771,9 @@ impl DownloadSettingsView {
             task_removal_deletes_file: snapshot.task_removal_deletes_file,
             task_list_sort: snapshot.task_list_sort.clone(),
             task_list_sort_descending: snapshot.task_list_sort_descending,
+            task_list_visible_columns: snapshot.task_list_visible_columns.clone(),
             open_directory_on_completion: snapshot.open_directory_on_completion,
+            auto_extract_archives_on_completion: snapshot.auto_extract_archives_on_completion,
             automatic_categories_enabled: snapshot.automatic_categories_enabled,
             selected_category,
             category_select,
@@ -752,6 +781,12 @@ impl DownloadSettingsView {
             duplicate_strategy: snapshot.duplicate_strategy,
             double_click_action: snapshot.double_click_action,
             accept_invalid_certificates: snapshot.accept_invalid_certificates,
+            aria2_rpc_enabled: snapshot.aria2_rpc.enabled,
+            aria2_rpc_port,
+            aria2_rpc_saved_port: snapshot.aria2_rpc.port,
+            aria2_rpc_secret,
+            aria2_rpc_allow_origin_all: snapshot.aria2_rpc.allow_origin_all,
+            aria2_rpc_status,
             taskbar_overlay_enabled: snapshot.taskbar_progress_overlay.enabled,
             taskbar_overlay_anchor: snapshot.taskbar_progress_overlay.anchor,
             taskbar_overlay_progress_mode: snapshot.taskbar_progress_overlay.progress_mode,
@@ -874,6 +909,42 @@ impl DownloadSettingsView {
         cx.notify();
     }
 
+    pub(crate) fn set_aria2_rpc_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        self.aria2_rpc_enabled = enabled;
+        if enabled && self.aria2_rpc_secret.read(cx).value().trim().is_empty() {
+            let generated = generate_aria2_rpc_secret();
+            self.aria2_rpc_secret.update(cx, |input, cx| {
+                input.set_value(generated, window, cx);
+            });
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn regenerate_aria2_rpc_secret(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        let generated = generate_aria2_rpc_secret();
+        self.aria2_rpc_secret.update(cx, |input, cx| {
+            input.set_value(generated, window, cx);
+        });
+        self.error = None;
+        cx.notify();
+    }
+
     pub(super) fn current_draft(&self, cx: &App) -> Result<DownloadSettingsDraft, String> {
         let speed_limit_kib = self.speed_limit_kib.read(cx).value();
         let mut draft = parse_download_settings_draft(DownloadSettingsInput {
@@ -933,6 +1004,8 @@ impl DownloadSettingsView {
         // hardcodes None, so restore the view-open-time values here.
         draft.task_list_sort = self.task_list_sort.clone();
         draft.task_list_sort_descending = self.task_list_sort_descending;
+        draft.task_list_visible_columns = self.task_list_visible_columns.clone();
+        draft.auto_extract_archives_on_completion = self.auto_extract_archives_on_completion;
         let bytes_per_second =
             if self.background_speed_limit_enabled && self.background_speed_limit_dirty {
                 let value = self
@@ -953,6 +1026,31 @@ impl DownloadSettingsView {
             enabled: self.background_speed_limit_enabled,
             bytes_per_second,
         };
+        let raw_aria2_port = self.aria2_rpc_port.read(cx).value();
+        let trimmed_aria2_port = raw_aria2_port.trim();
+        let aria2_port = if self.aria2_rpc_enabled {
+            let port = trimmed_aria2_port
+                .parse::<u16>()
+                .map_err(|_| "aria2 RPC 端口必须是 1024–65535 之间的整数")?;
+            if port < MIN_ARIA2_RPC_PORT {
+                return Err("aria2 RPC 端口必须在 1024–65535 之间".into());
+            }
+            port
+        } else {
+            trimmed_aria2_port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port >= MIN_ARIA2_RPC_PORT)
+                .unwrap_or(self.aria2_rpc_saved_port)
+        };
+        let aria2_secret = self.aria2_rpc_secret.read(cx).value().to_string();
+        draft.aria2_rpc = DownloadAria2RpcSettings {
+            enabled: self.aria2_rpc_enabled,
+            port: aria2_port,
+            secret: aria2_secret,
+            allow_origin_all: self.aria2_rpc_allow_origin_all,
+        };
+        draft.aria2_rpc.validate()?;
         Ok(draft)
     }
 
@@ -1952,6 +2050,16 @@ impl DownloadSettingsView {
                 cx.notify();
             }),
         );
+        let auto_extract_archives_toggle = settings_toggle(
+            theme,
+            "download-settings-auto-extract-archives",
+            self.auto_extract_archives_on_completion,
+            cx.listener(|this, requested: &bool, _, cx| {
+                this.auto_extract_archives_on_completion = *requested;
+                this.error = None;
+                cx.notify();
+            }),
+        );
         let task_removal_toggle = settings_toggle(
             theme,
             "download-settings-task-removal-delete-file",
@@ -2351,6 +2459,219 @@ impl DownloadSettingsView {
                 )
                 .into_any_element(),
             (DownloadSettingsPage::Request, 1) => certificate_toggle,
+            (DownloadSettingsPage::Request, 2) => settings_toggle(
+                theme,
+                "download-settings-aria2-rpc-enabled",
+                self.aria2_rpc_enabled,
+                cx.listener(|this, requested: &bool, window, cx| {
+                    this.set_aria2_rpc_enabled(*requested, window, cx);
+                }),
+            ),
+            (DownloadSettingsPage::Request, 3) => {
+                let draft_port = self
+                    .aria2_rpc_port
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port >= MIN_ARIA2_RPC_PORT)
+                    .unwrap_or(self.aria2_rpc_saved_port);
+                let (status_tag, status_detail, endpoint_url) = match &self.aria2_rpc_status {
+                    Aria2RpcRuntimeStatus::Listening { port } => {
+                        let endpoint = format!("http://127.0.0.1:{port}/jsonrpc");
+                        (
+                            Tag::success().small().child("监听中"),
+                            endpoint.clone(),
+                            endpoint,
+                        )
+                    }
+                    Aria2RpcRuntimeStatus::Failed { reason } => (
+                        Tag::danger().small().child("启动失败"),
+                        reason.clone(),
+                        format!("http://127.0.0.1:{draft_port}/jsonrpc"),
+                    ),
+                    Aria2RpcRuntimeStatus::Stopped => {
+                        let endpoint = format!("http://127.0.0.1:{draft_port}/jsonrpc");
+                        (
+                            Tag::secondary().small().child("未启用"),
+                            if self.aria2_rpc_enabled {
+                                format!("点击「应用」后将在 {endpoint} 启动监听")
+                            } else {
+                                format!("默认端点：{endpoint}")
+                            },
+                            endpoint,
+                        )
+                    }
+                };
+                let copy_url = endpoint_url.clone();
+                div()
+                    .debug_selector(|| "download-settings-aria2-rpc-status".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_none().child(status_tag))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(theme.text_secondary)
+                                    .truncate()
+                                    .child(status_detail),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "download-settings-aria2-rpc-copy-url".into())
+                            .flex_none()
+                            .child(
+                                action_button("download-settings-aria2-rpc-copy-url-button", "复制地址")
+                                    .icon(Icon::new(MaterialIcon::ContentCopy))
+                                    .small()
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                            copy_url.clone(),
+                                        ));
+                                        this.notify_operation(
+                                            format!("download-aria2-copy-url-{}", uuid::Uuid::new_v4()),
+                                            crate::notifications::NotificationLevel::Success,
+                                            format!("已复制 aria2 RPC 地址：{copy_url}"),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            (DownloadSettingsPage::Request, 4) => div()
+                .debug_selector(|| "download-settings-aria2-rpc-port-field".into())
+                .w(ordinary_rem(120.0))
+                .max_w_full()
+                .child(
+                    Input::new(&self.aria2_rpc_port)
+                        .aria_label("aria2 RPC 监听端口")
+                        .disabled(self.saving || !self.aria2_rpc_enabled),
+                )
+                .into_any_element(),
+            (DownloadSettingsPage::Request, 5) => {
+                let secret_empty = self.aria2_rpc_secret.read(cx).value().trim().is_empty();
+                div()
+                    .debug_selector(|| "download-settings-aria2-rpc-secret-row".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(ordinary_rem(180.0))
+                            .max_w_full()
+                            .child(field_shell(
+                                theme,
+                                "download-settings-aria2-rpc-secret-field",
+                                Input::new(&self.aria2_rpc_secret)
+                                    .mask_toggle()
+                                    .aria_label("aria2 RPC 访问密钥")
+                                    .disabled(self.saving || !self.aria2_rpc_enabled),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .debug_selector(|| {
+                                        "download-settings-aria2-rpc-regenerate".into()
+                                    })
+                                    .child(
+                                        action_button(
+                                            "download-settings-aria2-rpc-regenerate-button",
+                                            "重新生成",
+                                        )
+                                        .small()
+                                        .outline()
+                                        .disabled(self.saving || !self.aria2_rpc_enabled)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.regenerate_aria2_rpc_secret(window, cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| {
+                                        "download-settings-aria2-rpc-copy-secret".into()
+                                    })
+                                    .child(
+                                        action_button(
+                                            "download-settings-aria2-rpc-copy-secret-button",
+                                            "复制密钥",
+                                        )
+                                        .icon(Icon::new(MaterialIcon::ContentCopy))
+                                        .small()
+                                        .outline()
+                                        .disabled(self.saving || secret_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let secret =
+                                                this.aria2_rpc_secret.read(cx).value().to_string();
+                                            if secret.is_empty() {
+                                                return;
+                                            }
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(secret),
+                                            );
+                                            this.notify_operation(
+                                                format!(
+                                                    "download-aria2-copy-secret-{}",
+                                                    uuid::Uuid::new_v4()
+                                                ),
+                                                crate::notifications::NotificationLevel::Success,
+                                                "已复制 aria2 RPC 密钥".into(),
+                                                cx,
+                                            );
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            (DownloadSettingsPage::Request, 6) => div()
+                .debug_selector(|| "download-settings-aria2-rpc-allow-origin-all".into())
+                .flex_none()
+                .w(px(36.0))
+                .child(
+                    gpui_kit::component::switch::Switch::new(
+                        "download-settings-aria2-rpc-allow-origin-all",
+                    )
+                    .checked(self.aria2_rpc_allow_origin_all)
+                    .disabled(self.saving || !self.aria2_rpc_enabled)
+                    .with_size(gpui_kit::component::Size::Medium)
+                    .on_change(cx.listener(|this, requested: &bool, _, cx| {
+                        if !this.saving && this.aria2_rpc_enabled {
+                            this.aria2_rpc_allow_origin_all = *requested;
+                            this.error = None;
+                            cx.notify();
+                        }
+                    })),
+                )
+                .into_any_element(),
             (DownloadSettingsPage::Transfer, 0) => connection_control,
             (DownloadSettingsPage::Transfer, 1) => concurrent_control,
             (DownloadSettingsPage::Transfer, 5) => speed_control,
@@ -2434,6 +2755,7 @@ impl DownloadSettingsView {
             (DownloadSettingsPage::Window, 1) => completion_toggle,
             (DownloadSettingsPage::Window, 2) => completion_sound_toggle,
             (DownloadSettingsPage::Window, 3) => completion_directory_toggle,
+            (DownloadSettingsPage::Window, 20) => auto_extract_archives_toggle,
             (DownloadSettingsPage::Window, 19) => self.render_queue_completion_settings(cx),
             (DownloadSettingsPage::Window, 4) => task_removal_toggle,
             (DownloadSettingsPage::Window, 5) => taskbar_overlay_toggle,
@@ -3070,6 +3392,41 @@ fn download_setting_groups(
                     false,
                 )],
             ),
+            (
+                "aria2 RPC 兼容接口",
+                vec![
+                    (
+                        2,
+                        "启用本地 aria2 RPC 接口（油猴脚本 / AriaNg）",
+                        "默认关闭；仅监听本机回环地址 127.0.0.1，需携带 token:<密钥> 鉴权",
+                        false,
+                    ),
+                    (
+                        3,
+                        "运行状态",
+                        "点击「应用」后启动或更新本机监听；可一键复制 JSON-RPC 端点地址",
+                        true,
+                    ),
+                    (
+                        4,
+                        "监听端口",
+                        "仅监听 127.0.0.1，范围 1024–65535（默认 6800）",
+                        false,
+                    ),
+                    (
+                        5,
+                        "访问密钥",
+                        "首次启用自动生成高熵随机密钥，默认掩码隐藏且不写入明文输出",
+                        true,
+                    ),
+                    (
+                        6,
+                        "允许网页前端跨域访问（AriaNg）",
+                        "默认关闭；油猴脚本无需开启。仅在使用网页版 AriaNg 时开启，仍强制密钥鉴权",
+                        false,
+                    ),
+                ],
+            ),
         ],
         Transfer => vec![
             (
@@ -3127,6 +3484,12 @@ fn download_setting_groups(
                         3,
                         "完成后打开目录",
                         "每批最多打开三个目录，避免窗口风暴",
+                        false,
+                    ),
+                    (
+                        20,
+                        "完成后自动解压压缩包",
+                        "仅对已识别压缩格式解压到同名文件夹，遵循压缩包模块冲突策略",
                         false,
                     ),
                     (

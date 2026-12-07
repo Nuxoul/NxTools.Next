@@ -384,10 +384,19 @@ fn markdown_reader_install_layout_keeps_chapters_beside_centered_prose_without_l
     let caption = surface
         .debug_bounds("markdown-reader-caption")
         .expect("native caption hit strip");
+    assert!(caption.size.height > px(0.));
+    let toolbar = surface
+        .debug_bounds("markdown-reader-toolbar")
+        .expect("dedicated document toolbar");
     let modes = surface
         .debug_bounds("markdown-mode-selector")
         .expect("mode controls");
-    assert!(caption.top() <= modes.top() && modes.bottom() <= caption.bottom());
+    assert!(
+        toolbar.top() >= caption.bottom(),
+        "document toolbar must sit below the caption titlebar: caption={caption:?} toolbar={toolbar:?}"
+    );
+    assert!(modes.top() >= toolbar.top() && modes.bottom() <= toolbar.bottom());
+    assert!(modes.left() >= toolbar.left() && modes.right() <= toolbar.right());
 }
 
 #[gpui_kit::test]
@@ -902,4 +911,188 @@ fn markdown_reader_large_table_document_virtualizes_rows_and_scrolls_smoothly(
             && text.contains("node_1199")
             && text.contains("表格之后的正文段落。")
     }));
+}
+
+#[test]
+fn markdown_reader_case_insensitive_search_handles_unicode_case_length_changes_safely() {
+    let haystack = "İstanbul alpha Kelvin HELLO world İSTANBUL";
+    let alpha = find_case_insensitive_ranges(haystack, "ALPHA");
+    assert_eq!(alpha.len(), 1);
+    assert_eq!(&haystack[alpha[0].clone()], "alpha");
+
+    let kelvin = find_case_insensitive_ranges(haystack, "kelvin");
+    assert_eq!(kelvin.len(), 1);
+    assert_eq!(&haystack[kelvin[0].clone()], "Kelvin");
+
+    let istanbul = find_case_insensitive_ranges(haystack, "İSTANBUL");
+    assert_eq!(istanbul.len(), 2);
+    assert_eq!(&haystack[istanbul[0].clone()], "İstanbul");
+    assert_eq!(&haystack[istanbul[1].clone()], "İSTANBUL");
+
+    let dotted_i = find_case_insensitive_ranges("İstanbul", "i");
+    assert_eq!(dotted_i.len(), 1);
+    assert_eq!(&"İstanbul"[dotted_i[0].clone()], "İ");
+}
+
+#[gpui_kit::test]
+fn markdown_reader_find_case_insensitive_in_code_mode_and_conflict_resolution_actions(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("create code-find and conflict fixture");
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "# Title\n\nAlpha beta ALPHA gamma\n").expect("seed notes.md");
+
+    let (reader, surface) = open_fixture(cx);
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            reader.open_paths(vec![path.clone()], None, Uuid::new_v4(), window, cx);
+        });
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("initial preview rendered");
+
+    // 1. Switch to Mode::Code and run case-insensitive Ctrl+F search + step.
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            reader.set_mode(edit::Mode::Code, window, cx);
+            reader.set_find_visible(true, window, cx);
+        });
+    });
+    surface.refresh().expect("code mode with find bar");
+    surface.simulate_input("alpha");
+    surface.run_until_parked();
+    let (first_range, second_range) = surface.read(|cx| {
+        let r = reader.read(cx);
+        let find = r.find.as_ref().expect("code mode find matches");
+        assert_eq!(find.ranges.len(), 2, "case-insensitive finds Alpha and ALPHA");
+        assert_eq!(&find.text.as_str()[find.ranges[0].clone()], "Alpha");
+        assert_eq!(&find.text.as_str()[find.ranges[1].clone()], "ALPHA");
+        let editor = r
+            .active_tab()
+            .and_then(|tab| tab.draft.source())
+            .expect("source editor");
+        assert_eq!(
+            editor.read(cx).selected_range(),
+            find.ranges[0],
+            "first match selected in Code editor"
+        );
+        (find.ranges[0].clone(), find.ranges[1].clone())
+    });
+
+    surface.update(|_, cx| {
+        reader.update(cx, |reader, cx| reader.step_find(1, cx));
+    });
+    surface.run_until_parked();
+    surface.read(|cx| {
+        let r = reader.read(cx);
+        let editor = r
+            .active_tab()
+            .and_then(|tab| tab.draft.source())
+            .expect("source editor");
+        assert_eq!(
+            editor.read(cx).selected_range(),
+            second_range,
+            "stepping find advances selection in Code editor"
+        );
+        assert_ne!(first_range, second_range);
+    });
+
+    // 2. Make draft dirty via real editor input, modify file externally, attempt Save -> surfaces conflict bar!
+    let edit_source = |surface: &mut VisualTestContext, replacement: &str| {
+        use gpui_kit::Focusable as _;
+        surface.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                let editor = reader
+                    .active_tab()
+                    .and_then(|tab| tab.draft.source())
+                    .cloned()
+                    .expect("source editor");
+                editor.read(cx).focus_handle(cx).focus(window, cx);
+            });
+        });
+        surface.refresh().expect("focused source editor");
+        surface.simulate_keystrokes("ctrl-a");
+        surface.simulate_input(replacement);
+        surface.run_until_parked();
+    };
+    edit_source(surface, "Local draft content");
+    assert!(surface.read(|cx| reader.read(cx).active_tab().expect("tab").draft.dirty()));
+    std::fs::write(&path, "# Title\n\nExternal disk content\n").expect("external write");
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| reader.save(window, cx));
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("conflict bar rendered");
+
+    assert!(
+        surface.debug_bounds("markdown-conflict-bar").is_some(),
+        "conflict action bar must appear on dirty external modification"
+    );
+    assert!(surface.debug_bounds("markdown-conflict-reload").is_some());
+    assert!(surface.debug_bounds("markdown-conflict-overwrite").is_some());
+    assert!(surface.debug_bounds("markdown-conflict-save-as").is_some());
+
+    // 3. Test "另存为…" via save_as_tab preserves external file and saves draft to new file.
+    let copy_path = dir.path().join("notes-copy.md");
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| {
+            let tab_id = reader.active_tab().expect("active tab").id;
+            reader.save_as_tab(tab_id, copy_path.clone(), window, cx);
+        });
+    });
+    surface.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&copy_path).expect("saved copy"),
+        "Local draft content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("original external content untouched"),
+        "# Title\n\nExternal disk content\n"
+    );
+    assert!(surface.read(|cx| !reader.read(cx).active_tab().expect("tab").external_conflict));
+
+    // 4. Trigger conflict again on copy_path and test "覆盖保存" + "重载文件".
+    edit_source(surface, "Overwrite draft");
+    std::fs::write(&copy_path, "# Title\n\nExternal v2\n").expect("external v2");
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| reader.save(window, cx));
+    });
+    surface.run_until_parked();
+    assert!(surface.read(|cx| reader.read(cx).active_tab().expect("tab").external_conflict));
+
+    // Click "覆盖保存" -> writes draft and clears conflict.
+    surface.refresh().expect("conflict bar rendered again");
+    let overwrite = surface
+        .debug_bounds("markdown-conflict-overwrite")
+        .expect("overwrite button");
+    surface.simulate_click(overwrite.center(), Modifiers::default());
+    surface.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&copy_path).expect("overwritten file"),
+        "Overwrite draft"
+    );
+    assert!(surface.read(|cx| {
+        let tab = reader.read(cx).active_tab().expect("tab");
+        !tab.external_conflict && !tab.draft.dirty()
+    }));
+
+    // Trigger conflict once more and click "重载文件" -> discards draft and loads external disk text.
+    edit_source(surface, "Discard me");
+    std::fs::write(&copy_path, "# Title\n\nReloaded from disk\n").expect("external v3");
+    surface.update(|window, cx| {
+        reader.update(cx, |reader, cx| reader.save(window, cx));
+    });
+    surface.run_until_parked();
+    surface.refresh().expect("conflict bar for reload");
+    let reload = surface
+        .debug_bounds("markdown-conflict-reload")
+        .expect("reload button");
+    surface.simulate_click(reload.center(), Modifiers::default());
+    surface.run_until_parked();
+    surface.read(|cx| {
+        let tab = reader.read(cx).active_tab().expect("tab");
+        assert!(!tab.external_conflict);
+        assert!(!tab.draft.dirty());
+        assert_eq!(tab.document.text, "# Title\n\nReloaded from disk\n");
+    });
 }

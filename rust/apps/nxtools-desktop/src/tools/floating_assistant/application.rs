@@ -100,6 +100,20 @@ impl FloatingAssistantApplication {
                     let _ = owner.update(cx, |owner, cx| owner.refresh_downloads(cx));
                 });
             }));
+            subscriptions.push(cx.subscribe(
+                &downloads,
+                |_, _, event: &crate::downloads::DownloadApplicationEvent, cx| {
+                    if matches!(
+                        event,
+                        crate::downloads::DownloadApplicationEvent::TaskProgressUpdated { .. }
+                    ) {
+                        let owner = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |owner, cx| owner.refresh_downloads(cx));
+                        });
+                    }
+                },
+            ));
         }
         Self {
             platform,

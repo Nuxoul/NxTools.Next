@@ -3,7 +3,6 @@ using System.Text.Json;
 using System.Windows.Forms;
 using NxTools.PlatformHost.Protocol;
 using NxTools.PlatformHost.Windows;
-using System.Windows.Automation;
 
 namespace NxTools.PlatformHost.Tests;
 
@@ -216,11 +215,21 @@ internal static class NativeContextMenuTests
             }, IntPtr.Zero);
             Assert(menuHost != IntPtr.Zero, "tracking owner is a worker-owned surrogate, not source HWND");
             // Expand only the owned system menu via its accessibility provider; no global input.
-            var accessible = AutomationElement.FromHandle(nativePopup);
-            var group = accessible.FindFirst(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.NameProperty, "Synthetic cascading group"));
-            Assert(group is not null, "owned menu exposes its cascading group");
-            ((ExpandCollapsePattern)group!.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Expand();
+            string? expandError = null;
+            var expanded = BoundedStaOperationRunner.TryRunMta("NxTools.Tests.MenuCascadeExpand", TimeSpan.FromSeconds(5), _ =>
+            {
+                using var automation = new NativeUiAutomation();
+                using var accessible = automation.ElementFromHandle(nativePopup);
+                if (accessible is null) { expandError = "owned menu accessible root unavailable"; return false; }
+                using var condition = automation.NameCondition("Synthetic cascading group");
+                using var group = accessible.FindFirst(condition, treeScope: 4);
+                if (group is null) { expandError = "owned menu exposes its cascading group"; return false; }
+                using var pattern = group.ExpandCollapsePattern();
+                if (pattern is null) { expandError = "cascading group missing ExpandCollapsePattern"; return false; }
+                pattern.Expand();
+                return true;
+            }, out var expandSucceeded, out var mtaError);
+            Assert(expanded && expandSucceeded, expandError ?? mtaError ?? "owned menu exposes its cascading group");
             var cascadeVisible = false;
             until = DateTime.UtcNow.AddSeconds(3);
             while (DateTime.UtcNow < until && !pending.IsCompleted && !cascadeVisible)

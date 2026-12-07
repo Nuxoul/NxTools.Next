@@ -33,6 +33,8 @@ pub(super) struct ArchiveSettingsView {
     pub(super) error: Option<String>,
     /// Last correlated native observation; never derived from the saved desired intent.
     pub(super) integration: Option<IntegrationOutcome>,
+    pub(super) win11_primary_menu:
+        Option<crate::archive::shell_integration::Win11PrimaryMenuStatus>,
     pub(super) integration_pending: bool,
     default_apps_pending: bool,
     default_apps_error: Option<String>,
@@ -97,6 +99,7 @@ impl ArchiveSettingsView {
             exclusions,
             error,
             integration: None,
+            win11_primary_menu: None,
             integration_pending: false,
             default_apps_pending: false,
             default_apps_error: None,
@@ -547,8 +550,18 @@ impl ArchiveSettingsView {
             action,
             self.settings.shell_integration.clone(),
             move |outcome, cx| {
+                let win11 = match &outcome {
+                    IntegrationOutcome::Observed(_) => {
+                        crate::archive::shell_integration::latest_win11_status(cx)
+                    }
+                    IntegrationOutcome::NotDelivered(_) => None,
+                    IntegrationOutcome::DefaultAppsOpened => None,
+                };
                 let _ = owner.update(cx, |view, cx| {
                     view.integration_pending = false;
+                    if !matches!(outcome, IntegrationOutcome::DefaultAppsOpened) {
+                        view.win11_primary_menu = win11;
+                    }
                     view.integration = Some(outcome);
                     cx.notify();
                 });
@@ -694,6 +707,92 @@ impl ArchiveSettingsView {
     pub(super) fn integration_status_alert(&self, id: &'static str) -> AnyElement {
         let (tone, text) = self.integration_status();
         status_alert(id, tone, text)
+    }
+    pub(super) fn win11_primary_menu_status(&self) -> (IntegrationTone, SharedString) {
+        if self.integration_pending {
+            return (
+                IntegrationTone::Pending,
+                "正在检测或更新 Windows 11 一级右键菜单状态…".into(),
+            );
+        }
+        let Some(win11) = &self.win11_primary_menu else {
+            if matches!(self.integration, Some(IntegrationOutcome::NotDelivered(_))) {
+                return (
+                    IntegrationTone::Warning,
+                    "未能确认 Windows 11 一级右键菜单状态；请连接原生组件后点击“刷新状态”。".into(),
+                );
+            }
+            return (
+                IntegrationTone::Neutral,
+                "尚未检测 Windows 11 一级右键菜单状态；点击“应用”或“刷新状态”后显示本机能力。"
+                    .into(),
+            );
+        };
+        if win11.active && win11.status == "active" {
+            let mode_label = match win11.mode.as_deref() {
+                Some("signed_msix") => "受信任 MSIX 签名",
+                Some("developer_mode") => "开发人员模式外部位置注册",
+                _ => "稀疏包已注册",
+            };
+            return (
+                IntegrationTone::Success,
+                format!(
+                    "Windows 11 原生一级右键菜单已激活（{mode_label}），无需展开“显示更多选项”。"
+                )
+                .into(),
+            );
+        }
+        match win11.status.as_str() {
+            "reverted" => (
+                IntegrationTone::Success,
+                "已注销 Windows 11 原生一级右键菜单包身份。".into(),
+            ),
+            "not_registered" => (
+                IntegrationTone::Neutral,
+                "Windows 11 一级右键菜单尚未注册；本机具备稀疏包注册能力，点击“应用”即可启用。".into(),
+            ),
+            "fallback_classic" => match win11.capability.as_str() {
+                "unsupported_os" => (
+                    IntegrationTone::Neutral,
+                    "已保留经典级联与“打开方式”菜单（当前系统低于 Windows 11 Build 22000，不支持 Win11 一级右键菜单）。".into(),
+                ),
+                "unsigned_developer_mode_disabled" => (
+                    IntegrationTone::Warning,
+                    "已回退保留经典级联与“打开方式”菜单：Windows 11 一级右键菜单需要受信任的 MSIX 签名或开启系统“开发人员模式”。".into(),
+                ),
+                "missing_sparse_assets" | "invalid_sparse_manifest" => (
+                    IntegrationTone::Warning,
+                    "已回退保留经典右键菜单：当前包缺少有效的 Windows 11 稀疏包清单。".into(),
+                ),
+                _ => (
+                    IntegrationTone::Warning,
+                    format!(
+                        "Windows 11 一级右键菜单未生效（{}），已回退保留经典级联与“打开方式”菜单。",
+                        win11.failure.as_deref().unwrap_or("registration_failed")
+                    )
+                    .into(),
+                ),
+            },
+            _ => (
+                IntegrationTone::Error,
+                format!(
+                    "Windows 11 一级右键菜单异常：{}。",
+                    win11.failure.as_deref().unwrap_or("unknown")
+                )
+                .into(),
+            ),
+        }
+    }
+    pub(super) fn win11_primary_menu_item(&self) -> SettingItem {
+        let (tone, text) = self.win11_primary_menu_status();
+        SettingItem::new(
+            "Windows 11 一级菜单",
+            SettingField::render(move |_, _, _| {
+                status_alert("archive-shell-win11-status", tone, text.clone())
+            }),
+        )
+        .layout(gpui_kit::Axis::Vertical)
+        .keywords(["Windows 11", "一级菜单", "稀疏包", "右键菜单"])
     }
     fn request_default_apps(&mut self, cx: &mut Context<Self>) {
         if self.default_apps_pending {
@@ -1103,7 +1202,11 @@ impl ArchiveSettingsView {
         vec![
             SettingGroup::new()
                 .title("状态与操作")
-                .items([actions, self.default_apps_item(owner.clone())])
+                .items([
+                    actions,
+                    self.win11_primary_menu_item(),
+                    self.default_apps_item(owner.clone()),
+                ])
                 .footer(|_, _| {
                     "选择会自动保存；点击「应用」会直接替换已应用的旧版本并刷新资源管理器，无需重启或先撤销。"
                 }),
@@ -1854,5 +1957,74 @@ impl MainWindow {
                 .child("压缩设置当前不可用：配置所有者尚未初始化。")
                 .into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod win11_primary_menu_ui_tests {
+    use super::*;
+    use crate::archive::shell_integration::Win11PrimaryMenuStatus;
+    use gpui_kit::TestAppContext;
+
+    struct SettingsViewHost(Entity<ArchiveSettingsView>);
+
+    impl gpui_kit::Render for SettingsViewHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn win11_primary_menu_status_never_claims_active_when_fallback_or_not_delivered(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let temp = tempfile::tempdir().expect("owned config");
+        let path = temp.path().join("config.json");
+        AppConfig::default().save_to(&path).expect("seed");
+        let (host, cx) =
+            cx.add_window_view(|window, cx| {
+                SettingsViewHost(cx.new(|cx| {
+                    ArchiveSettingsView::new(AppConfig::default().archive, path, window, cx)
+                }))
+            });
+
+        let view = host.read_with(cx, |host, _| host.0.clone());
+        let (tone, text) = view.read_with(cx, |view, _| view.win11_primary_menu_status());
+        assert_eq!(tone, IntegrationTone::Neutral);
+        assert!(text.contains("尚未检测"));
+
+        view.update(cx, |view, _| {
+            view.win11_primary_menu = Some(Win11PrimaryMenuStatus {
+                status: "fallback_classic".into(),
+                active: false,
+                capability: "unsigned_developer_mode_disabled".into(),
+                mode: None,
+                package_full_name: None,
+                failure: Some("unsigned_and_developer_mode_off".into()),
+                native_error_code: None,
+            });
+        });
+        let (tone, text) = view.read_with(cx, |view, _| view.win11_primary_menu_status());
+        assert_eq!(tone, IntegrationTone::Warning);
+        assert!(text.contains("回退保留经典"));
+        assert!(!text.contains("已激活"));
+
+        view.update(cx, |view, _| {
+            view.win11_primary_menu = Some(Win11PrimaryMenuStatus {
+                status: "active".into(),
+                active: true,
+                capability: "developer_mode_external_location".into(),
+                mode: Some("developer_mode".into()),
+                package_full_name: Some(
+                    "NxTools.Next.ShellContextMenu_0.7.8.0_x64__8zn9ybdgdzx28".into(),
+                ),
+                failure: None,
+                native_error_code: None,
+            });
+        });
+        let (tone, text) = view.read_with(cx, |view, _| view.win11_primary_menu_status());
+        assert_eq!(tone, IntegrationTone::Success);
+        assert!(text.contains("已激活"));
     }
 }

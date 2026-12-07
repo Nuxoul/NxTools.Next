@@ -1,14 +1,14 @@
 "use strict";
 // Isolated test/preview only. No native host, user storage or network APIs.
 (() => {
-  const resource = (id, kind, filename, size) => ({ id, filename, size, url: `https://synthetic.invalid/${id}`, domain: "synthetic.invalid", mime: kind === "audio" ? "audio/mpeg" : "application/octet-stream", source: "webRequest", description: { kind, resolution: kind === "video" ? "1920×1080" : "", badge: "合成资源" } });
+  const resource = (id, kind, filename, size) => ({ id, filename, size, url: `https://synthetic.invalid/${id}`, domain: "synthetic.invalid", mime: kind === "audio" ? "audio/mpeg" : kind === "image" ? "image/png" : kind === "subtitle" ? "text/vtt" : "application/octet-stream", source: "webRequest", description: { kind, resolution: kind === "video" ? "1920×1080" : "", badge: "合成资源" } });
   const initial = {
-    settings: { interceptDownloads: true, captureFileTypes: "", captureMinimumKiB: 0, captureExcludedSites: "", captureExcludedAddresses: "", openDialog: true, captureResources: true, mediaOverlayEnabled: true, dropTargetEnabled: true, dropTargetPosition: "right-bottom", dropTargetWidth: 188, dropTargetHeight: 86, includeRequestHeaders: true, includeCookies: false, eraseBrowserHistory: false },
+    settings: { interceptDownloads: true, contextMenuEnabled: true, bypassShortcut: "alt", captureFileTypes: "", captureMinimumKiB: 0, captureExcludedSites: "", captureExcludedAddresses: "", openDialog: true, captureResources: true, mediaOverlayEnabled: true, mediaOverlayHideInFullscreen: true, mediaOverlayScale: 100, dropTargetEnabled: true, dropTargetPosition: "right-bottom", dropTargetWidth: 188, dropTargetHeight: 86, includeRequestHeaders: true, includeCookies: false, eraseBrowserHistory: false },
     capturePaused: false, capturePauseAvailable: true,
     status: { ok: true, code: "connected", message: "已连接", guidance: "可将页面和资源发送到 NxTools。" }, activeTab: { id: 7, title: "设计资料与课程媒体", url: "https://synthetic.invalid/course", domain: "synthetic.invalid" }, siteControl: { supported: true, enabled: true, host: "synthetic.invalid" },
     linkReview: null,
-    captureSummary: { currentCount: 3, totalCount: 4, recentCount: 0, latestCapturedAt: Date.now() },
-    currentResources: [resource("video-1", "video", "课程演示 · 第一章.mp4", 67108864), resource("audio-1", "audio", "课程讲解.mp3", 12582912), resource("file-1", "download", "练习素材.zip", 33554432)], otherResources: [resource("other-1", "download", "其他页面参考.pdf", 2097152)],
+    captureSummary: { currentCount: 5, totalCount: 6, recentCount: 0, latestCapturedAt: Date.now() },
+    currentResources: [resource("video-1", "video", "课程演示 · 第一章.mp4", 67108864), resource("audio-1", "audio", "课程讲解.mp3", 12582912), resource("image-1", "image", "课程封面.png", 524288), resource("subtitle-1", "subtitle", "中文字幕.vtt", 16384), resource("file-1", "download", "练习素材.zip", 33554432)], otherResources: [resource("other-1", "download", "其他页面参考.pdf", 2097152)],
     featureStates: { mediaOverlay: true, deepSearch: false, mobileUserAgent: false }, mediaItems: [{ index: 0, label: "课程演示 · 第一章" }],
     mediaPlaybackState: { available: true, paused: true, muted: false, loop: false, mediaIndex: 0, localMediaIndex: 0, frameId: 0, duration: 240, currentTime: 80, progress: 1 / 3, volume: .8, speed: 1 }
   };

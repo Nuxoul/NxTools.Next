@@ -79,6 +79,8 @@ function resourceKindLabel(kind) {
       return "音频";
     case "image":
       return "图片";
+    case "subtitle":
+      return "字幕";
     case "download":
       return "文件";
     default:
@@ -87,6 +89,9 @@ function resourceKindLabel(kind) {
 }
 
 function resourceTrackHint(resource) {
+  if (resourceKind(resource) === "subtitle") {
+    return [resource?.trackLang, resource?.trackLabel].filter(Boolean).join(" · ") || "外挂字幕";
+  }
   const text = [
     resource?.description?.kind,
     resource?.description?.badge,

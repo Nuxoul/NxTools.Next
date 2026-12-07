@@ -123,6 +123,65 @@ internal static class FloatingAssistantDropTests
         Assert(target.Drop(data, 0, default, ref effect) == 0 && effect == 0,
             "receiver failure never unwinds COM or claims a successful drop");
     });
+
+    internal static Task DecodeTruncatesAtFirstNulIgnoringTrailingHeapBytes() => FloatingAssistantInputTests.OnSta(() =>
+    {
+        // UTF-16 buffer with NUL terminator followed by non-zero heap padding and odd total byte length.
+        var utf16Payload = Encoding.Unicode.GetBytes("https://example.com/page\0");
+        var utf16WithGarbage = new byte[utf16Payload.Length + 5];
+        Buffer.BlockCopy(utf16Payload, 0, utf16WithGarbage, 0, utf16Payload.Length);
+        utf16WithGarbage[^5] = 0xAB;
+        utf16WithGarbage[^4] = 0xCD;
+        utf16WithGarbage[^3] = 0x00;
+        utf16WithGarbage[^2] = 0xEF;
+        utf16WithGarbage[^1] = 0x77;
+        Assert(
+            FloatingAssistantDropTarget.Decode(utf16WithGarbage, unicode: true) == "https://example.com/page",
+            "UTF-16 decode must stop at first 2-byte NUL and ignore trailing odd heap bytes");
+
+        // UTF-8 buffer with NUL terminator followed by invalid UTF-8 / non-zero heap bytes.
+        var utf8Payload = Encoding.UTF8.GetBytes("hello-world\0");
+        var utf8WithGarbage = new byte[utf8Payload.Length + 4];
+        Buffer.BlockCopy(utf8Payload, 0, utf8WithGarbage, 0, utf8Payload.Length);
+        utf8WithGarbage[^4] = 0xFF;
+        utf8WithGarbage[^3] = 0xFE;
+        utf8WithGarbage[^2] = 0x41;
+        utf8WithGarbage[^1] = 0x00;
+        Assert(
+            FloatingAssistantDropTarget.Decode(utf8WithGarbage, unicode: false) == "hello-world",
+            "UTF-8 decode must stop at first NUL byte and ignore trailing heap bytes");
+
+        // Empty / NUL-only buffers still return null.
+        Assert(FloatingAssistantDropTarget.Decode(null, unicode: true) is null, "null stays null");
+        Assert(FloatingAssistantDropTarget.Decode(Array.Empty<byte>(), unicode: true) is null, "empty stays null");
+        Assert(FloatingAssistantDropTarget.Decode(new byte[] { 0x00, 0x00, 0xAB }, unicode: true) is null, "leading UTF-16 NUL returns null");
+        Assert(FloatingAssistantDropTarget.Decode(new byte[] { 0x00, 0xAB, 0xCD }, unicode: false) is null, "leading UTF-8 NUL returns null");
+
+        // Unterminated odd-length UTF-16 still throws drop_utf16.
+        var threwUtf16 = false;
+        try
+        {
+            _ = FloatingAssistantDropTarget.Decode(new byte[] { 0x41, 0x00, 0x42 }, unicode: true);
+        }
+        catch (InvalidDataException ex) when (ex.Message == "drop_utf16")
+        {
+            threwUtf16 = true;
+        }
+        Assert(threwUtf16, "unterminated odd-length UTF-16 buffer must still fail with drop_utf16");
+
+        // End-to-end OLE Drop with GlobalSize heap padding after NUL in UniformResourceLocatorW and CF_HTML.
+        var received = new List<FloatingAssistantDropData>();
+        var target = new FloatingAssistantDropTarget(() => true, value => { received.Add(value); return true; });
+        var data = new System.Windows.Forms.DataObject();
+        data.SetData("UniformResourceLocatorW", false, new MemoryStream(utf16WithGarbage));
+        data.SetData(System.Windows.Forms.DataFormats.Html, false, new MemoryStream(utf8WithGarbage));
+        uint effect = 1;
+        var com = (ComData)data;
+        Assert(target.DragEnter(com, 1, default, ref effect) == 0 && effect == 1, "padded drop enter accepted");
+        Assert(target.Drop(com, 0, default, ref effect) == 0 && effect == 1 && received.Count == 1, "padded drop succeeds");
+        Assert(received[0].Url == "https://example.com/page" && received[0].Html == "hello-world",
+            "padded URL and HTML decode cleanly end-to-end");
+    });
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int DropAbi(IntPtr self, IntPtr data, uint keys, FloatingAssistantDropPoint point, ref uint effect);
 

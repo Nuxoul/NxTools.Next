@@ -5288,6 +5288,7 @@ dependencies = [
 name = "nxtools-clipboard"
 version = "0.7.8"
 dependencies = [
+ "chrono",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5372,6 +5373,8 @@ dependencies = [
  "async-channel",
  "cbc 0.1.2",
  "chrono",
+ "crc32fast",
+ "flate2",
  "nxtools-core",
  "nxtools-network",
  "rcgen",
@@ -5399,6 +5402,7 @@ version = "0.7.8"
 dependencies = [
  "anyhow",
  "async-channel",
+ "nxtools-core",
  "nxtools-download",
  "nxtools-ipc",
  "nxtools-protocol",
@@ -5408,6 +5412,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -5435,6 +5440,7 @@ name = "nxtools-finder"
 version = "0.7.8"
 dependencies = [
  "anyhow",
+ "chrono",
  "encoding_rs",
  "nxtools-core",
  "nxtools-extensions",
@@ -5481,6 +5487,8 @@ dependencies = [
 name = "nxtools-network"
 version = "0.7.8"
 dependencies = [
+ "http",
+ "hyper-util",
  "nxtools-core",
  "reqwest",
  "thiserror 2.0.18",

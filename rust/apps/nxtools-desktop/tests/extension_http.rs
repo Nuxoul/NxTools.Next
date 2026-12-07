@@ -138,6 +138,7 @@ fn direct() -> NetworkPolicy {
             mode: NetworkProxyMode::Direct,
             ..Default::default()
         },
+        ..Default::default()
     })
     .expect("synthetic direct")
 }
@@ -148,6 +149,7 @@ fn manual(address: SocketAddr) -> NetworkSettings {
             host: address.ip().to_string(),
             port: address.port(),
         },
+        ..Default::default()
     }
 }
 struct Call {
@@ -401,6 +403,7 @@ async fn expansion_http_client_manual_proxy_immutable_snapshot_and_no_direct_fal
                 mode: NetworkProxyMode::Direct,
                 ..Default::default()
             },
+            ..Default::default()
         })
         .expect("later route update");
     let result = call
@@ -553,6 +556,7 @@ async fn expansion_http_client_policy_update_during_redirect_uses_original_snaps
                     mode: NetworkProxyMode::Direct,
                     ..Default::default()
                 },
+                ..Default::default()
             })
             .expect("publish later route");
         proceed.store(true, Ordering::Release);

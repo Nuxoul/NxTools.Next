@@ -164,7 +164,7 @@ internal static class ArchiveExtractionWorkerTests
                 ("encripted/7zFormat.txt", 2247, "09FF37C5CDB9D30953442827F21457A8263BAF7868471E5AE8317C743C84303B"),
                 ("encripted/7ziplogo.png", 1417, "F8AC2201F43C4989EB95B2184EEE17A705A3107E43852859D5CE01E239D16ADA"));
             await Verify("encrypted.7z", null, defaults, "PasswordRequired");
-            await Verify("encrypted.7z", "incorrect", defaults, "AuthenticationOrDataError");
+            await Verify("encrypted.7z", "incorrect", defaults, "WrongPassword");
             await Verify("lzma.7z", null, new { max_output_bytes = 1 }, "ResourceLimit");
             await Verify("lzma.7z", null, defaults, "OutputCollision", existing: true);
             var damaged = Path.Combine(owned.FullName, "damaged.7z");
@@ -174,7 +174,7 @@ internal static class ArchiveExtractionWorkerTests
             var encryptedDamage = Path.Combine(owned.FullName, "damaged-encrypted.7z");
             var encryptedBytes = File.ReadAllBytes(Path.Combine(fixtures, "encrypted.7z"));
             encryptedBytes[40] ^= 0x80; File.WriteAllBytes(encryptedDamage, encryptedBytes);
-            await Verify(encryptedDamage, "sevenz-rust", defaults, "AuthenticationOrDataError");
+            await Verify(encryptedDamage, "sevenz-rust", defaults, "WrongPassword");
             if (completedCases != 10) throw new InvalidOperationException("incomplete 7z preservation cases");
             Console.WriteLine("ARCHIVE_7Z_PRESERVATION cases=10 payload_oracles=passed collision=passed plain_corruption=passed encrypted_corruption=passed cleanup=passed");
         }

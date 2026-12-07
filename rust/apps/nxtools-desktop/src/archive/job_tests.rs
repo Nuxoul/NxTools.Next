@@ -1413,8 +1413,17 @@ fn audit05_create_enter_only_confirms_focused_button_on_release_and_cancel_keeps
     let mut surface = show_object_prompt(&owner, &endpoint, id, prompt.clone(), cx);
     object_replies(&endpoint);
     assert_ne!(object_node(&mut surface, "确认覆盖").focused(), Some(true));
-    audit05_prompt_key(&mut surface, "enter", true, false);
-    audit05_prompt_key(&mut surface, "enter", false, false);
+    assert_eq!(object_node(&mut surface, "取消任务").focused(), Some(true));
+    // gpui-kit 0.12.0 moves initial dialog focus to the first button ("取消任务"),
+    // so verify Dialog's root Confirm action directly cannot authorize overwrite
+    // before Tabbing to "确认覆盖".
+    surface.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_kit::component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    object_draw(&mut surface);
     assert!(
         object_replies(&endpoint).is_empty(),
         "root Enter cannot authorize overwrite"

@@ -70,16 +70,48 @@ internal static class Opt07PickerTests
         using var owner = new OwnedWindow();
         var command = Command(owner.Handle);
         var longPath = @"C:\" + new string('x', 32764);
-        var exact = new[] { longPath, longPath, longPath, longPath, @"C:\x" };
-        Check(exact.Sum(Encoding.UTF8.GetByteCount) == 131072, "exact UTF-8 fixture bound");
+        var exact = Enumerable.Repeat(longPath, 8).Append(@"C:\" + new string('x', 5)).ToArray();
+        Check(exact.Sum(Encoding.UTF8.GetByteCount) == ArchiveOwnedPickerResult.MaxPathBytes, "exact UTF-8 fixture bound");
         var valid = Pick(command, new((_, _) => exact));
         Check(valid.Code is null && valid.Paths.SequenceEqual(exact), "entire exact byte-budget vector admitted");
+        Check(JsonSerializer.SerializeToUtf8Bytes(valid.Envelope(), JsonDefaults.Options).Length <= ProtocolConstants.MaxFrameBytes, "exact picker envelope fits 1MiB frame");
+
+        // All-Chinese paths filling the unified UTF-8 ceiling must pass picker AND stay under 1 MiB
+        // after C# JavaScriptEncoder \uXXXX escaping, AND parse through ArchiveJobWire without inflation.
+        var chinesePaths = new List<string>();
+        var chineseBytes = 0;
+        for (var i = 0; i < ArchiveOwnedPickerResult.MaxPaths; i++)
+        {
+            var item = $@"C:\中文目录资料文件名称测试\{i:D4}\项目归档文档数据.txt";
+            var itemBytes = Encoding.UTF8.GetByteCount(item);
+            if (chineseBytes + itemBytes > ArchiveOwnedPickerResult.MaxPathBytes) break;
+            chineseBytes += itemBytes;
+            chinesePaths.Add(item);
+        }
+        Check(chineseBytes > 250_000 && chineseBytes <= ArchiveOwnedPickerResult.MaxPathBytes, "Chinese picker fixture size");
+        var chineseResult = Pick(command, new((_, _) => chinesePaths.ToArray()));
+        Check(chineseResult.Code is null && chineseResult.Paths.SequenceEqual(chinesePaths), "256KiB all-Chinese picker vector admitted");
+        var chineseEnvelopeBytes = JsonSerializer.SerializeToUtf8Bytes(chineseResult.Envelope(), JsonDefaults.Options).Length;
+        Check(chineseEnvelopeBytes <= ProtocolConstants.MaxFrameBytes, $"all-Chinese picker envelope exceeded 1MiB: {chineseEnvelopeBytes}");
+
+        // Verify ArchiveJobWire accepts raw UTF-8 JSON containing the same 256KiB Chinese paths without \uXXXX re-escaping.
+        var jobId = Guid.NewGuid();
+        var rawJobJson = $"{{\"protocol_version\":1,\"id\":\"{Guid.NewGuid():D}\",\"correlation_id\":\"{jobId:D}\",\"type\":\"platform_command\",\"payload\":{{\"command\":\"archive_job\",\"data\":{{\"version\":1,\"operation_id\":\"{jobId:D}\",\"session_id\":\"{Guid.NewGuid():D}\",\"generation\":1,\"action\":\"start\",\"request\":{{\"kind\":\"create\",\"paths\":[{string.Join(",", chinesePaths.Select(p => "\"" + p.Replace("\\", "\\\\") + "\""))}],\"destination\":\"C:\\\\输出目录\",\"codepage\":0,\"limits\":{{\"max_entries\":10000,\"max_metadata_bytes\":4194304,\"max_working_bytes\":67108864,\"max_entry_bytes\":34359738368,\"max_output_bytes\":107374182400}},\"create\":{{\"format\":\"zip\",\"level\":\"normal\",\"method\":\"deflate\",\"strip_single_root\":false,\"exclude_patterns\":[],\"test_after_create\":false,\"name\":\"中文归档.zip\"}}}}}}}}}}";
+        var rawJobBytes = Encoding.UTF8.GetBytes(rawJobJson);
+        Check(rawJobBytes.Length <= ProtocolConstants.MaxFrameBytes, $"raw UTF-8 Chinese job frame exceeded 1MiB: {rawJobBytes.Length}");
+        var parsedChineseJob = ArchiveJobWire.Parse(JsonSerializer.Deserialize<ProtocolEnvelope>(rawJobBytes, JsonDefaults.Options)!);
+        Check(parsedChineseJob.Request!.Paths.Length == chinesePaths.Count, "ArchiveJobWire must parse 256KiB raw UTF-8 Chinese paths without re-escaping");
+
+        // Adversarial '&' escaping (6x in JSON) whose UTF-8 sum <= MaxPathBytes must be caught by actual envelope check.
+        var adversarialAmp = Enumerable.Repeat(@"C:\" + new string('&', 25000), 8).ToArray();
+        Check(adversarialAmp.Sum(Encoding.UTF8.GetByteCount) <= ArchiveOwnedPickerResult.MaxPathBytes, "adversarial UTF-8 sum under cap");
         var unicode = @"C:\" + new string('界', 10000);
         foreach (var paths in new[]
         {
-            Enumerable.Range(0, 33).Select(index => @"C:\owned\" + index).ToArray(),
-            new[] { longPath, longPath, longPath, longPath, @"C:\xx" },
-            new[] { unicode, unicode, unicode, unicode, unicode },
+            Enumerable.Range(0, ArchiveOwnedPickerResult.MaxPaths + 1).Select(index => @"C:\owned\" + index).ToArray(),
+            Enumerable.Repeat(longPath, 8).Append(@"C:\" + new string('x', 6)).ToArray(),
+            Enumerable.Repeat(unicode, 9).ToArray(),
+            adversarialAmp,
             new[] { @"C:\owned\valid", "relative-folder" }
         })
         {

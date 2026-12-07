@@ -332,8 +332,10 @@ pub(crate) struct DownloadTaskbarOverlayView {
     model: DownloadTaskbarOverlayModel,
     application: Entity<DownloadApplication>,
     platform: Rc<PlatformBridge>,
+    window_handle: gpui_kit::AnyWindowHandle,
     native_window_handle: i64,
     _subscription: Subscription,
+    _progress_subscription: Subscription,
     _bounds_subscription: Subscription,
     edit_reference: Option<TaskbarEditGeometryReference>,
     edit_gesture_active: bool,
@@ -376,6 +378,33 @@ impl DownloadTaskbarOverlayView {
                 });
             });
         });
+        let progress_application = application.clone();
+        let progress_view = cx.entity();
+        let progress_subscription = cx.subscribe(
+            &application,
+            move |_, _, event: &crate::downloads::DownloadApplicationEvent, cx| {
+                if !matches!(
+                    event,
+                    crate::downloads::DownloadApplicationEvent::TaskProgressUpdated { .. }
+                ) {
+                    return;
+                }
+                let application = progress_application.clone();
+                let view = progress_view.clone();
+                cx.defer(move |cx| {
+                    let (next, correlation_id) = {
+                        let application = application.read(cx);
+                        (
+                            application.taskbar_overlay_model(),
+                            application.taskbar_overlay_diagnostic_correlation_id(),
+                        )
+                    };
+                    view.update(cx, |this, cx| {
+                        this.apply_model(next, correlation_id, cx);
+                    });
+                });
+            },
+        );
         let bounds_application = application.clone();
         let bounds_subscription = cx.observe_window_bounds(window, move |this, window, cx| {
             let DownloadTaskbarOverlayModel::Visible {
@@ -457,8 +486,10 @@ impl DownloadTaskbarOverlayView {
             model: initial_model,
             application,
             platform,
+            window_handle: window.window_handle(),
             native_window_handle,
             _subscription: subscription,
+            _progress_subscription: progress_subscription,
             _bounds_subscription: bounds_subscription,
             edit_reference: None,
             edit_gesture_active: false,
@@ -472,11 +503,32 @@ impl DownloadTaskbarOverlayView {
         correlation_id: uuid::Uuid,
         cx: &mut Context<Self>,
     ) {
-        if self.model == next && !(next.is_visible() && self.visibility.exiting) {
+        let retire_while_hidden = !self.model.is_visible()
+            && !next.is_visible()
+            && self.application.read(cx).taskbar_overlay_retire_on_idle();
+        if self.model == next
+            && !(next.is_visible() && self.visibility.exiting)
+            && !retire_while_hidden
+        {
             return;
         }
         match (self.model.is_visible(), next.is_visible()) {
-            (false, false) => self.model = next,
+            (false, false) => {
+                self.model = next;
+                let application = self.application.clone();
+                let window_handle = self.window_handle;
+                cx.defer(move |cx| {
+                    application.update(cx, |application, cx| {
+                        if application.taskbar_overlay_retire_on_idle() {
+                            application.retire_taskbar_overlay_after_exit(
+                                window_handle,
+                                correlation_id,
+                                cx,
+                            );
+                        }
+                    });
+                });
+            }
             (false, true) => {
                 self.send_native_visibility(true, correlation_id);
                 self.model = next;
@@ -526,6 +578,13 @@ impl DownloadTaskbarOverlayView {
         self.model = DownloadTaskbarOverlayModel::Hidden;
         cx.notify();
         self.send_native_visibility(false, correlation_id);
+        let application = self.application.clone();
+        let window_handle = self.window_handle;
+        cx.defer(move |cx| {
+            application.update(cx, |application, cx| {
+                application.retire_taskbar_overlay_after_exit(window_handle, correlation_id, cx);
+            });
+        });
     }
 
     fn send_native_visibility(&self, visible: bool, correlation_id: uuid::Uuid) {

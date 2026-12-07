@@ -44,6 +44,7 @@ fn hls_selection_round_trips_as_typed_download_request_state() {
     request.source_url = "https://example.test/master.m3u8".into();
     request.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: "https://cdn.example.test/1080p/index.m3u8".into(),
+        audio_playlist_url: None,
     }));
     let command = DownloadCommand::Submit {
         request,
@@ -444,6 +445,7 @@ fn paused_url_replacement_requires_and_round_trips_attempt_revision() {
             expected_revision: 2,
             expected_source_url: "https://example.test/old".into(),
             source_url: "https://example.test/new".into(),
+            refreshed_context: None,
         });
     let mut value = serde_json::to_value(&command).expect("original command serialization");
     assert_eq!(value["data"]["expected_revision"], json!(2));

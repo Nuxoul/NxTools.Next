@@ -170,6 +170,7 @@ fn resolution_noop_oracle_and_media_pass_through() {
     media.file_name = Some("media.ts".into());
     media.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: format!("http://{}/hls/vod.m3u8", server.address()),
+        audio_playlist_url: None,
     }));
     let id = engine
         .enqueue(media.clone(), RequestOrigin::Internal)
@@ -482,6 +483,7 @@ fn resolution_cross_origin_drops_all_inherited_context_and_old_media() {
     input.referrer = Some(input.source_url.clone());
     input.media = Some(DownloadRequestMedia::Hls(HlsDownloadRequest {
         playlist_url: input.source_url.clone(),
+        audio_playlist_url: None,
     }));
     input.expected_total_bytes = Some(999);
     let id = engine

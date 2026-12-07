@@ -34,6 +34,7 @@ internal sealed partial class WindowsPlatformAdapter
     private static partial class NativeMethods
     {
         internal static int InputSize => Marshal.SizeOf<Input>();
+        internal static bool IsWindowVisibleForSurface(IntPtr window) => IsWindow(window) && IsWindowVisible(window);
 
         private const int SwRestore = 9;
         private const int SwMaximize = 3;

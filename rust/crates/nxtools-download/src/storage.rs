@@ -20,7 +20,7 @@ use crate::{
     INTERRUPTED_DOWNLOAD_STATUSES, RequestOrigin, ResourceValidator, TransferPlan,
 };
 
-pub const DOWNLOAD_SCHEMA_VERSION: u32 = 15;
+pub const DOWNLOAD_SCHEMA_VERSION: u32 = 16;
 const GLOBAL_SPEED_LIMIT_SETTING: &str = "global_speed_limit_bytes_per_second";
 const BROWSER_HANDOFF_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_BROWSER_HANDOFFS: i64 = 4_096;
@@ -51,6 +51,8 @@ struct StoredResolvedRequest {
     completion_intention: crate::DownloadCompletionIntention,
     #[serde(default, skip_serializing_if = "crate::is_zero")]
     completion_attempt: u64,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    skip_probe: bool,
 }
 
 fn sqlite_extended_code(error: &DownloadStorageError) -> Option<i32> {
@@ -113,6 +115,16 @@ fn quarantine_empty_database_file(path: &Path) -> Result<(), DownloadStorageErro
     Ok(())
 }
 
+pub(crate) enum PausedUrlPlanUpdate<'a> {
+    None,
+    Ordinary(&'a TransferPlan),
+    Hls {
+        video: Option<&'a HlsMediaPlaylist>,
+        audio: Option<&'a HlsMediaPlaylist>,
+    },
+    Dash(&'a DashManifest),
+}
+
 pub struct SqliteDownloadStore {
     connection: Mutex<Connection>,
 }
@@ -166,6 +178,7 @@ impl SqliteDownloadStore {
         if !journal_mode.eq_ignore_ascii_case("wal") {
             connection.pragma_update(None, "journal_mode", "WAL")?;
         }
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         Self::initialize(connection)
     }
 
@@ -228,6 +241,9 @@ impl SqliteDownloadStore {
         }
         if current < 15 {
             connection.execute_batch(SCHEMA_V15)?;
+        }
+        if current < 16 {
+            connection.execute_batch(SCHEMA_V16)?;
         }
 
         Ok(Self {
@@ -955,6 +971,23 @@ impl SqliteDownloadStore {
         task_id: DownloadTaskId,
         playlist: &HlsMediaPlaylist,
     ) -> Result<(), DownloadStorageError> {
+        self.save_hls_plan_table(task_id, playlist, false)
+    }
+
+    pub(crate) fn save_hls_audio_transfer_plan(
+        &self,
+        task_id: DownloadTaskId,
+        playlist: &HlsMediaPlaylist,
+    ) -> Result<(), DownloadStorageError> {
+        self.save_hls_plan_table(task_id, playlist, true)
+    }
+
+    fn save_hls_plan_table(
+        &self,
+        task_id: DownloadTaskId,
+        playlist: &HlsMediaPlaylist,
+        is_audio: bool,
+    ) -> Result<(), DownloadStorageError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         let exists = transaction.query_row(
@@ -965,15 +998,23 @@ impl SqliteDownloadStore {
         if !exists {
             return Err(DownloadStorageError::TaskNotFound(task_id));
         }
-        transaction.execute(
+        let (plan_table, segments_table) = if is_audio {
+            ("download_hls_audio_plans", "download_hls_audio_segments")
+        } else {
+            ("download_hls_plans", "download_hls_segments")
+        };
+        let upsert_plan = format!(
             r#"
-            INSERT INTO download_hls_plans(task_id, final_url, media_sequence, updated_at_unix_ms)
+            INSERT INTO {plan_table}(task_id, final_url, media_sequence, updated_at_unix_ms)
             VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(task_id) DO UPDATE SET
                 final_url = excluded.final_url,
                 media_sequence = excluded.media_sequence,
                 updated_at_unix_ms = excluded.updated_at_unix_ms
-            "#,
+            "#
+        );
+        transaction.execute(
+            &upsert_plan,
             params![
                 task_id.as_uuid().to_string(),
                 playlist.final_url,
@@ -982,19 +1023,25 @@ impl SqliteDownloadStore {
                 now_unix_ms(),
             ],
         )?;
-        transaction.execute(
-            "DELETE FROM download_hls_segments WHERE task_id = ?1",
-            [task_id.as_uuid().to_string()],
-        )?;
+        let delete_segments = format!("DELETE FROM {segments_table} WHERE task_id = ?1");
+        transaction.execute(&delete_segments, [task_id.as_uuid().to_string()])?;
+        let insert_segment = format!(
+            r#"
+            INSERT INTO {segments_table}(
+                task_id, segment_index, sequence_number, url, duration_millis,
+                encryption_json, map_json, downloaded_bytes, state, updated_at_unix_ms
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+            "#
+        );
         for segment in &playlist.segments {
+            let map_json = segment
+                .map
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             transaction.execute(
-                r#"
-                INSERT INTO download_hls_segments(
-                    task_id, segment_index, sequence_number, url, duration_millis,
-                    encryption_json, downloaded_bytes, state, updated_at_unix_ms
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)
-                "#,
+                &insert_segment,
                 params![
                     task_id.as_uuid().to_string(),
                     i64::from(segment.index),
@@ -1004,6 +1051,7 @@ impl SqliteDownloadStore {
                     i64::try_from(segment.duration_millis)
                         .map_err(|_| DownloadStorageError::IntegerOverflow)?,
                     serde_json::to_string(&segment.encryption)?,
+                    map_json,
                     enum_name(&DownloadSegmentState::Waiting)?,
                     now_unix_ms(),
                 ],
@@ -1017,28 +1065,50 @@ impl SqliteDownloadStore {
         &self,
         task_id: DownloadTaskId,
     ) -> Result<Option<StoredHlsTransferPlan>, DownloadStorageError> {
+        self.load_hls_plan_table(task_id, false)
+    }
+
+    pub(crate) fn load_hls_audio_transfer_plan(
+        &self,
+        task_id: DownloadTaskId,
+    ) -> Result<Option<StoredHlsTransferPlan>, DownloadStorageError> {
+        self.load_hls_plan_table(task_id, true)
+    }
+
+    fn load_hls_plan_table(
+        &self,
+        task_id: DownloadTaskId,
+        is_audio: bool,
+    ) -> Result<Option<StoredHlsTransferPlan>, DownloadStorageError> {
+        let (plan_table, segments_table) = if is_audio {
+            ("download_hls_audio_plans", "download_hls_audio_segments")
+        } else {
+            ("download_hls_plans", "download_hls_segments")
+        };
         let connection = self.lock()?;
+        let select_plan =
+            format!("SELECT final_url, media_sequence FROM {plan_table} WHERE task_id = ?1");
         let Some((final_url, media_sequence)) = connection
-            .query_row(
-                "SELECT final_url, media_sequence FROM download_hls_plans WHERE task_id = ?1",
-                [task_id.as_uuid().to_string()],
-                |row| Ok((row.get::<_, String>(0)?, nonnegative_u64(row.get(1)?, 1)?)),
-            )
+            .query_row(&select_plan, [task_id.as_uuid().to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, nonnegative_u64(row.get(1)?, 1)?))
+            })
             .optional()?
         else {
             return Ok(None);
         };
-        let mut statement = connection.prepare(
+        let select_segments = format!(
             r#"
             SELECT segment_index, sequence_number, url, duration_millis, encryption_json,
-                   downloaded_bytes, state
-            FROM download_hls_segments
+                   map_json, downloaded_bytes, state
+            FROM {segments_table}
             WHERE task_id = ?1
             ORDER BY segment_index
-            "#,
-        )?;
+            "#
+        );
+        let mut statement = connection.prepare(&select_segments)?;
         let segments = statement
             .query_map([task_id.as_uuid().to_string()], |row| {
+                let map_json: Option<String> = row.get(5)?;
                 Ok(StoredHlsSegment {
                     media: HlsMediaSegment {
                         index: u32::try_from(nonnegative_u64(row.get(0)?, 0)?).map_err(
@@ -1054,9 +1124,13 @@ impl SqliteDownloadStore {
                         url: row.get(2)?,
                         duration_millis: nonnegative_u64(row.get(3)?, 3)?,
                         encryption: json_from_text(&row.get::<_, String>(4)?, 4)?,
+                        map: map_json
+                            .as_deref()
+                            .map(|raw| json_from_text(raw, 5))
+                            .transpose()?,
                     },
-                    downloaded_bytes: nonnegative_u64(row.get(5)?, 5)?,
-                    state: enum_from_name(&row.get::<_, String>(6)?, 6)?,
+                    downloaded_bytes: nonnegative_u64(row.get(6)?, 6)?,
+                    state: enum_from_name(&row.get::<_, String>(7)?, 7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1067,57 +1141,33 @@ impl SqliteDownloadStore {
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn refresh_hls_transfer_plan_urls(
         &self,
         task_id: DownloadTaskId,
         playlist: &HlsMediaPlaylist,
     ) -> Result<(), DownloadStorageError> {
+        self.refresh_hls_plan_table_urls(task_id, playlist, false)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_hls_audio_transfer_plan_urls(
+        &self,
+        task_id: DownloadTaskId,
+        playlist: &HlsMediaPlaylist,
+    ) -> Result<(), DownloadStorageError> {
+        self.refresh_hls_plan_table_urls(task_id, playlist, true)
+    }
+
+    fn refresh_hls_plan_table_urls(
+        &self,
+        task_id: DownloadTaskId,
+        playlist: &HlsMediaPlaylist,
+        is_audio: bool,
+    ) -> Result<(), DownloadStorageError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
-        let updated = transaction.execute(
-            r#"
-            UPDATE download_hls_plans
-            SET final_url = ?2, media_sequence = ?3, updated_at_unix_ms = ?4
-            WHERE task_id = ?1
-            "#,
-            params![
-                task_id.as_uuid().to_string(),
-                playlist.final_url,
-                i64::try_from(playlist.media_sequence)
-                    .map_err(|_| DownloadStorageError::IntegerOverflow)?,
-                now_unix_ms(),
-            ],
-        )?;
-        if updated == 0 {
-            return Err(DownloadStorageError::TaskNotFound(task_id));
-        }
-        for segment in &playlist.segments {
-            let updated = transaction.execute(
-                r#"
-                UPDATE download_hls_segments
-                SET url = ?3, duration_millis = ?4, encryption_json = ?5,
-                    updated_at_unix_ms = ?6
-                WHERE task_id = ?1 AND segment_index = ?2 AND sequence_number = ?7
-                "#,
-                params![
-                    task_id.as_uuid().to_string(),
-                    i64::from(segment.index),
-                    segment.url,
-                    i64::try_from(segment.duration_millis)
-                        .map_err(|_| DownloadStorageError::IntegerOverflow)?,
-                    serde_json::to_string(&segment.encryption)?,
-                    now_unix_ms(),
-                    i64::try_from(segment.sequence)
-                        .map_err(|_| DownloadStorageError::IntegerOverflow)?,
-                ],
-            )?;
-            if updated == 0 {
-                return Err(DownloadStorageError::SegmentNotFound {
-                    task_id,
-                    segment_index: segment.index,
-                });
-            }
-        }
+        refresh_hls_plan_table_urls_in_tx(&transaction, task_id, playlist, is_audio)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1129,13 +1179,54 @@ impl SqliteDownloadStore {
         state: DownloadSegmentState,
         downloaded_bytes: u64,
     ) -> Result<(), DownloadStorageError> {
+        self.save_hls_segment_checkpoint_table(
+            task_id,
+            segment_index,
+            state,
+            downloaded_bytes,
+            false,
+        )
+    }
+
+    pub(crate) fn save_hls_audio_segment_checkpoint(
+        &self,
+        task_id: DownloadTaskId,
+        segment_index: u32,
+        state: DownloadSegmentState,
+        downloaded_bytes: u64,
+    ) -> Result<(), DownloadStorageError> {
+        self.save_hls_segment_checkpoint_table(
+            task_id,
+            segment_index,
+            state,
+            downloaded_bytes,
+            true,
+        )
+    }
+
+    fn save_hls_segment_checkpoint_table(
+        &self,
+        task_id: DownloadTaskId,
+        segment_index: u32,
+        state: DownloadSegmentState,
+        downloaded_bytes: u64,
+        is_audio: bool,
+    ) -> Result<(), DownloadStorageError> {
+        let segments_table = if is_audio {
+            "download_hls_audio_segments"
+        } else {
+            "download_hls_segments"
+        };
         let connection = self.lock()?;
-        let updated = connection.execute(
+        let sql = format!(
             r#"
-            UPDATE download_hls_segments
+            UPDATE {segments_table}
             SET downloaded_bytes = ?3, state = ?4, updated_at_unix_ms = ?5
             WHERE task_id = ?1 AND segment_index = ?2
-            "#,
+            "#
+        );
+        let updated = connection.execute(
+            &sql,
             params![
                 task_id.as_uuid().to_string(),
                 i64::from(segment_index),
@@ -1305,27 +1396,16 @@ impl SqliteDownloadStore {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn refresh_dash_transfer_plan_manifest(
         &self,
         task_id: DownloadTaskId,
         manifest: &DashManifest,
     ) -> Result<(), DownloadStorageError> {
-        let connection = self.lock()?;
-        let updated = connection.execute(
-            r#"
-            UPDATE download_dash_plans
-            SET manifest_json = ?2, updated_at_unix_ms = ?3
-            WHERE task_id = ?1
-            "#,
-            params![
-                task_id.as_uuid().to_string(),
-                serde_json::to_string(manifest)?,
-                now_unix_ms(),
-            ],
-        )?;
-        if updated == 0 {
-            return Err(DownloadStorageError::TaskNotFound(task_id));
-        }
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        refresh_dash_transfer_plan_manifest_in_tx(&transaction, task_id, manifest)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1376,21 +1456,57 @@ impl SqliteDownloadStore {
         &self,
         task: &DownloadTask,
         state: &StoredTransferState,
-        plan: &TransferPlan,
+        plan_update: PausedUrlPlanUpdate<'_>,
+        mark_user_paused: bool,
     ) -> Result<(), DownloadStorageError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         save_task_row(&transaction, task)?;
         save_transfer_state_row(&transaction, task.id(), state)?;
-        let changed = transaction.execute(
-            "UPDATE download_tasks SET transfer_plan_json = ?2 WHERE task_id = ?1",
-            params![
-                task.id().as_uuid().to_string(),
-                serde_json::to_string(plan)?
-            ],
-        )?;
-        if changed != 1 {
-            return Err(DownloadStorageError::TaskNotFound(task.id()));
+        match plan_update {
+            PausedUrlPlanUpdate::None => {}
+            PausedUrlPlanUpdate::Ordinary(plan) => {
+                let changed = transaction.execute(
+                    "UPDATE download_tasks SET transfer_plan_json = ?2 WHERE task_id = ?1",
+                    params![
+                        task.id().as_uuid().to_string(),
+                        serde_json::to_string(plan)?
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DownloadStorageError::TaskNotFound(task.id()));
+                }
+            }
+            PausedUrlPlanUpdate::Hls { video, audio } => {
+                if let Some(video_playlist) = video {
+                    refresh_hls_plan_table_urls_in_tx(
+                        &transaction,
+                        task.id(),
+                        video_playlist,
+                        false,
+                    )?;
+                }
+                if let Some(audio_playlist) = audio {
+                    refresh_hls_plan_table_urls_in_tx(
+                        &transaction,
+                        task.id(),
+                        audio_playlist,
+                        true,
+                    )?;
+                }
+            }
+            PausedUrlPlanUpdate::Dash(manifest) => {
+                refresh_dash_transfer_plan_manifest_in_tx(&transaction, task.id(), manifest)?;
+            }
+        }
+        if mark_user_paused {
+            let changed = transaction.execute(
+                "UPDATE download_queue_items SET is_eligible = 0, is_user_paused = 1 WHERE task_id = ?1",
+                params![task.id().as_uuid().to_string()],
+            )?;
+            if changed != 1 {
+                return Err(DownloadStorageError::TaskNotFound(task.id()));
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -1905,6 +2021,47 @@ impl SqliteDownloadStore {
         Ok(ControlledHandoffAcceptSave::Inserted(task.id()))
     }
 
+    pub(crate) fn accept_controlled_browser_handoff_for_existing_task(
+        &self,
+        handoff_id: Uuid,
+        task_id: DownloadTaskId,
+        start_now: bool,
+        now_unix_ms: i64,
+    ) -> Result<ControlledHandoffAcceptSave, DownloadStorageError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expire_controlled_handoff(&transaction, handoff_id, now_unix_ms)?;
+        let Some(record) = load_controlled_handoff(&transaction, handoff_id)? else {
+            transaction.commit()?;
+            return Ok(ControlledHandoffAcceptSave::Existing(
+                ControlledBrowserHandoff::missing(handoff_id),
+            ));
+        };
+        if record.state != BrowserHandoffState::Pending {
+            transaction.commit()?;
+            return Ok(ControlledHandoffAcceptSave::Existing(record));
+        }
+        let changed = transaction.execute(
+            r#"
+            UPDATE download_controlled_browser_handoffs
+            SET state = 'held', task_id = ?2, start_now = ?3,
+                deadline_unix_ms = NULL, updated_at_unix_ms = ?4
+            WHERE handoff_id = ?1 AND state = 'pending'
+            "#,
+            params![
+                handoff_id.to_string(),
+                task_id.as_uuid().to_string(),
+                start_now,
+                now_unix_ms
+            ],
+        )?;
+        if changed != 1 {
+            return Err(DownloadStorageError::BrowserHandoffStateConflict { handoff_id });
+        }
+        transaction.commit()?;
+        Ok(ControlledHandoffAcceptSave::Inserted(task_id))
+    }
+
     pub(crate) fn commit_controlled_browser_handoff(
         &self,
         handoff_id: Uuid,
@@ -1938,7 +2095,7 @@ impl SqliteDownloadStore {
             save_task_row(&transaction, task)?;
         }
         let changed = transaction.execute(
-            "UPDATE download_queue_items SET is_eligible = ?2, is_user_paused = 0 WHERE task_id = ?1",
+            "UPDATE download_queue_items SET is_eligible = ?2, is_user_paused = CASE WHEN ?2 THEN 0 ELSE is_user_paused END WHERE task_id = ?1",
             params![task.id().as_uuid().to_string(), queue_eligible],
         )?;
         if changed != 1 {
@@ -2540,6 +2697,7 @@ fn save_task_row(connection: &Connection, task: &DownloadTask) -> Result<(), Dow
         probe: None,
         completion_intention: task.completion_intention(),
         completion_attempt: task.completion_attempt(),
+        skip_probe: task.skip_probe(),
     })?;
     let origin = enum_name(&task.origin)?;
     connection.execute(
@@ -2905,7 +3063,101 @@ fn decode_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
     task.set_resolution(stored.resolution);
     task.set_completion_intention(stored.completion_intention);
     task.set_completion_attempt(stored.completion_attempt);
+    task.set_skip_probe(stored.skip_probe);
     Ok(task)
+}
+
+fn refresh_hls_plan_table_urls_in_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    task_id: DownloadTaskId,
+    playlist: &HlsMediaPlaylist,
+    is_audio: bool,
+) -> Result<(), DownloadStorageError> {
+    let (plan_table, segments_table) = if is_audio {
+        ("download_hls_audio_plans", "download_hls_audio_segments")
+    } else {
+        ("download_hls_plans", "download_hls_segments")
+    };
+    let update_plan = format!(
+        r#"
+        UPDATE {plan_table}
+        SET final_url = ?2, media_sequence = ?3, updated_at_unix_ms = ?4
+        WHERE task_id = ?1
+        "#
+    );
+    let updated = transaction.execute(
+        &update_plan,
+        params![
+            task_id.as_uuid().to_string(),
+            playlist.final_url,
+            i64::try_from(playlist.media_sequence)
+                .map_err(|_| DownloadStorageError::IntegerOverflow)?,
+            now_unix_ms(),
+        ],
+    )?;
+    if updated == 0 {
+        return Err(DownloadStorageError::TaskNotFound(task_id));
+    }
+    let update_segment = format!(
+        r#"
+        UPDATE {segments_table}
+        SET url = ?3, duration_millis = ?4, encryption_json = ?5, map_json = ?6,
+            updated_at_unix_ms = ?7
+        WHERE task_id = ?1 AND segment_index = ?2 AND sequence_number = ?8
+        "#
+    );
+    for segment in &playlist.segments {
+        let map_json = segment
+            .map
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let updated = transaction.execute(
+            &update_segment,
+            params![
+                task_id.as_uuid().to_string(),
+                i64::from(segment.index),
+                segment.url,
+                i64::try_from(segment.duration_millis)
+                    .map_err(|_| DownloadStorageError::IntegerOverflow)?,
+                serde_json::to_string(&segment.encryption)?,
+                map_json,
+                now_unix_ms(),
+                i64::try_from(segment.sequence)
+                    .map_err(|_| DownloadStorageError::IntegerOverflow)?,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(DownloadStorageError::SegmentNotFound {
+                task_id,
+                segment_index: segment.index,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn refresh_dash_transfer_plan_manifest_in_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    task_id: DownloadTaskId,
+    manifest: &DashManifest,
+) -> Result<(), DownloadStorageError> {
+    let updated = transaction.execute(
+        r#"
+        UPDATE download_dash_plans
+        SET manifest_json = ?2, updated_at_unix_ms = ?3
+        WHERE task_id = ?1
+        "#,
+        params![
+            task_id.as_uuid().to_string(),
+            serde_json::to_string(manifest)?,
+            now_unix_ms(),
+        ],
+    )?;
+    if updated == 0 {
+        return Err(DownloadStorageError::TaskNotFound(task_id));
+    }
+    Ok(())
 }
 
 fn enum_name<T: Serialize>(value: &T) -> Result<String, DownloadStorageError> {
@@ -3346,6 +3598,32 @@ PRAGMA user_version = 15;
 COMMIT;
 "#;
 
+const SCHEMA_V16: &str = r#"
+BEGIN IMMEDIATE;
+ALTER TABLE download_hls_segments ADD COLUMN map_json TEXT;
+CREATE TABLE download_hls_audio_plans (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES download_hls_plans(task_id) ON DELETE CASCADE,
+    final_url TEXT NOT NULL,
+    media_sequence INTEGER NOT NULL CHECK(media_sequence >= 0),
+    updated_at_unix_ms INTEGER NOT NULL
+);
+CREATE TABLE download_hls_audio_segments (
+    task_id TEXT NOT NULL REFERENCES download_hls_audio_plans(task_id) ON DELETE CASCADE,
+    segment_index INTEGER NOT NULL CHECK(segment_index >= 0),
+    sequence_number INTEGER NOT NULL CHECK(sequence_number >= 0),
+    url TEXT NOT NULL,
+    duration_millis INTEGER NOT NULL CHECK(duration_millis >= 0),
+    encryption_json TEXT NOT NULL DEFAULT '"None"',
+    map_json TEXT,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(downloaded_bytes >= 0),
+    state TEXT NOT NULL,
+    updated_at_unix_ms INTEGER NOT NULL,
+    PRIMARY KEY(task_id, segment_index)
+);
+PRAGMA user_version = 16;
+COMMIT;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3522,6 +3800,7 @@ mod tests {
                         key_slot: 0,
                         explicit_iv: None,
                     },
+                    map: None,
                 },
                 HlsMediaSegment {
                     index: 1,
@@ -3529,6 +3808,7 @@ mod tests {
                     url: "https://media.example.test/high/43.ts".into(),
                     duration_millis: 2_000,
                     encryption: HlsSegmentEncryption::None,
+                    map: None,
                 },
             ],
         };
@@ -4259,5 +4539,97 @@ mod tests {
         let restored_transfer = store.load_transfer_state(task.id()).expect("load transfer");
         assert_eq!(restored_task.status(), DownloadStatus::Finalizing);
         assert!(!restored_transfer.final_committed);
+    }
+
+    #[test]
+    fn disk_store_enables_wal_and_synchronous_normal() {
+        let directory = tempfile::tempdir().expect("create disk store directory");
+        let path = directory.path().join("downloads.sqlite3");
+        let store = SqliteDownloadStore::open(&path).expect("open disk download store");
+        let connection = store.lock().expect("lock download store");
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("query journal_mode");
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("query synchronous");
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        assert_eq!(
+            synchronous, 1,
+            "WAL mode must configure synchronous = NORMAL"
+        );
+    }
+
+    #[test]
+    fn hls_map_and_audio_plan_survive_store_reopen() {
+        use crate::hls::{HlsByteRange, HlsMapSegment};
+
+        let directory = tempfile::tempdir().expect("create HLS v16 database directory");
+        let database = directory.path().join("downloads.db");
+        let task = sample_task("movie.mp4");
+        let map = HlsMapSegment {
+            url: "https://media.example.test/vod/init.mp4".into(),
+            map_slot: 0,
+            byte_range: Some(HlsByteRange {
+                length: 720,
+                offset: 0,
+            }),
+            encryption: HlsSegmentEncryption::None,
+        };
+        let video = HlsMediaPlaylist {
+            final_url: "https://media.example.test/vod/video.m3u8".into(),
+            media_sequence: 1,
+            segments: vec![HlsMediaSegment {
+                index: 0,
+                sequence: 1,
+                url: "https://media.example.test/vod/v0.m4s".into(),
+                duration_millis: 4_000,
+                encryption: HlsSegmentEncryption::None,
+                map: Some(map.clone()),
+            }],
+        };
+        let audio = HlsMediaPlaylist {
+            final_url: "https://media.example.test/vod/audio.m3u8".into(),
+            media_sequence: 1,
+            segments: vec![HlsMediaSegment {
+                index: 0,
+                sequence: 1,
+                url: "https://media.example.test/vod/a0.m4s".into(),
+                duration_millis: 4_000,
+                encryption: HlsSegmentEncryption::None,
+                map: Some(map.clone()),
+            }],
+        };
+        {
+            let store = SqliteDownloadStore::open(&database).expect("open store");
+            store.save_task(&task).expect("save task");
+            store
+                .save_hls_transfer_plan(task.id(), &video)
+                .expect("save video plan");
+            store
+                .save_hls_audio_transfer_plan(task.id(), &audio)
+                .expect("save audio plan");
+            store
+                .save_hls_audio_segment_checkpoint(
+                    task.id(),
+                    0,
+                    DownloadSegmentState::Completed,
+                    64,
+                )
+                .expect("save audio checkpoint");
+        }
+        let reopened = SqliteDownloadStore::open(&database).expect("reopen store");
+        let loaded_v = reopened
+            .load_hls_transfer_plan(task.id())
+            .expect("load video")
+            .expect("video plan");
+        let loaded_a = reopened
+            .load_hls_audio_transfer_plan(task.id())
+            .expect("load audio")
+            .expect("audio plan");
+        assert_eq!(loaded_v.segments[0].media.map, Some(map.clone()));
+        assert_eq!(loaded_a.segments[0].media.map, Some(map));
+        assert_eq!(loaded_a.segments[0].state, DownloadSegmentState::Completed);
+        assert_eq!(loaded_a.segments[0].downloaded_bytes, 64);
     }
 }

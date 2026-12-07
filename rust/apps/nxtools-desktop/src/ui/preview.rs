@@ -5,6 +5,8 @@ use std::{
     time::Duration,
 };
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     Animation, AnimationExt, Context, Div, ObjectFit, Render, WeakEntity, Window, div,
@@ -14,6 +16,7 @@ use nxtools_clipboard::{ClipboardItem, ClipboardKind};
 use unicode_width::UnicodeWidthStr;
 
 use crate::clipboard::ClipboardApplication;
+use crate::icons::MaterialIcon;
 use crate::theme::{Theme, UI_MONO_FONT_FAMILY};
 use crate::ui::metrics::RADIUS_CONTROL;
 use crate::ui::typography::{TEXT_BODY, TEXT_LABEL, active_ui_font_family};
@@ -66,6 +69,7 @@ pub(crate) struct ClipboardPreview {
     layout: PreviewLayout,
     theme: Theme,
     application: WeakEntity<ClipboardApplication>,
+    ocr_available: bool,
     appearance_generation: u64,
     rich: rich::PreparedText,
     measured_for: Option<(rich::ViewingMode, f32, gpui_kit::SharedString)>,
@@ -89,6 +93,7 @@ impl ClipboardPreview {
             layout,
             theme: Theme::zed_dark(),
             application,
+            ocr_available: false,
             appearance_generation: 0,
             measured_for: None,
             measured_callback: None,
@@ -96,6 +101,19 @@ impl ClipboardPreview {
             text_scroll: gpui_kit::ScrollHandle::new(),
             image_scroll: gpui_kit::ScrollHandle::new(),
         }
+    }
+
+    pub(crate) fn with_ocr_available(mut self, available: bool) -> Self {
+        self.ocr_available = available;
+        self
+    }
+
+    pub(crate) fn set_ocr_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.ocr_available == available {
+            return;
+        }
+        self.ocr_available = available;
+        cx.notify();
     }
 
     pub(crate) fn set_item(
@@ -313,12 +331,22 @@ impl Render for ClipboardPreview {
             .child(content)
             .when(!meta.is_empty(), |preview| {
                 let text = self.item.kind == ClipboardKind::Text;
+                let image_ocr = self.item.kind == ClipboardKind::Image
+                    && self.ocr_available
+                    && Path::new(&self.item.image_path).is_file();
+                let ocr_application = self.application.clone();
+                let ocr_item_id = self.item.id;
+                let ocr_image_path = PathBuf::from(&self.item.image_path);
                 preview.child(
                     div()
                         .debug_selector(|| "clipboard-preview-metadata".into())
                         .w_full()
                         .flex_none()
-                        .min_h(px(if text { 24.0 } else { META_LINE_HEIGHT }))
+                        .min_h(px(if text || self.item.kind == ClipboardKind::Image {
+                            24.0
+                        } else {
+                            META_LINE_HEIGHT
+                        }))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -334,7 +362,33 @@ impl Render for ClipboardPreview {
                                 })
                                 .child(meta),
                         )
-                        .when(text, |row| row.child(self.text_controls(cx))),
+                        .when(text && self.rich.can_toggle, |row| {
+                            row.child(self.text_controls(cx))
+                        })
+                        .when(image_ocr, |row| {
+                            row.child(
+                                Button::new("clipboard-preview-ocr")
+                                    .small()
+                                    .outline()
+                                    .debug_selector(|| "clipboard-preview-ocr".into())
+                                    .icon(MaterialIcon::ManageSearch)
+                                    .label("识别文字")
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        let application = ocr_application.clone();
+                                        let image_path = ocr_image_path.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = application.update(cx, |application, cx| {
+                                                application.request_ocr_from_preview(
+                                                    ocr_item_id,
+                                                    image_path,
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                    }),
+                            )
+                        }),
                 )
             });
         if crate::ui::motion::motion_allowed(cx) {
@@ -441,7 +495,7 @@ fn estimated_text_lines(text: &str, content_width: f32) -> usize {
 
 fn meta_height(item: &ClipboardItem, content_width: f32) -> f32 {
     (estimated_text_lines(&preview_meta(item), content_width) as f32 * META_LINE_HEIGHT).max(
-        if item.kind == ClipboardKind::Text {
+        if matches!(item.kind, ClipboardKind::Text | ClipboardKind::Image) {
             24.0
         } else {
             META_LINE_HEIGHT
@@ -455,6 +509,7 @@ pub(crate) fn preview_layout_with_image_mode(
     available_height: f32,
     dpi_scale: f32,
     mode: nxtools_core::ClipboardImageViewMode,
+    ocr_available: bool,
 ) -> PreviewLayout {
     if item.kind != ClipboardKind::Image
         || item.image_width == 0
@@ -463,13 +518,19 @@ pub(crate) fn preview_layout_with_image_mode(
     {
         return preview_layout(item, available_width, available_height);
     }
-    let plan = super::preview_image::image_plan(
+    let min_window_width = if ocr_available {
+        super::preview_image::OCR_ACTION_MIN_WINDOW_WIDTH
+    } else {
+        0.0
+    };
+    let plan = super::preview_image::image_plan_with_min_width(
         item.image_width,
         item.image_height,
         available_width,
         available_height,
         dpi_scale,
         mode,
+        min_window_width,
     );
     PreviewLayout {
         window_width: plan.window_width,
@@ -597,6 +658,7 @@ mod tests {
             300.,
             1.,
             nxtools_core::ClipboardImageViewMode::Auto,
+            false,
         );
         assert!(layout.image.expect("image geometry").scroll_y);
         let original = item.clone();
@@ -630,6 +692,7 @@ mod tests {
             300.,
             1.,
             nxtools_core::ClipboardImageViewMode::Fit,
+            false,
         );
         view.update_in(surface, |view, window, cx| {
             view.set_item(original, fit, window, cx)
@@ -980,7 +1043,7 @@ mod tests {
     ) {
         cx.update(gpui_kit::init);
         cx.executor().allow_parking();
-        let source = "_强调_ 与 `代码`\n\n1. 第一项\n2. 第二项";
+        let source = "# 标题\n\n_强调_ 与 `代码`\n\n- 第一项\n- 第二项";
         let item = text_item(source);
         let layout = preview_layout(&item, 1920.0, 1080.0);
         let (view, window) = cx.add_window_view(|window, cx| {
@@ -995,7 +1058,7 @@ mod tests {
             view.rich
                 .markdown
                 .clone()
-                .expect("default Markdown, not classifier-gated literal")
+                .expect("explicit Markdown renders as Markdown by default")
         });
         for _ in 0..200 {
             window.run_until_parked();
@@ -1005,6 +1068,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         state.read_with(window, |state, _| {
+            assert_eq!(state.mode(), crate::ui::markdown_document::DocumentMode::Markdown);
             let rendered = state.rendered_text();
             assert!(rendered.as_str().contains("强调") && rendered.as_str().contains("第一项"));
             assert!(!rendered.as_str().contains("_强调_") && !rendered.as_str().contains("`代码`"));
@@ -1012,6 +1076,198 @@ mod tests {
         assert_eq!(
             view.read_with(window, |view, _| view.item.text.clone()),
             source
+        );
+    }
+
+    #[gpui_kit::test]
+    fn plain_text_preview_defaults_to_literal_preserving_underscores_paths_and_generics(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let source = "foo_bar_baz\nC:\\Users\\demo\\file.txt\nResult<Vec<T>, Error>";
+        let item = text_item(source);
+        let layout = preview_layout(&item, 1920.0, 1080.0);
+        let (view, window) = cx.add_window_view(|window, cx| {
+            ClipboardPreview::new(item, layout, WeakEntity::new_invalid(), window, cx)
+        });
+        window.simulate_resize(gpui_kit::size(
+            px(layout.window_width),
+            px(layout.window_height),
+        ));
+        window.refresh().expect("plain text preview");
+        let state = view.read_with(window, |view, _| {
+            assert!(view.rich.code.is_none());
+            view.rich
+                .markdown
+                .clone()
+                .expect("plain text uses literal document")
+        });
+        for _ in 0..200 {
+            window.run_until_parked();
+            if state.read_with(window, |state, _| !state.rendered_text().is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        state.read_with(window, |state, _| {
+            assert_eq!(
+                state.mode(),
+                crate::ui::markdown_document::DocumentMode::Literal(None),
+                "ordinary plain text must not be forced into Markdown parsing"
+            );
+            let rendered = state.rendered_text();
+            assert!(rendered.contains("foo_bar_baz"), "underscores preserved: {rendered}");
+            assert!(
+                rendered.contains("C:\\Users\\demo\\file.txt"),
+                "Windows backslashes preserved: {rendered}"
+            );
+            assert!(
+                rendered.contains("Result<Vec<T>, Error>"),
+                "angle-bracket generics preserved: {rendered}"
+            );
+        });
+        assert!(
+            window.debug_bounds("clipboard-preview-source").is_none(),
+            "plain text must not render a dead source/render toggle button"
+        );
+
+        // Over-budget Markdown/Code fallback also hides the dead toggle button.
+        let huge_markdown = format!("# Heading\n\n{}", "a".repeat(70_000));
+        assert!(
+            !crate::ui::preview_text::within_budget(&huge_markdown),
+            "fixture must exceed rich preview budget"
+        );
+        let huge_item = text_item(&huge_markdown);
+        let huge_layout = preview_layout(&huge_item, 1920.0, 1080.0);
+        view.update_in(window, |view, window, cx| {
+            view.set_item(huge_item, huge_layout, window, cx);
+        });
+        window.simulate_resize(gpui_kit::size(
+            px(huge_layout.window_width),
+            px(huge_layout.window_height),
+        ));
+        window.refresh().expect("over-budget text preview");
+        assert!(
+            window.debug_bounds("clipboard-preview-source").is_none(),
+            "over-budget fallback text must not render a dead source/render toggle button"
+        );
+
+        // Switchable Markdown within budget renders the toggle and actually switches mode.
+        let md_item = text_item("# Title\n\n**bold** item");
+        let md_layout = preview_layout(&md_item, 1920.0, 1080.0);
+        view.update_in(window, |view, window, cx| {
+            view.set_item(md_item, md_layout, window, cx);
+        });
+        window.simulate_resize(gpui_kit::size(
+            px(md_layout.window_width),
+            px(md_layout.window_height),
+        ));
+        window.refresh().expect("markdown text preview");
+        let toggle = window
+            .debug_bounds("clipboard-preview-source")
+            .expect("switchable Markdown must expose render/source toggle");
+        window.simulate_click(toggle.center(), Default::default());
+        window.run_until_parked();
+        view.read_with(window, |view, cx| {
+            assert_eq!(view.rich.mode, rich::ViewingMode::Source);
+            assert_eq!(
+                view.rich.markdown.as_ref().expect("literal doc").read(cx).mode(),
+                crate::ui::markdown_document::DocumentMode::Literal(None)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn image_preview_shows_ocr_button_only_when_installed_and_image_exists(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let directory = tempfile::tempdir().expect("temporary image");
+        let path = directory.path().join("ocr-preview.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([40, 120, 180, 255]))
+            .save(&path)
+            .expect("PNG");
+        let mut item = image_item(320, 180);
+        item.image_path = path.to_string_lossy().into_owned();
+        let layout = preview_layout_with_image_mode(
+            &item,
+            640.,
+            480.,
+            1.,
+            nxtools_core::ClipboardImageViewMode::Auto,
+            true,
+        );
+        let (view, window) = cx.add_window_view(|window, cx| {
+            ClipboardPreview::new(item, layout, WeakEntity::new_invalid(), window, cx)
+        });
+        window.simulate_resize(gpui_kit::size(
+            px(layout.window_width),
+            px(layout.window_height),
+        ));
+        window.refresh().expect("image preview without ocr");
+        assert!(
+            window.debug_bounds("clipboard-preview-ocr").is_none(),
+            "OCR button stays hidden until OCR pack is installed"
+        );
+
+        view.update_in(window, |view, _, cx| {
+            view.set_ocr_available(true, cx);
+        });
+        window.refresh().expect("image preview with ocr");
+        let ocr_bounds = window
+            .debug_bounds("clipboard-preview-ocr")
+            .expect("installed OCR pack exposes preview OCR button");
+        let footer = window
+            .debug_bounds("clipboard-preview-metadata")
+            .expect("preview metadata footer");
+        assert!(
+            ocr_bounds.bottom() <= footer.bottom() + px(1.0)
+                && footer.bottom() <= px(layout.window_height) + px(1.0),
+            "preview OCR button stays inside footer bounds: {ocr_bounds:?} vs {footer:?}"
+        );
+
+        // 32x32 tiny image with OCR installed must keep minimum window width so the OCR
+        // button is never clipped while the image itself stays un-upscaled.
+        let tiny_path = directory.path().join("tiny-32.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 200, 100, 255]))
+            .save(&tiny_path)
+            .expect("tiny PNG");
+        let mut tiny_item = image_item(32, 32);
+        tiny_item.image_path = tiny_path.to_string_lossy().into_owned();
+        let tiny_layout = preview_layout_with_image_mode(
+            &tiny_item,
+            640.,
+            480.,
+            1.,
+            nxtools_core::ClipboardImageViewMode::Auto,
+            true,
+        );
+        assert!(
+            tiny_layout.window_width >= crate::ui::preview_image::OCR_ACTION_MIN_WINDOW_WIDTH,
+            "tiny image preview must expand window width for OCR button, got {}",
+            tiny_layout.window_width
+        );
+        assert!(
+            tiny_layout.image.expect("tiny image viewport").content_width <= 32.01,
+            "tiny image must not upscale to fill minimum window width"
+        );
+        view.update_in(window, |view, window, cx| {
+            view.set_item(tiny_item, tiny_layout, window, cx);
+        });
+        window.simulate_resize(gpui_kit::size(
+            px(tiny_layout.window_width),
+            px(tiny_layout.window_height),
+        ));
+        window.refresh().expect("tiny image preview with ocr");
+        let tiny_ocr_bounds = window
+            .debug_bounds("clipboard-preview-ocr")
+            .expect("tiny image still exposes OCR button");
+        assert!(
+            tiny_ocr_bounds.right() <= px(tiny_layout.window_width) + px(1.0)
+                && tiny_ocr_bounds.size.width >= px(60.0),
+            "tiny image OCR button must fit unclipped: {tiny_ocr_bounds:?} in width {}",
+            tiny_layout.window_width
         );
     }
 

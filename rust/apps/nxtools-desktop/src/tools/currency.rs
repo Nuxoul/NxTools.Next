@@ -1,6 +1,6 @@
 //! Bounded whole-copy money parsing and paired public catalog/reference-rate snapshots.
 use chrono::Datelike as _;
-use nxtools_core::CurrencyConversionSettings;
+use nxtools_core::{CurrencyConversionSettings, YenSymbolCurrency};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
 
@@ -61,40 +61,43 @@ pub(crate) struct Amount {
     pub value: f64,
     pub currency: String,
 }
-// Longest matching marker wins. Explicit currency codes override one generic symbol.
+// Longest matching marker wins. Explicit currency codes/cues override generic symbols ($ / ¥).
 const ALIASES: &[(&str, &str, bool)] = &[
-    ("人民币", "CNY", false),
-    ("美元", "USD", false),
-    ("美刀", "USD", false),
-    ("美金", "USD", false),
-    ("刀", "USD", false),
-    ("欧元", "EUR", false),
-    ("英镑", "GBP", false),
-    ("日元", "JPY", false),
-    ("日圆", "JPY", false),
-    ("韩元", "KRW", false),
-    ("韩币", "KRW", false),
-    ("港币", "HKD", false),
-    ("港元", "HKD", false),
-    ("新台币", "TWD", false),
-    ("台币", "TWD", false),
-    ("加元", "CAD", false),
-    ("加币", "CAD", false),
-    ("澳元", "AUD", false),
-    ("澳币", "AUD", false),
-    ("纽元", "NZD", false),
-    ("新加坡元", "SGD", false),
-    ("新币", "SGD", false),
-    ("瑞士法郎", "CHF", false),
-    ("卢布", "RUB", false),
-    ("卢比", "INR", false),
-    ("泰铢", "THB", false),
-    ("越南盾", "VND", false),
-    ("元", "CNY", false),
-    ("块", "CNY", false),
+    ("人民币", "CNY", true),
+    ("美元", "USD", true),
+    ("美刀", "USD", true),
+    ("美金", "USD", true),
+    ("刀", "USD", true),
+    ("欧元", "EUR", true),
+    ("英镑", "GBP", true),
+    ("日元", "JPY", true),
+    ("日圆", "JPY", true),
+    ("円", "JPY", true),
+    ("韩元", "KRW", true),
+    ("韩币", "KRW", true),
+    ("港币", "HKD", true),
+    ("港元", "HKD", true),
+    ("新台币", "TWD", true),
+    ("台币", "TWD", true),
+    ("加元", "CAD", true),
+    ("加币", "CAD", true),
+    ("澳元", "AUD", true),
+    ("澳币", "AUD", true),
+    ("纽元", "NZD", true),
+    ("新加坡元", "SGD", true),
+    ("新币", "SGD", true),
+    ("瑞士法郎", "CHF", true),
+    ("卢布", "RUB", true),
+    ("卢比", "INR", true),
+    ("泰铢", "THB", true),
+    ("越南盾", "VND", true),
+    ("元", "CNY", true),
+    ("块", "CNY", true),
     ("RMB", "CNY", true),
     ("CN¥", "CNY", true),
+    ("CN￥", "CNY", true),
     ("JP¥", "JPY", true),
+    ("JP￥", "JPY", true),
     ("US$", "USD", true),
     ("CA$", "CAD", true),
     ("C$", "CAD", true),
@@ -125,34 +128,92 @@ const ALIASES: &[(&str, &str, bool)] = &[
     ("₦", "NGN", false),
     ("₿", "BTC", false),
 ];
+// Unambiguous major fiat and crypto codes allowed in lowercase; excludes everyday words (PHP, TRY, ALL, TOP, CUP, VAL, PI, etc.).
+const LOWERCASE_ALLOWED_CODES: &[&str] = &[
+    "CNY", "USD", "EUR", "CAD", "GBP", "JPY", "HKD", "AUD", "NZD", "SGD", "CHF", "KRW", "TWD",
+    "INR", "THB", "MYR", "IDR", "VND", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "BRL", "MXN",
+    "ZAR", "AED", "SAR", "RUB", "BTC", "ETH", "USDT", "USDC",
+];
 #[derive(Clone, Copy)]
 struct Marker<'a> {
     code: &'a str,
     len: usize,
     explicit: bool,
 }
-fn marker<'a>(text: &str, catalog: &'a CurrencyNames) -> Option<Marker<'a>> {
+fn ends_word_boundary(after: &str) -> bool {
+    !after
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+}
+fn marker<'a>(
+    text: &str,
+    catalog: &'a CurrencyNames,
+    yen_currency: YenSymbolCurrency,
+    attached_to_number: bool,
+) -> Option<Marker<'a>> {
     let mut best = None;
     for (token, code, explicit) in ALIASES {
-        if catalog.contains_key(*code)
-            && text
-                .get(..token.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(token))
-            && best.is_none_or(|prior: Marker<'_>| token.len() > prior.len)
+        let resolved_code = if matches!(*token, "¥" | "￥") {
+            yen_currency.code()
+        } else {
+            *code
+        };
+        if !catalog.contains_key(resolved_code) {
+            continue;
+        }
+        let Some(head) = text.get(..token.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(token) {
+            continue;
+        }
+        let after = &text[token.len()..];
+        if token
+            .bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_alphabetic())
+            && !ends_word_boundary(after)
         {
+            continue;
+        }
+        if best.is_none_or(|prior: Marker<'_>| token.len() > prior.len) {
             best = Some(Marker {
-                code,
+                code: resolved_code,
                 len: token.len(),
                 explicit: *explicit,
             });
         }
     }
     for code in catalog.keys() {
-        if text
-            .get(..code.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(code))
-            && best.is_none_or(|prior| code.len() >= prior.len)
+        let Some(head) = text.get(..code.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(code) {
+            continue;
+        }
+        let after = &text[code.len()..];
+        if !ends_word_boundary(after) {
+            continue;
+        }
+        let all_alpha = code.bytes().all(|byte| byte.is_ascii_alphabetic());
+        let is_uppercase = head.bytes().all(|byte| !byte.is_ascii_lowercase());
+        let is_common_lowercase = LOWERCASE_ALLOWED_CODES.contains(&code.as_str());
+        if all_alpha && !is_uppercase && !is_common_lowercase {
+            continue;
+        }
+        let prefix_attached_digit = after
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit());
+        if all_alpha
+            && !is_common_lowercase
+            && code.len() <= 2
+            && (attached_to_number || prefix_attached_digit)
         {
+            continue;
+        }
+        if best.is_none_or(|prior| code.len() >= prior.len) {
             best = Some(Marker {
                 code,
                 len: code.len(),
@@ -161,6 +222,86 @@ fn marker<'a>(text: &str, catalog: &'a CurrencyNames) -> Option<Marker<'a>> {
         }
     }
     best
+}
+fn parse_number_token(rest: &str) -> Option<(f64, usize)> {
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        idx += 1;
+    }
+    if matches!(bytes.get(idx), Some(b'+' | b'-')) {
+        return None;
+    }
+    let int_start = idx;
+    let mut has_comma = false;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_digit() {
+            idx += 1;
+        } else if bytes[idx] == b','
+            && idx > int_start
+            && bytes.get(idx + 1).is_some_and(|b| b.is_ascii_digit())
+        {
+            has_comma = true;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let int_part = &rest[int_start..idx];
+    let int_digits = if has_comma {
+        let mut groups = int_part.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || first.len() > 3 || first.starts_with('0') {
+            return None;
+        }
+        let mut digits = first.len();
+        let mut count = 0usize;
+        for group in groups {
+            if group.len() != 3 {
+                return None;
+            }
+            digits += 3;
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        digits
+    } else {
+        int_part.len()
+    };
+    if int_digits > 12 {
+        return None;
+    }
+
+    let mut frac_digits = 0usize;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        frac_digits = idx - frac_start;
+        if frac_digits == 0 || frac_digits > 4 || bytes.get(idx) == Some(&b'.') {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    let token = rest.get(..idx)?;
+    if token.len() > 24 {
+        return None;
+    }
+    let value = if has_comma {
+        token.replace(',', "").parse::<f64>().ok()?
+    } else {
+        token.parse::<f64>().ok()?
+    };
+    if !value.is_finite() || value.abs() > 1e12 {
+        return None;
+    }
+    Some((value, idx))
 }
 fn starts_number(text: &str) -> bool {
     text.trim_start()
@@ -182,9 +323,17 @@ fn add_marker<'a>(
 }
 #[cfg(test)]
 pub(crate) fn parse_amounts(text: &str) -> Option<Vec<Amount>> {
-    parse_amounts_in(text, bundled_catalog())
+    parse_amounts_with_yen(text, bundled_catalog(), YenSymbolCurrency::Cny)
 }
+#[cfg(test)]
 pub(crate) fn parse_amounts_in(text: &str, catalog: &CurrencyNames) -> Option<Vec<Amount>> {
+    parse_amounts_with_yen(text, catalog, YenSymbolCurrency::Cny)
+}
+pub(crate) fn parse_amounts_with_yen(
+    text: &str,
+    catalog: &CurrencyNames,
+    yen_currency: YenSymbolCurrency,
+) -> Option<Vec<Amount>> {
     if text.len() > 256 || text.trim().is_empty() {
         return None;
     }
@@ -196,52 +345,26 @@ pub(crate) fn parse_amounts_in(text: &str, catalog: &CurrencyNames) -> Option<Ve
         }
         let (mut explicit, mut inferred) = (None, None);
         for _ in 0..2 {
-            let Some(value) = marker(rest, catalog) else {
+            let Some(value) = marker(rest, catalog, yen_currency, false) else {
                 break;
             };
             add_marker(value, &mut explicit, &mut inferred)?;
             rest = rest[value.len..].trim_start();
         }
-        let length = rest
-            .bytes()
-            .take_while(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'+' | b'-'))
-            .count();
-        let number = rest.get(..length)?;
-        if number.is_empty() || number.len() > 20 {
-            return None;
-        }
-        let unsigned = number.strip_prefix(['+', '-']).unwrap_or(number);
-        if unsigned.is_empty()
-            || !unsigned.bytes().any(|byte| byte.is_ascii_digit())
-            || unsigned.matches('.').count() > 1
-            || unsigned
-                .split('.')
-                .next()
-                .is_some_and(|whole| whole.len() > 12)
-            || unsigned
-                .split_once('.')
-                .is_some_and(|(_, fraction)| fraction.is_empty() || fraction.len() > 4)
-        {
-            return None;
-        }
-        let value = number.parse::<f64>().ok()?;
-        if !value.is_finite() || value.abs() > 1e12 {
-            return None;
-        }
+        let (value, length) = parse_number_token(rest)?;
         rest = &rest[length..];
         for _ in 0..2 {
             let trimmed = rest.trim_start();
-            let Some(token) = marker(trimmed, catalog) else {
+            let attached = rest.len() == trimmed.len();
+            let Some(token) = marker(trimmed, catalog, yen_currency, attached) else {
                 break;
             };
             // Whitespace plus a new prefix marker starts the next amount, not a conflicting suffix.
             let after = trimmed[token.len..].trim_start();
             let next_money = starts_number(after)
-                || marker(after, catalog).is_some_and(|next| starts_number(&after[next.len..]));
-            if rest.len() != trimmed.len()
-                && (explicit.is_some() || inferred.is_some())
-                && next_money
-            {
+                || marker(after, catalog, yen_currency, false)
+                    .is_some_and(|next| starts_number(&after[next.len..]));
+            if !attached && (explicit.is_some() || inferred.is_some()) && next_money {
                 break;
             }
             add_marker(token, &mut explicit, &mut inferred)?;
@@ -348,8 +471,14 @@ impl RateSnapshot {
         let result = amount.value / self.rates.get(&amount.currency)? * self.rates.get(target)?;
         (result.is_finite() && result.abs() <= 1e15).then_some(result)
     }
-    pub(crate) fn message(&self, amounts: &[Amount], target: &str, now: i64) -> Option<String> {
+    pub(crate) fn format_conversion(
+        &self,
+        amounts: &[Amount],
+        target: &str,
+        now: i64,
+    ) -> Option<(String, String)> {
         let mut lines = Vec::new();
+        let mut copy_lines = Vec::new();
         for amount in amounts {
             if amount.currency == target {
                 continue;
@@ -360,11 +489,12 @@ impl RateSnapshot {
                 format_amount(amount.value),
                 amount.currency
             ));
+            copy_lines.push(format!("{converted:.2} {target}"));
         }
         if lines.is_empty() {
             return None;
         }
-        Some(format!(
+        let message = format!(
             "{}\n参考汇率 · {} · {}{}",
             lines.join("\n"),
             self.date,
@@ -374,7 +504,13 @@ impl RateSnapshot {
             } else {
                 ""
             }
-        ))
+        );
+        Some((message, copy_lines.join("\n")))
+    }
+    #[cfg(test)]
+    pub(crate) fn message(&self, amounts: &[Amount], target: &str, now: i64) -> Option<String> {
+        self.format_conversion(amounts, target, now)
+            .map(|(message, _)| message)
     }
 }
 fn format_amount(value: f64) -> String {

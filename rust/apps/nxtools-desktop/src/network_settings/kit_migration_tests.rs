@@ -226,7 +226,17 @@ fn queue09_proxy_form_preserves_inputs_invalid_draft_and_single_atomic_apply(
     surface.simulate_click(save.center(), Default::default());
     surface.run_until_parked();
     assert_eq!(std::fs::read(&path).expect("invalid no save"), before);
-    assert!(view.read_with(&surface, |view, _| view.error.is_some() && !view.saving));
+    assert!(view.read_with(&surface, |view, _| view.error.is_none() && !view.saving));
+    assert!(
+        application.read_with(&surface, |app, cx| {
+            app.notifications
+                .read(cx)
+                .items()
+                .iter()
+                .any(|notice| notice.level == crate::notifications::NotificationLevel::Error)
+        }),
+        "invalid proxy validation must emit an error notification"
+    );
     surface.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.port
@@ -245,7 +255,15 @@ fn queue09_proxy_form_preserves_inputs_invalid_draft_and_single_atomic_apply(
     assert_eq!(saved.network.proxy.mode, NetworkProxyMode::ManualHttp);
     assert_eq!(saved.network.proxy.port, 8888);
     assert_eq!(saved.network.proxy.host, "synthetic.proxy.invalid");
-    assert!(cx.read(|cx| application.read(cx).window.is_none()));
+    assert!(
+        cx.read(|cx| application.read(cx).window.is_some()),
+        "Apply keeps Global Settings window open"
+    );
+    assert!(
+        !view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+        "Apply updates baseline so form is clean"
+    );
+    cx.update(|cx| application.update(cx, |app, cx| app.close_window(cx)));
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
 
@@ -344,7 +362,8 @@ fn queue09_failed_commit_keeps_draft_busy_guard_and_retry_uses_original_save(
             .entries()
             .is_empty()
     );
-    assert!(cx.read(|cx| application.read(cx).window.is_none()));
+    assert!(cx.read(|cx| application.read(cx).window.is_some()));
+    cx.update(|cx| application.update(cx, |app, cx| app.close_window(cx)));
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
 
@@ -610,14 +629,19 @@ fn theme_draft_cancel_save_and_reopen_preserve_one_palette_owner(cx: &mut TestAp
     );
     assert_eq!(
         surface.read(Theme::active).canvas,
-        Theme::zed_dark().canvas,
-        "draft does not apply before Save"
+        Theme::light().canvas,
+        "selecting theme live-previews immediately without saving to disk"
     );
     let cancel = surface
         .debug_bounds("network-settings-cancel")
         .expect("Cancel");
     surface.simulate_click(cancel.center(), Default::default());
     surface.run_until_parked();
+    assert_eq!(
+        surface.read(Theme::active).canvas,
+        Theme::zed_dark().canvas,
+        "Cancel rolls back previewed theme to saved baseline"
+    );
     assert_eq!(
         AppConfig::load_from(&directory.join("config.json"))
             .expect("config after Cancel")
@@ -652,6 +676,21 @@ fn theme_draft_cancel_save_and_reopen_preserve_one_palette_owner(cx: &mut TestAp
         nxtools_core::ThemePreference::Light
     );
     assert_eq!(cx.read(Theme::active).canvas, Theme::light().canvas);
+    assert!(
+        application.read_with(&surface, |app, _| app.window.is_some()),
+        "Apply keeps Global Settings window open"
+    );
+    assert!(
+        !view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+        "Apply updates baseline so subsequent close will not revert"
+    );
+    cx.update(|cx| application.update(cx, |app, cx| app.close_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(Theme::active).canvas,
+        Theme::light().canvas,
+        "closing window after Apply preserves applied theme"
+    );
     cx.update(|cx| application.update(cx, |app, cx| app.open_window(cx)));
     cx.run_until_parked();
     assert_eq!(
@@ -755,6 +794,12 @@ fn density_theme_visual_radios_fit_minimum_and_keep_disabled_draft_local(cx: &mu
         nxtools_core::ThemePreference::System
     );
     application.update(&mut surface, |app, cx| app.close_window(cx));
+    surface.run_until_parked();
+    assert_eq!(
+        surface.read(Theme::active).canvas,
+        Theme::zed_dark().canvas,
+        "closing window after failed save rolls back live preview to saved baseline"
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 
@@ -789,6 +834,12 @@ fn density_theme_failed_save_keeps_active_palette_and_retryable_draft(cx: &mut T
         b"{broken"
     );
     application.update(&mut surface, |app, cx| app.close_window(cx));
+    surface.run_until_parked();
+    assert_eq!(
+        surface.read(Theme::active).canvas,
+        Theme::zed_dark().canvas,
+        "closing window after failed save rolls back live preview to saved baseline"
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 
@@ -838,6 +889,7 @@ fn density_theme_last_option_scrolls_and_uses_official_keyboard_selection(cx: &m
     );
     surface.simulate_click(last.center(), Default::default());
     surface.run_until_parked();
+    surface.refresh().expect("after theme live preview");
     assert_eq!(
         view.read_with(&surface, |view, _| view.theme_preference),
         nxtools_core::ThemePreference::SolarizedDark
@@ -849,13 +901,20 @@ fn density_theme_last_option_scrolls_and_uses_official_keyboard_selection(cx: &m
         reached = surface
             .update(|window, _| test_support::snapshots(window))
             .iter()
-            .any(|node| node.label() == Some("Gruvbox Dark") && node.focused() == Some(true));
+            .any(|node| node.label() == Some("Solarized Dark") && node.focused() == Some(true));
         if reached {
             break;
         }
     }
-    assert!(reached, "theme option reachable by the original Tab owner");
-    release_space(&mut surface);
+    assert!(
+        reached,
+        "selected theme radio group reachable by the official single Tab stop"
+    );
+    surface.simulate_keystrokes("up");
+    surface.run_until_parked();
+    surface
+        .refresh()
+        .expect("official RadioGroup arrow navigation");
     assert_eq!(
         view.read_with(&surface, |view, _| view.theme_preference),
         nxtools_core::ThemePreference::GruvboxDark
@@ -865,6 +924,12 @@ fn density_theme_last_option_scrolls_and_uses_official_keyboard_selection(cx: &m
         .expect("Apply remains visible");
     assert!(apply.top() >= px(0.0) && apply.bottom() <= px(480.0));
     application.update(&mut surface, |app, cx| app.close_window(cx));
+    surface.run_until_parked();
+    assert_eq!(
+        surface.read(Theme::active).canvas,
+        Theme::zed_dark().canvas,
+        "closing window after failed save rolls back live preview to saved baseline"
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 
@@ -1071,4 +1136,226 @@ fn audit06_shared_global_settings_minimum_keeps_actual_footer_and_cancel_owner(
     assert_eq!(std::fs::read(&path).expect("Cancel retains config"), before);
     cx.update(|cx| gpui_kit::component::Theme::update(cx, |theme| *theme = original));
     std::fs::remove_dir_all(directory).expect("remove isolated fixture");
+}
+
+#[gpui_kit::test]
+fn global_settings_inputs_trigger_dirty_remove_blacklist_clears_input_and_copy_matches_change(
+    cx: &mut TestAppContext,
+) {
+    let (application, view, mut surface, directory) = fixture(cx);
+    assert!(!view.read_with(&surface, |view, cx| view.is_dirty(cx)));
+
+    // 1. Typing in proxy host / site_rule_input / notification_duration triggers live dirty updates.
+    let duration_input = view.read_with(&surface, |view, _| view.notification_duration.clone());
+    let initial_duration = duration_input.read_with(&surface, |input, _| input.value().to_string());
+    let expected_stepped = initial_duration
+        .parse::<u32>()
+        .expect("numeric default notification duration")
+        .saturating_add(1)
+        .min(60)
+        .to_string();
+    duration_input.update_in(&mut surface, |input, window, cx| {
+        input.replace_all("12", window, cx);
+    });
+    surface.run_until_parked();
+    assert!(
+        view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+        "editing notification_duration must trigger dirty state"
+    );
+    duration_input.update_in(&mut surface, |input, window, cx| {
+        input.replace_all(&initial_duration, window, cx);
+    });
+    surface.run_until_parked();
+    assert!(!view.read_with(&surface, |view, cx| view.is_dirty(cx)));
+
+    // Stepping notification_duration via NumberInputEvent must notify and mark form dirty.
+    duration_input.update_in(&mut surface, |_, _, cx| {
+        cx.emit(gpui_kit::component::input::NumberInputEvent::Step(
+            gpui_kit::component::input::StepAction::Increment,
+        ));
+    });
+    surface.run_until_parked();
+    assert_eq!(
+        duration_input.read_with(&surface, |input, _| input.value().to_string()),
+        expected_stepped
+    );
+    assert!(
+        view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+        "stepping notification_duration via NumberInputEvent must refresh dirty state"
+    );
+    duration_input.update_in(&mut surface, |input, window, cx| {
+        input.replace_all(&initial_duration, window, cx);
+    });
+    surface.run_until_parked();
+
+    let site_input = view.read_with(&surface, |view, _| view.site_rule_input.clone());
+    site_input.update_in(&mut surface, |input, window, cx| {
+        input.replace_all("example.com", window, cx);
+    });
+    surface.run_until_parked();
+    assert!(
+        view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+        "editing site_rule_input must trigger dirty state"
+    );
+    site_input.update_in(&mut surface, |input, window, cx| {
+        input.replace_all("", window, cx);
+    });
+    surface.run_until_parked();
+
+    // 2. Saving appearance-only change shows accurate copy (must NOT mention proxy).
+    choose_light_theme(&mut surface);
+    let save = surface
+        .debug_bounds("network-settings-save")
+        .expect("Apply");
+    surface.simulate_click(save.center(), Default::default());
+    surface.run_until_parked();
+    let appearance_notice = application.read_with(&surface, |app, cx| {
+        app.notifications
+            .read(cx)
+            .items()
+            .last()
+            .map(|item| item.message.to_string())
+            .unwrap_or_default()
+    });
+    assert!(
+        !appearance_notice.contains("代理"),
+        "appearance-only save must not emit misleading proxy notice: {appearance_notice:?}"
+    );
+    assert!(
+        application.read_with(&surface, |app, _| app.window.is_some()),
+        "Apply keeps Global Settings open"
+    );
+
+    // 3. Removing a blacklist row currently being edited clears process_input so Save is not blocked.
+    surface.simulate_resize(size(px(720.0), px(640.0)));
+    select_page(&mut surface, 2);
+    view.update_in(&mut surface, |view, window, cx| {
+        view.rules.clear();
+        view.rules.push(
+            nxtools_core::ProcessBlacklistRule::new("notepad.exe", true, false)
+                .expect("blacklist rule"),
+        );
+        view.editing_rule = Some(0);
+        view.new_disable_clipboard = false;
+        view.new_disable_quick_launch = true;
+        view.process_input
+            .update(cx, |input, cx| input.set_value("notepad.exe", window, cx));
+        cx.notify();
+    });
+    surface.refresh().expect("render blacklist row");
+    let remove = surface
+        .debug_bounds("global-blacklist-remove-cell-0")
+        .expect("blacklist remove button");
+    surface.simulate_click(remove.center(), Default::default());
+    surface.run_until_parked();
+    view.read_with(&surface, |view, cx| {
+        assert!(view.rules.is_empty());
+        assert!(view.editing_rule.is_none());
+        assert!(
+            view.new_disable_clipboard && !view.new_disable_quick_launch,
+            "removing the edited blacklist row must reset scope checkboxes to defaults"
+        );
+        assert!(
+            view.process_input.read(cx).value().is_empty(),
+            "removing the edited blacklist row must clear residual process_input"
+        );
+    });
+    let save = surface
+        .debug_bounds("network-settings-save")
+        .expect("Apply after remove");
+    surface.simulate_click(save.center(), Default::default());
+    surface.run_until_parked();
+    assert!(
+        !view.read_with(&surface, |view, cx| view.is_dirty(cx)),
+        "Apply after removing edited blacklist row must succeed without residual input blocking save"
+    );
+
+    application.update(&mut surface, |app, cx| app.close_window(cx));
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[gpui_kit::test]
+fn global_settings_resizes_searches_bilingually_and_previews_appearance_without_forced_close(
+    cx: &mut TestAppContext,
+) {
+    let (application, view, mut surface, directory) = fixture(cx);
+
+    // 1. Default size is 720x480 and window resizes cleanly to larger bounds.
+    let initial_bounds = surface
+        .debug_bounds("global-settings-workspace")
+        .expect("initial global workspace");
+    assert!(initial_bounds.size.width <= px(720.0));
+    surface.simulate_resize(size(px(980.0), px(640.0)));
+    surface.refresh().expect("resized global settings");
+    let resized_bounds = surface
+        .debug_bounds("global-settings-workspace")
+        .expect("resized global workspace");
+    assert!(
+        resized_bounds.size.width >= px(960.0) && resized_bounds.size.height >= px(520.0),
+        "global settings workspace must resize with window: {resized_bounds:?}"
+    );
+
+    // 2. Bilingual search on SettingsState jumps/filters to matching sections.
+    let settings_state = view.read_with(&surface, |view, _| view.settings_state.clone());
+    for (query, expected_page) in [
+        ("acrylic", 3_usize),
+        ("proxy", 1_usize),
+        ("blacklist", 2_usize),
+        ("migration", 4_usize),
+        ("字体", 3_usize),
+    ] {
+        settings_state.update_in(&mut surface, |state, window, cx| {
+            state.set_query(query, window, cx);
+        });
+        surface.refresh().expect("filtered settings frame");
+        assert_eq!(
+            settings_state.read_with(&surface, |state, _| state.selected_index().page_ix),
+            expected_page,
+            "query {query:?} must select page {expected_page}"
+        );
+    }
+    settings_state.update_in(&mut surface, |state, window, cx| {
+        state.set_query("", window, cx);
+    });
+    surface.refresh().expect("cleared search");
+
+    // 3. Appearance (theme + material + font) previews live and Apply does not force-close window.
+    select_page(&mut surface, 3);
+    choose_light_theme(&mut surface);
+    let acrylic_row = nxtools_core::MaterialStyle::ALL
+        .iter()
+        .position(|style| *style == nxtools_core::MaterialStyle::Acrylic)
+        .expect("acrylic style index");
+    view.update_in(&mut surface, |view, window, cx| {
+        view.material.selector.update(cx, |selector, cx| {
+            selector.set_selected_index(
+                Some(gpui_kit::component::IndexPath::default().row(acrylic_row)),
+                window,
+                cx,
+            );
+        });
+        view.sync_appearance_preview(cx);
+    });
+    surface.run_until_parked();
+    surface.read(|cx| {
+        let state = cx
+            .try_global::<crate::theme::UiThemeState>()
+            .copied()
+            .expect("live theme state");
+        assert!(!state.is_dark());
+        assert_eq!(state.material_style, nxtools_core::MaterialStyle::Acrylic);
+    });
+
+    let save = surface
+        .debug_bounds("network-settings-save")
+        .expect("Apply appearance");
+    surface.simulate_click(save.center(), Default::default());
+    surface.run_until_parked();
+    assert!(
+        application.read_with(&surface, |app, _| app.window.is_some()),
+        "Apply must keep the Global Settings window open after saving appearance"
+    );
+
+    application.update(&mut surface, |app, cx| app.close_window(cx));
+    let _ = std::fs::remove_dir_all(directory);
 }

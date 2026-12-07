@@ -366,7 +366,12 @@ internal static partial class IndexerServiceInstaller
                 desktopSource,
                 protectedDirectory,
                 "NxTools.exe");
-            if (signedRelease is null) CopyBrowserExtensionInto(protectedDirectory);
+            if (signedRelease is null)
+            {
+                CopyBrowserExtensionInto(protectedDirectory);
+                CopyFontsInto(protectedDirectory);
+                CopyWin11ShellInto(protectedDirectory);
+            }
             else CopySignedAssets(signedRelease, Path.GetDirectoryName(indexerPath)!, protectedDirectory);
             protectedBrowserHostPath = DeployProtectedBinary(
                 browserHostSource,
@@ -732,6 +737,18 @@ internal static partial class IndexerServiceInstaller
             TrustedUpdateTransaction.RejectReparseTree(extensionRoot);
             Directory.Delete(extensionRoot, true);
         }
+        var fontsRoot = Path.Combine(protectedDirectory, "fonts");
+        if (Directory.Exists(fontsRoot))
+        {
+            TrustedUpdateTransaction.RejectReparseTree(fontsRoot);
+            Directory.Delete(fontsRoot, true);
+        }
+        var win11ShellRoot = Path.Combine(protectedDirectory, "win11-shell");
+        if (Directory.Exists(win11ShellRoot))
+        {
+            TrustedUpdateTransaction.RejectReparseTree(win11ShellRoot);
+            Directory.Delete(win11ShellRoot, true);
+        }
         foreach (var file in release.Files)
         {
             if (file.Path is "NxTools.exe" or "NxTools.PlatformHost.exe" or "NxTools.Indexer.exe" or "NxTools.BrowserHost.exe" || ArchiveReleaseManifest.Files.ContainsKey(file.Path)) continue;
@@ -764,6 +781,69 @@ internal static partial class IndexerServiceInstaller
         {
             Directory.Delete(destination, recursive: true);
         }
+        foreach (var directory in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            Directory.CreateDirectory(
+                directory.Replace(source, destination, StringComparison.OrdinalIgnoreCase));
+        }
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            File.Copy(file, file.Replace(source, destination, StringComparison.OrdinalIgnoreCase), overwrite: true);
+        }
+    }
+
+    private static void CopyFontsInto(string protectedDirectory)
+    {
+        var sourceRoot = AppContext.BaseDirectory;
+        var candidates = new[]
+        {
+            Path.Combine(sourceRoot, "fonts"),
+            Path.Combine(sourceRoot, "..", "fonts"),
+            Path.Combine(Directory.GetCurrentDirectory(), "fonts"),
+        };
+        var source = candidates.FirstOrDefault(Directory.Exists);
+        if (source is null)
+        {
+            return;
+        }
+
+        TrustedUpdateTransaction.RejectReparseTree(source);
+        var destination = Path.Combine(protectedDirectory, "fonts");
+        if (Directory.Exists(destination))
+        {
+            TrustedUpdateTransaction.RejectReparseTree(destination);
+            Directory.Delete(destination, recursive: true);
+        }
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.TopDirectoryOnly))
+        {
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
+        }
+    }
+
+    private static void CopyWin11ShellInto(string protectedDirectory)
+    {
+        var sourceRoot = AppContext.BaseDirectory;
+        var candidates = new[]
+        {
+            Path.Combine(sourceRoot, "win11-shell"),
+            Path.Combine(sourceRoot, "..", "win11-shell"),
+            Path.Combine(Directory.GetCurrentDirectory(), "win11-shell"),
+        };
+        var source = candidates.FirstOrDefault(Directory.Exists);
+        if (source is null)
+        {
+            return;
+        }
+
+        TrustedUpdateTransaction.RejectReparseTree(source);
+        var destination = Path.Combine(protectedDirectory, "win11-shell");
+        if (Directory.Exists(destination))
+        {
+            TrustedUpdateTransaction.RejectReparseTree(destination);
+            Directory.Delete(destination, recursive: true);
+        }
+        Directory.CreateDirectory(destination);
         foreach (var directory in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
         {
             Directory.CreateDirectory(

@@ -1,7 +1,7 @@
 use crate::{
-    ApplicationEntry, ApplicationSource, ExternalSearchEntry, FinderCatalog, SearchResult,
-    SearchResultAction, command_display_line, normalize, prepare_custom_command,
-    validate_custom_command_template,
+    ApplicationEntry, ApplicationSource, ExternalSearchEntry, ExternalSearchItem, FileQuery,
+    FinderCatalog, SearchResult, SearchResultAction, command_display_line, normalize,
+    prepare_custom_command, validate_custom_command_template,
 };
 use nxtools_core::CustomCommandSettings;
 use nxtools_extensions::{DeclarativeAction, Handler, InstalledPackage, Manifest, PackageRegistry};
@@ -122,7 +122,7 @@ impl FinderCatalog {
             return Ok(false);
         }
         let mut found = false;
-        self.visit_search_candidates(query, &[], manual, limit, |_| {
+        self.visit_search_candidates_internal(query, &[], manual, limit, |_| {
             found = true;
             false
         })?;
@@ -221,6 +221,45 @@ impl FinderCatalog {
             Ok(normal)
         } else {
             self.search_with_sources(query, external, manual, limit)
+        }
+    }
+
+    pub fn search_with_packages_normal_metadata(
+        &self,
+        query: &str,
+        external: &[ExternalSearchItem],
+        manual: &[CustomCommandSettings],
+        packages: &PackageRegistry,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        let has_structured = FileQuery::parse(query).has_structured_filters();
+        if has_structured || packages.packages.iter().all(|package| !package.enabled) || limit == 0
+        {
+            return self.search_with_sources_normal_metadata(query, external, manual, limit);
+        }
+        let mut results = self.search_candidates_metadata(query, external, manual, limit)?;
+        let normalized = normalize(query);
+        self.visit_package_candidates(query, &normalized, packages, |result| {
+            results.push(result);
+            true
+        });
+        Ok(self.rank_results(results, &normalized, limit))
+    }
+
+    pub fn search_with_packages_metadata(
+        &self,
+        query: &str,
+        external: &[ExternalSearchItem],
+        manual: &[CustomCommandSettings],
+        packages: &PackageRegistry,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        let normal =
+            self.search_with_packages_normal_metadata(query, external, manual, packages, limit)?;
+        if !normal.is_empty() {
+            Ok(normal)
+        } else {
+            self.search_with_sources_metadata(query, external, manual, limit)
         }
     }
 

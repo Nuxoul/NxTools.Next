@@ -1503,6 +1503,7 @@ mod tests {
                 host: proxy.host_str().expect("proxy host").into(),
                 port: proxy.port().expect("proxy port"),
             },
+            site_rules: Vec::new(),
         })
         .expect("manual installer policy");
         let network = policy.snapshot().expect("installer proxy snapshot");

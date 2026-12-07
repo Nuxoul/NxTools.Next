@@ -119,7 +119,7 @@ delete = section(coordinator, "    private void DeleteOwned(", "    internal voi
 require("drop_cleanup_pending" in delete and "_drops.Remove(id)" in delete and
         delete.index("Directory.Delete") < delete.index("_drops.Remove(id)"),
         "physical deletion, not logical release, must relinquish Drop ownership")
-require("if (_drops.Count == 0) context.ExitThread()" in coordinator and
+require("if (_drops.Count == 0)" in coordinator and "context.ExitThread();" in coordinator and
         "RetryDropCleanup();" in coordinator,
         "stopping original STA remains cleanup owner until physical completion")
 

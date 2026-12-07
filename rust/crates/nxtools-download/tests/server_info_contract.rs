@@ -282,6 +282,7 @@ async fn server_info_manual_proxy_uses_immutable_route_and_proxy_peer_not_origin
             host: "127.0.0.1".into(),
             port: proxy.address.port(),
         },
+        site_rules: Vec::new(),
     })
     .expect("proxy policy");
     let client = HttpDownloadClient::with_stall_timeout_and_network(
@@ -313,6 +314,7 @@ async fn server_info_system_mode_is_policy_not_claimed_proxy_use() {
             mode: NetworkProxyMode::System,
             ..Default::default()
         },
+        site_rules: Vec::new(),
     })
     .expect("system policy");
     let client = HttpDownloadClient::with_stall_timeout_and_network(
@@ -582,6 +584,7 @@ async fn server_info_media_runners_persist_their_actual_redirected_manifest_resp
         download.media = Some(if hls {
             nxtools_download::DownloadRequestMedia::Hls(nxtools_download::HlsDownloadRequest {
                 playlist_url: download.source_url.clone(),
+                audio_playlist_url: None,
             })
         } else {
             nxtools_download::DownloadRequestMedia::Dash(nxtools_download::DashDownloadRequest {
@@ -729,4 +732,319 @@ fn server_info_correlated_completion_logs_only_fixed_route_peer_presence_and_res
             );
         }
     }
+}
+
+#[tokio::test]
+async fn head_accept_ranges_bytes_survives_slow_companion_while_actual_200_overrides_it() {
+    // Case 1: HEAD quickly returns Accept-Ranges: bytes + Content-Length; slow GET 0-0 exceeds grace.
+    let slow_companion_server = Server::start(|raw, _| {
+        if is_head(raw) {
+            reply(
+                "200 OK",
+                "Accept-Ranges: bytes\r\nContent-Length: 4096\r\n",
+                "",
+                20,
+            )
+        } else {
+            ranged(1200)
+        }
+    });
+    let probe = HttpDownloadClient::new()
+        .expect("client")
+        .probe(&request(slow_companion_server.url("/slow-companion")))
+        .await
+        .expect("HEAD probe with Accept-Ranges: bytes");
+    assert!(
+        probe.supports_ranges,
+        "explicit HEAD Accept-Ranges: bytes + Content-Length must preserve supports_ranges when GET 0-0 times out"
+    );
+    assert_eq!(probe.total_bytes, Some(4096));
+
+    // Case 2: HEAD claims Accept-Ranges: bytes, but GET 0-0 honestly returns 200 without Content-Range.
+    let dishonest_head_server = Server::start(|raw, _| {
+        if is_head(raw) {
+            reply(
+                "200 OK",
+                "Accept-Ranges: bytes\r\nContent-Length: 16\r\n",
+                "",
+                20,
+            )
+        } else {
+            reply(
+                "200 OK",
+                "Accept-Ranges: bytes\r\nContent-Length: 16\r\n",
+                "0123456789abcdef",
+                30,
+            )
+        }
+    });
+    let probe = HttpDownloadClient::new()
+        .expect("client")
+        .probe(&request(dishonest_head_server.url("/ignores-range")))
+        .await
+        .expect("probe where GET 0-0 returns 200");
+    assert!(
+        !probe.supports_ranges,
+        "an actual 200 response to Range: bytes=0-0 must override Accept-Ranges: bytes"
+    );
+
+    // Case 3: HEAD explicitly denies ranges with Accept-Ranges: none while GET 0-0 exceeds grace.
+    let denied_head_server = Server::start(|raw, _| {
+        if is_head(raw) {
+            reply(
+                "200 OK",
+                "Accept-Ranges: none\r\nContent-Length: 4096\r\n",
+                "",
+                20,
+            )
+        } else {
+            ranged(1200)
+        }
+    });
+    let probe = HttpDownloadClient::new()
+        .expect("client")
+        .probe(&request(denied_head_server.url("/denies-range")))
+        .await
+        .expect("HEAD probe with Accept-Ranges: none");
+    assert!(
+        !probe.supports_ranges,
+        "Accept-Ranges: none must remain non-resumable"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_probe_is_reused_once_when_submitting_fresh_task() {
+    let server = DeterministicHttpServer::start_concurrent();
+    let directory = tempfile::tempdir().expect("probe reuse fixture");
+    let database = directory.path().join("downloads.sqlite3");
+    let engine = DownloadEngine::open(&database).expect("engine");
+    let mut download = request(format!("http://{}/range", server.address()));
+    download.save_directory = directory.path().join("output");
+    download.file_name = None;
+
+    let probe_outcome = command(
+        &engine,
+        DownloadCommand::Probe {
+            request: download.clone(),
+        },
+    );
+    assert!(matches!(probe_outcome, DownloadCommandOutcome::Probe(_)));
+    assert_eq!(
+        server.total_requests(),
+        2,
+        "initial UI probe sends HEAD + Range"
+    );
+
+    let task_id = engine
+        .submit(download, RequestOrigin::Internal)
+        .expect("submit after confirmed probe");
+    let completed = engine
+        .wait_for_terminal(task_id, Duration::from_secs(5))
+        .await
+        .expect("terminal");
+    assert_eq!(completed.task.status(), DownloadStatus::Completed);
+    assert_eq!(
+        server.total_requests(),
+        3,
+        "submission and fresh worker start must reuse the confirmed probe (2 probe + 1 transfer)"
+    );
+}
+
+#[tokio::test]
+async fn skip_probe_downloads_via_single_stream_get_without_head_or_range_probe() {
+    use std::sync::atomic::AtomicUsize;
+
+    let head_or_range_hits = Arc::new(AtomicUsize::new(0));
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let probe_counter = Arc::clone(&head_or_range_hits);
+    let get_counter = Arc::clone(&get_hits);
+    let server = Server::start(move |raw, _| {
+        if is_head(raw) || is_range(raw) {
+            probe_counter.fetch_add(1, Ordering::SeqCst);
+            reply("405 Method Not Allowed", "Content-Length: 0\r\n", "", 0)
+        } else {
+            get_counter.fetch_add(1, Ordering::SeqCst);
+            reply(
+                "200 OK",
+                "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n",
+                "0123456789abcdef",
+                0,
+            )
+        }
+    });
+    let directory = tempfile::tempdir().expect("skip-probe fixture");
+    let database = directory.path().join("downloads.sqlite3");
+    let output_dir = directory.path().join("output");
+    let mut download = request(server.url("/strict-get-only.bin"));
+    download.save_directory = output_dir.clone();
+    download.file_name = Some("strict-get-only.bin".into());
+
+    // Queue first, reopen SQLite to confirm skip_probe durability, then start.
+    let task_id = {
+        let engine = DownloadEngine::open(&database).expect("engine");
+        let outcome = command(
+            &engine,
+            DownloadCommand::SubmitResolved {
+                request: download.clone(),
+                mode: nxtools_download::DownloadSubmitMode::QueueOnly,
+                idempotency_key: None,
+                resolution: nxtools_download::DownloadResolutionOptions {
+                    operation_id: uuid::Uuid::new_v4(),
+                    mode: nxtools_download::DownloadResolutionMode::Bypass,
+                },
+                skip_probe: true,
+            },
+        );
+        match outcome {
+            DownloadCommandOutcome::Accepted {
+                task_id: Some(task_id),
+            } => task_id,
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+    };
+    assert_eq!(head_or_range_hits.load(Ordering::SeqCst), 0);
+
+    let engine = DownloadEngine::open(&database).expect("reopen engine");
+    assert!(
+        engine
+            .task(task_id)
+            .expect("read task")
+            .expect("persisted task")
+            .task
+            .skip_probe(),
+        "skip_probe must survive SQLite reopen"
+    );
+    let _ = command(
+        &engine,
+        DownloadCommand::Task {
+            task_id,
+            action: nxtools_download::DownloadTaskAction::Resume,
+        },
+    );
+    let completed = engine
+        .wait_for_terminal(task_id, Duration::from_secs(5))
+        .await
+        .expect("terminal");
+    assert_eq!(
+        completed.task.status(),
+        DownloadStatus::Completed,
+        "skip_probe direct GET must succeed even when HEAD/Range fail: {:?}",
+        completed.error
+    );
+    assert_eq!(
+        head_or_range_hits.load(Ordering::SeqCst),
+        0,
+        "skip_probe must issue zero HEAD or Range probe requests"
+    );
+    assert_eq!(
+        get_hits.load(Ordering::SeqCst),
+        1,
+        "skip_probe must complete with a single plain GET"
+    );
+    assert_eq!(
+        std::fs::read(output_dir.join("strict-get-only.bin")).expect("downloaded artifact"),
+        b"0123456789abcdef"
+    );
+}
+
+#[tokio::test]
+async fn recent_probe_cache_isolates_source_page_and_paused_url_refresh_probe() {
+    let server = DeterministicHttpServer::start_concurrent();
+    let directory = tempfile::tempdir().expect("probe cache isolation fixture");
+    let database = directory.path().join("downloads.sqlite3");
+    let engine = DownloadEngine::open(&database).expect("engine");
+    let url = format!("http://{}/range", server.address());
+
+    // 1. Different source_page.url with referrer: None must not share cached probe.
+    let mut page_a = request(url.clone());
+    page_a.save_directory = directory.path().join("out-a");
+    page_a.file_name = Some("page-a.bin".into());
+    page_a.referrer = None;
+    page_a.source_page = Some(nxtools_download::DownloadSourcePage {
+        url: "https://site-a.example.test/download".into(),
+        title: "Site A".into(),
+    });
+    assert!(matches!(
+        command(&engine, DownloadCommand::Probe { request: page_a }),
+        DownloadCommandOutcome::Probe(_)
+    ));
+    assert_eq!(server.total_requests(), 2);
+
+    let mut page_b = request(url.clone());
+    page_b.save_directory = directory.path().join("out-b");
+    page_b.file_name = Some("page-b.bin".into());
+    page_b.referrer = None;
+    page_b.source_page = Some(nxtools_download::DownloadSourcePage {
+        url: "https://site-b.example.test/download".into(),
+        title: "Site B".into(),
+    });
+    let task_b = engine
+        .submit(page_b, RequestOrigin::Internal)
+        .expect("submit page_b");
+    let completed_b = engine
+        .wait_for_terminal(task_b, Duration::from_secs(5))
+        .await
+        .expect("page_b terminal");
+    assert_eq!(completed_b.task.status(), DownloadStatus::Completed);
+    assert_eq!(
+        server.total_requests(),
+        5,
+        "different source_page.url must probe fresh (2 page_a + 2 page_b probe + 1 transfer)"
+    );
+
+    // 2. Paused/failed URL refresh candidate probe must NOT write to recent_probes.
+    let paused_dir = directory.path().join("paused");
+    let mut paused_req = request(format!("http://{}/missing", server.address()));
+    paused_req.save_directory = paused_dir.clone();
+    paused_req.file_name = Some("paused.bin".into());
+    let paused_task_id = engine
+        .submit(paused_req.clone(), RequestOrigin::Internal)
+        .expect("submit failing task for URL refresh");
+    let failed = engine
+        .wait_for_terminal(paused_task_id, Duration::from_secs(5))
+        .await
+        .expect("failed terminal");
+    assert_eq!(failed.task.status(), DownloadStatus::Failed);
+    let refreshed_url = format!("http://{}/range", server.address());
+    let before_refresh = server.total_requests();
+    let replacement = command(
+        &engine,
+        DownloadCommand::ReplacePausedUrl(nxtools_download::DownloadPausedUrlReplacement {
+            task_id: paused_task_id,
+            operation_id: uuid::Uuid::new_v4(),
+            generation: engine.session_generation(),
+            expected_revision: engine
+                .paused_url_replacement_revision(paused_task_id)
+                .expect("revision"),
+            expected_source_url: paused_req.source_url.clone(),
+            source_url: refreshed_url.clone(),
+            refreshed_context: None,
+        }),
+    );
+    assert!(
+        matches!(replacement, DownloadCommandOutcome::Accepted { .. }),
+        "paused URL refresh should succeed: {replacement:?}"
+    );
+    let after_refresh = server.total_requests();
+    assert!(
+        after_refresh > before_refresh,
+        "refresh probed the candidate URL"
+    );
+
+    let mut fresh_unrelated = request(refreshed_url);
+    fresh_unrelated.save_directory = directory.path().join("unrelated");
+    fresh_unrelated.file_name = Some("unrelated.bin".into());
+    let unrelated_id = engine
+        .submit(fresh_unrelated, RequestOrigin::Internal)
+        .expect("submit unrelated task");
+    let completed_unrelated = engine
+        .wait_for_terminal(unrelated_id, Duration::from_secs(5))
+        .await
+        .expect("unrelated terminal");
+    assert_eq!(completed_unrelated.task.status(), DownloadStatus::Completed);
+    assert_eq!(
+        server.total_requests() - after_refresh,
+        3,
+        "unrelated task must probe fresh instead of reusing paused-URL refresh probe (2 probe + 1 transfer)"
+    );
 }

@@ -1,7 +1,8 @@
-use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{IndexPath, Sizable, Size};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, SharedString, Window, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, SharedString, Subscription, Window,
+    prelude::*, px,
 };
 
 use crate::ui::typography::{UI_FONT_FAMILY, installed_ui_fonts, ui_font_available};
@@ -68,6 +69,38 @@ impl FontSettingsDraft {
                 .searchable(true)
             }),
         }
+    }
+
+    pub(super) fn subscribe_changes<T: 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        on_change: fn(&mut T, &mut Context<T>),
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe_in(
+                &self.selector,
+                window,
+                move |this, _, _: &SelectEvent<SearchableVec<FontChoice>>, _, cx| {
+                    on_change(this, cx);
+                },
+            ),
+            cx.observe(&self.selector, move |this, _, cx| {
+                on_change(this, cx);
+            }),
+        ]
+    }
+
+    pub(super) fn selected_or_baseline(&self, cx: &App) -> String {
+        self.selector
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| self.baseline.clone())
+    }
+
+    pub(super) fn set_baseline(&mut self, family: &str) {
+        self.baseline = family.into();
     }
 
     pub(super) fn is_dirty(&self, cx: &App) -> bool {
@@ -140,21 +173,25 @@ mod tests {
         use super::super::NetworkSettingsView;
         use nxtools_core::AppConfig;
         fn select(
-            view: &NetworkSettingsView,
+            view: &Entity<NetworkSettingsView>,
+            surface: &mut gpui_kit::VisualTestContext,
             family: &str,
-            window: &mut Window,
-            cx: &mut Context<NetworkSettingsView>,
         ) {
-            let mut families = installed_ui_fonts(cx);
-            families.extend([UI_FONT_FAMILY.into(), view.ui_font.baseline.clone()]);
-            families.sort_unstable();
-            families.dedup();
-            let index = families
-                .iter()
-                .position(|name| name == family)
-                .expect("installed choice");
-            view.ui_font.selector.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::default().row(index)), window, cx)
+            let (selector, index) = view.read_with(surface, |view, cx| {
+                let mut families = installed_ui_fonts(cx);
+                families.extend([UI_FONT_FAMILY.into(), view.ui_font.baseline.clone()]);
+                families.sort_unstable();
+                families.dedup();
+                let index = families
+                    .iter()
+                    .position(|name| name == family)
+                    .expect("installed choice");
+                (view.ui_font.selector.clone(), index)
+            });
+            selector.update_in(surface, |state, window, cx| {
+                state.set_selected_index(Some(IndexPath::default().row(index)), window, cx);
+                cx.emit(SelectEvent::Confirm(Some(family.to_owned())));
+                cx.notify();
             });
         }
         cx.update(gpui_kit::init);
@@ -181,9 +218,8 @@ mod tests {
             )
         });
         let mut surface = gpui_kit::VisualTestContext::from_window(handle, cx);
-        view.update_in(&mut surface, |view, window, cx| {
-            select(view, &chosen, window, cx)
-        });
+        select(&view, &mut surface, &chosen);
+        surface.run_until_parked();
         assert_eq!(
             AppConfig::load_from(&root.join("config.json"))
                 .expect("unapplied config")
@@ -193,11 +229,20 @@ mod tests {
         );
         surface.read(|cx| {
             assert_eq!(
-                crate::ui::typography::active_ui_font_family(cx),
-                UI_FONT_FAMILY
+                crate::ui::typography::active_ui_font_family(cx).as_ref(),
+                chosen.as_str(),
+                "selecting a UI font live-previews immediately without writing disk"
             )
         });
         app.update(&mut surface, |app, cx| app.close_window(cx));
+        surface.run_until_parked();
+        surface.read(|cx| {
+            assert_eq!(
+                crate::ui::typography::active_ui_font_family(cx),
+                UI_FONT_FAMILY,
+                "closing without Apply rolls back previewed font"
+            )
+        });
         app.update(&mut surface, |app, cx| app.open_window(cx));
         surface.run_until_parked();
         let (handle, reopened) = app.read_with(&surface, |app, _| {
@@ -213,8 +258,8 @@ mod tests {
                 UI_FONT_FAMILY
             )
         });
+        select(&reopened, &mut surface, &chosen);
         reopened.update_in(&mut surface, |view, window, cx| {
-            select(view, &chosen, window, cx);
             view.save(window, cx);
         });
         surface.run_until_parked();
@@ -231,35 +276,36 @@ mod tests {
                 chosen.as_str()
             )
         });
-        app.update(&mut surface, |app, cx| app.open_window(cx));
-        surface.run_until_parked();
-        let (handle, failed) = app.read_with(&surface, |app, _| {
-            (
-                app.window.expect("retry window"),
-                app.settings_view.clone().expect("retry view"),
-            )
-        });
-        let mut surface = gpui_kit::VisualTestContext::from_window(handle, cx);
+        assert!(
+            app.read_with(&surface, |app, _| app.window.is_some()),
+            "Apply keeps Global Settings open"
+        );
+        assert!(
+            !reopened.read_with(&surface, |view, cx| view.is_dirty(cx)),
+            "Apply updates UI font baseline"
+        );
         std::fs::remove_file(root.join("config.json")).expect("inject commit failure");
-        failed.update_in(&mut surface, |view, window, cx| {
-            select(view, UI_FONT_FAMILY, window, cx);
+        select(&reopened, &mut surface, UI_FONT_FAMILY);
+        reopened.update_in(&mut surface, |view, window, cx| {
             view.save(window, cx);
         });
         surface.run_until_parked();
-        failed.read_with(&surface, |view, cx| {
+        reopened.read_with(&surface, |view, cx| {
             assert!(!view.saving);
             assert_eq!(
                 view.ui_font.validated_family(cx).expect("retained draft"),
                 UI_FONT_FAMILY
             );
         });
+        app.update(&mut surface, |app, cx| app.close_window(cx));
+        surface.run_until_parked();
         surface.read(|cx| {
             assert_eq!(
                 crate::ui::typography::active_ui_font_family(cx).as_ref(),
-                chosen.as_str()
+                chosen.as_str(),
+                "closing after failed save rolls back to last applied font"
             )
         });
-        app.update(&mut surface, |app, cx| app.close_window(cx));
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

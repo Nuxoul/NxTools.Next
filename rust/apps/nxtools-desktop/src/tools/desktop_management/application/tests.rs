@@ -1289,3 +1289,345 @@ fn shortcut_sync_dispatches_inspect_sync_and_respects_suppression_and_toggle(
     );
     let _ = basket;
 }
+
+#[gpui_kit::test]
+fn shortcut_sync_skips_batch_when_inspect_shortcuts_fails(cx: &mut TestAppContext) {
+    let (owner, endpoint, dir, _basket) = fixture(cx);
+    let desktop_dir = dir.path().join("Desktop");
+    std::fs::create_dir(&desktop_dir).expect("desktop dir");
+    let basket_dir = owner.read_with(cx, |owner, _| owner.settings.baskets[0].directory.clone());
+    let desktop_lnk = desktop_dir.join("Tool.lnk");
+    let basket_lnk = basket_dir.join("Tool.lnk");
+    std::fs::write(&desktop_lnk, "desktop").expect("desktop shortcut");
+    std::fs::write(&basket_lnk, "basket").expect("basket shortcut");
+
+    owner.update(cx, |owner, _| {
+        owner.settings.baskets[0]
+            .item_origins
+            .insert("Tool.lnk".into(), desktop_dir.clone());
+        owner.environment = Some(DesktopEnvironment {
+            documents_directory: None,
+            desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
+            cursor_device_name: "DISPLAY-LEFT".into(),
+            displays: Vec::new(),
+        });
+    });
+
+    owner.update(cx, |owner, cx| owner.trigger_shortcut_sync(true, cx));
+    cx.run_until_parked();
+    let inspect_env = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("InspectShortcuts command");
+
+    owner.update(cx, |owner, cx| {
+        owner.handle(
+            PlatformNotification::CommandResult {
+                correlation_id: inspect_env.id,
+                result: PlatformCommandResult {
+                    success: false,
+                    error: Some("COM inspect failed".into()),
+                    native_error_code: Some(-2147467259),
+                    data: None,
+                },
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(
+        endpoint.try_receive_command_for_contract_test().is_err(),
+        "failed InspectShortcuts must never dispatch SyncDuplicateShortcut"
+    );
+    assert!(!owner.read_with(cx, |owner, _| owner.shortcut_sync_busy()));
+}
+
+#[gpui_kit::test]
+fn concurrent_record_origins_and_item_renamed_queue_and_flush_after_active_edit(
+    cx: &mut TestAppContext,
+) {
+    let (owner, _endpoint, directory, basket) = fixture(cx);
+    let config_path = directory.path().join("config.json");
+    let work_dir = directory.path().join("Work");
+    std::fs::create_dir_all(&work_dir).expect("work dir");
+
+    // Start an ordinary edit so `owner.editing` is occupied, then trigger both
+    // RecordOrigins and ItemRenamed while that save is still in flight.
+    owner.update(cx, |owner, cx| {
+        owner.edit(
+            Edit::Rename {
+                basket,
+                name: "新筐名".into(),
+            },
+            Uuid::new_v4(),
+            cx,
+        );
+        assert!(owner.editing.is_some());
+        owner.edit(
+            Edit::RecordOrigins(vec![operations::OriginUpdate {
+                basket,
+                add: vec![("report.pdf".into(), work_dir.clone())],
+                remove: Vec::new(),
+            }]),
+            Uuid::new_v4(),
+            cx,
+        );
+        owner.edit(
+            Edit::ItemRenamed {
+                basket,
+                old_name: "report.pdf".into(),
+                new_name: "report-final.pdf".into(),
+            },
+            Uuid::new_v4(),
+            cx,
+        );
+        assert_eq!(owner.pending_metadata_edits.len(), 2);
+    });
+
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    owner.read_with(cx, |owner, _| {
+        assert!(owner.pending_metadata_edits.is_empty());
+        assert!(!owner.busy());
+        let item = &owner.settings.baskets[0];
+        assert_eq!(item.name, "新筐名");
+        assert!(!item.item_origins.contains_key("report.pdf"));
+        assert_eq!(
+            item.item_origins.get("report-final.pdf"),
+            Some(&work_dir),
+            "queued RecordOrigins + ItemRenamed must persist in causal order after active edit"
+        );
+    });
+
+    let persisted = AppConfig::load_from(&config_path).expect("reload persisted config");
+    let item = persisted
+        .desktop_management
+        .baskets
+        .iter()
+        .find(|item| item.id == basket)
+        .expect("basket in persisted config");
+    assert_eq!(item.name, "新筐名");
+    assert_eq!(item.item_origins.get("report-final.pdf"), Some(&work_dir));
+}
+
+#[gpui_kit::test]
+fn metadata_flush_preserves_user_last_edit_and_early_return_branches_still_flush(
+    cx: &mut TestAppContext,
+) {
+    let (owner, endpoint, directory, basket) = fixture(cx);
+    let config_path = directory.path().join("config.json");
+    let work_dir = directory.path().join("Work");
+    let desktop_dir = directory.path().join("Desktop");
+    std::fs::create_dir_all(&work_dir).expect("work dir");
+    std::fs::create_dir_all(&desktop_dir).expect("desktop dir");
+
+    // 1. Metadata batch flush after a user edit must NOT clear or overwrite last_edit.
+    let user_correlation = Uuid::new_v4();
+    owner.update(cx, |owner, cx| {
+        owner.edit(
+            Edit::Rename {
+                basket,
+                name: "用户重命名".into(),
+            },
+            user_correlation,
+            cx,
+        );
+        owner.edit(
+            Edit::RecordOrigins(vec![operations::OriginUpdate {
+                basket,
+                add: vec![("first.txt".into(), work_dir.clone())],
+                remove: Vec::new(),
+            }]),
+            Uuid::new_v4(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    owner.read_with(cx, |owner, _| {
+        assert_eq!(
+            owner.last_edit(),
+            Some((user_correlation, true)),
+            "background metadata flush must preserve the user edit's last_edit receipt"
+        );
+        assert_eq!(
+            owner.settings.baskets[0].item_origins.get("first.txt"),
+            Some(&work_dir)
+        );
+    });
+
+    // 2. PendingItemAction::Delete transport-failure early return must flush queued metadata.
+    let target_file = owner.read_with(cx, |owner, _| {
+        owner.settings.baskets[0].directory.join("victim.txt")
+    });
+    std::fs::write(&target_file, b"x").expect("seed delete target");
+    owner.update(cx, |owner, cx| {
+        assert!(owner.delete_items_from_drawer(basket, vec![target_file.clone()], 77, cx));
+        assert!(owner.item_action_receipt.is_some());
+        owner.edit(
+            Edit::RecordOrigins(vec![operations::OriginUpdate {
+                basket,
+                add: vec![("after-delete-fail.txt".into(), work_dir.clone())],
+                remove: Vec::new(),
+            }]),
+            Uuid::new_v4(),
+            cx,
+        );
+        assert_eq!(owner.pending_metadata_edits.len(), 1);
+    });
+    let delete_env = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("DeleteItems command");
+    owner.update(cx, |owner, cx| {
+        owner.handle(
+            PlatformNotification::CommandResult {
+                correlation_id: delete_env.id,
+                result: PlatformCommandResult {
+                    success: false,
+                    error: Some("pipe transport error".into()),
+                    native_error_code: Some(232),
+                    data: None,
+                },
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    owner.read_with(cx, |owner, _| {
+        assert!(owner.pending_metadata_edits.is_empty());
+        assert_eq!(
+            owner.settings.baskets[0]
+                .item_origins
+                .get("after-delete-fail.txt"),
+            Some(&work_dir),
+            "delete transport failure early return must flush queued metadata edits"
+        );
+    });
+
+    // 3. restore() early return when target basket was removed must flush queued metadata.
+    let surviving_id = Uuid::new_v4();
+    let surviving_dir = directory.path().join("surviving");
+    std::fs::create_dir_all(&surviving_dir).expect("surviving dir");
+    owner.update(cx, |owner, cx| {
+        let mut surviving = owner.settings.baskets[0].clone();
+        surviving.id = surviving_id;
+        surviving.name = "留存筐".into();
+        surviving.directory = surviving_dir;
+        surviving.item_origins.clear();
+        owner.settings.baskets.push(surviving);
+        let updated = AppConfig {
+            desktop_management: owner.settings.clone(),
+            ..Default::default()
+        };
+        updated
+            .save_to(&config_path)
+            .expect("persist second basket");
+        owner.environment = Some(DesktopEnvironment {
+            documents_directory: None,
+            desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
+            cursor_device_name: "DISPLAY-LEFT".into(),
+            displays: Vec::new(),
+        });
+        owner.restore(basket, 77, cx);
+        assert!(owner.restore_scan.is_some());
+        owner.settings.baskets.retain(|item| item.id != basket);
+        owner.edit(
+            Edit::RecordOrigins(vec![operations::OriginUpdate {
+                basket: surviving_id,
+                add: vec![("after-restore-missing.txt".into(), work_dir.clone())],
+                remove: Vec::new(),
+            }]),
+            Uuid::new_v4(),
+            cx,
+        );
+        assert_eq!(owner.pending_metadata_edits.len(), 1);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    owner.read_with(cx, |owner, _| {
+        assert!(owner.pending_metadata_edits.is_empty());
+        let surviving = owner
+            .settings
+            .baskets
+            .iter()
+            .find(|item| item.id == surviving_id)
+            .expect("surviving basket");
+        assert_eq!(
+            surviving.item_origins.get("after-restore-missing.txt"),
+            Some(&work_dir),
+            "restore missing-basket early return must flush queued metadata edits"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn shortcut_sync_intersects_same_name_candidates_before_dispatching_inspect(
+    cx: &mut TestAppContext,
+) {
+    let (owner, endpoint, dir, _basket) = fixture(cx);
+    let center = cx.new(|_| crate::notifications::NotificationCenter::default());
+    cx.update(|cx| crate::notifications::register(&center, cx));
+    let desktop_dir = dir.path().join("Desktop");
+    std::fs::create_dir(&desktop_dir).expect("desktop dir");
+    let basket_dir = owner.read_with(cx, |owner, _| owner.settings.baskets[0].directory.clone());
+
+    // Disjoint names: manual scan must not dispatch InspectShortcuts and still show clean toast.
+    std::fs::write(desktop_dir.join("DesktopOnly.lnk"), "d").expect("desktop only");
+    std::fs::write(basket_dir.join("BasketOnly.lnk"), "b").expect("basket only");
+    owner.update(cx, |owner, _| {
+        owner.environment = Some(DesktopEnvironment {
+            documents_directory: None,
+            desktop_directory: desktop_dir.to_string_lossy().into_owned(),
+            public_desktop_directory: None,
+            cursor_device_name: "DISPLAY-LEFT".into(),
+            displays: Vec::new(),
+        });
+    });
+
+    owner.update(cx, |owner, cx| owner.trigger_shortcut_sync(true, cx));
+    cx.run_until_parked();
+    assert!(
+        endpoint.try_receive_command_for_contract_test().is_err(),
+        "disjoint filenames must skip InspectShortcuts completely"
+    );
+    assert!(
+        center
+            .read_with(cx, |center, _| center.items().to_vec())
+            .iter()
+            .any(|note| note.id.as_ref() == "desktop-shortcut-sync-clean"),
+        "manual scan with empty intersection must retain clean notification"
+    );
+
+    // Add one shared filename alongside unrelated files: only the 2 shared paths go to InspectShortcuts.
+    let shared_desktop = desktop_dir.join("SharedApp.lnk");
+    let shared_basket = basket_dir.join("sharedapp.lnk");
+    std::fs::write(&shared_desktop, "d2").expect("shared desktop");
+    std::fs::write(&shared_basket, "b2").expect("shared basket");
+
+    owner.update(cx, |owner, cx| owner.trigger_shortcut_sync(true, cx));
+    cx.run_until_parked();
+    let inspect_env = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("InspectShortcuts dispatched for shared-name pair");
+    let Message::PlatformCommand(PlatformCommand::DesktopManagement(
+        DesktopManagementCommand::InspectShortcuts(cmd),
+    )) = inspect_env.message
+    else {
+        panic!("expected InspectShortcuts");
+    };
+    assert_eq!(cmd.paths.len(), 2);
+    assert!(
+        cmd.paths
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case(&shared_desktop.to_string_lossy()))
+    );
+    assert!(
+        cmd.paths
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case(&shared_basket.to_string_lossy()))
+    );
+}

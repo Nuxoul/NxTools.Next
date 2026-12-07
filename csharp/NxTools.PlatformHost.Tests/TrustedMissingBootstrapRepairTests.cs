@@ -119,6 +119,8 @@ internal static class TrustedMissingBootstrapRepairTests
         internal Fixture()
         {
             Directory.CreateDirectory(Path.Combine(Package, "browser_extension", "nxtools-interceptor"));
+            Directory.CreateDirectory(Path.Combine(Package, "fonts"));
+            Directory.CreateDirectory(Path.Combine(Package, "win11-shell", "Assets"));
             Directory.CreateDirectory(CommonDataRoot);
             Directory.CreateDirectory(ServiceRoot);
             File.WriteAllText(Path.Combine(ServiceRoot, "NxTools.exe"), "older protected desktop");
@@ -128,8 +130,10 @@ internal static class TrustedMissingBootstrapRepairTests
             File.WriteAllText(pem, rsa.ExportPkcs8PrivateKeyPem());
             foreach (var name in new[] { "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe", "NxTools.Cli.exe",
                 "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "browser_extension/nxtools-interceptor/manifest.json" }
+                .Concat(TrustedReleaseManifestTests.FontMembers)
+                .Concat(TrustedReleaseManifestTests.Win11ShellMembers)
                 .Concat(TrustedReleaseManifestTests.ArchiveMembers))
-                File.WriteAllText(Path.Combine(Package, name), "signed fixture " + name);
+                File.WriteAllText(Path.Combine(Package, name.Replace('/', Path.DirectorySeparatorChar)), "signed fixture " + name);
             TrustedReleaseManifest.SignPackage(Package, pem, 22, Guid.NewGuid());
             caller = Path.Combine(Package, "NxTools.PlatformHost.exe");
             Registration = new($"\"{Bootstrap}\" --trusted-update-service", "LocalSystem",

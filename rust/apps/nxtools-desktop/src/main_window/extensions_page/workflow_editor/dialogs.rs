@@ -1201,14 +1201,12 @@ impl WorkflowEditor {
             }
             let render = build(view.clone(), window, cx);
             window.open_dialog(cx, move |dialog, window, cx| {
+                let dialog = dialog.bg(crate::theme::overlay_background(cx));
                 let view = view.clone();
                 let focus = focus.clone();
                 let on_close = on_close.clone();
                 render(
-                    dialog
-                        .w(px(560.))
-                        .overlay_closable(false)
-                        .bg(crate::theme::overlay_background(cx)),
+                    dialog.w(px(560.)).overlay_closable(false),
                     window,
                     cx,
                 )

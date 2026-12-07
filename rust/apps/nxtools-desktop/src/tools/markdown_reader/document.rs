@@ -53,6 +53,10 @@ impl Document {
     pub fn original(&self) -> Vec<u8> {
         encode(&self.text, self.bom)
     }
+
+    pub fn has_bom(&self) -> bool {
+        self.bom
+    }
 }
 
 #[derive(Debug)]
@@ -182,6 +186,60 @@ pub(super) fn save(path: PathBuf, baseline: &[u8], draft: &str) -> Result<Docume
     }
     let bytes = encode(draft, baseline.starts_with(b"\xef\xbb\xbf"));
     replace(path, baseline, bytes)
+}
+
+pub(super) fn force_save(path: PathBuf, bom: bool, draft: &str) -> Result<Document, ReadError> {
+    if draft.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    let bytes = encode(draft, bom);
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    let candidate = path.with_file_name(format!(".nxtools-markdown-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&candidate)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        if let Ok(meta) = fs::metadata(&path) {
+            let _ = file.set_permissions(meta.permissions());
+        }
+        file.sync_all()?;
+        drop(file);
+        let candidate_stamp = stamp(&candidate)?;
+        fs::rename(&candidate, &path)?;
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        prepare(canonical, bytes, candidate_stamp)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(candidate);
+    }
+    result
+}
+
+pub(super) fn save_as_new(path: PathBuf, bom: bool, draft: &str) -> Result<Document, ReadError> {
+    if !supported(&path) {
+        return Err(ReadError::Unsupported);
+    }
+    if draft.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    let bytes = encode(draft, bom);
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let canonical = fs::canonicalize(&path).unwrap_or(path);
+    let file_stamp = stamp(&canonical)?;
+    prepare(canonical, bytes, file_stamp)
 }
 
 pub(super) fn replace(

@@ -1,6 +1,7 @@
 mod archive;
 mod categories;
 mod query;
+pub mod quick_actions;
 mod storage;
 
 use std::collections::HashSet;
@@ -14,6 +15,11 @@ pub use archive::{
     ClipboardArchiveError, ClipboardArchiveExportReport, ClipboardArchiveImportReport,
 };
 pub use query::ClipboardHistoryFilter;
+pub use quick_actions::{
+    ClipboardQuickAction, ClipboardQuickActionMenuItem, DetectedClipboardQuickAction,
+    MAX_QUICK_ACTION_TEXT_BYTES, apply_text_quick_action, detect_text_quick_action_menu_items,
+    detect_text_quick_actions,
+};
 pub use storage::{
     ClipboardDatabaseBackupReport, ClipboardDatabaseCompactionReport, ClipboardStorageError,
     ClipboardStorageMigrationReport,
@@ -94,6 +100,12 @@ pub struct ClipboardRetentionPolicy {
 pub struct ClipboardCleanupReport {
     pub soft_deleted: usize,
     pub purged: usize,
+    pub purged_asset_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardTextUpdateReport {
+    pub item: ClipboardItem,
     pub purged_asset_paths: Vec<String>,
 }
 
@@ -1038,6 +1050,15 @@ impl ClipboardHistory {
         item_id: i64,
         text: &str,
     ) -> Result<ClipboardItem, ClipboardHistoryError> {
+        self.update_text_with_purged_assets(item_id, text)
+            .map(|report| report.item)
+    }
+
+    pub fn update_text_with_purged_assets(
+        &mut self,
+        item_id: i64,
+        text: &str,
+    ) -> Result<ClipboardTextUpdateReport, ClipboardHistoryError> {
         if text.trim().is_empty() {
             return Err(ClipboardHistoryError::EmptyTextEdit);
         }
@@ -1055,6 +1076,16 @@ impl ClipboardHistory {
         if kind != ClipboardKind::Text.as_str() || deleted_at != 0 {
             return Err(ClipboardHistoryError::UnsupportedEdit(item_id));
         }
+        let candidate_assets: HashSet<String> = {
+            let mut statement = transaction.prepare(
+                "SELECT data_path FROM clipboard_item_formats
+                 WHERE clipboard_item_id = ?1 AND data_path != ''",
+            )?;
+            let paths = statement
+                .query_map([item_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            paths.into_iter().collect()
+        };
         transaction.execute(
             "UPDATE clipboard_items SET text = ?1 WHERE id = ?2",
             params![text, item_id],
@@ -1063,8 +1094,27 @@ impl ClipboardHistory {
             "DELETE FROM clipboard_item_formats WHERE clipboard_item_id = ?1",
             [item_id],
         )?;
+        let mut purged_asset_paths = Vec::new();
+        for path in candidate_assets {
+            let still_referenced = transaction.query_row(
+                "SELECT
+                    EXISTS(SELECT 1 FROM clipboard_items
+                           WHERE image_path = ?1 OR source_process_icon_path = ?1)
+                    OR EXISTS(SELECT 1 FROM clipboard_item_formats WHERE data_path = ?1)",
+                [&path],
+                |row| row.get::<_, i64>(0),
+            )? != 0;
+            if !still_referenced {
+                purged_asset_paths.push(path);
+            }
+        }
+        purged_asset_paths.sort();
         transaction.commit()?;
-        self.item_by_id(item_id)
+        let item = self.item_by_id(item_id)?;
+        Ok(ClipboardTextUpdateReport {
+            item,
+            purged_asset_paths,
+        })
     }
 
     pub fn native_formats(
@@ -2119,6 +2169,98 @@ mod tests {
             history.update_text(image_item.id, "not allowed"),
             Err(ClipboardHistoryError::UnsupportedEdit(id)) if id == image_item.id
         ));
+    }
+
+    #[test]
+    fn update_text_reports_only_unreferenced_native_format_assets() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let database = directory.path().join("clipboard.db");
+        let mut history = ClipboardHistory::open(&database).expect("open history");
+
+        let CaptureOutcome::Inserted(first) = history
+            .capture(TextCapture {
+                text: "first rich text".into(),
+                native_formats: vec![
+                    ClipboardNativeFormat {
+                        format_id: 49_152,
+                        format_name: "HTML Format".into(),
+                        data_path: "C:/formats/unique.bin".into(),
+                        size_bytes: 64,
+                        sort_order: 0,
+                    },
+                    ClipboardNativeFormat {
+                        format_id: 49_153,
+                        format_name: "Rich Text Format".into(),
+                        data_path: "C:/formats/shared.bin".into(),
+                        size_bytes: 96,
+                        sort_order: 1,
+                    },
+                    ClipboardNativeFormat {
+                        format_id: 49_154,
+                        format_name: "Custom Deleted Ref".into(),
+                        data_path: "C:/formats/soft_deleted_ref.bin".into(),
+                        size_bytes: 32,
+                        sort_order: 2,
+                    },
+                ],
+                source: fixture_source(),
+                captured_at_unix_ms: 100,
+            })
+            .expect("capture first")
+        else {
+            panic!("first capture must insert");
+        };
+
+        let CaptureOutcome::Inserted(_second) = history
+            .capture(TextCapture {
+                text: "second rich text".into(),
+                native_formats: vec![ClipboardNativeFormat {
+                    format_id: 49_153,
+                    format_name: "Rich Text Format".into(),
+                    data_path: "C:/formats/shared.bin".into(),
+                    size_bytes: 96,
+                    sort_order: 0,
+                }],
+                source: fixture_source(),
+                captured_at_unix_ms: 200,
+            })
+            .expect("capture second")
+        else {
+            panic!("second capture must insert");
+        };
+
+        let CaptureOutcome::Inserted(soft_deleted_holder) = history
+            .capture(TextCapture {
+                text: "recoverable deleted item".into(),
+                native_formats: vec![ClipboardNativeFormat {
+                    format_id: 49_154,
+                    format_name: "Custom Deleted Ref".into(),
+                    data_path: "C:/formats/soft_deleted_ref.bin".into(),
+                    size_bytes: 32,
+                    sort_order: 0,
+                }],
+                source: fixture_source(),
+                captured_at_unix_ms: 250,
+            })
+            .expect("capture third")
+        else {
+            panic!("third capture must insert");
+        };
+        history
+            .soft_delete(soft_deleted_holder.id, 300)
+            .expect("soft delete third");
+
+        let report = history
+            .update_text_with_purged_assets(first.id, "edited first plain text")
+            .expect("edit first text");
+        assert_eq!(report.item.text, "edited first plain text");
+        assert_eq!(report.purged_asset_paths, vec!["C:/formats/unique.bin"]);
+        assert!(
+            history
+                .native_formats(first.id)
+                .expect("formats")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3384,7 +3526,8 @@ mod tests {
                 1 => "image",
                 _ => "files",
             };
-            let content_match = content_type == "text" && index % 11 == 0;
+            let content_match = (content_type == "text" && index % 11 == 0)
+                || (content_type == "files" && index % 17 == 1);
             let metadata_match = !content_match && index % 17 == 1;
             if content_match {
                 content_matches += 1;
@@ -3417,7 +3560,7 @@ mod tests {
                     String::new(),
                     0,
                     0,
-                    if metadata_match {
+                    if content_match {
                         format!("[\"C:/benchmark/query-marker-file-{index}.txt\"]")
                     } else {
                         format!("[\"C:/benchmark/file-{index}.txt\"]")
@@ -3476,6 +3619,7 @@ mod tests {
                    ))
                    AND (?4 = ''
                         OR instr(lower(text), lower(?4)) > 0
+                        OR (content_type = 'files' AND instr(lower(file_paths_json), lower(?4)) > 0)
                         OR (?5 = 1 AND (
                             instr(lower(image_path), lower(?4)) > 0
                             OR instr(lower(file_paths_json), lower(?4)) > 0

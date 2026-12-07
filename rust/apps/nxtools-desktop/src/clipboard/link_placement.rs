@@ -72,6 +72,26 @@ impl ClipboardApplication {
         total_rows: usize,
         cx: &mut Context<Self>,
     ) {
+        self.request_link_panel_height_change(source, total_rows, true, "expand", cx);
+    }
+
+    pub(crate) fn request_link_panel_collapse(
+        &mut self,
+        source: AnyWindowHandle,
+        total_rows: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_link_panel_height_change(source, total_rows, false, "collapse", cx);
+    }
+
+    fn request_link_panel_height_change(
+        &mut self,
+        source: AnyWindowHandle,
+        total_rows: usize,
+        expanded: bool,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         if self.link_panel.window != Some(source)
             || self.pending_link_placement.is_some()
             || self.link_panel.native_window_handle == 0
@@ -92,7 +112,7 @@ impl ClipboardApplication {
             size(
                 px(crate::tools::link_panel::LINK_PANEL_WIDTH),
                 px(crate::tools::link_panel::link_panel_height(
-                    total_rows, true,
+                    total_rows, expanded,
                 )),
             ),
             placement.work_area,
@@ -119,7 +139,7 @@ impl ClipboardApplication {
                 bounds.size.height.into(),
             ),
         });
-        info!(event = "tools.link_panel.presentation_accepted", correlation_id = %operation, reason = "expand");
+        info!(event = "tools.link_panel.presentation_accepted", correlation_id = %operation, reason);
         self.send_link_placement_command(
             PlatformCommand::SetWindowBounds(SetWindowBoundsCommand {
                 window_handle: native,

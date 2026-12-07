@@ -85,19 +85,11 @@ package = "gpui-pre-util"
 version = "0.25.1"
 features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
-    "pnm",
-    "qoi",
     "rayon",
-    "tga",
-    "tiff",
     "webp",
 ]
 default-features = false
@@ -177,6 +169,7 @@ features = [
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Hlsl",
     "Win32_Media",

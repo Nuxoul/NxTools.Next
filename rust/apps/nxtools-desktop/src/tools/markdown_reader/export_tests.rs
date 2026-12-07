@@ -21,3 +21,34 @@ fn markdown_reader_html_export_is_offline_and_does_not_write_source() {
         src
     );
 }
+
+#[test]
+fn markdown_reader_large_gfm_table_exports_linearly_with_alignments_and_xss_safety() {
+    let dir = tempfile::tempdir().expect("create large table export dir");
+    let path = dir.path().join("large-table.md");
+    let mut src = String::from(
+        "# 大表格导出\n\n```markdown\n| Not | Table |\n| --- | --- |\n| raw | code |\n```\n\n| Key | Value | Notes |\n| :--- | :---: | ---: |\n",
+    );
+    for row in 0..800 {
+        src.push_str(&format!(
+            "| row-{row} | **val-{row}** | note \\| {row} |\n"
+        ));
+    }
+    src.push_str("| xss | <script>alert(1)</script> | safe |\n\n## 尾节\n");
+    std::fs::write(&path, &src).expect("write large table fixture");
+
+    let started = std::time::Instant::now();
+    let html = standalone(&path, &src).expect("export large GFM table HTML");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "800-row table HTML export must run in linear time (took {elapsed:?})"
+    );
+    assert!(html.contains("<table><thead><tr><th align=\"left\">Key</th><th align=\"center\">Value</th><th align=\"right\">Notes</th></tr></thead><tbody>"));
+    assert!(html.contains("row-0"));
+    assert!(html.contains("<strong>val-799</strong>"));
+    assert!(html.contains("note | 799"));
+    assert!(html.contains("<h2 id=\"尾节\">尾节</h2>"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("| Not | Table |"), "fenced table code stays inside code block");
+}

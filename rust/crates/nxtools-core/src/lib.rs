@@ -602,6 +602,8 @@ const fn default_close_to_tray() -> bool {
 pub struct NetworkSettings {
     #[serde(default)]
     pub proxy: NetworkProxySettings,
+    #[serde(default)]
+    pub site_rules: Vec<NetworkSiteProxyRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -631,6 +633,55 @@ pub enum NetworkProxyMode {
     Direct,
     System,
     ManualHttp,
+    ManualSocks5,
+}
+
+impl NetworkProxyMode {
+    pub const fn is_manual(self) -> bool {
+        matches!(self, Self::ManualHttp | Self::ManualSocks5)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkSiteProxyAction {
+    #[default]
+    Direct,
+    UseProxy,
+    System,
+}
+
+impl NetworkSiteProxyAction {
+    pub const ALL: [Self; 3] = [Self::Direct, Self::UseProxy, Self::System];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "直连",
+            Self::UseProxy => "走手动代理",
+            Self::System => "走系统代理",
+        }
+    }
+
+    pub const fn diagnostic_name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::UseProxy => "use_proxy",
+            Self::System => "system",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSiteProxyRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub action: NetworkSiteProxyAction,
+    #[serde(default = "default_site_proxy_rule_enabled")]
+    pub enabled: bool,
+}
+
+const fn default_site_proxy_rule_enabled() -> bool {
+    true
 }
 
 const fn default_network_proxy_port() -> u16 {
@@ -640,15 +691,43 @@ const fn default_network_proxy_port() -> u16 {
 impl NetworkSettings {
     pub fn normalize(&mut self) {
         self.proxy.host = self.proxy.host.trim().to_owned();
+        for rule in &mut self.site_rules {
+            rule.pattern = normalize_site_proxy_pattern(&rule.pattern);
+        }
+    }
+
+    pub fn requires_manual_proxy(&self) -> bool {
+        self.proxy.mode.is_manual()
+            || self
+                .site_rules
+                .iter()
+                .any(|rule| rule.enabled && rule.action == NetworkSiteProxyAction::UseProxy)
     }
 
     pub fn validate(&self) -> std::result::Result<(), String> {
-        if self.proxy.mode != NetworkProxyMode::ManualHttp {
+        let mut seen_patterns = std::collections::HashSet::new();
+        for rule in &self.site_rules {
+            let pattern = normalize_site_proxy_pattern(&rule.pattern);
+            if !valid_site_proxy_pattern(&pattern) {
+                return Err(
+                    "站点代理规则域名无效，请使用精确域名（example.com）或通配符（*.example.com）"
+                        .into(),
+                );
+            }
+            if !seen_patterns.insert(pattern) {
+                return Err("站点代理规则存在重复域名，请删除重复项".into());
+            }
+        }
+        if !self.requires_manual_proxy() {
             return Ok(());
         }
         let host = self.proxy.host.as_str();
         if host.is_empty() {
-            return Err("手动代理缺少服务器地址".into());
+            return Err(if self.proxy.mode.is_manual() {
+                "手动代理缺少服务器地址".into()
+            } else {
+                "存在「走手动代理」的站点规则，请填写手动代理服务器地址和端口".into()
+            });
         }
         if !valid_proxy_host(host) {
             return Err("手动代理服务器地址无效".into());
@@ -660,10 +739,33 @@ impl NetworkSettings {
     }
 }
 
-fn valid_proxy_host(host: &str) -> bool {
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return true;
+pub fn normalize_site_proxy_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        format!("*.{}", rest.trim_end_matches('.'))
+    } else {
+        trimmed.trim_end_matches('.').to_owned()
     }
+}
+
+pub fn valid_site_proxy_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 253 {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.is_empty() || suffix.contains('*') {
+            return false;
+        }
+        valid_dns_hostname(suffix)
+    } else {
+        if pattern.contains('*') {
+            return false;
+        }
+        valid_proxy_host(pattern)
+    }
+}
+
+fn valid_dns_hostname(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.split('.').all(|label| {
@@ -675,6 +777,13 @@ fn valid_proxy_host(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+fn valid_proxy_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    valid_dns_hostname(host)
 }
 
 pub const DEFAULT_DOWNLOAD_USER_AGENT: &str =
@@ -710,6 +819,8 @@ pub struct DownloadSettings {
     pub task_list_sort: Option<String>,
     #[serde(default)]
     pub task_list_sort_descending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_list_visible_columns: Option<Vec<String>>,
     #[serde(default)]
     pub double_click_action: DownloadRowDoubleClickActionSettings,
     #[serde(default)]
@@ -736,12 +847,74 @@ pub struct DownloadSettings {
     pub completion_sound_enabled: bool,
     #[serde(default)]
     pub open_directory_on_completion: bool,
+    #[serde(default)]
+    pub auto_extract_archives_on_completion: bool,
     #[serde(default = "default_true")]
     pub task_removal_deletes_file: bool,
     #[serde(default)]
     pub taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings,
     #[serde(default)]
     pub background_speed_limit: BackgroundDownloadLimitSettings,
+    #[serde(default)]
+    pub aria2_rpc: DownloadAria2RpcSettings,
+}
+
+pub const DEFAULT_ARIA2_RPC_PORT: u16 = 6800;
+pub const MIN_ARIA2_RPC_PORT: u16 = 1024;
+pub const MIN_ARIA2_RPC_SECRET_LEN: usize = 8;
+pub const MAX_ARIA2_RPC_SECRET_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadAria2RpcSettings {
+    pub enabled: bool,
+    pub port: u16,
+    pub secret: String,
+    pub allow_origin_all: bool,
+}
+
+impl Default for DownloadAria2RpcSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_ARIA2_RPC_PORT,
+            secret: String::new(),
+            allow_origin_all: false,
+        }
+    }
+}
+
+impl DownloadAria2RpcSettings {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.port < MIN_ARIA2_RPC_PORT {
+            return Err(format!(
+                "aria2 RPC 端口必须在 {MIN_ARIA2_RPC_PORT}–65535 之间"
+            ));
+        }
+        if !is_valid_aria2_rpc_secret(&self.secret) {
+            return Err(format!(
+                "启用 aria2 RPC 时密钥不能为空，长度需在 {MIN_ARIA2_RPC_SECRET_LEN}–{MAX_ARIA2_RPC_SECRET_LEN} 个字符之间，且不能包含空白或控制字符"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates an aria2 RPC secret when the local RPC server is enabled.
+pub fn is_valid_aria2_rpc_secret(secret: &str) -> bool {
+    let len = secret.len();
+    (MIN_ARIA2_RPC_SECRET_LEN..=MAX_ARIA2_RPC_SECRET_LEN).contains(&len)
+        && !secret
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+/// Generates a 32-character high-entropy alphanumeric RPC secret from OS-backed UUIDv4 randomness.
+pub fn generate_aria2_rpc_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -856,6 +1029,7 @@ impl Default for DownloadSettings {
             double_click_action: DownloadRowDoubleClickActionSettings::OpenFile,
             task_list_sort: None,
             task_list_sort_descending: None,
+            task_list_visible_columns: None,
             ffmpeg_executable_path: String::new(),
             default_request_headers: default_download_request_headers(),
             default_cookie: String::new(),
@@ -868,9 +1042,11 @@ impl Default for DownloadSettings {
             show_completion_window: true,
             completion_sound_enabled: true,
             open_directory_on_completion: false,
+            auto_extract_archives_on_completion: false,
             task_removal_deletes_file: true,
             taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings::default(),
             background_speed_limit: BackgroundDownloadLimitSettings::default(),
+            aria2_rpc: DownloadAria2RpcSettings::default(),
         }
     }
 }
@@ -956,6 +1132,10 @@ impl DownloadSettings {
         {
             self.taskbar_progress_overlay.height = self.taskbar_progress_overlay.height.max(20);
         }
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        self.aria2_rpc.validate()
     }
 }
 
@@ -1205,17 +1385,44 @@ impl LinkPanelPosition {
     pub const ALL: [Self; 3] = [Self::TopLeft, Self::Center, Self::TopRight];
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum YenSymbolCurrency {
+    #[default]
+    #[serde(alias = "CNY")]
+    Cny,
+    #[serde(alias = "JPY")]
+    Jpy,
+}
+impl YenSymbolCurrency {
+    pub const ALL: [Self; 2] = [Self::Cny, Self::Jpy];
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Cny => "CNY",
+            Self::Jpy => "JPY",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cny => "人民币 (CNY)",
+            Self::Jpy => "日元 (JPY)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CurrencyConversionSettings {
     pub enabled: bool,
     pub target: String,
+    pub yen_symbol_currency: YenSymbolCurrency,
 }
 impl Default for CurrencyConversionSettings {
     fn default() -> Self {
         Self {
             enabled: false,
             target: "CNY".into(),
+            yen_symbol_currency: YenSymbolCurrency::Cny,
         }
     }
 }
@@ -1911,6 +2118,7 @@ impl AppConfig {
 
     pub fn update_download_settings(path: &Path, mut settings: DownloadSettings) -> Result<Self> {
         settings.normalize();
+        settings.validate().map_err(anyhow::Error::msg)?;
         Self::update_section(path, |config| config.download = settings)
     }
 
@@ -1923,6 +2131,7 @@ impl AppConfig {
         let mut baseline = baseline.clone();
         baseline.normalize();
         settings.normalize();
+        settings.validate().map_err(anyhow::Error::msg)?;
         Self::update_section(path, |config| {
             macro_rules! merge {
                 ($($field:ident).+) => {
@@ -1951,6 +2160,10 @@ impl AppConfig {
             merge!(task_removal_deletes_file);
             merge!(background_speed_limit.enabled);
             merge!(background_speed_limit.bytes_per_second);
+            merge!(aria2_rpc.enabled);
+            merge!(aria2_rpc.port);
+            merge!(aria2_rpc.secret);
+            merge!(aria2_rpc.allow_origin_all);
             merge!(taskbar_progress_overlay.enabled);
             merge!(taskbar_progress_overlay.anchor);
             merge!(taskbar_progress_overlay.offset_x);
@@ -2369,8 +2582,95 @@ mod tests {
         assert_eq!(config.network.proxy.mode, NetworkProxyMode::Direct);
         assert!(config.network.proxy.host.is_empty());
         assert_eq!(config.network.proxy.port, 8080);
+        assert!(config.network.site_rules.is_empty());
         assert!(!config.system.start_on_login_silently);
         assert!(config.system.close_to_tray);
+    }
+
+    #[test]
+    fn p1_network_settings_legacy_json_socks5_and_site_rules_roundtrip() {
+        let legacy: NetworkSettings = serde_json::from_str(
+            r#"{"proxy":{"mode":"manual_http","host":"127.0.0.1","port":7890}}"#,
+        )
+        .expect("legacy network settings without site_rules");
+        assert_eq!(legacy.proxy.mode, NetworkProxyMode::ManualHttp);
+        assert!(legacy.site_rules.is_empty());
+        assert!(legacy.validate().is_ok());
+
+        let mut settings = NetworkSettings {
+            proxy: NetworkProxySettings {
+                mode: NetworkProxyMode::ManualSocks5,
+                host: " 127.0.0.1 ".into(),
+                port: 1080,
+            },
+            site_rules: vec![
+                NetworkSiteProxyRule {
+                    pattern: "  *.Mirrors.Tuna.Tsinghua.Edu.CN. ".into(),
+                    action: NetworkSiteProxyAction::Direct,
+                    enabled: true,
+                },
+                NetworkSiteProxyRule {
+                    pattern: "GitHub.com".into(),
+                    action: NetworkSiteProxyAction::UseProxy,
+                    enabled: true,
+                },
+            ],
+        };
+        settings.normalize();
+        assert!(settings.validate().is_ok());
+        assert_eq!(
+            settings.site_rules[0].pattern,
+            "*.mirrors.tuna.tsinghua.edu.cn"
+        );
+        assert_eq!(settings.site_rules[1].pattern, "github.com");
+
+        let encoded = serde_json::to_string(&settings).expect("encode network settings");
+        let decoded: NetworkSettings =
+            serde_json::from_str(&encoded).expect("decode network settings");
+        assert_eq!(decoded, settings);
+
+        // Rule requiring manual proxy under Direct mode must reject empty host.
+        let missing_proxy = NetworkSettings {
+            proxy: NetworkProxySettings::default(),
+            site_rules: vec![NetworkSiteProxyRule {
+                pattern: "github.com".into(),
+                action: NetworkSiteProxyAction::UseProxy,
+                enabled: true,
+            }],
+        };
+        assert!(missing_proxy.validate().is_err());
+
+        // Invalid patterns and duplicates must be rejected.
+        for bad_pattern in ["", "https://github.com", "*.bad*.com", "a/b", "*"] {
+            let invalid = NetworkSettings {
+                proxy: NetworkProxySettings::default(),
+                site_rules: vec![NetworkSiteProxyRule {
+                    pattern: bad_pattern.into(),
+                    action: NetworkSiteProxyAction::Direct,
+                    enabled: true,
+                }],
+            };
+            assert!(
+                invalid.validate().is_err(),
+                "must reject invalid pattern: {bad_pattern}"
+            );
+        }
+        let duplicate = NetworkSettings {
+            proxy: NetworkProxySettings::default(),
+            site_rules: vec![
+                NetworkSiteProxyRule {
+                    pattern: "example.com".into(),
+                    action: NetworkSiteProxyAction::Direct,
+                    enabled: true,
+                },
+                NetworkSiteProxyRule {
+                    pattern: "EXAMPLE.COM".into(),
+                    action: NetworkSiteProxyAction::System,
+                    enabled: false,
+                },
+            ],
+        };
+        assert!(duplicate.validate().is_err());
     }
 
     #[test]
@@ -2423,6 +2723,7 @@ mod tests {
                 host: "  proxy.example.test  ".into(),
                 port: 3128,
             },
+            site_rules: Vec::new(),
         };
 
         settings.normalize();
@@ -2464,6 +2765,7 @@ mod tests {
                     host: "proxy.example.test".into(),
                     port: 8081,
                 },
+                site_rules: Vec::new(),
             },
         )
         .expect("update only network settings");
@@ -2503,6 +2805,7 @@ mod tests {
                 duplicate_strategy: DownloadDuplicateStrategySettings::AddNumbered,
                 task_list_sort: None,
                 task_list_sort_descending: None,
+                task_list_visible_columns: None,
                 double_click_action: DownloadRowDoubleClickActionSettings::OpenFile,
                 ffmpeg_executable_path: r"D:\Tools\ffmpeg.exe".into(),
                 default_request_headers: "X-Test: value".into(),
@@ -2516,9 +2819,11 @@ mod tests {
                 show_completion_window: false,
                 completion_sound_enabled: false,
                 open_directory_on_completion: true,
+                auto_extract_archives_on_completion: false,
                 task_removal_deletes_file: true,
                 taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings::default(),
                 background_speed_limit: Default::default(),
+                aria2_rpc: Default::default(),
             },
         )
         .expect("update only download settings");
@@ -3130,6 +3435,7 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: 7890,
                 },
+                site_rules: Vec::new(),
             },
         )
         .expect("save network settings");
@@ -3517,6 +3823,7 @@ mod currency_settings_tests {
             config.clipboard.currency_conversion = CurrencyConversionSettings {
                 enabled: true,
                 target: " cad ".into(),
+                ..Default::default()
             };
         })
         .expect("currency save");
@@ -3525,6 +3832,18 @@ mod currency_settings_tests {
         assert!(saved.clipboard.currency_conversion.enabled);
         assert!(!saved.system.close_to_tray);
         assert_eq!(saved.clipboard.storage_directory, "owned-root");
+        assert_eq!(
+            saved.clipboard.currency_conversion.yen_symbol_currency,
+            YenSymbolCurrency::Cny
+        );
+        let legacy_currency: CurrencyConversionSettings =
+            serde_json::from_str(r#"{"enabled":true,"target":"USD"}"#)
+                .expect("legacy json without yen_symbol_currency");
+        assert_eq!(legacy_currency.yen_symbol_currency, YenSymbolCurrency::Cny);
+        let jpy_currency: CurrencyConversionSettings =
+            serde_json::from_str(r#"{"enabled":true,"target":"CNY","yen_symbol_currency":"jpy"}"#)
+                .expect("jpy yen_symbol_currency");
+        assert_eq!(jpy_currency.yen_symbol_currency, YenSymbolCurrency::Jpy);
         fs::remove_dir_all(dir).expect("cleanup currency fixture");
     }
 }
@@ -3730,5 +4049,76 @@ mod ui_font_settings_tests {
             b"{broken"
         );
         fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn aria2_rpc_legacy_config_defaults_and_validation_reject_unsafe_settings() {
+        let mut legacy = serde_json::to_value(DownloadSettings::default()).expect("serialize");
+        legacy
+            .as_object_mut()
+            .expect("settings object")
+            .remove("aria2_rpc");
+        let parsed: DownloadSettings =
+            serde_json::from_value(legacy).expect("legacy download settings deserialize");
+        assert!(!parsed.aria2_rpc.enabled);
+        assert_eq!(parsed.aria2_rpc.port, DEFAULT_ARIA2_RPC_PORT);
+        assert!(parsed.aria2_rpc.secret.is_empty());
+        assert!(!parsed.aria2_rpc.allow_origin_all);
+        assert!(parsed.validate().is_ok());
+
+        let secret = generate_aria2_rpc_secret();
+        assert!(secret.len() >= 24);
+        assert!(secret.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert!(is_valid_aria2_rpc_secret(&secret));
+
+        let mut valid_enabled = DownloadSettings::default();
+        valid_enabled.aria2_rpc.enabled = true;
+        valid_enabled.aria2_rpc.port = 16800;
+        valid_enabled.aria2_rpc.secret = secret;
+        assert!(valid_enabled.validate().is_ok());
+
+        // Enabled with empty secret is rejected.
+        let mut empty_secret = valid_enabled.clone();
+        empty_secret.aria2_rpc.secret.clear();
+        assert!(empty_secret.validate().is_err());
+
+        // Enabled with short secret (< 8) or overlong secret (> 128) is rejected.
+        let mut short_secret = valid_enabled.clone();
+        short_secret.aria2_rpc.secret = "short77".into();
+        assert!(short_secret.validate().is_err());
+
+        let mut overlong_secret = valid_enabled.clone();
+        overlong_secret.aria2_rpc.secret = "a".repeat(MAX_ARIA2_RPC_SECRET_LEN + 1);
+        assert!(overlong_secret.validate().is_err());
+
+        // Enabled with port < 1024 is rejected.
+        for bad_port in [0u16, 80, 1023] {
+            let mut bad = valid_enabled.clone();
+            bad.aria2_rpc.port = bad_port;
+            assert!(bad.validate().is_err(), "port {bad_port} must be rejected");
+        }
+
+        // Enabled with whitespace or control chars in secret is rejected.
+        for bad_secret in [
+            "secret with space",
+            "secret\tvalue",
+            "secret\nvalue",
+            "secret\rvalue",
+            "secret\0value",
+            "secret\x7fvalue",
+        ] {
+            let mut bad = valid_enabled.clone();
+            bad.aria2_rpc.secret = bad_secret.into();
+            assert!(
+                bad.validate().is_err(),
+                "invalid secret {bad_secret:?} must be rejected"
+            );
+        }
+
+        // Disabled allows empty secret.
+        let mut disabled = DownloadSettings::default();
+        disabled.aria2_rpc.enabled = false;
+        disabled.aria2_rpc.secret.clear();
+        assert!(disabled.validate().is_ok());
     }
 }

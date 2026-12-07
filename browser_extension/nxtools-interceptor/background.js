@@ -32,38 +32,41 @@ if (typeof importScripts === "function") {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  createContextMenus();
+  createContextMenus(cachedSettings.contextMenuEnabled !== false);
   setBadge("", "#138a72");
+  void activeTab().then((tab) => {
+    if (tab?.id && /^https?:/i.test(tab.url || "")) {
+      void injectContentBridge(tab.id, tab.url || "");
+    }
+  });
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  createContextMenus();
+  createContextMenus(cachedSettings.contextMenuEnabled !== false);
   void ensurePersistentResourcesLoaded();
 });
 
 registerHeaderCapture();
-void getSettings();
+void getSettings().then((settings) => {
+  if (settings.contextMenuEnabled === false) {
+    createContextMenus(false);
+  }
+});
 void getCapturePaused();
 void ensurePersistentResourcesLoaded();
 void ensureDispositionNamesRestored();
 void restoreBrowserHandoffs();
-void activeTab().then((tab) => {
-  if (tab?.id && /^https?:/i.test(tab.url || "")) {
-    void injectContentBridge(tab.id, tab.url || "");
-  }
-});
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
   lastActiveTabId = activeInfo.tabId;
   schedulePersistResources();
-  void injectContentBridge(activeInfo.tabId);
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
   if (windowId !== chrome.windows.WINDOW_ID_NONE) {
     void activeTab().then((tab) => {
-      if (tab?.id && /^https?:/i.test(tab.url || "")) {
-        void injectContentBridge(tab.id, tab.url || "");
+      if (tab?.id) {
+        lastActiveTabId = tab.id;
       }
     });
   }
@@ -100,6 +103,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     loadDisabledSites(changes[STORAGE_DISABLED_SITES_KEY].newValue);
   }
 
+  if (changes.contextMenuEnabled) {
+    createContextMenus(changes.contextMenuEnabled.newValue !== false);
+  }
+
   if (!changes.mediaOverlayEnabled) {
     return;
   }
@@ -129,9 +136,6 @@ if (chrome.webNavigation?.onCommitted) {
   chrome.webNavigation.onCommitted.addListener((details) => {
     if (details.frameId === 0) {
       clearTab(details.tabId);
-      if (/^https?:\/\//i.test(details.url || "")) {
-        void injectContentBridge(details.tabId, details.url);
-      }
     }
 
     if (/^https?:\/\//i.test(details.url || "")) {
@@ -144,9 +148,10 @@ if (chrome.webNavigation?.onHistoryStateUpdated) {
   chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
     if (details.frameId === 0) {
       clearTabResources(details.tabId);
-      if (/^https?:\/\//i.test(details.url || "")) {
-        void injectContentBridge(details.tabId, details.url);
-      }
+      void sendMessageToTab(details.tabId, {
+        type: "background_page_navigated",
+        href: details.url || ""
+      });
     }
 
     if (/^https?:\/\//i.test(details.url || "")) {

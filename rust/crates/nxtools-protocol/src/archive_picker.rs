@@ -1,6 +1,8 @@
 //! Owned, bounded ordinary native dialogs; a selection grants no execution authority.
 use crate::{
-    archive_job::{valid_job_name, valid_job_path},
+    archive_job::{
+        MAX_ARCHIVE_SOURCE_PATHS, MAX_ARCHIVE_SOURCE_UTF8_BYTES, valid_job_name, valid_job_path,
+    },
     archive_read::ArchiveReadError,
 };
 use serde::{Deserialize, Serialize};
@@ -69,9 +71,9 @@ impl ArchivePickerResult {
             || self.operation_id.is_nil()
             || self.session_id.is_nil()
             || self.generation == 0
-            || self.paths.len() > 32
+            || self.paths.len() > MAX_ARCHIVE_SOURCE_PATHS
             || self.paths.iter().any(|p| !valid_job_path(p))
-            || self.paths.iter().map(String::len).sum::<usize>() > 131072
+            || self.paths.iter().map(String::len).sum::<usize>() > MAX_ARCHIVE_SOURCE_UTF8_BYTES
             || (self.cancelled || self.code.is_some()) && !self.paths.is_empty()
             || self.cancelled && self.code.is_some()
             || self.code.as_ref().is_some_and(|c| {

@@ -7,6 +7,7 @@ use crate::ui::typography::{
 };
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::IconName;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::input::{
     InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
@@ -15,9 +16,11 @@ use gpui_kit::component::marker::{Marker, MarkerAlignment, MarkerContent, Marker
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::resize_handle;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
-use gpui_kit::{Axis, DragMoveEvent, MouseDownEvent, Pixels, Point};
+use gpui_kit::{Axis, ClipboardItem, DragMoveEvent, MouseDownEvent, Pixels, Point};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 struct ResizeDownloadDetail {
@@ -170,6 +173,12 @@ pub(crate) fn download_row_transfer_presentation(
     }
 }
 
+pub(crate) struct DownloadRowDragCandidate {
+    pub(crate) task_id: DownloadTaskId,
+    pub(crate) origin: gpui_kit::Point<gpui_kit::Pixels>,
+    pub(crate) visible_task_ids: Arc<Vec<DownloadTaskId>>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DownloadContextCapabilities {
     pub(crate) resume_targets: Vec<DownloadTaskId>,
@@ -184,6 +193,10 @@ pub(crate) struct DownloadContextCapabilities {
     pub(crate) queue_bottom: bool,
     pub(crate) can_remove: bool,
     pub(crate) single_artifact: Option<DownloadTaskId>,
+    pub(crate) single_archive_artifact: Option<DownloadTaskId>,
+    pub(crate) single_replace_url: Option<DownloadTaskId>,
+    pub(crate) single_move_directory: Option<DownloadTaskId>,
+    pub(crate) single_rename_file: Option<DownloadTaskId>,
     pub(crate) selected_known_bytes: u128,
     pub(crate) selected_unknown_sizes: usize,
 }
@@ -191,8 +204,12 @@ pub(crate) struct DownloadContextCapabilities {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DownloadContextMenuPlan {
     pub(crate) artifact: bool,
+    pub(crate) archive_artifact: bool,
     pub(crate) copy_url: bool,
     pub(crate) task_window: bool,
+    pub(crate) replace_url: bool,
+    pub(crate) move_directory: bool,
+    pub(crate) rename_file: bool,
     pub(crate) resume: bool,
     pub(crate) retry: bool,
     pub(crate) redownload: bool,
@@ -205,6 +222,32 @@ pub(crate) struct DownloadContextMenuPlan {
     pub(crate) remove: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum DownloadFileHashPhase {
+    #[default]
+    Idle,
+    Computing,
+    Ready(crate::downloads::file_hash::FileHashDigest),
+    Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DownloadFileHashState {
+    pub(crate) task_id: Option<DownloadTaskId>,
+    pub(crate) final_path: Option<PathBuf>,
+    pub(crate) generation: u64,
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
+    pub(crate) phase: DownloadFileHashPhase,
+    pub(crate) copied_algorithm: Option<crate::downloads::file_hash::ChecksumAlgorithm>,
+}
+
+pub(crate) struct DownloadVerificationHashView {
+    pub(crate) phase: DownloadFileHashPhase,
+    pub(crate) expected_input: gpui_kit::Entity<InputState>,
+    pub(crate) expected_value: String,
+    pub(crate) copied_algorithm: Option<crate::downloads::file_hash::ChecksumAlgorithm>,
+}
+
 pub(crate) struct DownloadDetailView<'a> {
     pub(crate) task: &'a DownloadEngineTask,
     pub(crate) detail: Option<&'a DownloadTaskDetail>,
@@ -215,6 +258,7 @@ pub(crate) struct DownloadDetailView<'a> {
     pub(crate) drag_start_y: Rc<Cell<Pixels>>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) main_window: Entity<MainWindow>,
+    pub(crate) file_hash: Option<DownloadVerificationHashView>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -275,6 +319,165 @@ impl DownloadSortKey {
 pub(crate) struct DownloadSortState {
     pub(crate) key: DownloadSortKey,
     pub(crate) descending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DownloadListColumn {
+    Name,
+    Category,
+    Progress,
+    Status,
+    Created,
+    SavePath,
+    CompletedAt,
+    Duration,
+}
+
+impl DownloadListColumn {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Name,
+        Self::Category,
+        Self::Progress,
+        Self::Status,
+        Self::Created,
+        Self::SavePath,
+        Self::CompletedAt,
+        Self::Duration,
+    ];
+
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Category => "category",
+            Self::Progress => "progress",
+            Self::Status => "status",
+            Self::Created => "created",
+            Self::SavePath => "save_path",
+            Self::CompletedAt => "completed_at",
+            Self::Duration => "duration",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Category => "分类",
+            Self::Progress => "进度 / 速度 / 剩余",
+            Self::Status => "状态",
+            Self::Created => "添加时间",
+            Self::SavePath => "保存路径",
+            Self::CompletedAt => "完成时间",
+            Self::Duration => "耗时",
+        }
+    }
+
+    pub(crate) const fn is_required(self) -> bool {
+        matches!(self, Self::Name | Self::Status)
+    }
+
+    pub(crate) const fn width(self) -> Option<f32> {
+        match self {
+            Self::Name => None,
+            Self::Category => Some(DOWNLOAD_CATEGORY_COLUMN_WIDTH),
+            Self::Progress => Some(DOWNLOAD_PROGRESS_COLUMN_WIDTH),
+            Self::Status => Some(DOWNLOAD_STATUS_COLUMN_WIDTH),
+            Self::Created => Some(DOWNLOAD_CREATED_COLUMN_WIDTH),
+            Self::SavePath => Some(DOWNLOAD_SAVE_PATH_COLUMN_WIDTH),
+            Self::CompletedAt => Some(DOWNLOAD_COMPLETED_COLUMN_WIDTH),
+            Self::Duration => Some(DOWNLOAD_DURATION_COLUMN_WIDTH),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadListColumnConfig {
+    pub(crate) category: bool,
+    pub(crate) progress: bool,
+    pub(crate) created: bool,
+    pub(crate) save_path: bool,
+    pub(crate) completed_at: bool,
+    pub(crate) duration: bool,
+}
+
+impl Default for DownloadListColumnConfig {
+    fn default() -> Self {
+        Self {
+            category: true,
+            progress: true,
+            created: true,
+            save_path: false,
+            completed_at: false,
+            duration: false,
+        }
+    }
+}
+
+impl DownloadListColumnConfig {
+    pub(crate) fn from_saved(saved: Option<&[String]>) -> Self {
+        let Some(saved) = saved else {
+            return Self::default();
+        };
+        let has = |id: &str| saved.iter().any(|entry| entry == id);
+        Self {
+            category: has(DownloadListColumn::Category.id()),
+            progress: has(DownloadListColumn::Progress.id()),
+            created: has(DownloadListColumn::Created.id()),
+            save_path: has(DownloadListColumn::SavePath.id()),
+            completed_at: has(DownloadListColumn::CompletedAt.id()),
+            duration: has(DownloadListColumn::Duration.id()),
+        }
+    }
+
+    pub(crate) fn to_saved(self) -> Vec<String> {
+        DownloadListColumn::ALL
+            .into_iter()
+            .filter(|column| self.is_visible(*column))
+            .map(|column| column.id().to_owned())
+            .collect()
+    }
+
+    pub(crate) const fn is_visible(self, column: DownloadListColumn) -> bool {
+        match column {
+            DownloadListColumn::Name | DownloadListColumn::Status => true,
+            DownloadListColumn::Category => self.category,
+            DownloadListColumn::Progress => self.progress,
+            DownloadListColumn::Created => self.created,
+            DownloadListColumn::SavePath => self.save_path,
+            DownloadListColumn::CompletedAt => self.completed_at,
+            DownloadListColumn::Duration => self.duration,
+        }
+    }
+
+    pub(crate) fn set_visible(&mut self, column: DownloadListColumn, visible: bool) -> bool {
+        if column.is_required() || self.is_visible(column) == visible {
+            return false;
+        }
+        match column {
+            DownloadListColumn::Name | DownloadListColumn::Status => return false,
+            DownloadListColumn::Category => self.category = visible,
+            DownloadListColumn::Progress => self.progress = visible,
+            DownloadListColumn::Created => self.created = visible,
+            DownloadListColumn::SavePath => self.save_path = visible,
+            DownloadListColumn::CompletedAt => self.completed_at = visible,
+            DownloadListColumn::Duration => self.duration = visible,
+        }
+        true
+    }
+}
+
+pub(crate) fn format_download_task_duration(task: &DownloadEngineTask) -> String {
+    if let Some(stats) = task.task.transfer_statistics()
+        && stats.active_download_ms > 0
+    {
+        return format_duration((stats.active_download_ms / 1000).max(1));
+    }
+    if let Some(completed_at) = task.task.completed_at_unix_ms() {
+        let elapsed_ms = completed_at.saturating_sub(task.task.created_at_unix_ms());
+        if elapsed_ms > 0 {
+            return format_duration(((elapsed_ms as u64) / 1000).max(1));
+        }
+    }
+    "—".into()
 }
 
 pub(crate) fn download_task_name(task: &DownloadEngineTask) -> &str {
@@ -777,6 +980,33 @@ pub(crate) fn download_context_capabilities(
             .filter(|task| task.task.status() == DownloadStatus::Completed)
             .filter(|task| task.has_final_artifact)
             .map(|task| task.task.id()),
+        single_archive_artifact: (selected_tasks.len() == 1)
+            .then(|| selected_tasks[0])
+            .filter(|task| {
+                crate::downloads::archive_handoff::completed_archive_artifact_path(task).is_some()
+            })
+            .map(|task| task.task.id()),
+        single_replace_url: (selected_tasks.len() == 1)
+            .then(|| selected_tasks[0])
+            .filter(|task| {
+                task.task.request().media.is_none()
+                    && !task.queue_eligible
+                    && matches!(
+                        task.task.status(),
+                        DownloadStatus::Failed | DownloadStatus::Paused
+                    )
+            })
+            .map(|task| task.task.id()),
+        single_move_directory: (selected_tasks.len() == 1)
+            .then(|| selected_tasks[0])
+            .filter(|task| {
+                crate::downloads::task_mutation_ui::can_move_task_directory_snapshot(task)
+            })
+            .map(|task| task.task.id()),
+        single_rename_file: (selected_tasks.len() == 1)
+            .then(|| selected_tasks[0])
+            .filter(|task| crate::downloads::task_mutation_ui::can_rename_task_file_snapshot(task))
+            .map(|task| task.task.id()),
     }
 }
 
@@ -810,8 +1040,12 @@ pub(crate) fn download_context_menu_plan(
     let artifact = capabilities.single_artifact.is_some();
     DownloadContextMenuPlan {
         artifact,
+        archive_artifact: selected_count == 1 && capabilities.single_archive_artifact.is_some(),
         copy_url: selected_count > 0,
         task_window: selected_count == 1,
+        replace_url: selected_count == 1 && capabilities.single_replace_url.is_some(),
+        move_directory: selected_count == 1 && capabilities.single_move_directory.is_some(),
+        rename_file: selected_count == 1 && capabilities.single_rename_file.is_some(),
         resume: !capabilities.resume_targets.is_empty(),
         retry: !capabilities.retry_targets.is_empty(),
         redownload: !capabilities.redownload_targets.is_empty(),
@@ -826,7 +1060,137 @@ pub(crate) fn download_context_menu_plan(
 }
 
 impl MainWindow {
+    pub(crate) fn cancel_download_file_hash(&mut self) {
+        if let Some(flag) = self.download_file_hash.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.download_file_hash.generation =
+            self.download_file_hash.generation.wrapping_add(1).max(1);
+        self.download_file_hash.task_id = None;
+        self.download_file_hash.final_path = None;
+        self.download_file_hash.phase = DownloadFileHashPhase::Idle;
+        self.download_file_hash.copied_algorithm = None;
+    }
+
+    pub(crate) fn start_download_file_hash(
+        &mut self,
+        task_id: DownloadTaskId,
+        final_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_download_file_hash();
+        let generation = self.download_file_hash.generation.wrapping_add(1).max(1);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let correlation_id = uuid::Uuid::new_v4();
+        let started = std::time::Instant::now();
+        self.download_file_hash.task_id = Some(task_id);
+        self.download_file_hash.final_path = Some(final_path.clone());
+        self.download_file_hash.generation = generation;
+        self.download_file_hash.cancel_flag = Some(cancel_flag.clone());
+        self.download_file_hash.phase = DownloadFileHashPhase::Computing;
+        self.download_file_hash.copied_algorithm = None;
+        info!(
+            event = "download.verification.hash_started",
+            %correlation_id,
+            task_id = %task_id.as_uuid(),
+            generation,
+            "download local file hash calculation started"
+        );
+        cx.notify();
+
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = background
+                .spawn(async move {
+                    crate::downloads::file_hash::compute_file_hashes(&final_path, &cancel_flag)
+                })
+                .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = this.update(cx, |this, cx| {
+                if this.download_file_hash.generation != generation
+                    || this.download_file_hash.task_id != Some(task_id)
+                {
+                    info!(
+                        event = "download.verification.hash_discarded",
+                        %correlation_id,
+                        task_id = %task_id.as_uuid(),
+                        generation,
+                        elapsed_ms,
+                        "discarded stale download file hash result"
+                    );
+                    return;
+                }
+                this.download_file_hash.cancel_flag = None;
+                match result {
+                    Ok(digest) => {
+                        info!(
+                            event = "download.verification.hash_completed",
+                            %correlation_id,
+                            task_id = %task_id.as_uuid(),
+                            generation,
+                            bytes_read = digest.bytes_read,
+                            elapsed_ms,
+                            "download local file hash calculation completed"
+                        );
+                        this.download_file_hash.phase = DownloadFileHashPhase::Ready(digest);
+                    }
+                    Err(crate::downloads::file_hash::FileHashError::Cancelled) => {
+                        info!(
+                            event = "download.verification.hash_cancelled",
+                            %correlation_id,
+                            task_id = %task_id.as_uuid(),
+                            generation,
+                            elapsed_ms,
+                            "download local file hash calculation cancelled"
+                        );
+                        this.download_file_hash.phase = DownloadFileHashPhase::Idle;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "download.verification.hash_failed",
+                            %correlation_id,
+                            task_id = %task_id.as_uuid(),
+                            generation,
+                            error_code = error.diagnostic_code(),
+                            elapsed_ms,
+                            "download local file hash calculation failed"
+                        );
+                        this.download_file_hash.phase =
+                            DownloadFileHashPhase::Failed(error.user_message());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_download_file_hash(
+        &mut self,
+        task_id: DownloadTaskId,
+        algorithm: crate::downloads::file_hash::ChecksumAlgorithm,
+        cx: &mut Context<Self>,
+    ) {
+        if self.download_file_hash.task_id != Some(task_id) {
+            return;
+        }
+        let DownloadFileHashPhase::Ready(digest) = &self.download_file_hash.phase else {
+            return;
+        };
+        let value = digest.value(algorithm).to_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.download_file_hash.copied_algorithm = Some(algorithm);
+        info!(
+            event = "download.verification.hash_copied",
+            task_id = %task_id.as_uuid(),
+            algorithm = algorithm.diagnostic_name(),
+            "download local file hash copied to clipboard"
+        );
+        cx.notify();
+    }
+
     pub(crate) fn retire_download_detail_scope(&mut self, cx: &mut Context<Self>) {
+        self.cancel_download_file_hash();
         if let Some(scope) = self.download_detail_scope.take() {
             scope.retire();
             let application = self.downloads.clone();
@@ -870,6 +1234,160 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(crate) fn clear_download_row_drag(&mut self) {
+        self.download_row_drag_candidate = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_download_drag_hwnd_for_test(&mut self, hwnd: i64) {
+        self.download_drag_hwnd_override = Some(hwnd);
+    }
+
+    fn take_download_row_drag_click_suppression(&mut self) -> bool {
+        std::mem::take(&mut self.download_row_drag_suppress_click)
+    }
+
+    fn begin_download_row_drag_candidate(
+        &mut self,
+        task_id: DownloadTaskId,
+        visible_task_ids: Arc<Vec<DownloadTaskId>>,
+        eligible: bool,
+        event: &gpui_kit::MouseDownEvent,
+    ) {
+        self.download_row_drag_suppress_click = false;
+        if eligible
+            && event.click_count == 1
+            && !event.modifiers.alt
+            && !event.modifiers.platform
+            && !event.modifiers.control
+            && !event.modifiers.shift
+        {
+            self.download_row_drag_candidate = Some(DownloadRowDragCandidate {
+                task_id,
+                origin: event.position,
+                visible_task_ids,
+            });
+        } else {
+            self.download_row_drag_candidate = None;
+        }
+    }
+
+    fn advance_download_row_drag(
+        &mut self,
+        event: &gpui_kit::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(candidate) = self.download_row_drag_candidate.as_ref() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.download_row_drag_candidate = None;
+            return;
+        }
+        let dx = f32::from(event.position.x - candidate.origin.x).abs();
+        let dy = f32::from(event.position.y - candidate.origin.y).abs();
+        if dx < 4.0 && dy < 4.0 {
+            return;
+        }
+        let candidate = self
+            .download_row_drag_candidate
+            .take()
+            .expect("active drag candidate");
+        self.download_row_drag_suppress_click = true;
+        let targets = if self.selected_download_tasks.contains(&candidate.task_id) {
+            candidate
+                .visible_task_ids
+                .iter()
+                .filter(|id| self.selected_download_tasks.contains(id))
+                .copied()
+                .collect::<Vec<_>>()
+        } else {
+            update_download_selection(
+                &mut self.selected_download_tasks,
+                &mut self.selected_download_task,
+                &mut self.download_selection_anchor,
+                candidate.visible_task_ids.as_ref(),
+                candidate.task_id,
+                false,
+                false,
+            );
+            if self
+                .download_detail_scope
+                .as_ref()
+                .is_some_and(|scope| Some(scope.task_id()) != self.selected_download_task)
+            {
+                self.retire_download_detail_scope(cx);
+            }
+            cx.notify();
+            vec![candidate.task_id]
+        };
+        #[cfg(test)]
+        let source_window_handle = self
+            .download_drag_hwnd_override
+            .or_else(|| crate::ui::native_window_handle(window))
+            .unwrap_or_default();
+        #[cfg(not(test))]
+        let source_window_handle = crate::ui::native_window_handle(window).unwrap_or_default();
+        let Some((platform, notifications, paths)) = self
+            .downloads
+            .upgrade()
+            .and_then(|application| application.read(cx).prepare_task_files_drag(&targets))
+        else {
+            return;
+        };
+        let file_count = paths.len();
+        let (path, paths, prefer_move) = if file_count == 1 {
+            (
+                paths.into_iter().next().expect("single completed path"),
+                Vec::new(),
+                false,
+            )
+        } else {
+            (String::new(), paths, true)
+        };
+        match platform.send_command(nxtools_protocol::PlatformCommand::BeginFileDrag(
+            nxtools_protocol::BeginFileDragCommand {
+                path,
+                source_window_handle,
+                paths,
+                prefer_move,
+            },
+        )) {
+            Ok(correlation_id) => {
+                info!(
+                    event = "download.list.file_drag_requested",
+                    %correlation_id,
+                    file_count,
+                    prefer_move,
+                    source_window_handle,
+                    "download list native file drag requested"
+                );
+            }
+            Err(error) => {
+                let message = error.to_string();
+                tracing::warn!(
+                    event = "download.list.file_drag_rejected",
+                    file_count,
+                    prefer_move,
+                    source_window_handle,
+                    error = %message,
+                    "download list native file drag request rejected"
+                );
+                cx.defer(move |cx| {
+                    notifications.update(cx, |notifications, cx| {
+                        notifications.show_error(
+                            "download-list-file-drag",
+                            "无法开始拖拽文件",
+                            message,
+                            cx,
+                        );
+                    });
+                });
+            }
+        }
+    }
+
     fn finish_download_detail_resize(&mut self) {
         if let Some((correlation_id, started)) = self.download_detail_resize_gesture.take() {
             info!(
@@ -884,7 +1402,7 @@ impl MainWindow {
 
     pub(crate) fn render_downloads(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
@@ -1002,6 +1520,20 @@ impl MainWindow {
         } else {
             self.retire_download_detail_scope(cx);
         }
+        if self.download_hash_input_task != detail_task_id {
+            self.download_hash_input_task = detail_task_id;
+            if !self
+                .download_expected_hash_input
+                .read(cx)
+                .value()
+                .is_empty()
+            {
+                let expected_input = self.download_expected_hash_input.clone();
+                window.defer(cx, move |window, cx| {
+                    expected_input.update(cx, |input, cx| input.replace_all("", window, cx));
+                });
+            }
+        }
         let detail_tab = self.download_detail_tab;
         let detail_height = clamp_download_detail_height(
             self.download_detail_height,
@@ -1011,7 +1543,24 @@ impl MainWindow {
         let detail_scroll = self.download_detail_scroll.clone();
         let download_application = self.downloads.clone();
         let detail_main_window = main_window.clone();
+        let expected_hash_input = self.download_expected_hash_input.clone();
+        let expected_hash_value = self
+            .download_expected_hash_input
+            .read(cx)
+            .value()
+            .to_string();
         let selected_task_detail = selected_task.map(|task| {
+            let task_id = task.task.id();
+            let (hash_phase, copied_algorithm) = if self.download_file_hash.task_id == Some(task_id)
+                && self.download_file_hash.final_path == task.final_path
+            {
+                (
+                    self.download_file_hash.phase.clone(),
+                    self.download_file_hash.copied_algorithm,
+                )
+            } else {
+                (DownloadFileHashPhase::Idle, None)
+            };
             download_task_detail(
                 theme,
                 DownloadDetailView {
@@ -1024,6 +1573,12 @@ impl MainWindow {
                     drag_start_y: detail_drag_start_y,
                     scroll: detail_scroll,
                     main_window: detail_main_window,
+                    file_hash: Some(DownloadVerificationHashView {
+                        phase: hash_phase,
+                        expected_input: expected_hash_input,
+                        expected_value: expected_hash_value,
+                        copied_algorithm,
+                    }),
                 },
             )
             .into_any_element()
@@ -1034,6 +1589,7 @@ impl MainWindow {
         let virtual_indices = visible_tasks;
         let virtual_task_ids = Arc::new(visible_task_ids);
         let virtual_main_window = main_window.clone();
+        let download_columns = self.download_columns;
         #[cfg(test)]
         projection_tests::after_projection(cx);
         let task_list = uniform_list(
@@ -1044,6 +1600,7 @@ impl MainWindow {
                 projection_tests::observe_range(range.clone());
                 let application = this.downloads.upgrade();
                 let application = application.as_ref().map(|application| application.read(cx));
+                let row_columns = this.download_columns;
                 range
                     .filter_map(|index| {
                         let task = virtual_tasks.get(*virtual_indices.get(index)?)?;
@@ -1063,6 +1620,7 @@ impl MainWindow {
                                 application
                                     .and_then(|application| application.task_icon_path(task_id))
                                     .map(|path| path.to_path_buf()),
+                                row_columns,
                             )
                         })
                     })
@@ -1321,7 +1879,113 @@ impl MainWindow {
                                         },
                                     ),
                             ),
-                    ),
+                    )
+                    .child({
+                        let columns_main_window = main_window.clone();
+                        div()
+                            .debug_selector(|| "download-columns".into())
+                            .h(px(CONTROL_HEIGHT_ACTION))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .child(
+                                gpui_kit::component::popover::Popover::new(
+                                    "download-columns-popover",
+                                )
+                                .anchor(gpui_kit::Anchor::TopRight)
+                                .trigger(
+                                    action_button("download-columns-trigger", "显示列")
+                                        .debug_selector(|| "download-columns-trigger".into()),
+                                )
+                                .content(move |_, _, cx| {
+                                    let current_columns =
+                                        columns_main_window.read(cx).download_columns;
+                                    let reset_window = columns_main_window.clone();
+                                    let mut panel = div()
+                                        .debug_selector(|| "download-columns-panel".into())
+                                        .w(px(196.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1();
+                                    for column in DownloadListColumn::ALL {
+                                        let toggle_window = columns_main_window.clone();
+                                        let id = gpui_kit::SharedString::from(format!(
+                                            "download-column-toggle-{}",
+                                            column.id()
+                                        ));
+                                        let selector = format!(
+                                            "download-column-toggle-{}",
+                                            column.id()
+                                        );
+                                        panel = panel.child(
+                                            Checkbox::new(id)
+                                                .debug_selector(move || selector.clone())
+                                                .label(column.label())
+                                                .small()
+                                                .checked(current_columns.is_visible(column))
+                                                .disabled(column.is_required())
+                                                .on_change(move |checked, _, cx| {
+                                                    let checked = *checked;
+                                                    toggle_window.update(cx, |window, cx| {
+                                                        if window
+                                                            .download_columns
+                                                            .set_visible(column, checked)
+                                                        {
+                                                            info!(
+                                                                event = "download.list.columns_changed",
+                                                                column = column.id(),
+                                                                visible = checked,
+                                                                "download list column visibility changed"
+                                                            );
+                                                            persist_download_columns(window, cx);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    panel.child(
+                                        div()
+                                            .pt_1()
+                                            .mt_1()
+                                            .border_t_1()
+                                            .border_color(theme.border_subtle)
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                Button::new("download-columns-reset")
+                                                    .debug_selector(|| {
+                                                        "download-columns-reset".into()
+                                                    })
+                                                    .label("恢复默认")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(
+                                                        current_columns
+                                                            == DownloadListColumnConfig::default(),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        reset_window.update(cx, |window, cx| {
+                                                            let default =
+                                                                DownloadListColumnConfig::default();
+                                                            if window.download_columns != default {
+                                                                window.download_columns = default;
+                                                                info!(
+                                                                    event = "download.list.columns_reset",
+                                                                    "download list columns reset to defaults"
+                                                                );
+                                                                persist_download_columns(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                }),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -1344,13 +2008,24 @@ impl MainWindow {
                             }
                         },
                     ))
+                    .on_mouse_move(cx.listener(
+                        |this, event: &gpui_kit::MouseMoveEvent, window, cx| {
+                            this.advance_download_row_drag(event, window, cx);
+                        },
+                    ))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.finish_download_detail_resize()),
+                        cx.listener(|this, _, _, _| {
+                            this.finish_download_detail_resize();
+                            this.clear_download_row_drag();
+                        }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.finish_download_detail_resize()),
+                        cx.listener(|this, _, _, _| {
+                            this.finish_download_detail_resize();
+                            this.clear_download_row_drag();
+                        }),
                     )
                     .when_some(batch_toolbar, |workspace, toolbar| {
                         workspace.child(toolbar)
@@ -1363,7 +2038,12 @@ impl MainWindow {
                             error,
                         ))
                     })
-                    .child(download_table_header(theme, self.download_sort, main_window))
+                    .child(download_table_header(
+                        theme,
+                        self.download_sort,
+                        download_columns,
+                        main_window,
+                    ))
                     .child(if visible_count == 0 {
                         if total_count == 0 {
                             // Clickable guidance: when the application entity
@@ -1438,6 +2118,10 @@ fn download_bounded_tooltip(
     bounded_text_tooltip(selector, message, false)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "download row projection and selection state"
+)]
 pub(crate) fn download_task_row(
     theme: Theme,
     application: gpui_kit::WeakEntity<DownloadApplication>,
@@ -1446,6 +2130,7 @@ pub(crate) fn download_task_row(
     task: &DownloadEngineTask,
     live_progress: Option<&DownloadProgress>,
     icon_path: Option<PathBuf>,
+    columns: DownloadListColumnConfig,
 ) -> AnyElement {
     #[cfg(test)]
     projection_tests::observe_row(task, live_progress);
@@ -1459,9 +2144,17 @@ pub(crate) fn download_task_row(
     let secondary_id =
         gpui_kit::SharedString::from(format!("download-task-secondary-{element_id}"));
     let created_id = gpui_kit::SharedString::from(format!("download-task-created-{element_id}"));
+    let save_path_id =
+        gpui_kit::SharedString::from(format!("download-task-save-path-{element_id}"));
+    let completed_id =
+        gpui_kit::SharedString::from(format!("download-task-completed-{element_id}"));
+    let duration_id = gpui_kit::SharedString::from(format!("download-task-duration-{element_id}"));
     let name_id = gpui_kit::SharedString::from(format!("download-task-name-text-{element_id}"));
     let status = task.task.status();
     let created_at_unix_ms = task.task.created_at_unix_ms();
+    let completed_at_unix_ms = task.task.completed_at_unix_ms();
+    let save_directory = task.task.request().save_directory.display().to_string();
+    let duration_text = format_download_task_duration(task);
     let name = download_task_name(task).to_owned();
     let category = task
         .task
@@ -1504,6 +2197,9 @@ pub(crate) fn download_task_row(
     let fallback_icon_color = theme.icon_muted;
     let row_open_application = application.clone();
     let context_application = application;
+    let drag_eligible = task.task.status() == DownloadStatus::Completed && task.has_final_artifact;
+    let drag_main_window = main_window.clone();
+    let drag_visible_task_ids = visible_task_ids.clone();
     let click_main_window = main_window.clone();
     let click_visible_task_ids = visible_task_ids.clone();
     let right_click_main_window = main_window.clone();
@@ -1525,7 +2221,23 @@ pub(crate) fn download_task_row(
         })
         .hover(move |style| style.bg(theme.surface_hover))
         .active(move |style| style.bg(theme.surface_pressed))
+        .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+            let visible_task_ids = drag_visible_task_ids.clone();
+            drag_main_window.update(cx, |window, _| {
+                window.begin_download_row_drag_candidate(
+                    task_id,
+                    visible_task_ids,
+                    drag_eligible,
+                    event,
+                );
+            });
+        })
         .on_click(move |event, _, cx| {
+            if click_main_window.update(cx, |window, _| {
+                window.take_download_row_drag_click_suppression()
+            }) {
+                return;
+            }
             let modifiers = event.modifiers();
             let visible_task_ids = click_visible_task_ids.clone();
             click_main_window.update(cx, |window, cx| {
@@ -1813,111 +2525,119 @@ pub(crate) fn download_task_row(
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .when(selected, |column| {
-                            column.debug_selector(|| "download-task-category-selected".into())
-                        })
-                        .w(ordinary_rem(DOWNLOAD_CATEGORY_COLUMN_WIDTH))
-                        .flex_none()
-                        .text_size(ordinary_rem(TEXT_LABEL))
-                        .text_color(theme.text_secondary)
-                        .truncate()
-                        .id(gpui_kit::SharedString::from(format!(
-                            "download-category-{}",
-                            task_id.as_uuid()
-                        )))
-                        .tooltip(move |window, cx| Tooltip::new(category.clone()).build(window, cx))
-                        .child(
-                            task.task
-                                .request()
-                                .category_name
-                                .clone()
-                                .unwrap_or_else(|| "—".into()),
-                        ),
-                )
-                .child(
-                    div()
-                        .when(selected, |column| {
-                            column.debug_selector(|| "download-task-progress-selected".into())
-                        })
-                        .w(ordinary_rem(DOWNLOAD_PROGRESS_COLUMN_WIDTH))
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .h(ordinary_rem(LINE_HEIGHT_WORKBENCH_SUPPORT))
-                                .flex()
-                                .items_center()
-                                .font_family(UI_MONO_FONT_FAMILY)
-                                .text_size(ordinary_rem(TEXT_LABEL))
-                                .text_color(theme.text_secondary)
-                                .child(
-                                    div()
-                                        .when(selected, |value| {
-                                            value.debug_selector(|| {
-                                                "download-task-transferred-selected".into()
+                .when(columns.is_visible(DownloadListColumn::Category), |row| {
+                    row.child(
+                        div()
+                            .when(selected, |column| {
+                                column.debug_selector(|| "download-task-category-selected".into())
+                            })
+                            .w(ordinary_rem(DOWNLOAD_CATEGORY_COLUMN_WIDTH))
+                            .flex_none()
+                            .text_size(ordinary_rem(TEXT_LABEL))
+                            .text_color(theme.text_secondary)
+                            .truncate()
+                            .id(gpui_kit::SharedString::from(format!(
+                                "download-category-{}",
+                                task_id.as_uuid()
+                            )))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(category.clone()).build(window, cx)
+                            })
+                            .child(
+                                task.task
+                                    .request()
+                                    .category_name
+                                    .clone()
+                                    .unwrap_or_else(|| "—".into()),
+                            ),
+                    )
+                })
+                .when(columns.is_visible(DownloadListColumn::Progress), |row| {
+                    row.child(
+                        div()
+                            .when(selected, |column| {
+                                column.debug_selector(|| "download-task-progress-selected".into())
+                            })
+                            .w(ordinary_rem(DOWNLOAD_PROGRESS_COLUMN_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .h(ordinary_rem(LINE_HEIGHT_WORKBENCH_SUPPORT))
+                                    .flex()
+                                    .items_center()
+                                    .font_family(UI_MONO_FONT_FAMILY)
+                                    .text_size(ordinary_rem(TEXT_LABEL))
+                                    .text_color(theme.text_secondary)
+                                    .child(
+                                        div()
+                                            .when(selected, |value| {
+                                                value.debug_selector(|| {
+                                                    "download-task-transferred-selected".into()
+                                                })
                                             })
-                                        })
-                                        .w(ordinary_rem(DOWNLOAD_TRANSFERRED_COLUMN_WIDTH))
-                                        .flex_none()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(transfer.transferred),
-                                )
-                                .child(
-                                    div()
-                                        .when(selected, |value| {
-                                            value.debug_selector(|| {
-                                                "download-task-speed-selected".into()
-                                            })
-                                        })
-                                        .w(ordinary_rem(DOWNLOAD_SPEED_COLUMN_WIDTH))
-                                        .flex_none()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(transfer.speed),
-                                )
-                                .child(
-                                    div()
-                                        .when(selected, |value| {
-                                            value.debug_selector(|| {
-                                                "download-task-remaining-selected".into()
-                                            })
-                                        })
-                                        .w(ordinary_rem(DOWNLOAD_REMAINING_COLUMN_WIDTH))
-                                        .flex_none()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(transfer.remaining),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .when(selected, |track| {
-                                    track.debug_selector(|| {
-                                        "download-task-progress-track-selected".into()
-                                    })
-                                })
-                                .w_full()
-                                .child(
-                                    download_aggregate_progress(
-                                        element_id,
-                                        transfer.fraction,
-                                        status_color,
+                                            .w(ordinary_rem(DOWNLOAD_TRANSFERRED_COLUMN_WIDTH))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(transfer.transferred),
                                     )
-                                    .loading(
-                                        status == DownloadStatus::Finalizing
-                                            && live_progress
-                                                .and_then(|progress| progress.finishing.as_ref())
-                                                .and_then(crate::downloads::finishing_ratio)
-                                                .is_none(),
+                                    .child(
+                                        div()
+                                            .when(selected, |value| {
+                                                value.debug_selector(|| {
+                                                    "download-task-speed-selected".into()
+                                                })
+                                            })
+                                            .w(ordinary_rem(DOWNLOAD_SPEED_COLUMN_WIDTH))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(transfer.speed),
+                                    )
+                                    .child(
+                                        div()
+                                            .when(selected, |value| {
+                                                value.debug_selector(|| {
+                                                    "download-task-remaining-selected".into()
+                                                })
+                                            })
+                                            .w(ordinary_rem(DOWNLOAD_REMAINING_COLUMN_WIDTH))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(transfer.remaining),
                                     ),
-                                ),
-                        ),
-                )
+                            )
+                            .child(
+                                div()
+                                    .when(selected, |track| {
+                                        track.debug_selector(|| {
+                                            "download-task-progress-track-selected".into()
+                                        })
+                                    })
+                                    .w_full()
+                                    .child(
+                                        download_aggregate_progress(
+                                            element_id,
+                                            transfer.fraction,
+                                            status_color,
+                                        )
+                                        .loading(
+                                            status == DownloadStatus::Finalizing
+                                                && live_progress
+                                                    .and_then(|progress| {
+                                                        progress.finishing.as_ref()
+                                                    })
+                                                    .and_then(crate::downloads::finishing_ratio)
+                                                    .is_none(),
+                                        ),
+                                    ),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .when(selected, |column| {
@@ -1945,26 +2665,93 @@ pub(crate) fn download_task_row(
                         )
                         .child(status_label),
                 )
-                .child(
-                    div()
-                        .id(created_id.clone())
-                        .when(selected, |column| {
-                            column.debug_selector(|| "download-task-created-selected".into())
-                        })
-                        .w(ordinary_rem(DOWNLOAD_CREATED_COLUMN_WIDTH))
-                        .flex_none()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family(UI_MONO_FONT_FAMILY)
-                        .text_size(ordinary_rem(TEXT_LABEL))
-                        .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
-                        .text_color(theme.text_secondary)
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(format_download_timestamp(created_at_unix_ms))
-                                .build(window, cx)
-                        })
-                        .child(format_download_created_compact(created_at_unix_ms)),
-                ),
+                .when(columns.is_visible(DownloadListColumn::Created), |row| {
+                    row.child(
+                        div()
+                            .id(created_id.clone())
+                            .when(selected, |column| {
+                                column.debug_selector(|| "download-task-created-selected".into())
+                            })
+                            .w(ordinary_rem(DOWNLOAD_CREATED_COLUMN_WIDTH))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(UI_MONO_FONT_FAMILY)
+                            .text_size(ordinary_rem(TEXT_LABEL))
+                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                            .text_color(theme.text_secondary)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format_download_timestamp(created_at_unix_ms))
+                                    .build(window, cx)
+                            })
+                            .child(format_download_created_compact(created_at_unix_ms)),
+                    )
+                })
+                .when(columns.is_visible(DownloadListColumn::SavePath), |row| {
+                    let tooltip_path = save_directory.clone();
+                    row.child(
+                        div()
+                            .id(save_path_id.clone())
+                            .when(selected, |column| {
+                                column.debug_selector(|| "download-task-save-path-selected".into())
+                            })
+                            .w(ordinary_rem(DOWNLOAD_SAVE_PATH_COLUMN_WIDTH))
+                            .flex_none()
+                            .truncate()
+                            .text_size(ordinary_rem(TEXT_LABEL))
+                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                            .text_color(theme.text_secondary)
+                            .tooltip(download_bounded_tooltip(
+                                "download-task-save-path-tooltip",
+                                tooltip_path,
+                            ))
+                            .child(save_directory),
+                    )
+                })
+                .when(columns.is_visible(DownloadListColumn::CompletedAt), |row| {
+                    let completed_label = completed_at_unix_ms
+                        .map(format_download_created_compact)
+                        .unwrap_or_else(|| "—".into());
+                    row.child(
+                        div()
+                            .id(completed_id.clone())
+                            .when(selected, |column| {
+                                column.debug_selector(|| "download-task-completed-selected".into())
+                            })
+                            .w(ordinary_rem(DOWNLOAD_COMPLETED_COLUMN_WIDTH))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(UI_MONO_FONT_FAMILY)
+                            .text_size(ordinary_rem(TEXT_LABEL))
+                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                            .text_color(theme.text_secondary)
+                            .when_some(completed_at_unix_ms, |cell, ts| {
+                                cell.tooltip(move |window, cx| {
+                                    Tooltip::new(format_download_timestamp(ts)).build(window, cx)
+                                })
+                            })
+                            .child(completed_label),
+                    )
+                })
+                .when(columns.is_visible(DownloadListColumn::Duration), |row| {
+                    row.child(
+                        div()
+                            .id(duration_id.clone())
+                            .when(selected, |column| {
+                                column.debug_selector(|| "download-task-duration-selected".into())
+                            })
+                            .w(ordinary_rem(DOWNLOAD_DURATION_COLUMN_WIDTH))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(UI_MONO_FONT_FAMILY)
+                            .text_size(ordinary_rem(TEXT_LABEL))
+                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                            .text_color(theme.text_secondary)
+                            .child(duration_text),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -2099,6 +2886,49 @@ pub(crate) fn download_task_context_menu(
             ));
         has_visible_items = true;
     }
+    if plan.archive_artifact
+        && let Some(task_id) = capabilities.single_archive_artifact
+    {
+        let archive_item = |selector: &'static str,
+                            label: &'static str,
+                            action: crate::downloads::archive_handoff::DownloadArchiveAction,
+                            icon: MaterialIcon| {
+            let application = application.clone();
+            download_popup_item(theme, selector, label, icon, MenuTone::Normal).on_click(
+                move |_event, _window, cx| {
+                    let application = application.clone();
+                    cx.defer(move |cx| {
+                        let _ = application.update(cx, |application, cx| {
+                            application.invoke_archive_action(task_id, action, cx);
+                        });
+                    });
+                },
+            )
+        };
+        if has_visible_items {
+            menu = menu.separator();
+        }
+        menu = menu
+            .item(archive_item(
+                "download-menu-archive-open",
+                "在压缩包中查看",
+                crate::downloads::archive_handoff::DownloadArchiveAction::Open,
+                MaterialIcon::FolderZip,
+            ))
+            .item(archive_item(
+                "download-menu-archive-extract",
+                "解压到同名文件夹",
+                crate::downloads::archive_handoff::DownloadArchiveAction::ExtractToFolder,
+                MaterialIcon::Folder,
+            ))
+            .item(archive_item(
+                "download-menu-archive-test",
+                "校验压缩包完整性",
+                crate::downloads::archive_handoff::DownloadArchiveAction::TestIntegrity,
+                MaterialIcon::Check,
+            ));
+        has_visible_items = true;
+    }
     if plan.copy_url {
         let copy_application = application.clone();
         let copy_task_ids = task_ids.clone();
@@ -2137,6 +2967,78 @@ pub(crate) fn download_task_context_menu(
                 cx.defer(move |cx| {
                     let _ = application.update(cx, |application, cx| {
                         application.request_task_window(task_id, cx);
+                    });
+                });
+            }),
+        );
+        has_visible_items = true;
+    }
+    if plan.replace_url
+        && let Some(task_id) = capabilities.single_replace_url
+    {
+        let replace_application = application.clone();
+        menu = menu.item(
+            download_popup_item(
+                theme,
+                "download-menu-replace-url",
+                "刷新 / 更换链接…",
+                MaterialIcon::OpenInNew,
+                MenuTone::Normal,
+            )
+            .on_click(move |_event, _window, cx| {
+                let application = replace_application.clone();
+                cx.defer(move |cx| {
+                    let _ = application.update(cx, |application, cx| {
+                        application.request_task_url_refresh(task_id, cx);
+                    });
+                });
+            }),
+        );
+        has_visible_items = true;
+    }
+    if plan.rename_file
+        && let Some(task_id) = capabilities.single_rename_file
+    {
+        let rename_application = application.clone();
+        menu = menu.item(
+            download_popup_item(
+                theme,
+                "download-menu-rename-file",
+                "重命名文件…",
+                MaterialIcon::Edit,
+                MenuTone::Normal,
+            )
+            .disabled(batch_busy)
+            .on_click(move |_event, window, cx| {
+                DownloadApplication::open_rename_task_dialog(
+                    rename_application.clone(),
+                    task_id,
+                    window,
+                    cx,
+                );
+            }),
+        );
+        has_visible_items = true;
+    }
+    if plan.move_directory
+        && let Some(task_id) = capabilities.single_move_directory
+    {
+        let move_application = application.clone();
+        menu = menu.item(
+            download_popup_item(
+                theme,
+                "download-menu-move-directory",
+                "修改保存目录…",
+                MaterialIcon::Folder,
+                MenuTone::Normal,
+            )
+            .disabled(batch_busy)
+            .on_click(move |_event, window, cx| {
+                let application = move_application.clone();
+                let window_handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = application.update(cx, |application, cx| {
+                        application.request_move_task_directory(task_id, window_handle, cx);
                     });
                 });
             }),
@@ -2643,6 +3545,7 @@ pub(crate) fn download_task_detail(theme: Theme, view: DownloadDetailView<'_>) -
         drag_start_y,
         scroll,
         main_window,
+        file_hash,
     } = view;
     let task_id = task.task.id();
     let tab_main_window = main_window.clone();
@@ -2732,9 +3635,14 @@ pub(crate) fn download_task_detail(theme: Theme, view: DownloadDetailView<'_>) -
         DownloadDetailTab::Overview => download_overview_detail(theme, task, detail, progress),
         DownloadDetailTab::Segments => download_segment_detail(theme, detail, detail_error),
         DownloadDetailTab::Headers => download_header_detail(theme, task, detail),
-        DownloadDetailTab::Verification => {
-            download_verification_detail(theme, task, detail, detail_error)
-        }
+        DownloadDetailTab::Verification => download_verification_detail(
+            theme,
+            task,
+            detail,
+            detail_error,
+            file_hash,
+            main_window.clone(),
+        ),
         DownloadDetailTab::Timeline => download_timeline_detail(theme, detail, detail_error),
     };
 
@@ -3131,6 +4039,8 @@ pub(crate) fn download_verification_detail(
     task: &DownloadEngineTask,
     detail: Option<&DownloadTaskDetail>,
     detail_error: Option<&str>,
+    file_hash: Option<DownloadVerificationHashView>,
+    main_window: Entity<MainWindow>,
 ) -> AnyElement {
     let full_task = detail.map_or(task, |detail| &detail.task);
     let validator = full_task.probe.as_ref().map(|probe| &probe.validator);
@@ -3165,6 +4075,15 @@ pub(crate) fn download_verification_detail(
         DownloadStatus::Failed => ("任务失败，请查看错误与日志", theme.danger),
         _ => ("等待传输完成", theme.text_secondary),
     };
+    let hash_section = file_hash.map(|hash_view| {
+        download_verification_file_hash_section(
+            theme,
+            task,
+            full_task.final_path.as_ref(),
+            hash_view,
+            main_window,
+        )
+    });
     div()
         .flex()
         .flex_col()
@@ -3191,6 +4110,280 @@ pub(crate) fn download_verification_detail(
                 },
             ),
         ))
+        .when_some(hash_section, |content, section| content.child(section))
+        .into_any_element()
+}
+
+fn download_verification_file_hash_section(
+    theme: Theme,
+    task: &DownloadEngineTask,
+    detail_final_path: Option<&PathBuf>,
+    hash_view: DownloadVerificationHashView,
+    main_window: Entity<MainWindow>,
+) -> AnyElement {
+    use crate::downloads::file_hash::{
+        ChecksumAlgorithm, ChecksumComparison, compare_expected_checksum,
+    };
+
+    let task_id = task.task.id();
+    let final_path = (task.task.status() == DownloadStatus::Completed && task.has_final_artifact)
+        .then(|| task.final_path.as_ref().or(detail_final_path).cloned())
+        .flatten();
+
+    let Some(final_path) = final_path else {
+        let hint = if task.task.status() == DownloadStatus::Completed {
+            "本地文件不存在或已被移除，无法计算 MD5 / SHA-256"
+        } else {
+            "任务完成后可在此计算本地文件的 MD5 / SHA-256 并比对预期校验值"
+        };
+        return div()
+            .debug_selector(|| "download-verification-hash-unavailable".into())
+            .mt(px(SPACING_4))
+            .pt(px(SPACING_8))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(download_detail_line(theme, "哈希", hint.into()))
+            .into_any_element();
+    };
+
+    let computed_digest = match &hash_view.phase {
+        DownloadFileHashPhase::Ready(digest) => Some(digest),
+        _ => None,
+    };
+    let comparison = compare_expected_checksum(&hash_view.expected_value, computed_digest);
+
+    let compute_owner = main_window.downgrade();
+    let compute_path = final_path.clone();
+    let cancel_owner = main_window.downgrade();
+    let action_controls = match &hash_view.phase {
+        DownloadFileHashPhase::Computing => div()
+            .flex()
+            .items_center()
+            .gap(px(SPACING_8))
+            .child(
+                div()
+                    .debug_selector(|| "download-hash-computing-tag".into())
+                    .child(Tag::info().small().child("正在流式计算 MD5 / SHA-256…")),
+            )
+            .child(
+                Button::new("download-hash-cancel")
+                    .debug_selector(|| "download-hash-cancel".into())
+                    .label("取消")
+                    .outline()
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        let owner = cancel_owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                view.cancel_download_file_hash();
+                                cx.notify();
+                            });
+                        });
+                    }),
+            ),
+        phase => {
+            let label = match phase {
+                DownloadFileHashPhase::Idle => "计算 MD5 / SHA-256",
+                DownloadFileHashPhase::Ready(_) | DownloadFileHashPhase::Failed(_) => "重新计算",
+                DownloadFileHashPhase::Computing => "计算中",
+            };
+            div().flex().items_center().gap(px(SPACING_8)).child(
+                Button::new("download-hash-compute")
+                    .debug_selector(|| "download-hash-compute".into())
+                    .label(label)
+                    .outline()
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        let owner = compute_owner.clone();
+                        let path = compute_path.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                view.start_download_file_hash(task_id, path, cx);
+                            });
+                        });
+                    }),
+            )
+        }
+    };
+
+    let comparison_badge = match comparison {
+        ChecksumComparison::Empty => None,
+        ChecksumComparison::Invalid(reason) => Some(
+            div()
+                .debug_selector(|| "download-hash-compare-invalid".into())
+                .child(Tag::warning().small().child(reason))
+                .into_any_element(),
+        ),
+        ChecksumComparison::Pending(algorithm) => Some(
+            div()
+                .debug_selector(|| "download-hash-compare-pending".into())
+                .child(
+                    Tag::info()
+                        .small()
+                        .child(format!("已识别 {}，点击计算后比对", algorithm.label())),
+                )
+                .into_any_element(),
+        ),
+        ChecksumComparison::Matched(algorithm) => Some(
+            div()
+                .debug_selector(|| "download-hash-compare-matched".into())
+                .child(
+                    Tag::success()
+                        .small()
+                        .child(format!("{} 一致（通过）", algorithm.label())),
+                )
+                .into_any_element(),
+        ),
+        ChecksumComparison::Mismatched(algorithm) => Some(
+            div()
+                .debug_selector(|| "download-hash-compare-mismatched".into())
+                .child(
+                    Tag::danger()
+                        .small()
+                        .child(format!("{} 不一致（校验失败）", algorithm.label())),
+                )
+                .into_any_element(),
+        ),
+    };
+
+    let mut section = div()
+        .debug_selector(|| "download-verification-hash-section".into())
+        .mt(px(SPACING_4))
+        .pt(px(SPACING_8))
+        .border_t_1()
+        .border_color(theme.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(SPACING_8))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACING_8))
+                .child(
+                    div()
+                        .text_size(px(TEXT_LABEL))
+                        .line_height(px(LINE_HEIGHT_LABEL))
+                        .text_color(theme.text)
+                        .child("本地文件哈希校验"),
+                )
+                .child(action_controls),
+        );
+
+    match &hash_view.phase {
+        DownloadFileHashPhase::Ready(digest) => {
+            for (algorithm, id, selector, value) in [
+                (
+                    ChecksumAlgorithm::Sha256,
+                    "download-hash-copy-sha256",
+                    "download-hash-value-sha256",
+                    digest.sha256.clone(),
+                ),
+                (
+                    ChecksumAlgorithm::Md5,
+                    "download-hash-copy-md5",
+                    "download-hash-value-md5",
+                    digest.md5.clone(),
+                ),
+            ] {
+                let copy_owner = main_window.downgrade();
+                let copied = hash_view.copied_algorithm == Some(algorithm);
+                section = section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACING_8))
+                        .child(
+                            div()
+                                .w(px(DOWNLOAD_DETAIL_LABEL_WIDTH))
+                                .flex_none()
+                                .text_size(px(TEXT_LABEL))
+                                .line_height(px(LINE_HEIGHT_LABEL))
+                                .text_color(theme.text_muted)
+                                .child(algorithm.label()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || selector.into())
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(UI_MONO_FONT_FAMILY)
+                                .text_size(px(TEXT_META))
+                                .line_height(px(LINE_HEIGHT_LABEL))
+                                .text_color(theme.text)
+                                .child(value),
+                        )
+                        .child(
+                            Button::new(id)
+                                .debug_selector(move || id.into())
+                                .label(if copied { "已复制" } else { "复制" })
+                                .outline()
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    let owner = copy_owner.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = owner.update(cx, |view, cx| {
+                                            view.copy_download_file_hash(task_id, algorithm, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                );
+            }
+        }
+        DownloadFileHashPhase::Failed(message) => {
+            section = section.child(div().debug_selector(|| "download-hash-error".into()).child(
+                download_detail_line_with_color(theme, "失败", message.clone(), theme.danger),
+            ));
+        }
+        DownloadFileHashPhase::Idle | DownloadFileHashPhase::Computing => {}
+    }
+
+    let expected_input = hash_view.expected_input;
+    let clear_expected_input = expected_input.clone();
+    let expected_group = InputGroup::new("download-expected-hash-group")
+        .input(
+            Input::new(&expected_input)
+                .small()
+                .aria_label("预期文件校验值"),
+        )
+        .when(!hash_view.expected_value.is_empty(), |group| {
+            group.addon(
+                InputGroupAddon::new("download-expected-hash-clear-addon")
+                    .align(InputGroupAddonAlignment::InlineEnd)
+                    .child(
+                        InputGroupButton::new("download-expected-hash-clear")
+                            .icon(Icon::new(MaterialIcon::Close))
+                            .accessibility_label("清除预期校验值")
+                            .tooltip("清除预期校验值")
+                            .on_click(move |_, window, cx| {
+                                clear_expected_input
+                                    .update(cx, |input, cx| input.replace_all("", window, cx));
+                            }),
+                    ),
+            )
+        });
+
+    section
+        .child(
+            div()
+                .debug_selector(|| "download-hash-expected-row".into())
+                .flex()
+                .items_center()
+                .gap(px(SPACING_8))
+                .child(
+                    div()
+                        .w(px(DOWNLOAD_DETAIL_LABEL_WIDTH))
+                        .flex_none()
+                        .text_size(px(TEXT_LABEL))
+                        .line_height(px(LINE_HEIGHT_LABEL))
+                        .text_color(theme.text_muted)
+                        .child("预期值"),
+                )
+                .child(div().flex_1().min_w_0().child(expected_group))
+                .when_some(comparison_badge, |row, badge| row.child(badge)),
+        )
         .into_any_element()
 }
 
@@ -3641,6 +4834,7 @@ pub(crate) fn format_compact_transfer_value(value: f64) -> String {
 pub(crate) fn download_table_header(
     theme: Theme,
     sort: DownloadSortState,
+    columns: DownloadListColumnConfig,
     main_window: Entity<MainWindow>,
 ) -> AnyElement {
     let name_header = download_sort_header_cell(
@@ -3707,26 +4901,74 @@ pub(crate) fn download_table_header(
         .text_size(ordinary_rem(TEXT_META))
         .text_color(theme.text_muted)
         .child(name_header)
-        .child(
-            div()
-                .debug_selector(|| "download-category-header".into())
-                .w(ordinary_rem(DOWNLOAD_CATEGORY_COLUMN_WIDTH))
-                .flex_none()
-                .child("分类"),
-        )
-        .child(progress_header)
-        .child(status_header)
-        .child(
-            download_sort_header_cell(
-                theme,
-                "添加时间",
-                DownloadSortKey::Created,
-                sort,
-                main_window,
+        .when(columns.is_visible(DownloadListColumn::Category), |header| {
+            header.child(
+                div()
+                    .debug_selector(|| "download-category-header".into())
+                    .w(ordinary_rem(DOWNLOAD_CATEGORY_COLUMN_WIDTH))
+                    .flex_none()
+                    .child("分类"),
             )
-            .w(ordinary_rem(DOWNLOAD_CREATED_COLUMN_WIDTH))
-            .flex_none(),
+        })
+        .when(columns.is_visible(DownloadListColumn::Progress), |header| {
+            header.child(progress_header)
+        })
+        .child(status_header)
+        .when(columns.is_visible(DownloadListColumn::Created), |header| {
+            header.child(
+                download_sort_header_cell(
+                    theme,
+                    "添加时间",
+                    DownloadSortKey::Created,
+                    sort,
+                    main_window.clone(),
+                )
+                .w(ordinary_rem(DOWNLOAD_CREATED_COLUMN_WIDTH))
+                .flex_none(),
+            )
+        })
+        .when(columns.is_visible(DownloadListColumn::SavePath), |header| {
+            header.child(
+                div()
+                    .debug_selector(|| "download-save-path-header".into())
+                    .w(ordinary_rem(
+                        DownloadListColumn::SavePath
+                            .width()
+                            .unwrap_or(DOWNLOAD_SAVE_PATH_COLUMN_WIDTH),
+                    ))
+                    .flex_none()
+                    .child("保存路径"),
+            )
+        })
+        .when(
+            columns.is_visible(DownloadListColumn::CompletedAt),
+            |header| {
+                header.child(
+                    div()
+                        .debug_selector(|| "download-completed-header".into())
+                        .w(ordinary_rem(
+                            DownloadListColumn::CompletedAt
+                                .width()
+                                .unwrap_or(DOWNLOAD_COMPLETED_COLUMN_WIDTH),
+                        ))
+                        .flex_none()
+                        .child("完成时间"),
+                )
+            },
         )
+        .when(columns.is_visible(DownloadListColumn::Duration), |header| {
+            header.child(
+                div()
+                    .debug_selector(|| "download-duration-header".into())
+                    .w(ordinary_rem(
+                        DownloadListColumn::Duration
+                            .width()
+                            .unwrap_or(DOWNLOAD_DURATION_COLUMN_WIDTH),
+                    ))
+                    .flex_none()
+                    .child("耗时"),
+            )
+        })
         .into_any_element()
 }
 
@@ -3803,6 +5045,121 @@ pub(crate) fn persist_download_sort(window: &mut MainWindow, cx: &mut Context<Ma
             application.set_task_list_sort(Some(sort_key), Some(sort_descending), cx);
         });
     });
+}
+
+pub(crate) fn persist_download_columns(window: &mut MainWindow, cx: &mut Context<MainWindow>) {
+    let application = window.downloads.clone();
+    let columns = if window.download_columns == DownloadListColumnConfig::default() {
+        None
+    } else {
+        Some(window.download_columns.to_saved())
+    };
+    cx.defer(move |cx| {
+        let _ = application.update(cx, |application, cx| {
+            application.set_task_list_visible_columns(columns, cx);
+        });
+    });
+}
+
+#[cfg(test)]
+mod p1_columns_and_tray_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[test]
+    fn p1_download_columns_defaults_lock_and_persistence() {
+        let mut config = DownloadListColumnConfig::default();
+        assert!(config.is_visible(DownloadListColumn::Name));
+        assert!(config.is_visible(DownloadListColumn::Category));
+        assert!(config.is_visible(DownloadListColumn::Progress));
+        assert!(config.is_visible(DownloadListColumn::Status));
+        assert!(config.is_visible(DownloadListColumn::Created));
+        assert!(!config.is_visible(DownloadListColumn::SavePath));
+        assert!(!config.is_visible(DownloadListColumn::CompletedAt));
+        assert!(!config.is_visible(DownloadListColumn::Duration));
+
+        // Locked required columns cannot be hidden.
+        assert!(!config.set_visible(DownloadListColumn::Name, false));
+        assert!(!config.set_visible(DownloadListColumn::Status, false));
+        assert!(config.is_visible(DownloadListColumn::Name));
+        assert!(config.is_visible(DownloadListColumn::Status));
+
+        // Optional columns toggle cleanly and roundtrip through saved IDs.
+        assert!(config.set_visible(DownloadListColumn::SavePath, true));
+        assert!(config.set_visible(DownloadListColumn::Duration, true));
+        assert!(config.set_visible(DownloadListColumn::Category, false));
+        let mut saved = config.to_saved();
+        saved.push("unknown_future_column".into());
+        let restored = DownloadListColumnConfig::from_saved(Some(&saved));
+        assert_eq!(restored, config);
+        assert!(restored.is_visible(DownloadListColumn::Name));
+        assert!(restored.is_visible(DownloadListColumn::Status));
+
+        // Widths are shared and positive for every fixed-width column.
+        for column in DownloadListColumn::ALL {
+            if column == DownloadListColumn::Name {
+                assert!(column.width().is_none());
+            } else {
+                assert!(column.width().is_some_and(|w| w > 0.0));
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn p1_tray_download_menu_state_dedup_and_speed_limit_toggle(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = nxtools_download::DownloadEngine::open_in_memory().expect("engine");
+        let notifications =
+            cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+        let (platform, _endpoint) = nxtools_ipc::platform_bridge(16);
+        let config_path = dir.path().join("config.json");
+        let mut config = nxtools_core::AppConfig::default();
+        config.system.close_to_tray = true;
+        config.save_to(&config_path).expect("save config");
+
+        let application = cx.update(|cx| {
+            cx.new(|cx| {
+                DownloadApplication::new(
+                    engine.clone(),
+                    Rc::new(platform),
+                    notifications,
+                    crate::downloads::DownloadRuntimeContext {
+                        fallback_default_directory: dir.path().to_path_buf(),
+                        config,
+                        config_path: config_path.clone(),
+                        log_directory: dir.path().join("logs"),
+                        database_path: dir.path().join("downloads.sqlite3"),
+                        ffmpeg_install_directory: dir.path().join("ffmpeg"),
+                    },
+                    cx,
+                )
+            })
+        });
+
+        application.update(cx, |app, cx| {
+            let initial = app.tray_download_menu_state();
+            assert!(!initial.speed_limit_enabled);
+            app.toggle_speed_limit_from_tray(uuid::Uuid::new_v4(), cx);
+            let enabled = app.tray_download_menu_state();
+            assert!(enabled.speed_limit_enabled);
+            assert!(!enabled.speed_limit_label.is_empty());
+
+            app.toggle_speed_limit_from_tray(uuid::Uuid::new_v4(), cx);
+            let disabled = app.tray_download_menu_state();
+            assert!(!disabled.speed_limit_enabled);
+
+            // Column preference persists cleanly to AppConfig.
+            let custom = vec!["name".into(), "status".into(), "save_path".into()];
+            app.set_task_list_visible_columns(Some(custom.clone()), cx);
+            assert_eq!(app.task_list_visible_columns(), Some(custom.as_slice()));
+        });
+
+        let reloaded = nxtools_core::AppConfig::load_from(&config_path).expect("reload config");
+        assert_eq!(
+            reloaded.download.task_list_visible_columns,
+            Some(vec!["name".into(), "status".into(), "save_path".into()])
+        );
+    }
 }
 
 #[cfg(test)]

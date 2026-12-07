@@ -160,7 +160,7 @@ internal sealed partial class ArchiveWorkerRunner : IDisposable
             request.ReadTransport is { MaxTotalBytes: 0 or > 67108864 }) reason = "invalid_request";
         if (request.OperationId == Guid.Empty || request.Operation is not ("open" or "test" or "extract") && !IsModification(request.Operation) && !IsCreation(request.Operation) ||
             string.IsNullOrWhiteSpace(request.Path) || request.Path.Length > 32767 || request.Codepage < 0 ||
-            (request.TimeoutMs == 0 ? !request.JobLargeCount : request.TimeoutMs < 200 || request.TimeoutMs > (request.Operation == "create_zip" ? 600000 : 120000)))
+            (request.TimeoutMs == 0 ? !request.JobExecution : request.TimeoutMs < 200 || request.TimeoutMs > (request.Operation == "create_zip" ? 600000 : 120000)))
             reason = "invalid_request";
         else if ((request.Operation == "extract" || IsModification(request.Operation) || IsCreation(request.Operation)) != !string.IsNullOrEmpty(request.OutputRoot))
             reason = "invalid_request";
@@ -193,7 +193,7 @@ internal sealed partial class ArchiveWorkerRunner : IDisposable
                             (zip.Method == "store") != (request.CompressionLevel == "store") ||
                             (zip.Encryption == "aes256") != !string.IsNullOrEmpty(request.Password) ||
                             zip.Encryption == "none" && request.Password is not null || request.Password?.Length > 4096 || request.Password?.Contains('\0') == true ||
-                            request.SourcePaths?.Count is < 1 or > 32 || request.SourcePaths is { } inputs && inputs[0] != request.Path ||
+                            request.SourcePaths?.Count is < 1 or > 4096 || request.SourcePaths is { } inputs && inputs[0] != request.Path ||
                             zip.ExcludePatterns?.Count > 32 || zip.ExcludePatterns?.Sum(p => p.Length) > 8192)
                             throw new ArchiveOutputException("invalid_create_request");
                     } else if (isSevenz) {
@@ -202,11 +202,11 @@ internal sealed partial class ArchiveWorkerRunner : IDisposable
                             (sevenz.Encryption == "aes256") != !string.IsNullOrEmpty(request.Password) ||
                             sevenz.Encryption == "none" && (request.Password is not null || sevenz.EncryptHeader) ||
                             request.Password?.Length > 4096 || request.Password?.Contains('\0') == true ||
-                            request.SourcePaths?.Count is < 1 or > 32 || request.SourcePaths is { } inputs && inputs[0] != request.Path ||
+                            request.SourcePaths?.Count is < 1 or > 4096 || request.SourcePaths is { } inputs && inputs[0] != request.Path ||
                             request.TreeOptions?.ExcludePatterns?.Count > 32 || request.TreeOptions?.ExcludePatterns?.Sum(p => p.Length) > 8192)
                             throw new ArchiveOutputException("invalid_create_request");
                     } else if (IsTarCreation(request.Operation)) {
-                        if (request.ZipOptions is not null || request.SourcePaths?.Count is < 1 or > 32 ||
+                        if (request.ZipOptions is not null || request.SourcePaths?.Count is < 1 or > 4096 ||
                             request.SourcePaths is { } inputs && inputs[0] != request.Path || request.TreeOptions?.ExcludePatterns?.Count > 32 ||
                             request.TreeOptions?.ExcludePatterns?.Sum(p => p.Length) > 8192) throw new ArchiveOutputException("invalid_create_request");
                     } else if (request.ZipOptions is not null || request.SourcePaths is not null) throw new ArchiveOutputException("invalid_create_request");

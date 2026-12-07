@@ -88,7 +88,9 @@ async function cookieContextForSource(source = {}) {
   if (typeof source.cookieStoreId === "string" && source.cookieStoreId) {
     return { storeId: source.cookieStoreId };
   }
-  if (Object.hasOwn(source, "cookieContext")) return source.cookieContext;
+  if (Object.hasOwn(source, "cookieContext") && source.cookieContext !== undefined) {
+    return source.cookieContext;
+  }
   const tabId = source.tabId;
   let tab = Number.isInteger(tabId) && tabId >= 0 ? await tabInfo(tabId) : null;
   if (tab && !matchesRequestContext({ ...cookieSourceDetails(tab), tabId, tabIdObserved: true }, source)) {

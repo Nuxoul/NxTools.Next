@@ -1305,7 +1305,10 @@ fn execute<W: Write + Send>(
         // General jobs permit unencrypted TAR/stream operations without pretending they support passwords.
     }
     let source_lease = (request.version == 2
-        && matches!(request.operation.as_str(), "open" | "test" | "extract")
+        && matches!(
+            request.operation.as_str(),
+            "open" | "test" | "extract" | "modify_zip" | "modify_7z" | "modify_tar"
+        )
         && request.volume_paths.len() <= 1
         && request
             .extract_options
@@ -1380,7 +1383,15 @@ fn job_password_format(
         } else {
             engine
         };
-        let (snapshot, retained) = engine.open_attempt_catalog(open, control, false)?;
+        let (snapshot, retained) =
+            engine
+                .open_attempt_catalog(open, control, false)
+                .map_err(|error| match error {
+                    ArchiveError::UnsupportedFormat if request.operation == "modify_zip" => {
+                        ArchiveError::UnsupportedOperation
+                    }
+                    other => other,
+                })?;
         let encrypted = snapshot.entries().iter().any(|entry| entry.encrypted());
         if !encrypted
             && opened
@@ -1391,9 +1402,32 @@ fn job_password_format(
         }
         return Ok(encrypted);
     }
-    Ok(count >= 4 && matches!(&bytes[..4], b"ALZ\x01" | b"EGGA")
-        || count >= 6 && &bytes[..6] == b"7z\xbc\xaf\x27\x1c"
-        || count >= 7 && &bytes[..4] == b"Rar!")
+    #[cfg(feature = "isolated-codecs")]
+    {
+        if count >= 6 && &bytes[..6] == b"7z\xbc\xaf\x27\x1c" {
+            return crate::worker_codecs::sevenz_requires_password(request, control);
+        }
+        #[cfg(windows)]
+        if count >= 7 && &bytes[..4] == b"Rar!" {
+            return crate::worker_codecs::rar_requires_password(request, control);
+        }
+        if count >= 4 && &bytes[..4] == b"ALZ\x01" {
+            return crate::worker_alzeg::alz_requires_password(request, control);
+        }
+        if count >= 4 && &bytes[..4] == b"EGGA" {
+            return crate::worker_alzeg::egg_requires_password(request, control);
+        }
+    }
+    #[cfg(not(feature = "isolated-codecs"))]
+    {
+        if count >= 4 && matches!(&bytes[..4], b"ALZ\x01" | b"EGGA")
+            || count >= 6 && &bytes[..6] == b"7z\xbc\xaf\x27\x1c"
+            || count >= 7 && &bytes[..4] == b"Rar!"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn execute_attempt<W: Write + Send>(
@@ -1448,16 +1482,20 @@ fn execute_opened_attempt<W: Write + Send>(
             .ok_or(ArchiveError::UnsupportedOperation)?;
         // Dispatch from the opened source, never the operation spelling, suffix or create
         // encoder. Non-ZIP requests cannot enter the accepted ZIP mutation backend.
-        let mut open = OpenRequest::new(&request.path);
-        open.encoding = request
-            .encoding()
-            .map_err(|_| ArchiveError::UnsupportedOperation)?;
-        let snapshot = ArchiveEngine::with_limits(request.limits.into())
-            .open_catalog(open, control)
-            .map_err(|error| match error {
-                ArchiveError::UnsupportedFormat => ArchiveError::UnsupportedOperation,
-                other => other,
-            })?;
+        let snapshot = if let Some((snapshot, _)) = catalog {
+            snapshot
+        } else {
+            let mut open = OpenRequest::new(&request.path);
+            open.encoding = request
+                .encoding()
+                .map_err(|_| ArchiveError::UnsupportedOperation)?;
+            ArchiveEngine::with_limits(request.limits.into())
+                .open_catalog(open, control)
+                .map_err(|error| match error {
+                    ArchiveError::UnsupportedFormat => ArchiveError::UnsupportedOperation,
+                    other => other,
+                })?
+        };
         if snapshot.format() != crate::ArchiveFormat::Zip || intent.browser.format != "Zip" {
             return Err(ArchiveError::UnsupportedOperation);
         }

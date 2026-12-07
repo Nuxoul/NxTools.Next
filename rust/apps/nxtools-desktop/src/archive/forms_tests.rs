@@ -269,7 +269,9 @@ fn oversized_picker_is_all_or_nothing_and_cancel_never_changes_destination(
                 operation_id: operation,
                 session_id: form.id,
                 generation: form.generation,
-                paths: (0..33).map(|n| format!(r"C:\synthetic\{n}.txt")).collect(),
+                paths: (0..=nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS)
+                    .map(|n| format!(r"C:\synthetic\{n}.txt"))
+                    .collect(),
                 cancelled: false,
                 code: None,
                 native_error_code: None,
@@ -367,7 +369,16 @@ fn metadata_worker_is_bounded_cancellable_and_does_not_recurse() {
         .is_err(),
         "overlapping roots refused atomically"
     );
-    assert!(source_metadata(vec![paths[1].clone(); 33], &cancel).is_err());
+    assert!(
+        source_metadata(
+            vec![
+                paths[1].clone();
+                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS + 1
+            ],
+            &cancel
+        )
+        .is_err()
+    );
     cancel.store(true, Ordering::Release);
     assert!(source_metadata(paths, &cancel).is_err());
     std::fs::remove_file(file).expect("owned fixture file cleanup");

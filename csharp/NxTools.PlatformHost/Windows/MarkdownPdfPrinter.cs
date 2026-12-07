@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Windows.Interop;
-using System.Windows.Threading;
+using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
@@ -182,21 +181,62 @@ internal static class MarkdownPdfPrinter
 
     private static T Pump<T>(Func<Task<T>> operation)
     {
-        var dispatcher = Dispatcher.CurrentDispatcher;
         var previous = SynchronizationContext.Current;
-        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+        using var syncContext = new WindowsFormsSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(syncContext);
         try
         {
+            using var context = new ApplicationContext();
             var task = operation();
             if (!task.IsCompleted)
             {
-                var frame = new DispatcherFrame();
-                task.GetAwaiter().OnCompleted(() => frame.Continue = false);
-                Dispatcher.PushFrame(frame);
+                var signaled = 0;
+                _ = task.ContinueWith(
+                    _ =>
+                    {
+                        if (Interlocked.Exchange(ref signaled, 1) != 0) return;
+                        try { syncContext.Post(_ => context.ExitThread(), null); }
+                        catch (ObjectDisposedException) { }
+                        catch (InvalidAsynchronousStateException) { }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                if (!task.IsCompleted)
+                {
+                    Application.Run(context);
+                }
             }
             return task.GetAwaiter().GetResult();
         }
-        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    private sealed class HiddenRendererWindow : NativeWindow, IDisposable
+    {
+        internal HiddenRendererWindow()
+        {
+            CreateHandle(new CreateParams
+            {
+                Caption = "NxTools PDF renderer",
+                Style = unchecked((int)0x80000000), // WS_POPUP, without WS_VISIBLE
+                X = 0,
+                Y = 0,
+                Width = 1024,
+                Height = 768
+            });
+        }
+
+        public void Dispose()
+        {
+            if (Handle != IntPtr.Zero)
+            {
+                DestroyHandle();
+            }
+        }
     }
 
     private static async Task<bool> RenderOffline(Stream html, string pdf, CancellationToken token, Action documentReady)
@@ -214,10 +254,7 @@ internal static class MarkdownPdfPrinter
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void OnBrowserExited(object? sender, CoreWebView2BrowserProcessExitedEventArgs args) => exited.TrySetResult();
         environment.BrowserProcessExited += OnBrowserExited;
-        using var parent = new HwndSource(new HwndSourceParameters("NxTools PDF renderer", 1024, 768)
-        {
-            WindowStyle = unchecked((int)0x80000000) // WS_POPUP, without WS_VISIBLE
-        });
+        using var parent = new HiddenRendererWindow();
         CoreWebView2Controller? controller = null;
         try
         {

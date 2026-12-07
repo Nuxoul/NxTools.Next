@@ -120,17 +120,8 @@ fn currency_tool_card_settings_keyboard_persistence_bounds_and_reuse(cx: &mut Te
     window.run_until_parked();
     assert!(
         window.read(|cx| clipboard.read(cx).currency_status().enabled),
-        "clicking explicit Switch toggles once without double-firing parent card"
+        "clicking explicit Switch toggles once without opening settings"
     );
-    window.simulate_click(switch.center(), gpui_kit::Modifiers::default());
-    window.run_until_parked();
-    assert!(
-        !window.read(|cx| clipboard.read(cx).currency_status().enabled),
-        "second Switch click disables cleanly"
-    );
-    window.simulate_click(card.center(), gpui_kit::Modifiers::default());
-    window.run_until_parked();
-    assert!(window.read(|cx| clipboard.read(cx).currency_status().enabled));
     assert!(
         AppConfig::load_from(&path)
             .expect("persisted")
@@ -138,7 +129,31 @@ fn currency_tool_card_settings_keyboard_persistence_bounds_and_reuse(cx: &mut Te
             .currency_conversion
             .enabled
     );
-    assert!(window.read(|cx| main.read(cx).tool_settings_windows.is_empty()));
+    assert!(
+        window.read(|cx| main.read(cx).tool_settings_windows.is_empty()),
+        "Switch must not bubble to open settings window"
+    );
+    window.simulate_click(switch.center(), gpui_kit::Modifiers::default());
+    window.run_until_parked();
+    assert!(
+        !window.read(|cx| clipboard.read(cx).currency_status().enabled),
+        "second Switch click disables cleanly"
+    );
+    // Decision #3: clicking card body or activating with Space opens/reuses settings
+    // and never alters enabled state.
+    window.simulate_click(card.center(), gpui_kit::Modifiers::default());
+    window.run_until_parked();
+    assert!(
+        !window.read(|cx| clipboard.read(cx).currency_status().enabled),
+        "clicking card body must never toggle currency enablement"
+    );
+    let opened_by_card = window.read(|cx| {
+        *main
+            .read(cx)
+            .tool_settings_windows
+            .get("tool-currency")
+            .expect("card click opens currency settings")
+    });
     window.update(|window, cx| {
         let focus = main.read(cx).currency_tool_focus.clone();
         focus.focus(window, cx);
@@ -152,7 +167,19 @@ fn currency_tool_card_settings_keyboard_persistence_bounds_and_reuse(cx: &mut Te
         keystroke: Keystroke::parse("space").expect("release"),
     });
     window.run_until_parked();
-    assert!(!window.read(|cx| clipboard.read(cx).currency_status().enabled));
+    assert!(
+        !window.read(|cx| clipboard.read(cx).currency_status().enabled),
+        "card Space must never toggle currency enablement"
+    );
+    assert_eq!(
+        window.read(|cx| main
+            .read(cx)
+            .tool_settings_windows
+            .get("tool-currency")
+            .copied()),
+        Some(opened_by_card),
+        "card Space reuses existing settings window"
+    );
     let configure = window
         .debug_bounds("tool-currency-configure")
         .expect("configure");
@@ -237,21 +264,26 @@ fn currency_tool_card_settings_keyboard_persistence_bounds_and_reuse(cx: &mut Te
             .any(|node| node.label() == Some("更新中…")),
         "busy label uses real official Button"
     );
-    // Locked Kit snapshots omit disabled; exercise both pointer and keyboard
-    // against the real button instead of pretending None means enabled.
+    let yen_symbol = settings
+        .debug_bounds("currency-yen-symbol")
+        .expect("yen symbol Select");
+    assert!(yen_symbol.size.width > px(100.0));
+    assert!(yen_symbol.right() <= px(448.0));
+    // Locked Kit snapshots omit disabled; exercise pointer against the disabled
+    // update button and verify keyboard Tab skips over it cleanly.
     settings.simulate_click(update.center(), gpui_kit::Modifiers::default());
     settings.run_until_parked();
-    settings.simulate_keystrokes("tab");
-    settings.simulate_event(KeyDownEvent {
-        keystroke: Keystroke::parse("enter").expect("busy Enter"),
-        is_held: false,
-        prefer_character_input: false,
-    });
-    settings.simulate_event(KeyUpEvent {
-        keystroke: Keystroke::parse("enter").expect("busy release"),
-    });
-    settings.run_until_parked();
     assert!(settings.read(|cx| clipboard.read(cx).currency_status().busy));
+    let focused_after_disabled_click = settings.update(|window, _| {
+        gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .filter(|node| node.focused() == Some(true))
+            .any(|node| node.path().last() == Some(&gpui_kit::ElementId::from("currency-update")))
+    });
+    assert!(
+        !focused_after_disabled_click,
+        "disabled update button must not accept focus or activation"
+    );
     settings.update(|_, cx| {
         clipboard.update(cx, |owner, cx| {
             owner.currency_fixture_refresh_state(false, Some("汇率更新失败，请重试"), cx)

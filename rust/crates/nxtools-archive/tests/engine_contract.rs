@@ -134,10 +134,10 @@ fn manual_code_pages_and_authoritative_unicode_keep_their_provenance() {
             OpenRequest::new(fixture("gbk.zip")),
             &OperationControl::default(),
         )
-        .expect("uncertain auto fallback");
+        .expect("GBK heuristic auto");
     assert_eq!(
         snapshot.entries()[0].name_provenance(),
-        NameProvenance::UncertainCp437
+        NameProvenance::Heuristic(NameEncoding::Gbk)
     );
     assert!(
         snapshot.entries()[0]

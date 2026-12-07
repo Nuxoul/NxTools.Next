@@ -487,7 +487,7 @@ pub(super) fn execute(
                 ptr::null(),
             )
         };
-        let state = context.lock().map_err(|_| ArchiveError::IoFailure)?;
+        let mut state = context.lock().map_err(|_| ArchiveError::IoFailure)?;
         if let Some(error) = state.error {
             return Err(error);
         }
@@ -498,7 +498,19 @@ pub(super) fn execute(
             if size != UNKNOWN_SIZE && state.entry_bytes != size {
                 return Err(ArchiveError::CorruptArchive);
             }
-            if state.output.is_none() || state.token.is_some() {
+            let stream_commit = request.job_large_count == Some(true);
+            let active_token = state.token.take();
+            if state.output.is_none() || active_token.is_some() {
+                if stream_commit
+                    && let Some(token) = active_token
+                    && let Some((_, item_metadata)) = state.pending.last().copied()
+                    && let Some(output) = state.output.as_deref_mut()
+                {
+                    control.checkpoint()?;
+                    output.set_file_metadata(token, item_metadata)?;
+                    output.commit_file(token)?;
+                    state.pending.pop();
+                }
                 files += 1;
                 written_bytes += state.entry_bytes;
             }
@@ -524,6 +536,124 @@ pub(super) fn execute(
     }; // All decoded bytes remain charged.
     let pending = std::mem::take(&mut state.pending);
     Ok((entries, files, bytes, pending))
+}
+
+/// Metadata-only RAR encryption probe using `RAR_OM_LIST` + `RAR_SKIP` (zero payload decode).
+pub(super) fn requires_password(
+    request: &WorkerRequest,
+    control: &OperationControl,
+) -> Result<bool> {
+    let check = (|| -> Result<bool> {
+        let mut path: Vec<u16> = Path::new(&request.path).as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Ok(false);
+        }
+        path.push(0);
+        let limits = crate::worker_browser::decode_limits(request);
+        let context = Box::new(Mutex::new(CallbackState {
+            control: control.clone(),
+            password: None,
+            volume_names: request
+                .volume_paths
+                .iter()
+                .skip(1)
+                .map(|path| {
+                    let mut wide: Vec<u16> = Path::new(path).as_os_str().encode_wide().collect();
+                    wide.push(0);
+                    wide
+                })
+                .collect(),
+            next_volume: 0,
+            notifying_ansi: false,
+            limits,
+            selected_limit: None,
+            entry_bytes: 0,
+            total_bytes: 0,
+            error: None,
+            output: None,
+            token: None,
+            pending: Vec::new(),
+            decoding_checkpoint: false,
+        }));
+        let mut open = native::OpenArchiveDataEx::new(path.as_ptr(), native::RAR_OM_LIST);
+        open.callback = Some(callback);
+        open.user_data = (&*context as *const Mutex<CallbackState<'_>>) as native::LPARAM;
+        // SAFETY: initialized output struct plus live zero-terminated UTF16 path/context.
+        let raw = unsafe { native::RAROpenArchiveEx(std::ptr::addr_of_mut!(open)) };
+        if raw.is_null() || open.open_result != 0 {
+            if !raw.is_null() {
+                drop(Handle(raw));
+            }
+            if let Some(error) = context.lock().map_err(|_| ArchiveError::IoFailure)?.error {
+                return match error {
+                    ArchiveError::PasswordRequired | ArchiveError::WrongPassword => Ok(true),
+                    ArchiveError::Cancelled => Err(ArchiveError::Cancelled),
+                    _ => Ok(false),
+                };
+            }
+            return Ok(matches!(
+                open.open_result as i32,
+                native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD
+            ));
+        }
+        let handle = Handle(raw);
+        if open.flags & native::ROADF_ENCHEADERS != 0 {
+            return Ok(true);
+        }
+        let mut count = 0u64;
+        loop {
+            control.checkpoint()?;
+            if count >= limits.max_entries {
+                return Ok(false);
+            }
+            // SAFETY: zeroed PackedHeader matches vendor/unrar/dll.hpp ABI.
+            let mut header: PackedHeader = unsafe { std::mem::zeroed() };
+            // SAFETY: live handle and properly sized PackedHeader output.
+            let code = unsafe { read_header(handle.0, std::ptr::addr_of_mut!(header)) };
+            if code == native::ERAR_END_ARCHIVE {
+                return Ok(false);
+            }
+            if let Some(error) = context.lock().map_err(|_| ArchiveError::IoFailure)?.error {
+                return match error {
+                    ArchiveError::PasswordRequired | ArchiveError::WrongPassword => Ok(true),
+                    ArchiveError::Cancelled => Err(ArchiveError::Cancelled),
+                    _ => Ok(false),
+                };
+            }
+            if matches!(code, native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD) {
+                return Ok(true);
+            }
+            if code != 0 {
+                return Ok(false);
+            }
+            if header.flags & native::RHDF_ENCRYPTED != 0 {
+                return Ok(true);
+            }
+            // SAFETY: RAR_SKIP only advances past packed data without decoding or writing.
+            let skip = unsafe {
+                native::RARProcessFileW(handle.0, native::RAR_SKIP, ptr::null(), ptr::null())
+            };
+            if let Some(error) = context.lock().map_err(|_| ArchiveError::IoFailure)?.error {
+                return match error {
+                    ArchiveError::PasswordRequired | ArchiveError::WrongPassword => Ok(true),
+                    ArchiveError::Cancelled => Err(ArchiveError::Cancelled),
+                    _ => Ok(false),
+                };
+            }
+            if matches!(skip, native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD) {
+                return Ok(true);
+            }
+            if skip != 0 {
+                return Ok(false);
+            }
+            count += 1;
+        }
+    })();
+    match check {
+        Ok(encrypted) => Ok(encrypted),
+        Err(ArchiveError::Cancelled) => Err(ArchiveError::Cancelled),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Keep one ordered TEST cursor for the drag; a backward ordinal starts one counted replay.

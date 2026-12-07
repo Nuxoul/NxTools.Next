@@ -68,6 +68,10 @@ Source: "{#PackageDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\browser_extension\*"; DestDir: "{app}\browser_extension"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PackageDir}\fonts\SarasaUiSC-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "{#PackageDir}\fonts\OFL-Sarasa-Gothic.txt"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "{#PackageDir}\win11-shell\*"; DestDir: "{app}\win11-shell"; \
+    Flags: ignoreversion recursesubdirs createallsubdirs
 ; Extract these exact NEW sidecars before any owned-file mutation. The files[]
 ; SHA256 table is rollback input, not a replacement for trusted verification.
 Source: "{#PackageDir}\NxTools.release.json"; DestDir: "{app}"; Flags: ignoreversion

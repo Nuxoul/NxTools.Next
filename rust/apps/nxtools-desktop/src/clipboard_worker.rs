@@ -260,9 +260,18 @@ impl ClipboardCaptureWorkerHandle {
                 })();
                 match startup {
                     Ok(mut history) => {
-                        if let Err(error) = history.cleanup(retention, now_unix_ms) {
-                            let _ = startup_sender.send(Err(error.to_string()));
-                            return;
+                        match history.cleanup(retention, now_unix_ms) {
+                            Ok(report) => {
+                                purge_managed_assets(
+                                    &worker_asset_directory,
+                                    &report.purged_asset_paths,
+                                    "startup_cleanup",
+                                );
+                            }
+                            Err(error) => {
+                                let _ = startup_sender.send(Err(error.to_string()));
+                                return;
+                            }
                         }
                         let _ = startup_sender.send(Ok(()));
                         run_worker(
@@ -681,8 +690,18 @@ impl ClipboardCaptureWorkerHandle {
         text: &str,
     ) -> Result<nxtools_clipboard::ClipboardItem, ClipboardHistoryError> {
         let text = text.to_owned();
-        self.async_request(move |history| history.update_text(item_id, &text))
-            .await
+        self.async_state_request(move |state| {
+            let report = state
+                .history
+                .update_text_with_purged_assets(item_id, &text)?;
+            purge_managed_assets(
+                &state.asset_directory,
+                &report.purged_asset_paths,
+                "text_edit",
+            );
+            Ok(report.item)
+        })
+        .await
     }
 
     pub(crate) async fn native_formats_async(
@@ -862,6 +881,16 @@ impl ClipboardCaptureWorkerHandle {
         self.query_generation.fetch_add(1, Ordering::AcqRel);
         self.async_request_inner(None, operation).await
     }
+
+    async fn async_state_request<T, F>(&self, operation: F) -> Result<T, ClipboardHistoryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut ClipboardWorkerState) -> Result<T, ClipboardHistoryError> + Send + 'static,
+    {
+        self.query_generation.fetch_add(1, Ordering::AcqRel);
+        self.async_state_request_inner(None, operation).await
+    }
+
     fn superseded_query_result<T: Send + 'static>() -> Box<dyn Any + Send> {
         Box::new(Err::<T, ClipboardHistoryError>(
             ClipboardHistoryError::QuerySuperseded,
@@ -877,10 +906,23 @@ impl ClipboardCaptureWorkerHandle {
         T: Send + 'static,
         F: FnOnce(&mut ClipboardHistory) -> Result<T, ClipboardHistoryError> + Send + 'static,
     {
+        self.async_state_request_inner(cancellation, move |state| operation(&mut state.history))
+            .await
+    }
+
+    async fn async_state_request_inner<T, F>(
+        &self,
+        cancellation: Option<QueryCancellation>,
+        operation: F,
+    ) -> Result<T, ClipboardHistoryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut ClipboardWorkerState) -> Result<T, ClipboardHistoryError> + Send + 'static,
+    {
         let (reply_sender, reply_receiver) = async_channel::bounded(1);
         self.sender
             .try_send(ClipboardWriteRequest::Job {
-                operation: Box::new(move |state| Box::new(operation(&mut state.history))),
+                operation: Box::new(move |state| Box::new(operation(state))),
                 reply: JobReply::Async(reply_sender),
                 cancelled_result: cancellation.as_ref().map(|_| {
                     Box::new(Self::superseded_query_result::<T>)
@@ -1219,6 +1261,24 @@ fn run_worker(
     }
 }
 
+fn purge_managed_assets(asset_directory: &Path, paths: &[String], context: &'static str) {
+    let mut failed = 0usize;
+    for path in paths {
+        if !remove_managed_asset(asset_directory, path) {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        warn!(
+            event = "clipboard.asset_cleanup.partial",
+            context,
+            total = paths.len(),
+            failed,
+            "clipboard cleanup could not remove some managed assets"
+        );
+    }
+}
+
 fn apply_cleanup(
     state: &mut ClipboardWorkerState,
     policy: ClipboardRetentionPolicy,
@@ -1226,11 +1286,11 @@ fn apply_cleanup(
 ) {
     match state.history.cleanup(policy, now_unix_ms) {
         Ok(report) => {
-            for path in report.purged_asset_paths {
-                if !remove_managed_asset(&state.asset_directory, &path) {
-                    warn!("clipboard cleanup could not remove managed asset");
-                }
-            }
+            purge_managed_assets(
+                &state.asset_directory,
+                &report.purged_asset_paths,
+                "retention_cleanup",
+            );
             state.last_cleanup_at_unix_ms = now_unix_ms;
         }
         Err(_error) => {
@@ -1446,7 +1506,9 @@ fn promote_asset(
             destination.display()
         );
     }
-    let destination_preexisted = destination.is_file();
+    if destination.is_file() {
+        return Ok(destination.to_string_lossy().into_owned());
+    }
     let parent = destination
         .parent()
         .context("clipboard asset destination has no parent")?;
@@ -1468,10 +1530,8 @@ fn promote_asset(
         }
         output.sync_all()?;
         drop(output);
-        if destination_preexisted {
-            fs::remove_file(&temporary)?;
-        } else if let Err(error) = fs::rename(&temporary, &destination) {
-            if destination.exists() {
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            if destination.is_file() {
                 let _ = fs::remove_file(&temporary);
             } else {
                 return Err(error.into());
@@ -1484,9 +1544,7 @@ fn promote_asset(
         return Err(error);
     }
     let path = destination.to_string_lossy().into_owned();
-    if !destination_preexisted {
-        created_assets.push(path.clone());
-    }
+    created_assets.push(path.clone());
     Ok(path)
 }
 
@@ -2285,5 +2343,251 @@ mod tests {
             worker_boundary_error(&ClipboardHistoryError::CategoryNotFound("missing".into())),
             None
         );
+    }
+
+    #[test]
+    fn startup_cleanup_purges_expired_managed_asset_files_from_disk() {
+        let directory = tempfile::tempdir().expect("startup cleanup directory");
+        let db_path = directory.path().join("clipboard.db");
+        let asset_dir = directory.path().join("clipboard-images");
+        fs::create_dir_all(&asset_dir).expect("create asset dir");
+        fs::write(directory.path().join(LEGACY_RESET_MARKER_FILE), b"1").expect("reset marker");
+
+        let expired_asset = asset_dir.join("expired.png");
+        fs::write(&expired_asset, b"expired-image-bytes").expect("seed expired asset");
+        let kept_asset = asset_dir.join("kept.png");
+        fs::write(&kept_asset, b"kept-image-bytes").expect("seed kept asset");
+
+        let day_ms = 24 * 60 * 60 * 1_000_i64;
+        {
+            let mut history = ClipboardHistory::open(&db_path).expect("seed history");
+            let nxtools_clipboard::CaptureOutcome::Inserted(expired) = history
+                .capture_image(nxtools_clipboard::ImageCapture {
+                    image_path: expired_asset.to_string_lossy().into_owned(),
+                    width: 10,
+                    height: 10,
+                    native_formats: Vec::new(),
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 1,
+                        process_name: "fixture.exe".into(),
+                        window_title: "fixture".into(),
+                        process_icon_path: String::new(),
+                    },
+                    captured_at_unix_ms: 1_000,
+                })
+                .expect("capture expired image")
+            else {
+                panic!("expired image must insert");
+            };
+            history
+                .soft_delete(expired.id, 2_000)
+                .expect("soft delete expired image");
+            history
+                .capture_image(nxtools_clipboard::ImageCapture {
+                    image_path: kept_asset.to_string_lossy().into_owned(),
+                    width: 10,
+                    height: 10,
+                    native_formats: Vec::new(),
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 1,
+                        process_name: "fixture.exe".into(),
+                        window_title: "fixture".into(),
+                        process_icon_path: String::new(),
+                    },
+                    captured_at_unix_ms: 10 * day_ms,
+                })
+                .expect("capture active image");
+        }
+
+        let worker = ClipboardCaptureWorkerHandle::spawn(
+            db_path,
+            asset_dir,
+            ClipboardRetentionPolicy {
+                max_items: 100,
+                retention_days: 7,
+            },
+            10 * day_ms + 5_000,
+        )
+        .expect("spawn worker with startup cleanup");
+        worker.shutdown().expect("shutdown worker");
+
+        assert!(
+            !expired_asset.exists(),
+            "startup cleanup must delete purged managed asset files from disk"
+        );
+        assert!(
+            kept_asset.exists(),
+            "startup cleanup must retain active managed asset files"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_text_async_deletes_unreferenced_native_bin_and_keeps_shared_bin() {
+        let directory = tempfile::tempdir().expect("text edit asset cleanup directory");
+        let db_path = directory.path().join("clipboard.db");
+        let asset_dir = directory.path().join("clipboard-images");
+        let worker =
+            ClipboardCaptureWorkerHandle::spawn(db_path, asset_dir.clone(), retention(), 1_000)
+                .expect("spawn worker");
+
+        let unique_stage = directory.path().join("unique.bin");
+        let shared_stage_a = directory.path().join("shared_a.bin");
+        let shared_stage_b = directory.path().join("shared_b.bin");
+        fs::write(&unique_stage, b"unique-html-payload").expect("write unique stage");
+        fs::write(&shared_stage_a, b"shared-rtf-payload").expect("write shared stage a");
+        fs::write(&shared_stage_b, b"shared-rtf-payload").expect("write shared stage b");
+
+        let first = worker
+            .capture_committed_async(
+                ClipboardCapture {
+                    text: Some("editable rich text".into()),
+                    image: None,
+                    paths: Vec::new(),
+                    native_formats: vec![
+                        nxtools_protocol::ClipboardNativeFormat {
+                            format_id: 49_152,
+                            format_name: "HTML Format".into(),
+                            data_path: unique_stage.to_string_lossy().into_owned(),
+                            size_bytes: 19,
+                            sort_order: 0,
+                        },
+                        nxtools_protocol::ClipboardNativeFormat {
+                            format_id: 49_153,
+                            format_name: "Rich Text Format".into(),
+                            data_path: shared_stage_a.to_string_lossy().into_owned(),
+                            size_bytes: 18,
+                            sort_order: 1,
+                        },
+                    ],
+                    source_icon_staging_path: None,
+                    source: nxtools_protocol::ForegroundContext {
+                        window_handle: 1,
+                        focus_window_handle: 1,
+                        process_id: 1,
+                        process_name: "editor.exe".into(),
+                        window_title: "doc".into(),
+                    },
+                    captured_at_unix_ms: 2_000,
+                },
+                ClipboardCommitCausality::capture(),
+            )
+            .await
+            .expect("commit first capture")
+            .expect("first item committed");
+
+        let second = worker
+            .capture_committed_async(
+                ClipboardCapture {
+                    text: Some("other rich text sharing rtf".into()),
+                    image: None,
+                    paths: Vec::new(),
+                    native_formats: vec![nxtools_protocol::ClipboardNativeFormat {
+                        format_id: 49_153,
+                        format_name: "Rich Text Format".into(),
+                        data_path: shared_stage_b.to_string_lossy().into_owned(),
+                        size_bytes: 18,
+                        sort_order: 0,
+                    }],
+                    source_icon_staging_path: None,
+                    source: nxtools_protocol::ForegroundContext {
+                        window_handle: 1,
+                        focus_window_handle: 1,
+                        process_id: 1,
+                        process_name: "editor.exe".into(),
+                        window_title: "doc".into(),
+                    },
+                    captured_at_unix_ms: 3_000,
+                },
+                ClipboardCommitCausality::capture(),
+            )
+            .await
+            .expect("commit second capture")
+            .expect("second item committed");
+
+        let first_formats = worker
+            .native_formats_async(first.item_id)
+            .await
+            .expect("read first formats");
+        assert_eq!(first_formats.len(), 2);
+        let unique_path = PathBuf::from(&first_formats[0].data_path);
+        let shared_path = PathBuf::from(&first_formats[1].data_path);
+        assert!(unique_path.is_file());
+        assert!(shared_path.is_file());
+
+        let edited = worker
+            .update_text_async(first.item_id, "plain edited text")
+            .await
+            .expect("update text");
+        assert_eq!(edited.text, "plain edited text");
+        assert!(
+            !unique_path.exists(),
+            "unreferenced native .bin asset must be deleted after text edit"
+        );
+        assert!(
+            shared_path.is_file(),
+            "shared native .bin asset still referenced by another item must remain"
+        );
+        assert_eq!(
+            worker
+                .native_formats_async(second.item_id)
+                .await
+                .expect("read second formats")
+                .len(),
+            1
+        );
+
+        worker.shutdown().expect("shutdown worker");
+    }
+
+    #[test]
+    fn promote_asset_skips_copy_and_temp_file_when_destination_already_exists() {
+        let directory = tempfile::tempdir().expect("promote asset dedup directory");
+        let source = directory.path().join("source.bin");
+        let destination_dir = directory.path().join("assets");
+        fs::create_dir_all(&destination_dir).expect("create assets dir");
+        let destination = destination_dir.join("cached.bin");
+        fs::write(&destination, b"cached-content").expect("seed cached destination");
+        let original_mtime = fs::metadata(&destination)
+            .expect("destination metadata")
+            .modified()
+            .expect("destination mtime");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&source, b"new-stage-content").expect("seed staging source");
+
+        // Exclusively lock `source` on Windows so any attempt to open/copy it fails immediately.
+        #[cfg(windows)]
+        let _exclusive_source_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&source)
+                .expect("exclusively lock source")
+        };
+
+        let mut created_assets = Vec::new();
+        let promoted = promote_asset(&source, destination.clone(), &mut created_assets)
+            .expect("existing destination should short-circuit without copying");
+        assert_eq!(promoted, destination.to_string_lossy());
+        assert!(created_assets.is_empty());
+        assert_eq!(
+            fs::metadata(&destination)
+                .expect("destination metadata after")
+                .modified()
+                .expect("destination mtime after"),
+            original_mtime
+        );
+        assert_eq!(
+            fs::read(&destination).expect("destination content"),
+            b"cached-content"
+        );
+        let entries: Vec<_> = fs::read_dir(&destination_dir)
+            .expect("read assets dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary files may be left behind");
     }
 }

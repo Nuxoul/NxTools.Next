@@ -332,7 +332,7 @@ impl ExtensionManagerView {
                 let confirm_owner=owner.clone();let confirm_review=reviewed.clone();let confirm_change=change.clone();let latch=submitted.clone();
                 let restore=matches!(change,StorageChange::Restore(_));
                 let retry=matches!(change,StorageChange::RetryCleanup);
-                let description=if restore {"只会恢复到当前受信任且为空的同标识安装，并使用新的数据标识。不会合并、覆盖或恢复旧信任/设置；取消或失败不自动重试。"} else if retry {"仅重试此前已明确授权的待清理文件（包括恢复后旧锁文件），不会授权删除普通保留数据、当前安装或 Windows 凭据。文件仍被占用时保留容量；不会自动重试。"} else {"此操作不可恢复，只清理所审查的数据代次，不修改插件配置或 Windows 凭据。清理受阻时仍保留占用，需刷新记录后明确重试。"};
+                let description=if restore {"只会恢复到当前受信任且为空的同标识安装，并使用新的数据标识。不会合并、覆盖或恢复旧信任/设置；取消或失败不自动重试。"} else if retry {"仅重试此前已明确授权的待清理文件（包括恢复后旧锁文件），不会授权删除普通保留数据、当前安装或 Windows 凭据。文件仍被占用时保留容量；不会自动重试。"} else {"此操作不可恢复，只清理所审查的数据快照，不修改插件配置或 Windows 凭据。清理受阻时仍保留占用，需刷新记录后明确重试。"};
                 dialog.title(if restore {"确认恢复扩展数据"}else if retry {"确认重试已授权清理"}else{"确认清理扩展数据"}).overlay_closable(false).w((window.viewport_size().width-px(32.0)).min(px(560.0)))
                     .child(div().id("extension-storage-confirm-scroll").w_full().max_h((window.viewport_size().height-px(190.0)).max(px(80.0))).overflow_y_scroll().flex().flex_col().gap_2()
                         .child(match &change {StorageChange::Restore(entry)|StorageChange::Clear(entry)=>format!("{} · 修订 {} · {} 字节",entry.package,entry.storage.revision,entry.storage.bytes),StorageChange::RetryCleanup=>"仅处理已经授权的待清理记录；不删除普通保留数据。".into()})

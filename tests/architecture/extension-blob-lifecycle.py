@@ -20,11 +20,13 @@ def check(root: Path) -> None:
     ordered(
         main,
         '.run(move |cx: &mut App| {',
-        'cx.set_global(PlatformEventDispatcherGlobal::new(dispatcher));\n        });',
+        'cx.set_global(PlatformEventDispatcherGlobal::new(dispatcher));',
+        '});',
         'let extension_shutdown = runtime.extension_service.shutdown_and_wait();',
         'let clipboard_shutdown = worker_shutdown.shutdown();',
-        'extension_shutdown.context(',
-        'clipboard_shutdown.context(',
+        '.and(extension_shutdown)',
+        '.and(clipboard_shutdown);',
+        'resource_drain.context(',
         'drop(runtime);',
     )
     headless = runtime.split("pub fn run_background_download_host(", 1)[1].split(

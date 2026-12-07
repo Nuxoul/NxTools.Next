@@ -30,18 +30,6 @@ pub(super) fn render_card(
     let enabled =
         desktop_management::current(cx).is_some_and(|owner| owner.read(cx).settings().enabled);
     let theme = this.theme;
-    let toggle = cx.listener(|_, _, _, cx| {
-        let owner = desktop_management::current(cx).map(|owner| owner.downgrade());
-        cx.defer(move |cx| {
-            if let Some(owner) = owner.and_then(|owner| owner.upgrade()) {
-                owner.update(cx, |owner, cx| {
-                    let mut settings = owner.settings().clone();
-                    settings.enabled = !settings.enabled;
-                    owner.edit(Edit::Settings(settings), uuid::Uuid::new_v4(), cx);
-                });
-            }
-        });
-    });
     let switch_toggle = cx.listener(|_, requested: &bool, _, cx| {
         let requested = *requested;
         let owner = desktop_management::current(cx).map(|owner| owner.downgrade());
@@ -64,7 +52,6 @@ pub(super) fn render_card(
         theme,
         window,
         cx,
-        toggle,
         switch_toggle,
     )
 }

@@ -184,8 +184,34 @@ fn render_tool_card(
     theme: Theme,
     window: &Window,
     cx: &mut Context<MainWindow>,
-    on_toggle_card: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     on_toggle_switch: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    render_tool_card_with_extra_action(
+        card,
+        accessibility_label,
+        action_label,
+        enabled,
+        focus,
+        theme,
+        window,
+        cx,
+        on_toggle_switch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_card_with_extra_action(
+    card: ToolCard,
+    accessibility_label: &'static str,
+    action_label: &'static str,
+    enabled: bool,
+    focus: &gpui_kit::FocusHandle,
+    theme: Theme,
+    window: &Window,
+    cx: &mut Context<MainWindow>,
+    on_toggle_switch: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    extra_action: Option<AnyElement>,
 ) -> AnyElement {
     let id = card.id;
     let item_id = format!("{id}-item");
@@ -201,7 +227,13 @@ fn render_tool_card(
         "tool-blue-light-filter" => "tool-blue-light-filter-status-dot",
         _ => "tool-markdown-reader-status-dot",
     };
-    focused_action(id, focus, theme, false, window, cx, on_toggle_card)
+    let on_open_card = cx.listener(move |_, _, window, cx| {
+        cx.defer_in(window, move |this, _, cx| {
+            open_tool_settings_window(this, card, cx);
+            cx.notify();
+        });
+    });
+    focused_action(id, focus, theme, false, window, cx, on_open_card)
         .debug_selector(move || format!("{id}-card"))
         .tooltip(move |window, cx| Tooltip::new(card.description).build(window, cx))
         .w(px(TOOL_CARD_WIDTH))
@@ -325,18 +357,31 @@ fn render_tool_card(
                                         .child(tool_status(theme, enabled, status_dot_id)),
                                 )
                                 .child(
-                                    Button::new(gpui_kit::SharedString::from(configure_id))
-                                        .debug_selector(move || format!("{id}-configure"))
-                                        .label(action_label)
-                                        .small()
-                                        .outline()
-                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                    div()
+                                        .id(gpui_kit::SharedString::from(format!("{id}-actions")))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
-                                            cx.defer_in(window, move |this, _, cx| {
-                                                open_tool_settings_window(this, card, cx);
-                                                cx.notify();
-                                            });
-                                        })),
+                                        })
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .when_some(extra_action, |row, action| row.child(action))
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(configure_id))
+                                                .debug_selector(move || format!("{id}-configure"))
+                                                .label(action_label)
+                                                .small()
+                                                .outline()
+                                                .on_click(cx.listener(move |_, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.defer_in(window, move |this, _, cx| {
+                                                        open_tool_settings_window(this, card, cx);
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        ),
                                 ),
                         ),
                 ),
@@ -363,16 +408,6 @@ pub(crate) fn render_tools(
         icon: MaterialIcon::Language,
     };
     let focus = this.tool_focus.clone();
-    let toggle_enabled = cx.listener(move |this, _, _, cx| {
-        let clipboard = this.clipboard.clone();
-        cx.defer(move |cx| {
-            if let Some(clipboard) = clipboard.upgrade() {
-                clipboard.update(cx, |application, cx| {
-                    application.set_link_detector_enabled(!application.link_detector_enabled(), cx);
-                });
-            }
-        });
-    });
     let switch_enabled = cx.listener(move |this, requested: &bool, _, cx| {
         let requested = *requested;
         let clipboard = this.clipboard.clone();
@@ -393,7 +428,6 @@ pub(crate) fn render_tools(
         theme,
         window,
         cx,
-        toggle_enabled,
         switch_enabled,
     );
     let viewport_width = f32::from(window.viewport_size().width);
@@ -402,7 +436,7 @@ pub(crate) fn render_tools(
     let content_width = (viewport_width - 176.0 - horizontal_padding).max(TOOL_CARD_WIDTH);
     let card_width = TOOL_CARD_WIDTH;
     let card_gap = rem_px * 0.75; // gap_3
-    let card_count = 7_usize;
+    let card_count = 8_usize;
     let columns = (((content_width + card_gap) / (card_width + card_gap)).floor() as usize)
         .clamp(1, card_count);
     let grid_width = columns as f32 * card_width + (columns - 1) as f32 * card_gap;
@@ -471,19 +505,7 @@ fn markdown_reader_card(
     let theme = this.theme;
     let enabled = crate::tools::markdown_reader::enabled(cx);
     let platform = this.platform.clone();
-    let toggle_platform = platform.clone();
-    let toggle_card = cx.listener(move |_, _, window, cx| {
-        let next = !crate::tools::markdown_reader::enabled(cx);
-        let platform = toggle_platform.clone();
-        window.defer(cx, move |window, cx| {
-            crate::tools::markdown_reader::request_enabled(
-                next,
-                platform.as_deref(),
-                window.window_handle(),
-                cx,
-            );
-        });
-    });
+    let open_platform = platform.clone();
     let switch_toggle = cx.listener(move |_, requested: &bool, window, cx| {
         let requested = *requested;
         let platform = platform.clone();
@@ -496,7 +518,21 @@ fn markdown_reader_card(
             );
         });
     });
-    render_tool_card(
+    let open_button = Button::new("tool-markdown-reader-open")
+        .debug_selector(|| "tool-markdown-reader-open".into())
+        .label("打开")
+        .small()
+        .outline()
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let platform = open_platform.clone();
+            window.defer(cx, move |_, cx| {
+                crate::tools::markdown_reader::show(platform, cx);
+            });
+        })
+        .into_any_element();
+    render_tool_card_with_extra_action(
         MARKDOWN_READER_CARD,
         "Markdown 阅读器",
         "配置…",
@@ -505,8 +541,8 @@ fn markdown_reader_card(
         theme,
         window,
         cx,
-        toggle_card,
         switch_toggle,
+        Some(open_button),
     )
 }
 

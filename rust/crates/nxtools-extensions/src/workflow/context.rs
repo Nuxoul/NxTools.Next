@@ -180,7 +180,7 @@ impl ContextField {
             ),
             DownloadTaskId => ("下载·事件任务 ID", T::Text, false, role.is_download_event()),
             DownloadStatus => ("下载·触发时状态", T::Text, false, role.is_download_event()),
-            EventGeneration => ("事件·代次", T::Number, false, role.is_download_event()),
+            EventGeneration => ("事件·触发序号", T::Number, false, role.is_download_event()),
             EventSequence => ("事件·序号", T::Number, false, role.is_download_event()),
             DownloadOriginalUrl => ("下载·原始链接", T::Text, false, role == R::DownloadResolve),
             DownloadCurrentUrl => ("下载·当前链接", T::Text, false, role == R::DownloadResolve),

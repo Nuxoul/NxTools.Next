@@ -41,7 +41,12 @@ internal sealed record ArchiveShellIntegrationResult(
     int Removed,
     int Restored,
     int Preserved,
-    string? Failure);
+    string? Failure)
+{
+    [System.Text.Json.Serialization.JsonPropertyName("win11_primary_menu")]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Win11PrimaryMenuResult? Win11PrimaryMenu { get; init; }
+}
 
 /// <summary>Persisted observed facts. Owned by the native side because only it observed them.</summary>
 internal interface IArchiveIntegrationLedger
@@ -85,6 +90,7 @@ internal sealed class ArchiveIntegrationService
     private readonly bool _applyEnabled;
     private readonly Func<string, IDisposable>? _approveSelectionHelper;
     private readonly IArchiveDefaultClaim? _defaultClaim;
+    private readonly IWin11SparsePackageService? _win11PackageService;
 
     internal ArchiveIntegrationService(
         IArchiveIntegrationStore store,
@@ -94,7 +100,8 @@ internal sealed class ArchiveIntegrationService
         Action notifyAssociationsChanged,
         bool applyEnabled,
         Func<string, IDisposable>? approveSelectionHelper = null,
-        IArchiveDefaultClaim? defaultClaim = null)
+        IArchiveDefaultClaim? defaultClaim = null,
+        IWin11SparsePackageService? win11PackageService = null)
     {
         _store = store;
         _ledger = ledger;
@@ -104,6 +111,7 @@ internal sealed class ArchiveIntegrationService
         _applyEnabled = applyEnabled;
         _approveSelectionHelper = approveSelectionHelper;
         _defaultClaim = defaultClaim;
+        _win11PackageService = win11PackageService;
     }
 
     internal static ArchiveIntegrationService CreateProduct(IPlatformLog log) =>
@@ -112,15 +120,17 @@ internal sealed class ArchiveIntegrationService
             WindowsArchiveIntegrationStore.NotifyAssociationsChanged,
             // Original stable-handle release owner authenticates every helper member. No new trust source.
             executable => IndexerServiceInstaller.OpenArchiveRelease(Path.GetDirectoryName(executable)!),
-            new WindowsArchiveDefaultClaim());
+            new WindowsArchiveDefaultClaim(),
+            Win11SparsePackageService.CreateProduct(log));
 
     // Same product policy/composition with injectable effects; fixtures never instantiate native stores.
     internal static ArchiveIntegrationService CreateProduct(
         IPlatformLog log, IArchiveIntegrationStore store, IArchiveIntegrationLedger ledger,
         Func<string?> executablePath, Action notifyAssociationsChanged,
-        Func<string, IDisposable> approveSelectionHelper, IArchiveDefaultClaim? defaultClaim = null) =>
+        Func<string, IDisposable> approveSelectionHelper, IArchiveDefaultClaim? defaultClaim = null,
+        IWin11SparsePackageService? win11PackageService = null) =>
         new(store, ledger, log, executablePath, notifyAssociationsChanged,
-            ProductApplyAuthorized, approveSelectionHelper, defaultClaim);
+            ProductApplyAuthorized, approveSelectionHelper, defaultClaim, win11PackageService);
 
     internal bool ApplyEnabled => _applyEnabled;
 
@@ -216,13 +226,14 @@ internal sealed class ArchiveIntegrationService
         ArchiveIntegrationAppliedFacts? facts;
         try { facts = _ledger.Load(); }
         catch (Exception) { return Failed(desiredRevision, "ledger_unreadable"); }
+        var win11 = _win11PackageService?.GetStatus(_executablePath());
         if (facts is { PendingChoiceRestorations.Count: > 0 })
             return new(WireVersion, ArchiveShellIntegrationStates.RevertRequired, desiredRevision,
-                facts.DesiredRevision, facts.Values.Count, 0, 0, 0, "revert_incomplete");
+                facts.DesiredRevision, facts.Values.Count, 0, 0, 0, "revert_incomplete") { Win11PrimaryMenu = win11 };
         return facts is null
-            ? new(WireVersion, ArchiveShellIntegrationStates.NotApplied, desiredRevision, null, 0, 0, 0, 0, null)
+            ? new(WireVersion, ArchiveShellIntegrationStates.NotApplied, desiredRevision, null, 0, 0, 0, 0, null) { Win11PrimaryMenu = win11 }
             : new(WireVersion, ArchiveShellIntegrationStates.Applied, desiredRevision, facts.DesiredRevision,
-                facts.Values.Count, 0, 0, 0, null);
+                facts.Values.Count, 0, 0, 0, null) { Win11PrimaryMenu = win11 };
     }
 
     private static bool ValidIntent(ArchiveShellIntegrationCommand command)
@@ -274,8 +285,11 @@ internal sealed class ArchiveIntegrationService
         }
         catch (ArgumentException) { return Failed(command.DesiredRevision, "invalid_intent"); }
         if (plan.Changes.Count == 0 && existing is null)
+        {
+            var win11Absent = _win11PackageService?.Remove(executable, correlationId, cancellation);
             return new(WireVersion, ArchiveShellIntegrationStates.NotApplied, command.DesiredRevision, null,
-                0, 0, 0, 0, null);
+                0, 0, 0, 0, null) { Win11PrimaryMenu = win11Absent };
+        }
 
         // Every gate passed: the earlier revision is replaced through the exact Revert transaction,
         // so foreign or user-modified values survive and only this application's values change.
@@ -311,9 +325,11 @@ internal sealed class ArchiveIntegrationService
             });
             if (plan.Changes.Count == 0)
             {
+                var win11Cleared = _win11PackageService?.Remove(executable, correlationId, cancellation);
                 NotifyChanged();
                 return new(WireVersion, ArchiveShellIntegrationStates.NotApplied, command.DesiredRevision, null, 0,
-                    replaced.RemovedInstalledValues, replaced.RestoredPriorValues, replaced.PreservedModifiedValues, null);
+                    replaced.RemovedInstalledValues, replaced.RestoredPriorValues, replaced.PreservedModifiedValues, null)
+                { Win11PrimaryMenu = win11Cleared };
             }
         }
         ArchiveShellIntegrationResult Fail(string failure)
@@ -388,14 +404,31 @@ internal sealed class ArchiveIntegrationService
                 ["resolved"] = resolved,
                 ["unresolved"] = unresolved,
             });
+            var win11AfterDefault = ApplyOrRemoveWin11PrimaryMenu(command, executable, plan.SavedIntent, correlationId, cancellation);
             return new(WireVersion, ArchiveShellIntegrationStates.Applied, command.DesiredRevision,
                 facts.DesiredRevision, facts.Values.Count, replaced.RemovedInstalledValues,
-                replaced.RestoredPriorValues, replaced.PreservedModifiedValues, defaultFailure);
+                replaced.RestoredPriorValues, replaced.PreservedModifiedValues, defaultFailure)
+            { Win11PrimaryMenu = win11AfterDefault };
         }
+        var win11 = ApplyOrRemoveWin11PrimaryMenu(command, executable, plan.SavedIntent, correlationId, cancellation);
         NotifyChanged();
         return new(WireVersion, ArchiveShellIntegrationStates.Applied, command.DesiredRevision,
             facts.DesiredRevision, facts.Values.Count, replaced.RemovedInstalledValues,
-            replaced.RestoredPriorValues, replaced.PreservedModifiedValues, defaultFailure);
+            replaced.RestoredPriorValues, replaced.PreservedModifiedValues, defaultFailure)
+        { Win11PrimaryMenu = win11 };
+    }
+
+    private Win11PrimaryMenuResult? ApplyOrRemoveWin11PrimaryMenu(
+        ArchiveShellIntegrationCommand command,
+        string executable,
+        ArchiveIntegrationIntent intent,
+        Guid correlationId,
+        CancellationToken cancellation)
+    {
+        if (_win11PackageService is null) return null;
+        return command.ClassicCascade && command.MenuCommands.Length > 0
+            ? _win11PackageService.Apply(executable, intent, correlationId, cancellation)
+            : _win11PackageService.Remove(executable, correlationId, cancellation);
     }
 
     private bool Resolves(string extension)
@@ -495,7 +528,16 @@ internal sealed class ArchiveIntegrationService
         try { facts = _ledger.Load(); }
         catch (Exception) { return Failed(desiredRevision, "ledger_unreadable"); }
         if (facts is null)
-            return new(WireVersion, ArchiveShellIntegrationStates.NotApplied, desiredRevision, null, 0, 0, 0, 0, null);
+        {
+            if (!_applyEnabled)
+                return new(WireVersion, ArchiveShellIntegrationStates.NotApplied, desiredRevision, null, 0, 0, 0, 0, null);
+            var win11WhenNotApplied = _win11PackageService?.Remove(_executablePath(), correlationId, cancellation);
+            if (win11WhenNotApplied is { Status: "failed" })
+                return Failed(desiredRevision, win11WhenNotApplied.Failure ?? "win11_remove_failed")
+                    with { Win11PrimaryMenu = win11WhenNotApplied };
+            return new(WireVersion, ArchiveShellIntegrationStates.NotApplied, desiredRevision, null, 0, 0, 0, 0, null)
+            { Win11PrimaryMenu = win11WhenNotApplied };
+        }
         if (!_applyEnabled)
             return new(WireVersion, ArchiveShellIntegrationStates.Disabled, desiredRevision, facts.DesiredRevision,
                 facts.Values.Count, 0, 0, 0, "apply_not_authorized");
@@ -514,17 +556,29 @@ internal sealed class ArchiveIntegrationService
                 facts.Values.Count, 0, 0, 0, "revert_incomplete");
         }
 
+        var win11 = _win11PackageService?.Remove(_executablePath(), correlationId, cancellation);
+        if (win11 is { Status: "failed" })
+        {
+            NotifyChanged();
+            return new(WireVersion, ArchiveShellIntegrationStates.Failed, desiredRevision, facts.DesiredRevision,
+                facts.Values.Count, outcome.RemovedInstalledValues, outcome.RestoredPriorValues,
+                outcome.PreservedModifiedValues, win11.Failure ?? "win11_remove_failed")
+            { Win11PrimaryMenu = win11 };
+        }
+
         try { _ledger.Delete(); }
         catch (Exception)
         {
             NotifyChanged();
             return new(WireVersion, ArchiveShellIntegrationStates.Failed, desiredRevision, facts.DesiredRevision,
                 facts.Values.Count, outcome.RemovedInstalledValues, outcome.RestoredPriorValues,
-                outcome.PreservedModifiedValues, "ledger_retire_failed");
+                outcome.PreservedModifiedValues, "ledger_retire_failed")
+            { Win11PrimaryMenu = win11 };
         }
         NotifyChanged();
         return new(WireVersion, ArchiveShellIntegrationStates.Reverted, desiredRevision, null, 0,
-            outcome.RemovedInstalledValues, outcome.RestoredPriorValues, outcome.PreservedModifiedValues, null);
+            outcome.RemovedInstalledValues, outcome.RestoredPriorValues, outcome.PreservedModifiedValues, null)
+        { Win11PrimaryMenu = win11 };
     }
 
     private void NotifyChanged()

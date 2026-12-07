@@ -39,10 +39,33 @@ function isMpd(extension, mime, url) {
   return extension === "mpd" || MPD_TYPES.has(type) || /\.mpd(?:[?#]|$)/i.test(url || "");
 }
 
+const THUMBNAIL_SUBTITLE_URL_PATTERN = /(?:^|[\s._/-])(?:storyboard|sprites?|thumb(?:nail)?s?|thumbs|preview[-_]?thumbs?|bif)(?:[\s._/-]|$)/i;
+
+function isThumbnailSubtitleUrl(url) {
+  let pathText = String(url || "");
+  try {
+    pathText = new URL(pathText).pathname;
+  } catch {
+    // Fall back to raw text.
+  }
+  return THUMBNAIL_SUBTITLE_URL_PATTERN.test(pathText);
+}
+
+function isSubtitleResource(extension, mime, url) {
+  if (isThumbnailSubtitleUrl(url)) {
+    return false;
+  }
+  const type = String(mime || "").split(";", 1)[0].trim().toLowerCase();
+  return SUBTITLE_EXTENSIONS.has(extension) ||
+    SUBTITLE_MIME_TYPES.has(type) ||
+    /\.(?:vtt|srt|ass|ssa|ttml)(?:[?#]|$)/i.test(url || "");
+}
+
 function isMediaResource(extension, mime, url) {
   const type = String(mime || "").toLowerCase();
   return MEDIA_EXTENSIONS.has(extension) ||
     IMAGE_EXTENSIONS.has(extension) ||
+    isSubtitleResource(extension, type, url) ||
     DOWNLOAD_EXTENSIONS.has(extension) ||
     type.startsWith("video/") ||
     type.startsWith("audio/") ||
@@ -210,6 +233,9 @@ function describeResource(resource) {
   } else if (resourceMime.startsWith("image/") || IMAGE_EXTENSIONS.has(extension)) {
     kind = "image";
     badge = extension ? extension.toUpperCase() : "图片";
+  } else if (isSubtitleResource(extension, resourceMime, resource.url)) {
+    kind = "subtitle";
+    badge = extension ? extension.toUpperCase() : "字幕";
   } else if (DOWNLOAD_EXTENSIONS.has(extension)) {
     kind = "download";
     badge = extension ? extension.toUpperCase() : "文件";
@@ -545,6 +571,7 @@ function pickSiteMediaResources(resources, payload) {
 }
 
 async function downloadPageMedia(sender, payload = {}) {
+  await ensurePersistentResourcesLoaded();
   const tabId = sender.tab?.id || lastActiveTabId || 0;
   const resources = [...(resourcesByTab.get(tabId)?.values() || [])]
     .filter((resource) => isUsableGoogleVideoUrl(resource.url))

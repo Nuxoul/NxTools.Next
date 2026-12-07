@@ -54,6 +54,16 @@ pub struct DownloadCommandEnvelope {
     pub command: DownloadCommand,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadUrlRefreshContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<crate::DownloadRequestHeader>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadPausedUrlReplacement {
     pub task_id: DownloadTaskId,
@@ -62,13 +72,20 @@ pub struct DownloadPausedUrlReplacement {
     pub expected_revision: u64,
     pub expected_source_url: String,
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_context: Option<DownloadUrlRefreshContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DownloadCommand {
     Probe {
         request: DownloadRequest,
+    },
+    ProbeRemoteZip {
+        request: DownloadRequest,
+        probe: DownloadProbe,
     },
     ProbeResolved {
         request: DownloadRequest,
@@ -81,6 +98,8 @@ pub enum DownloadCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<Uuid>,
         resolution: crate::DownloadResolutionOptions,
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        skip_probe: bool,
     },
     BrowserSubmitResolved {
         handoff_id: Uuid,
@@ -205,6 +224,12 @@ pub enum DownloadTaskAction {
     SetCompletionIntention {
         intention: crate::DownloadCompletionIntention,
     },
+    MoveDirectory {
+        target_directory: std::path::PathBuf,
+    },
+    RenameFile {
+        file_name: String,
+    },
     Remove {
         delete_artifact: bool,
     },
@@ -322,6 +347,7 @@ pub enum DownloadCommandOutcome {
         queue: DownloadQueue,
     },
     Probe(DownloadProbe),
+    RemoteZipPreview(Box<crate::RemoteZipPreview>),
     Snapshot(DownloadSnapshot),
     TaskDetail(Box<DownloadTaskDetail>),
     Rejected {
@@ -404,9 +430,51 @@ pub struct DashTrackProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HlsAudioTrackProbe {
+    pub group_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_url: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub autoselect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HlsProbe {
     pub is_master: bool,
     pub variants: Vec<HlsVariantProbe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<HlsAudioTrackProbe>,
+}
+
+impl HlsProbe {
+    pub fn default_audio_track_for_variant(
+        &self,
+        variant: &HlsVariantProbe,
+    ) -> Option<&HlsAudioTrackProbe> {
+        let group_id = variant.audio_group.as_deref()?;
+        let mut fallback: Option<&HlsAudioTrackProbe> = None;
+        let mut autoselect: Option<&HlsAudioTrackProbe> = None;
+        for track in &self.audio_tracks {
+            if track.group_id != group_id || track.playlist_url.is_none() {
+                continue;
+            }
+            if track.is_default {
+                return Some(track);
+            }
+            if track.autoselect && autoselect.is_none() {
+                autoselect = Some(track);
+            }
+            if fallback.is_none() {
+                fallback = Some(track);
+            }
+        }
+        autoselect.or(fallback)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

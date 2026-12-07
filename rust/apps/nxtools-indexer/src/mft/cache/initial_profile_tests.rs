@@ -234,6 +234,7 @@ fn release_profile_seam_captures_real_persistence_reopen_and_search() {
                         parent_reference: 5,
                         name: "Budget.txt".into(),
                         is_directory: false,
+                        size_bytes: None,
                         modified_at_unix_ms: Some(123),
                     }])
                 },

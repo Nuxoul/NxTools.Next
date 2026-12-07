@@ -20,7 +20,22 @@ internal sealed record QuickLaunchKeyboardHealthChangedEvent(
 
 internal sealed record TrayActionRequestedEvent(Guid CorrelationId, string Action) : WindowsPlatformEvent;
 
+internal sealed record TrayContextMenuRequestedEvent(
+    Guid CorrelationId,
+    int CursorX,
+    int CursorY,
+    int WorkAreaLeft,
+    int WorkAreaTop,
+    int WorkAreaRight,
+    int WorkAreaBottom,
+    uint Dpi) : WindowsPlatformEvent;
+
 internal sealed record ForegroundChangedEvent(ForegroundContext Context) : WindowsPlatformEvent;
+
+internal sealed record FullscreenStateChangedEvent(
+    bool IsFullscreen,
+    string Reason,
+    uint ProcessId) : WindowsPlatformEvent;
 
 internal sealed record GlobalPointerPressedEvent(
     long WindowHandle,

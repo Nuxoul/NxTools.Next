@@ -1231,6 +1231,13 @@ fn serve_connection(
             serve_range(&mut stream, method, headers.get("range"));
         }
         "/range-slow" => serve_range(&mut stream, method, headers.get("range")),
+        "/range-slow-no-accept-ranges" if method != "HEAD" => {
+            thread::sleep(Duration::from_secs(1));
+            serve_range(&mut stream, method, headers.get("range"));
+        }
+        "/range-slow-no-accept-ranges" => {
+            write_response(&mut stream, 200, "OK", &[], b"", Some(BODY.len()));
+        }
         "/head-delayed-name" if method == "HEAD" => {
             thread::sleep(Duration::from_millis(200));
             write_response(

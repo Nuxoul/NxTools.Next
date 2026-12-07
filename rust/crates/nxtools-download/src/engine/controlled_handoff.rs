@@ -274,6 +274,52 @@ impl DownloadEngine {
         }
     }
 
+    pub fn accept_controlled_handoff_for_existing_task(
+        &self,
+        handoff_id: uuid::Uuid,
+        task_id: DownloadTaskId,
+        start_now: bool,
+    ) -> Result<DownloadCommandOutcome, DownloadEngineError> {
+        let started_at = Instant::now();
+        let _scheduler = self
+            .inner
+            .scheduler_gate
+            .lock()
+            .map_err(|_| DownloadEngineError::LockPoisoned)?;
+        {
+            let tasks = self.inner.lock_tasks()?;
+            if !tasks.contains_key(&task_id) {
+                return Err(DownloadEngineError::TaskNotFound(task_id));
+            }
+        }
+        let saved = self
+            .inner
+            .store
+            .accept_controlled_browser_handoff_for_existing_task(
+                handoff_id,
+                task_id,
+                start_now,
+                now_unix_ms(),
+            )?;
+        match saved {
+            ControlledHandoffAcceptSave::Existing(record) => Ok(handoff_outcome(&record)),
+            ControlledHandoffAcceptSave::Inserted(saved_task_id) => {
+                debug_assert_eq!(saved_task_id, task_id);
+                log_handoff_transition(
+                    handoff_id,
+                    BrowserHandoffState::Held,
+                    Some(task_id),
+                    started_at,
+                );
+                Ok(DownloadCommandOutcome::BrowserHandoff {
+                    handoff_id,
+                    state: BrowserHandoffState::Held,
+                    task_id: Some(task_id),
+                })
+            }
+        }
+    }
+
     pub(super) fn commit_browser_handoff_correlated(
         &self,
         handoff_id: uuid::Uuid,

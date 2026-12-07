@@ -131,7 +131,8 @@ fn zipcrypto_private_password_damage_limits_cancel_io_and_source_never_publish_i
             };
             let expected = match mode {
                 "missing" => ArchiveError::PasswordRequired,
-                "wrong" | "header" | "cipher" => ArchiveError::AuthenticationOrDataError,
+                "wrong" | "header" => ArchiveError::WrongPassword,
+                "cipher" => ArchiveError::AuthenticationOrDataError,
                 "time" => ArchiveError::CorruptArchive,
                 "budget" | "metadata" => ArchiveError::ResourceLimit,
                 "cancel" => ArchiveError::Cancelled,
@@ -349,6 +350,7 @@ fn aes_damage_framing_crc_budgets_and_operation_failures_never_publish_invalid_b
                 "cancel" => ArchiveError::Cancelled,
                 "io" => ArchiveError::IoFailure,
                 "source" => ArchiveError::SourceChanged,
+                "wrong" | "salt" | "verifier" => ArchiveError::WrongPassword,
                 _ => ArchiveError::AuthenticationOrDataError,
             };
             let snapshot = match ArchiveEngine::default().open(OpenRequest::new(&path), &control) {
@@ -468,7 +470,7 @@ fn independent_encrypted_method_combinations_zip64_descriptors_and_extra_failure
             let wrong = ArchiveEngine::default().with_password("wrong-combination-secret");
             assert_eq!(
                 wrong.execute(ArchiveRequest::test(snapshot), &control),
-                Err(ArchiveError::AuthenticationOrDataError),
+                Err(ArchiveError::WrongPassword),
                 "wrong password {name}"
             );
         }

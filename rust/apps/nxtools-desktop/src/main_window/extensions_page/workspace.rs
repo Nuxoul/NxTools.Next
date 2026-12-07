@@ -83,6 +83,7 @@ impl ExtensionManagerView {
                     (1, "下载链接处理顺序"),
                     (2, "打开扩展目录"),
                     (3, "扩展数据管理"),
+                    (4, "内置入门模板库"),
                 ] {
                     let manager = manage_view.clone();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -99,7 +100,8 @@ impl ExtensionManagerView {
                                                 owner.update(cx, |app, cx| app.open_directory(cx));
                                         });
                                     }
-                                    _ => view.open_storage(None, cx),
+                                    3 => view.open_storage(None, cx),
+                                    _ => view.open_workflow_starters(window, cx),
                                 }
                                 cx.notify();
                             });
@@ -300,25 +302,37 @@ impl ExtensionManagerView {
                 .child(
                     div()
                         .debug_selector(|| "extension-catalog-search".into())
-                        .w(px(365.0))
-                        .min_w_0()
+                        .flex_1()
+                        .max_w(px(365.0))
+                        .min_w(px(240.0))
                         .child(
                             Input::new(&self.search)
                                 .aria_label("搜索扩展")
                                 .prefix(gpui_kit::component::IconName::Search),
                         ),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
+                        .flex_shrink_0()
                         .child(format!("{count} 项")),
                 )
                 .child(
                     Select::new(&self.location)
                         .with_size(Size::Medium)
-                        .w(px(142.0)),
+                        .w(px(136.0)),
+                )
+                .child(
+                    extensions_settings::view_button(
+                        "extension-workflow-starters-open",
+                        "内置模板",
+                        busy || preview,
+                        view.clone(),
+                        |view, window, cx| view.open_workflow_starters(window, cx),
+                    )
+                    .outline()
+                    .with_size(Size::Medium),
                 ),
         );
         if count > 0 {
@@ -667,7 +681,8 @@ pub(super) fn workflow_manual_input(
         input::{Textarea, TextareaState},
     };
     let text = cx.new(|cx| TextareaState::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let dialog = dialog.bg(crate::theme::overlay_background(cx));
         let submitted = text.clone();
         let application = application.clone();
         let package_id = package_id.clone();

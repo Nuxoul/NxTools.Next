@@ -118,7 +118,7 @@ internal static class Opt07BatchPasswordTests
         }
         internal void Finish(Member member, string? failure = null)
         {
-            if (failure is not null) member.Run.GetType().GetMethod("Fail", Members)!.Invoke(member.Run, [failure, null]);
+            if (failure is not null) member.Run.GetType().GetMethod("Fail", Members)!.Invoke(member.Run, [failure, null, false]);
             var terminal = (ArchiveWorkerEvent)typeof(ArchiveWorkerRunner).GetMethod("ResolveTerminal", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [member.Run, true, (uint?)0])!;
             Call(Session, "OnRunnerEvent", terminal);
             ((IDictionary)Field(Runner, "active")).Remove(member.Command.OperationId);
@@ -215,12 +215,16 @@ internal static class Opt07BatchPasswordTests
         Check(wrong?.ErrorCode == "WrongPassword" && !member.Input.Reader.TryPeek(out _), "wrong password was automatically resubmitted");
         Check(fixture.Reply(member, wrong!, Second, true), "fresh different password must remain available");
         await fixture.Input(member, Second);
+        var secondProtected = fixture.Protected(batch);
         await fixture.Frame(member, new { op = "failure", error_code = "AuthenticationOrDataError" });
+        Check(fixture.SecretCount == 0 && secondProtected.All(value => value == 0), "AuthenticationOrDataError must also invalidate batch password before further reuse");
         fixture.Finish(member, "worker_failure");
         var terminal = fixture.Events().Single(e => e.Kind == "terminal").Terminal!;
         Check(terminal.Code == "authentication_or_data_error" && terminal.Outcome == "failed", "ambiguous authentication/data failure was relabelled WrongPassword");
         var next = fixture.Add(batch);
-        Check(await fixture.Prompt(next) is null, "different explicit batch password did not replace the invalid candidate");
+        var nextPrompt = await fixture.Prompt(next);
+        Check(nextPrompt is not null && !next.Input.Reader.TryPeek(out _), "invalidated batch password must not auto-answer subsequent member");
+        Check(fixture.Reply(next, nextPrompt!, Second, true), "fresh explicit batch password re-arm after invalidation");
         await fixture.Input(next, Second);
         protectedBytes = fixture.Protected(batch);
         await fixture.Frame(next, new { op = "failure", error_code = "WrongPassword" });

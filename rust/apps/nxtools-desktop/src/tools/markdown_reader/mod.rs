@@ -73,7 +73,7 @@ pub(super) const LARGE_DOCUMENT_BYTES: usize = 32 * 1024;
 pub(crate) struct ReaderWindow(Option<AnyWindowHandle>);
 impl gpui_kit::Global for ReaderWindow {}
 
-fn show(platform: Option<Rc<PlatformBridge>>, cx: &mut App) -> Option<AnyWindowHandle> {
+pub(crate) fn show(platform: Option<Rc<PlatformBridge>>, cx: &mut App) -> Option<AnyWindowHandle> {
     let operation = Uuid::new_v4();
     let handle = show_window(platform, operation, cx)?;
     cx.defer(move |cx| material::present(handle, operation, false, cx));
@@ -239,12 +239,76 @@ struct TabDocument {
     navigation: viewport::Navigation,
     _content: Subscription,
     problem: Option<&'static str>,
+    external_conflict: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum FindText {
+    Rendered(RenderedText),
+    Source(String),
+}
+
+impl FindText {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Rendered(rendered) => rendered.as_str(),
+            Self::Source(source) => source.as_str(),
+        }
+    }
 }
 
 struct Find {
-    text: RenderedText,
+    text: FindText,
     ranges: Vec<Range<usize>>,
     current: usize,
+}
+
+fn find_case_insensitive_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    if needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle_lower = needle.to_ascii_lowercase();
+        let hay_lower = haystack.to_ascii_lowercase();
+        return hay_lower
+            .match_indices(&needle_lower)
+            .map(|(start, matched)| start..start + matched.len())
+            .collect();
+    }
+
+    let needle_folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_folded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut folded_chars: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            folded_chars.push((lower, byte_start, byte_end));
+        }
+    }
+
+    let mut ranges = Vec::new();
+    let needle_len = needle_folded.len();
+    let mut i = 0;
+    while i + needle_len <= folded_chars.len() {
+        if (0..needle_len).all(|k| folded_chars[i + k].0 == needle_folded[k]) {
+            let start = folded_chars[i].1;
+            let end = folded_chars[i + needle_len - 1].2;
+            if start < end && haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
+                ranges.push(start..end);
+            }
+            let mut next = i + needle_len;
+            while next < folded_chars.len() && folded_chars[next].1 < end {
+                next += 1;
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
 }
 
 struct Reader {
@@ -612,6 +676,7 @@ impl Reader {
             view,
             outline,
             problem: None,
+            external_conflict: false,
             draft: edit::Draft::default(),
             source_preview,
             navigation: viewport::Navigation::default(),
@@ -676,7 +741,15 @@ impl Reader {
         self.watch = Some(cx.spawn_in(window, async move |owner, cx| {
             loop {
                 background.timer(Duration::from_secs(1)).await;
-                let Ok(sources) = owner.update_in(cx, |this, _, _| this.tabs.iter().filter(|tab| tab.source_preview.is_none()).map(|tab| (tab.id, tab.document.path.clone(), tab.watch_stamp)).collect::<Vec<_>>()) else { break };
+                let Ok(sources) = owner.update_in(cx, |this, _, _| {
+                    this.tabs
+                        .iter()
+                        .filter(|tab| tab.source_preview.is_none() && !tab.external_conflict)
+                        .map(|tab| (tab.id, tab.document.path.clone(), tab.watch_stamp))
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
                 if sources.is_empty() { continue; }
                 let results = background.spawn(async move {
                     sources.into_iter().filter_map(|(id, path, base)| {
@@ -696,16 +769,19 @@ impl Reader {
                         match result {
                             Ok((document, recorded)) => {
                                 if this.saving.is_some() { continue; }
-                                tab.watch_stamp = document.stamp;
-                                if tab.draft.dirty() {
+                                if tab.draft.dirty() || tab.external_conflict {
                                     let problem = "文件已被外部修改，草稿仍保留。";
-                                    if this.saving.is_none() && tab.problem != Some(problem) {
+                                    if this.saving.is_none()
+                                        && (!tab.external_conflict || tab.problem != Some(problem))
+                                    {
+                                        tab.external_conflict = true;
                                         tab.problem = Some(problem);
                                         tracing::info!(event = "markdown.watch.changed", correlation_id = %correlation, outcome = "conflict");
                                         cx.notify();
                                     }
                                     continue;
                                 }
+                                tab.watch_stamp = document.stamp;
                                 if document.text != tab.document.text {
                                     tab.navigation.content_changed();
                                 }
@@ -745,7 +821,8 @@ impl Reader {
         self.find_visible = visible;
         if visible {
             self.find_input.read(cx).focus_handle(cx).focus(window, cx);
-            self.update_find(false, cx);
+            let has_query = !self.find_input.read(cx).value().is_empty();
+            self.update_find(has_query, cx);
         } else {
             self.find = None;
             if let Some(view) = self.active_tab().map(|tab| tab.view.clone()) {
@@ -757,32 +834,40 @@ impl Reader {
     }
 
     fn update_find(&mut self, query_changed: bool, cx: &mut Context<Self>) {
-        if self.find_visible
-            && let Some(id) = self.active_tab().map(|tab| tab.id)
-        {
-            self.sync_preview_draft(id, cx);
+        if !self.find_visible {
+            self.find = None;
+            return;
         }
-        let Some(view) = self
+        let Some((id, shows_preview)) = self
             .active_tab()
-            .map(|tab| tab.view.clone())
-            .filter(|_| self.find_visible)
+            .filter(|tab| tab.source_preview.is_none())
+            .map(|tab| (tab.id, tab.draft.shows_preview()))
         else {
             self.find = None;
             return;
         };
-        let text = view.read(cx).rendered_text();
+        if shows_preview {
+            self.sync_preview_draft(id, cx);
+        }
+        let Some(tab) = self.active_tab() else {
+            self.find = None;
+            return;
+        };
+        let text = if shows_preview {
+            FindText::Rendered(tab.view.read(cx).rendered_text())
+        } else {
+            let source_text = tab
+                .draft
+                .source()
+                .map(|editor| editor.read(cx).value().to_string())
+                .unwrap_or_else(|| tab.draft.text(&tab.document.text).to_owned());
+            FindText::Source(source_text)
+        };
         if !query_changed && self.find.as_ref().is_some_and(|find| find.text == text) {
             return;
         }
         let query = self.find_input.read(cx).value();
-        let ranges = if query.is_empty() {
-            Vec::new()
-        } else {
-            text.as_str()
-                .match_indices(query.as_str())
-                .map(|(start, value)| start..start + value.len())
-                .collect::<Vec<_>>()
-        };
+        let ranges = find_case_insensitive_ranges(text.as_str(), query.as_str());
         let current = if query_changed {
             0
         } else {
@@ -812,24 +897,41 @@ impl Reader {
         let (Some(tab), Some(find)) = (self.active_tab(), &self.find) else {
             return;
         };
-        let color = Theme::active(cx).warning;
-        tab.view.update(cx, |view, cx| {
-            if view.rendered_text() != find.text {
-                return;
+        match &find.text {
+            FindText::Rendered(rendered) => {
+                let color = Theme::active(cx).warning;
+                tab.view.update(cx, |view, cx| {
+                    if &view.rendered_text() != rendered {
+                        return;
+                    }
+                    let _ = view.set_range_highlights(
+                        find.ranges.iter().enumerate().map(|(index, range)| {
+                            RangeHighlight::new(
+                                range.clone(),
+                                color.opacity(if index == find.current { 0.55 } else { 0.24 }),
+                            )
+                        }),
+                        cx,
+                    );
+                    if reveal && let Some(range) = find.ranges.get(find.current) {
+                        let _ = view.reveal_range(range.clone(), cx);
+                    }
+                });
             }
-            let _ = view.set_range_highlights(
-                find.ranges.iter().enumerate().map(|(index, range)| {
-                    RangeHighlight::new(
-                        range.clone(),
-                        color.opacity(if index == find.current { 0.55 } else { 0.24 }),
-                    )
-                }),
-                cx,
-            );
-            if reveal && let Some(range) = find.ranges.get(find.current) {
-                let _ = view.reveal_range(range.clone(), cx);
+            FindText::Source(source_text) => {
+                if let Some(source) = tab.draft.source()
+                    && let Some(range) = find.ranges.get(find.current)
+                    && source.read(cx).value().as_ref() == source_text
+                {
+                    source.update(cx, |editor, cx| {
+                        editor.set_selected_range(range.clone(), cx);
+                    });
+                    if reveal {
+                        let _ = tab.draft.align_source(range.start, cx);
+                    }
+                }
             }
-        });
+        }
         cx.notify();
     }
 
@@ -1127,6 +1229,11 @@ impl Render for Reader {
                     )
                 },
             )
+            .when(
+                self.history.is_none()
+                    && self.active_tab().is_some_and(|tab| tab.external_conflict),
+                |body| body.child(self.render_conflict_bar(cx)),
+            )
             .child(if let Some(history) = &self.history {
                 self.render_history(history, cx).into_any_element()
             } else if let Some(tab) = self.active_tab() {
@@ -1163,6 +1270,72 @@ impl Render for Reader {
 }
 
 impl Reader {
+    fn render_conflict_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.saving.is_some() || self.load.is_some();
+        let dirty = self.active_tab().is_some_and(|tab| tab.draft.dirty());
+        let page = presentation::paper(cx);
+        div()
+            .id("markdown-conflict-bar")
+            .debug_selector(|| "markdown-conflict-bar".into())
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(page.background)
+            .border_b_1()
+            .border_color(page.border)
+            .child(
+                gpui_kit::component::label::Label::new(
+                    "检测到外部修改冲突，请选择处理方式（覆盖前会自动备份外部版本至历史）：",
+                )
+                .text_xs()
+                .text_color(page.muted),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("markdown-conflict-reload")
+                            .debug_selector(|| "markdown-conflict-reload".into())
+                            .label("重载文件")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_conflict_tab(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("markdown-conflict-overwrite")
+                            .debug_selector(|| "markdown-conflict-overwrite".into())
+                            .label("覆盖保存")
+                            .small()
+                            .outline()
+                            .disabled(busy || !dirty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.overwrite_conflict_tab(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("markdown-conflict-save-as")
+                            .debug_selector(|| "markdown-conflict-save-as".into())
+                            .label("另存为…")
+                            .small()
+                            .outline()
+                            .disabled(busy || !dirty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_save_as_dialog(window, cx);
+                            })),
+                    ),
+            )
+    }
+
     fn render_find(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (current, count) = self
             .find
@@ -1340,4 +1513,133 @@ fn file_name(document: &Document) -> SharedString {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
         .into()
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+    use gpui_kit::{Modifiers, TestAppContext};
+
+    #[gpui_kit::test]
+    fn markdown_reader_conflict_bar_survives_undo_to_clean_and_reloads_on_demand(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("create conflict undo fixture dir");
+        let path = dir.path().join("conflict-undo.md");
+        std::fs::write(&path, "# Title\n\nInitial\n").expect("seed initial document");
+
+        let (reader, surface) = tests::open_fixture(cx);
+        surface.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.open_paths(vec![path.clone()], None, Uuid::new_v4(), window, cx);
+            });
+        });
+        surface.run_until_parked();
+        surface.refresh().expect("initial render");
+
+        let initial_stamp = surface.read(|cx| {
+            reader
+                .read(cx)
+                .active_tab()
+                .expect("active tab")
+                .watch_stamp
+        });
+
+        // Enter Code mode and edit so draft becomes dirty.
+        surface.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.set_mode(edit::Mode::Code, window, cx);
+            });
+        });
+        surface.refresh().expect("code mode render");
+        surface.simulate_input("Local edit ");
+        surface.run_until_parked();
+        assert!(surface.read(|cx| reader.read(cx).active_tab().expect("tab").draft.dirty()));
+
+        // Modify file externally and let the file watcher detect the conflict.
+        std::fs::write(&path, "# Title\n\nExternal disk v1\n").expect("write external v1");
+        surface
+            .executor()
+            .advance_clock(Duration::from_millis(1100));
+        surface.run_until_parked();
+        surface.refresh().expect("conflict bar rendered");
+
+        surface.read(|cx| {
+            let tab = reader.read(cx).active_tab().expect("tab");
+            assert!(tab.external_conflict, "external conflict must be recorded");
+            assert!(
+                tab.watch_stamp == initial_stamp,
+                "conflict must not advance watch_stamp before reload/resolution"
+            );
+        });
+        assert!(surface.debug_bounds("markdown-conflict-bar").is_some());
+
+        // Undo back to clean state (Ctrl+Z) -> conflict bar must stay visible!
+        surface.simulate_keystrokes("ctrl-z");
+        surface.run_until_parked();
+        surface
+            .refresh()
+            .expect("conflict bar stays visible after undo");
+
+        surface.read(|cx| {
+            let tab = reader.read(cx).active_tab().expect("tab");
+            assert!(!tab.draft.dirty(), "undo returned draft to clean state");
+            assert!(
+                tab.external_conflict,
+                "external_conflict must remain set after undo to clean"
+            );
+        });
+        assert!(
+            surface.debug_bounds("markdown-conflict-bar").is_some(),
+            "conflict bar must stay visible when clean draft still has external_conflict"
+        );
+
+        // In clean conflict state, overwrite and save-as are disabled while reload stays enabled.
+        let overwrite = surface
+            .debug_bounds("markdown-conflict-overwrite")
+            .expect("overwrite button");
+        surface.simulate_click(overwrite.center(), Modifiers::default());
+        surface.run_until_parked();
+        let save_as = surface
+            .debug_bounds("markdown-conflict-save-as")
+            .expect("save-as button");
+        surface.simulate_click(save_as.center(), Modifiers::default());
+        surface.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("external disk content preserved"),
+            "# Title\n\nExternal disk v1\n"
+        );
+        assert!(surface.read(|cx| reader.read(cx).active_tab().expect("tab").external_conflict));
+
+        // Clicking "重载文件" loads external content, clears conflict, and resumes watching.
+        let reload = surface
+            .debug_bounds("markdown-conflict-reload")
+            .expect("reload button");
+        surface.simulate_click(reload.center(), Modifiers::default());
+        surface.run_until_parked();
+        surface.refresh().expect("after conflict reload");
+
+        surface.read(|cx| {
+            let tab = reader.read(cx).active_tab().expect("tab");
+            assert!(!tab.external_conflict);
+            assert!(!tab.draft.dirty());
+            assert_eq!(tab.document.text, "# Title\n\nExternal disk v1\n");
+        });
+        assert!(surface.debug_bounds("markdown-conflict-bar").is_none());
+
+        // Subsequent external edits continue to auto-reload cleanly.
+        std::fs::write(&path, "# Title\n\nExternal disk v2 after reload\n")
+            .expect("write external v2");
+        surface
+            .executor()
+            .advance_clock(Duration::from_millis(1100));
+        surface.run_until_parked();
+        surface.read(|cx| {
+            let tab = reader.read(cx).active_tab().expect("tab");
+            assert_eq!(
+                tab.document.text,
+                "# Title\n\nExternal disk v2 after reload\n"
+            );
+        });
+    }
 }

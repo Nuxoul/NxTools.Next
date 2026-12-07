@@ -24,11 +24,13 @@ internal static class Program
             ("blue light filter fixture smooth transition and backend fallback with restore", BlueLightFilterTests.SmoothTransitionAndBackendFallbackWithRestore),
             ("blue light filter fixture fullscreen auto pause suppresses and restores", BlueLightFilterTests.FullscreenAutoPauseSuppressesAndRestoresCleanly),
             ("blue light filter fixture coordinator STA worker restores on stop", BlueLightFilterTests.CoordinatorWorkerThreadRestoresOnStopAndSkipsStartupWhenInactive),
+            ("blue light filter fixture gdi baseline recovery unplugged reset and power resume", BlueLightFilterTests.GdiBaselinePersistenceCrashRecoveryUnpluggedResetAndPowerResume),
             ("mouse gesture fixture short right-click preserves menu and jitter ignored", MouseGestureTests.ShortRightClickPreservesMenuAndSmallJitterNeverTriggers),
             ("mouse gesture fixture multi-segment polyline commits once at 144 DPI", MouseGestureTests.MultiSegmentPolylineCommitsOnceAndRespectsDpiScaling),
             ("mouse gesture fixture exclusions fullscreen and recording pass through", MouseGestureTests.ExclusionsFullscreenAndRecordingPassThroughWithoutSwallowing),
             ("mouse gesture fixture escape cancel suppresses trailing right-up", MouseGestureTests.EscapeAndLeftClickCancelSuppressTrailingRightUp),
             ("mouse gesture fixture strict wire and virtual key mapping", MouseGestureTests.StrictWireAndVirtualKeyMapping),
+            ("mouse gesture fixture virtual desktop replay cache and on-demand keyboard hook", MouseGestureTests.VirtualDesktopReplayMappingAsyncContextCacheAndOnDemandKeyboardHook),
             ("desktop management drawer fixture strict client wire", DesktopDrawerPrerequisiteTests.StrictClientWire),
             ("desktop management drawer fixture owned client readback and peer", DesktopDrawerPrerequisiteTests.OwnedClientReadbackAndPeer),
             ("desktop management drawer fixture bottom desktop z-order without topmost", DesktopDrawerPrerequisiteTests.AppliesBottomDesktopZOrderWithoutTopmost),
@@ -108,6 +110,10 @@ internal static class Program
             ("installed applications fixture ordinary shell dispatch", InstalledApplicationTests.OrdinaryShellDispatch),
             ("installed applications fixture rejects unsafe shell actions", InstalledApplicationTests.RejectUnsafeShellActions),
             ("installed applications fixture detached routing", InstalledApplicationTests.DetachedRouting),
+            ("window switcher fixture strict wire and parsing", WindowSwitcherTests.StrictWireAndParsing),
+            ("window switcher fixture enumerates visible top-level windows with filtering", WindowSwitcherTests.EnumeratesVisibleTopLevelWindowsWithFilteringAndOrdering),
+            ("window switcher fixture switches and restores minimized window with diagnostics", WindowSwitcherTests.SwitchesAndRestoresMinimizedWindowWithThreadAttachAndDiagnostics),
+            ("window switcher fixture detached routing and picker peer validation", WindowSwitcherTests.DetachedRoutingAndPickerPeerValidation),
             ("archive HZ4 process fixture capability release gate", Hz4ProcessTests.CapabilityAndReleaseGate),
             ("archive HZ4 process fixture no durable restart authority", Hz4ProcessTests.OriginalSessionHasNoRestartAuthority),
             ("archive extraction dual progress fixture wire", ArchiveJobTerminalTests.ExtractionProgressWire),
@@ -148,6 +154,7 @@ internal static class Program
             ("floating input fixture foreign renderer OLE lifecycle", FloatingAssistantInputTests.ForeignRendererOleLifecycle),
             ("floating input fixture native single gestures and lock", FloatingAssistantInputTests.GesturesStaySingleAndLockStillClicks),
             ("floating input fixture native COM ABI and bounded failures", FloatingAssistantDropTests.NativeComAbiAndBoundedFailures),
+            ("floating input fixture decode truncates at first NUL ignoring heap padding", FloatingAssistantDropTests.DecodeTruncatesAtFirstNulIgnoringTrailingHeapBytes),
             ("floating input native actual owned OLE routing", FloatingAssistantOleAcceptance.ActualOleRoutesAcrossOwnedProcesses),
             ("trusted recovery cleanup preserves foreign archive files", TrustedUpdateRecoveryTests.SupersededCleanupPreservesForeignFiles),
             ("missing bootstrap fixture missing root once", TrustedMissingBootstrapRepairTests.MissingRootEnrollsExactlyOnce),
@@ -188,6 +195,7 @@ internal static class Program
             ("archive job fixture actual unique destination folders", ArchiveJobTests.ActualUniqueDestinationFolder),
             ("archive job fixture empty directory result location worker terminal", ArchiveJobTests.ActualEmptyDirectoryResultLocation),
             ("archive job fixture empty directory no output terminal guards", ArchiveJobTests.ActualEmptyDirectoryNoOutputAndTerminalGuards),
+            ("archive job fixture production unlimited timeout and fixture override", ArchiveJobTests.ProductionJobsAdmitUnlimitedTimeoutAndPreserveFixtureOverride),
             ("archive destination fixture missing low space confirmation", ArchiveDestinationPreflightTests.MissingAndLowSpaceRequireOriginalConfirmation),
             ("archive recovery inspection fixture bounded detached diagnostics", ArchiveRecoveryInspectionTests.BoundedDetachedAndPrivateDiagnostics),
             ("archive recovery inspection fixture readonly descriptor target", ArchiveRecoveryInspectionTests.ReadonlyDescriptorAndTarget),
@@ -219,6 +227,7 @@ internal static class Program
             ("archive cache fixture expiry startup retained owners", ArchiveCacheRetirementTests.ExpiryStartupAndRetainedOwners),
             ("archive cache fixture ancestry malformed recovery", ArchiveCacheRetirementTests.AncestryAndMalformedRecovery),
             ("archive cache fixture fair local retirement rotation", ArchiveCacheRetirementTests.LocallyRetiredLeasesRotateWithoutStarvation),
+            ("archive cache fixture externally modified reclaimed without infinite rehash", ArchiveCacheRetirementTests.ExternallyModifiedCacheReclaimedWithoutInfiniteRehash),
             ("archive browser encrypted selected ZIP private lifecycle", ArchiveEncryptedBrowserTests.EncryptedSelectedZipUsesOriginalPrivatePasswordWait),
             ("archive browser encrypted RAR header cancel selected lifecycle", ArchiveEncryptedBrowserTests.HeaderEncryptedRarReadCancelAndSelected),
             ("archive browser fixture session stale missing helper", ArchiveBrowserTests.SessionRejectsStaleAndMissingHelper),
@@ -407,6 +416,7 @@ internal static class Program
             ("notification window fixture typed wire and peer validation", NotificationWindowTests.WireAndPeerValidation),
             ("notification window fixture six anchors DPI and readback", NotificationWindowTests.SixAnchorsDpiAndReadback),
             ("notification window fixture bounded detached and diagnostics", NotificationWindowTests.BoundedDetachedAndDiagnostics),
+            ("notification window fixture fullscreen quiet mode and event wire", NotificationWindowTests.FullscreenQuietModeAndEventWire),
             ("notification window fixture owned HWND hidden policy and client readback", NotificationWindowTests.OwnedHwndHiddenPolicyAndClientReadback),
             ("native context menu fixture semantic validation and wire", NativeContextMenuTests.SemanticValidationAndWire),
             ("native context menu fixture admission cancellation and nonblocking", NativeContextMenuTests.AdmissionCancellationAndNonblocking),
@@ -552,6 +562,10 @@ internal static class Program
             ("clipboard pause fixture cancellation and disposal retire work", ClipboardPauseTests.CancellationAndStop),
             ("clipboard pause fixture application failures and safe diagnostics", ClipboardPauseTests.ApplicationFailureAndDiagnostics),
             ("clipboard pause fixture application owns late cancellation", ClipboardPauseTests.CancellationAtApplicationBoundary),
+            ("clipboard privacy fixture standard privacy formats block capture without staging", ClipboardPrivacyTests.PrivacyFormatsBlockCaptureWithoutReadingContentOrStaging),
+            ("clipboard privacy fixture CanIncludeInClipboardHistory enabled allows capture and skips marker", ClipboardPrivacyTests.CanIncludeInClipboardHistoryEnabledAllowsCaptureAndSkipsMarkerFormat),
+            ("clipboard privacy fixture clipboard owner process excludes capture with foreground fallback", ClipboardPrivacyTests.ClipboardOwnerProcessExcludesCaptureEvenWhenForegroundIsAllowed),
+            ("clipboard privacy fixture sequence change mid-read discards torn snapshot and cleans staging", ClipboardPrivacyTests.SequenceChangeMidReadDiscardsTornSnapshotAndCleansStaging),
             ("clipboard capture limits clamp sizes without payload data", ClipboardCaptureLimitsClampAndReject),
             ("quick-launch configuration and panel request preserve Windows context", QuickLaunchContractsRoundTrip),
             ("Quick Launch diagnostics keep published correlations and rate-limit failures", QuickLaunchSummonDiagnosticsKeepPublishedCorrelationAndRateLimitFailures),
@@ -672,6 +686,7 @@ internal static class Program
             ("native file drag diagnostics preserve correlation and state fields", NativeFileDragDiagnosticsPreserveCorrelation),
             ("anchored window placement centers visible content against its live owner", AnchoredWindowPlacementCentersVisibleContent),
             ("anchored window follow reuses calibrated frame insets", AnchoredWindowFollowReusesCalibratedInsets),
+            ("anchored window placement clamps inside monitor work area", AnchoredWindowPlacementClampsInsideMonitorWorkArea),
             ("file-dialog search host preserves physical placement and visibility", FileDialogSearchHostPreservesPlacement),
             ("visibility command preserves native window", VisibilityCommandPreservesNativeWindow),
             ("desktop shell and tray contracts preserve bounded intent", DesktopShellAndTrayContractsRoundTrip),
@@ -687,6 +702,12 @@ internal static class Program
             ("completion sound and shutdown use the typed Windows adapter", CompletionActionsUseTypedWindowsAdapter),
             ("B5 completion suspend system wire routes through production dispatch", B5CompletionSuspendSystemWireRoutesThroughProductionDispatch),
             ("B5 completion held suspend keeps dispatcher responsive and drains", B5CompletionHeldSuspendKeepsDispatcherResponsiveAndDrains),
+            ("idle resource convergence fixture parent monitor cancels shutdown on invalid process", IdleResourceConvergenceTests.MonitorParentInvalidAndExitedCancelsShutdown),
+            ("idle resource convergence fixture archive authorization timer tracks active grants", IdleResourceConvergenceTests.ArchiveEntryAuthorizationTimerTracksActiveGrants),
+            ("idle resource convergence fixture process window pick exits idle STA and relaunches", IdleResourceConvergenceTests.ProcessWindowPickExitsOnIdleAndRelaunches),
+            ("idle resource convergence fixture floating assistant lazy start and retire", IdleResourceConvergenceTests.FloatingAssistantStartsLazilyAndRetiresOnRetire),
+            ("idle resource convergence fixture EventWindow pointer timer and hooks activate on demand", IdleResourceConvergenceTests.EventWindowPointerMonitorAndHooksActivateOnDemand),
+            ("idle resource convergence fixture elevated helper remains idle until demand", IdleResourceConvergenceTests.ElevatedNavigationRemainsIdleUntilDemand),
             ("typed process launch preserves arguments and Windows flags", TypedProcessLaunchPreservesArgumentsAndFlags),
             ("shell action session commands preserve payload", ShellActionSessionCommandsPreservePayload),
             ("shell action Invoke waits beyond machine deadline", ShellActionWaitTests.InvokeWaitsBeyondMachineDeadline),
@@ -5684,12 +5705,24 @@ internal static class Program
             Data = new
             {
                 StartOnLoginSilently = true,
-                TrayIconVisible = true
+                TrayIconVisible = true,
+                DownloadMenuState = new
+                {
+                    ActiveCount = 2,
+                    PausedCount = 1,
+                    SpeedLimitEnabled = true,
+                    SpeedLimitLabel = "2.0 MB/s"
+                }
             }
         });
         var command = PlatformCommandParser.ParseConfigureDesktopShell(commandEnvelope);
         Assert(command.StartOnLoginSilently);
         Assert(command.TrayIconVisible);
+        Assert(command.DownloadMenuState is not null);
+        Assert(command.DownloadMenuState!.ActiveCount == 2);
+        Assert(command.DownloadMenuState.PausedCount == 1);
+        Assert(command.DownloadMenuState.SpeedLimitEnabled);
+        Assert(command.DownloadMenuState.SpeedLimitLabel == "2.0 MB/s");
 
         var correlationId = Guid.NewGuid();
         var eventEnvelope = PlatformEventEnvelopeFactory.Create(
@@ -5722,29 +5755,60 @@ internal static class Program
             Assert(runKey.GetValue("NxTools") is null);
 
             var opened = 0;
+            var pausedAll = 0;
+            var resumedAll = 0;
+            var toggledLimit = 0;
+            var newDownload = 0;
             var exited = 0;
-            using var controller = new DesktopTrayController((_, open, exit) =>
+            var actions = new DesktopTrayActions(
+                () => opened++,
+                () => pausedAll++,
+                () => resumedAll++,
+                () => toggledLimit++,
+                () => newDownload++,
+                () => exited++);
+            using var controller = new DesktopTrayController((_, trayActions) =>
                 WindowsPlatformAdapter.CreateTrayIconForTest(
-                    open,
-                    exit,
+                    trayActions,
                     () => new ContextMenuStrip(),
                     () => new NotifyIcon()));
-            var configured = controller.Configure(true, executable, () => opened++, () => exited++);
+            var configured = controller.Configure(
+                true,
+                executable,
+                actions,
+                new TrayDownloadMenuState(ActiveCount: 2, PausedCount: 0, SpeedLimitEnabled: false));
             Assert(configured.Success);
             var tray = controller.TrayIcon ?? throw new InvalidOperationException("tray missing");
             var firstMenu = tray.ContextMenuStrip
                 ?? throw new InvalidOperationException("tray menu missing");
-            Assert(firstMenu.Items.Count == 3);
+            Assert(firstMenu.Items.Count == 8);
             Assert(tray.Visible);
             Assert(tray.Text == DesktopTrayPresentation.Tooltip);
             Assert(firstMenu.Items[0].Text == DesktopTrayPresentation.OpenLabel);
             Assert(firstMenu.Items[1] is ToolStripSeparator);
-            Assert(firstMenu.Items[2].Text == DesktopTrayPresentation.ExitLabel);
+            Assert(firstMenu.Items[2].Text == DesktopTrayPresentation.PauseAllDownloadsLabel);
+            Assert(firstMenu.Items[2].Enabled);
+            Assert(firstMenu.Items[3].Text == DesktopTrayPresentation.ResumeAllDownloadsLabel);
+            Assert(!firstMenu.Items[3].Enabled);
+            var speedLimitMenuItem = (ToolStripMenuItem)firstMenu.Items[4];
+            Assert(speedLimitMenuItem.Text == DesktopTrayPresentation.SpeedLimitOffLabel);
+            Assert(!speedLimitMenuItem.Checked);
+            Assert(firstMenu.Items[5].Text == DesktopTrayPresentation.OpenNewDownloadLabel);
+            Assert(firstMenu.Items[6] is ToolStripSeparator);
+            Assert(firstMenu.Items[7].Text == DesktopTrayPresentation.ExitLabel);
             Assert(tray.Icon is not null);
 
-            var reconfigured = controller.Configure(true, executable, () => opened++, () => exited++);
+            var reconfigured = controller.Configure(
+                true,
+                executable,
+                actions,
+                new TrayDownloadMenuState(ActiveCount: 0, PausedCount: 3, SpeedLimitEnabled: true, SpeedLimitLabel: "1.5 MB/s"));
             Assert(reconfigured.Success);
             Assert(ReferenceEquals(tray, controller.TrayIcon));
+            Assert(!firstMenu.Items[2].Enabled);
+            Assert(firstMenu.Items[3].Enabled);
+            Assert(speedLimitMenuItem.Checked);
+            Assert(speedLimitMenuItem.Text == "下载限速：开启（1.5 MB/s）");
 
             var mouseClick = typeof(NotifyIcon).GetMethod(
                 "OnMouseClick",
@@ -5752,11 +5816,20 @@ internal static class Program
                 ?? throw new InvalidOperationException("NotifyIcon mouse boundary unavailable");
             mouseClick.Invoke(tray, [new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0)]);
             firstMenu.Items[0].PerformClick();
+            firstMenu.Items[2].Enabled = true;
             firstMenu.Items[2].PerformClick();
+            firstMenu.Items[3].PerformClick();
+            firstMenu.Items[4].PerformClick();
+            firstMenu.Items[5].PerformClick();
+            firstMenu.Items[7].PerformClick();
             Assert(opened == 2);
+            Assert(pausedAll == 1);
+            Assert(resumedAll == 1);
+            Assert(toggledLimit == 1);
+            Assert(newDownload == 1);
             Assert(exited == 1);
 
-            var disabledTray = controller.Configure(false, executable, () => opened++, () => exited++);
+            var disabledTray = controller.Configure(false, executable, actions);
             Assert(disabledTray.Success);
             Assert(controller.TrayIcon is null);
             Assert(firstMenu.IsDisposed);
@@ -6796,6 +6869,36 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    private static Task AnchoredWindowPlacementClampsInsideMonitorWorkArea()
+    {
+        var workArea = new NativeWindowRectangle(0, 0, 1_920, 1_040);
+        var insets = new NativeWindowInsets(8, 8, 8, 8);
+
+        // Owner dialog flush with bottom of work area (above taskbar): expanded bar must stay inside workArea.Bottom.
+        var bottomClamped = AnchoredWindowPlacement.Calculate(
+            new NativeWindowRectangle(600, 440, 1_320, 1_040),
+            insets,
+            visibleWidth: 500,
+            visibleHeight: 320,
+            bottomOverlap: 2,
+            workArea: workArea);
+        Assert(bottomClamped.Top + insets.Top == 720);
+        Assert(bottomClamped.Bottom - insets.Bottom == 1_040);
+
+        // Owner near right edge: visible right edge must stay within workArea.Right.
+        var rightClamped = AnchoredWindowPlacement.Calculate(
+            new NativeWindowRectangle(1_600, 200, 2_000, 700),
+            insets,
+            visibleWidth: 500,
+            visibleHeight: 48,
+            bottomOverlap: 0,
+            workArea: workArea);
+        Assert(rightClamped.Left + insets.Left == 1_420);
+        Assert(rightClamped.Right - insets.Right == 1_920);
+        Assert(rightClamped.Top + insets.Top == 700);
+        return Task.CompletedTask;
+    }
+
     private static Task SingleImagePathIsPromoted()
     {
         var root = Path.Combine(Path.GetTempPath(), "nxtools-image-promotion-tests", Guid.NewGuid().ToString("N"));
@@ -7299,13 +7402,16 @@ internal static class Program
             Data = new
             {
                 Mode = "export",
-                SuggestedFileName = "NxTools-clipboard.nxtclip"
+                SuggestedFileName = "NxTools-clipboard.nxtclip",
+                SourceWindowHandle = 123L,
+                SourceProcessId = 456U
             }
         });
 
         var command = PlatformCommandParser.ParsePickClipboardArchivePath(envelope);
         Assert(command.Mode == "export");
         Assert(command.SuggestedFileName == "NxTools-clipboard.nxtclip");
+        Assert(command.SourceWindowHandle == 123L && command.SourceProcessId == 456U);
         return Task.CompletedTask;
     }
 
@@ -7314,11 +7420,17 @@ internal static class Program
         var envelope = ProtocolEnvelope.Create("platform_command", new
         {
             Command = "pick_clipboard_storage_directory",
-            Data = new { CurrentDirectory = @"D:\NxToolsData\Clipboard" }
+            Data = new
+            {
+                CurrentDirectory = @"D:\NxToolsData\Clipboard",
+                SourceWindowHandle = 123L,
+                SourceProcessId = 456U
+            }
         });
 
         var command = PlatformCommandParser.ParsePickClipboardStorageDirectory(envelope);
         Assert(command.CurrentDirectory == @"D:\NxToolsData\Clipboard");
+        Assert(command.SourceWindowHandle == 123L && command.SourceProcessId == 456U);
         return Task.CompletedTask;
     }
 
@@ -7327,11 +7439,18 @@ internal static class Program
         var envelope = ProtocolEnvelope.Create("platform_command", new
         {
             Command = "pick_directory",
-            Data = new { CurrentDirectory = @"D:\Cache", Title = "选择要排除的目录" }
+            Data = new
+            {
+                CurrentDirectory = @"D:\Cache",
+                Title = "选择要排除的目录",
+                SourceWindowHandle = 123L,
+                SourceProcessId = 456U
+            }
         });
         var command = PlatformCommandParser.ParsePickDirectory(envelope);
         Assert(command.CurrentDirectory == @"D:\Cache");
         Assert(command.Title == "选择要排除的目录");
+        Assert(command.SourceWindowHandle == 123L && command.SourceProcessId == 456U);
         return Task.CompletedTask;
     }
 
@@ -7340,10 +7459,16 @@ internal static class Program
         var envelope = ProtocolEnvelope.Create("platform_command", new
         {
             Command = "pick_program",
-            Data = new { CurrentPath = @"C:\Tools\runner.exe" }
+            Data = new
+            {
+                CurrentPath = @"C:\Tools\runner.exe",
+                SourceWindowHandle = 123L,
+                SourceProcessId = 456U
+            }
         });
         var command = PlatformCommandParser.ParsePickProgram(envelope);
         Assert(command.CurrentPath == @"C:\Tools\runner.exe");
+        Assert(command.SourceWindowHandle == 123L && command.SourceProcessId == 456U);
         return Task.CompletedTask;
     }
 

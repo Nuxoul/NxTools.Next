@@ -42,6 +42,7 @@ pub(crate) struct UsnRecord {
     is_directory: bool,
     kind: UsnRecordKind,
     // Outer None means not read (synthetic structural fixture); Some(None) means unknown.
+    size_bytes: Option<Option<u64>>,
     modified_at_unix_ms: Option<Option<i64>>,
 }
 
@@ -67,6 +68,7 @@ impl UsnRecord {
             name: name.into(),
             is_directory,
             kind: UsnRecordKind::Upsert,
+            size_bytes: None,
             modified_at_unix_ms: None,
         }
     }
@@ -75,6 +77,7 @@ impl UsnRecord {
     pub(crate) fn metadata(file_reference: u64, modified_at_unix_ms: i64) -> Self {
         Self {
             kind: UsnRecordKind::Metadata,
+            size_bytes: None,
             modified_at_unix_ms: Some(Some(modified_at_unix_ms)),
             ..Self::upsert(file_reference, 0, "", false)
         }
@@ -88,27 +91,50 @@ impl UsnRecord {
             name: String::new(),
             is_directory: false,
             kind: UsnRecordKind::Delete,
+            size_bytes: None,
             modified_at_unix_ms: None,
         }
     }
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn hydrate_journal_times_while(
     records: &mut [UsnRecord],
     mut read: impl FnMut(u64) -> Option<i64>,
     is_current: &impl Fn() -> bool,
 ) -> bool {
-    let mut times = HashMap::new();
+    hydrate_journal_metadata_while(
+        records,
+        |reference| crate::mft::FileMetadata {
+            modified_at_unix_ms: read(reference),
+            size_bytes: None,
+        },
+        is_current,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn hydrate_journal_metadata_while(
+    records: &mut [UsnRecord],
+    mut read: impl FnMut(u64) -> crate::mft::FileMetadata,
+    is_current: &impl Fn() -> bool,
+) -> bool {
+    let mut cache = HashMap::new();
     for record in records {
         if !is_current() {
             return false;
         }
         if matches!(record.kind, UsnRecordKind::Upsert | UsnRecordKind::Metadata) {
-            let time = *times
+            let metadata = *cache
                 .entry(record.file_reference)
                 .or_insert_with(|| read(record.file_reference));
-            record.modified_at_unix_ms = Some(time);
+            record.modified_at_unix_ms = Some(metadata.modified_at_unix_ms);
+            record.size_bytes = Some(if record.is_directory {
+                None
+            } else {
+                metadata.size_bytes
+            });
         }
     }
     is_current()
@@ -258,15 +284,28 @@ pub(crate) fn apply_journal_batch(
                     let time = record
                         .modified_at_unix_ms
                         .unwrap_or(previous.modified_at_unix_ms);
-                    if previous.modified_at_unix_ms != time {
-                        Arc::make_mut(previous).modified_at_unix_ms = time;
+                    let size = if previous.is_directory {
+                        None
+                    } else {
+                        record.size_bytes.unwrap_or(previous.size_bytes)
+                    };
+                    if previous.modified_at_unix_ms != time || previous.size_bytes != size {
+                        let entry = Arc::make_mut(previous);
+                        entry.modified_at_unix_ms = time;
+                        entry.size_bytes = size;
                     }
                 } else if let Some(mut previous) = updated.visible_entry(record.file_reference) {
                     let time = record
                         .modified_at_unix_ms
                         .unwrap_or(previous.modified_at_unix_ms);
-                    if previous.modified_at_unix_ms != time {
+                    let size = if previous.is_directory {
+                        None
+                    } else {
+                        record.size_bytes.unwrap_or(previous.size_bytes)
+                    };
+                    if previous.modified_at_unix_ms != time || previous.size_bytes != size {
                         previous.modified_at_unix_ms = time;
+                        previous.size_bytes = size;
                         updated
                             .overlay
                             .replacements
@@ -302,7 +341,13 @@ pub(crate) fn apply_journal_batch(
                     path: String::new(),
                     name: record.name,
                     is_directory: record.is_directory,
-                    size_bytes: previous.as_ref().and_then(|entry| entry.size_bytes),
+                    size_bytes: if record.is_directory {
+                        None
+                    } else {
+                        record
+                            .size_bytes
+                            .unwrap_or_else(|| previous.as_ref().and_then(|entry| entry.size_bytes))
+                    },
                     modified_at_unix_ms: record.modified_at_unix_ms.unwrap_or_else(|| {
                         previous
                             .as_ref()
@@ -657,6 +702,7 @@ pub(crate) fn parse_journal_records(buffer: &[u8]) -> Result<(i64, Vec<UsnRecord
             name,
             is_directory: read_u32(buffer, offset + 52)? & 0x10 != 0,
             kind,
+            size_bytes: None,
             modified_at_unix_ms: None,
         });
         offset = record_end;
@@ -739,7 +785,7 @@ mod windows {
     use super::{
         JournalApplyError, JournalBatch, JournalPoll, MAINTENANCE_REASON_MASK,
         MAX_METADATA_READS_PER_POLL, MftSnapshot, apply_journal_batch, classify_usn_read_failure,
-        hydrate_journal_times_while, journal_record_usn_at, metadata_batch_prefix,
+        hydrate_journal_metadata_while, journal_record_usn_at, metadata_batch_prefix,
         parse_journal_records,
     };
 
@@ -842,9 +888,9 @@ mod windows {
         if cursor == start_usn && records.is_empty() {
             return Ok(JournalPoll::NoChange);
         }
-        let _ = hydrate_journal_times_while(
+        let _ = hydrate_journal_metadata_while(
             &mut records,
-            |reference| crate::mft::read_last_write_by_id(handle.0, reference),
+            |reference| crate::mft::read_metadata_by_id(handle.0, reference),
             &|| true,
         );
         match apply_journal_batch(
@@ -1605,6 +1651,7 @@ mod idle_classification_tests {
                     name: "kept.txt".into(),
                     is_directory: false,
                     kind: UsnRecordKind::Metadata,
+                    size_bytes: None,
                     modified_at_unix_ms: Some(Some(9)),
                 }],
             },

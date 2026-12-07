@@ -29,6 +29,42 @@ internal static class BoundedStaOperationRunner
         Func<CancellationToken, T> operation,
         out T? result,
         out string? error,
+        CancellationToken cancellationToken) =>
+        TryRunCore(
+            threadName,
+            timeout,
+            maxConcurrency,
+            ApartmentState.STA,
+            operation,
+            out result,
+            out error,
+            cancellationToken);
+
+    internal static bool TryRunMta<T>(
+        string threadName,
+        TimeSpan timeout,
+        Func<CancellationToken, T> operation,
+        out T? result,
+        out string? error,
+        CancellationToken cancellationToken = default) =>
+        TryRunCore(
+            threadName,
+            timeout,
+            1,
+            ApartmentState.MTA,
+            operation,
+            out result,
+            out error,
+            cancellationToken);
+
+    private static bool TryRunCore<T>(
+        string threadName,
+        TimeSpan timeout,
+        int maxConcurrency,
+        ApartmentState apartmentState,
+        Func<CancellationToken, T> operation,
+        out T? result,
+        out string? error,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(threadName);
@@ -70,7 +106,8 @@ internal static class BoundedStaOperationRunner
             {
                 try
                 {
-                    if (!TryShutdownCurrentThreadDispatcher(out var dispatcherError)
+                    if (apartmentState == ApartmentState.STA &&
+                        !TryShutdownCurrentThreadDispatcher(out var dispatcherError)
                         && capturedError is null)
                     {
                         capturedError = new InvalidOperationException(
@@ -108,7 +145,7 @@ internal static class BoundedStaOperationRunner
         };
         try
         {
-            thread.SetApartmentState(ApartmentState.STA);
+            thread.SetApartmentState(apartmentState);
             thread.Start();
         }
         catch (Exception exception)
@@ -196,23 +233,15 @@ internal static class BoundedStaOperationRunner
     {
         try
         {
-            var dispatcher = System.Windows.Threading.Dispatcher.FromThread(
-                Thread.CurrentThread);
-            if (dispatcher is null || dispatcher.HasShutdownFinished)
+            if (SynchronizationContext.Current is IDisposable disposableContext)
             {
-                error = null;
-                return true;
-            }
-            if (dispatcher.HasShutdownStarted)
-            {
-                error = "The WPF Dispatcher shutdown had already started but did not finish.";
-                return false;
-            }
-            dispatcher.InvokeShutdown();
-            if (!dispatcher.HasShutdownFinished)
-            {
-                error = "The WPF Dispatcher did not finish shutting down.";
-                return false;
+                if (disposableContext is System.Windows.Forms.WindowsFormsSynchronizationContext &&
+                    System.Windows.Forms.Application.MessageLoop)
+                {
+                    System.Windows.Forms.Application.ExitThread();
+                }
+                disposableContext.Dispose();
+                SynchronizationContext.SetSynchronizationContext(null);
             }
             error = null;
             return true;

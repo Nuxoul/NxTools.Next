@@ -96,6 +96,10 @@ pub(crate) enum QuickLaunchAction {
     CopyResult,
     CopyCommand,
     RunElevated,
+    SwitchWindow {
+        window_handle: i64,
+        restore_minimized: bool,
+    },
     Shell {
         session_id: String,
         command_id: u32,
@@ -136,11 +140,19 @@ pub(crate) fn action_success_policy(action: &QuickLaunchAction) -> ActionSuccess
             ActionSuccessPolicy::KeepOpen
         }
         QuickLaunchAction::CopyResult => ActionSuccessPolicy::HideWithoutRecording,
+        QuickLaunchAction::SwitchWindow { .. } => ActionSuccessPolicy::HideWithoutRecording,
         QuickLaunchAction::Open
         | QuickLaunchAction::SwitchDirectory { .. }
         | QuickLaunchAction::Reveal
         | QuickLaunchAction::RunElevated
         | QuickLaunchAction::Shell { .. } => ActionSuccessPolicy::RecordAndHide,
+    }
+}
+
+pub(crate) fn keep_open_copy_status_message(action: &QuickLaunchAction, target: &str) -> String {
+    match action {
+        QuickLaunchAction::CopyCommand => format!("已复制命令：{target}"),
+        _ => format!("已复制路径：{target}"),
     }
 }
 
@@ -156,6 +168,9 @@ pub(crate) fn quick_launch_action_label(action: &QuickLaunchAction) -> &str {
     }
     if matches!(action, QuickLaunchAction::CopyCommand) {
         return "复制命令";
+    }
+    if matches!(action, QuickLaunchAction::SwitchWindow { .. }) {
+        return "切换到窗口";
     }
     QUICK_LAUNCH_ACTIONS
         .iter()
@@ -173,6 +188,7 @@ pub(crate) fn quick_launch_action_diagnostic_label(action: &QuickLaunchAction) -
         QuickLaunchAction::CopyResult => "copy_result",
         QuickLaunchAction::CopyCommand => "copy_command",
         QuickLaunchAction::RunElevated => "run_elevated",
+        QuickLaunchAction::SwitchWindow { .. } => "switch_window",
         QuickLaunchAction::Shell { .. } => "shell_action",
     }
 }
@@ -182,6 +198,18 @@ pub(crate) struct QuickLaunchBuiltinActionItem {
     pub(crate) action: QuickLaunchAction,
     pub(crate) label: &'static str,
     pub(crate) icon: MaterialIcon,
+}
+
+pub(crate) fn quick_launch_copy_action(result: &SearchResult) -> Option<QuickLaunchAction> {
+    if result.entry.source == ApplicationSource::CustomCommand {
+        Some(QuickLaunchAction::CopyCommand)
+    } else if result.copy_text().is_some() {
+        Some(QuickLaunchAction::CopyResult)
+    } else if quick_launch_action_available(result, &QuickLaunchAction::CopyPath) {
+        Some(QuickLaunchAction::CopyPath)
+    } else {
+        None
+    }
 }
 
 pub(crate) const QUICK_LAUNCH_ACTIONS: [QuickLaunchBuiltinActionItem; 4] = [
@@ -460,6 +488,19 @@ impl QuickLaunchActionMode {
                     icon: MaterialIcon::ContentCopy,
                 },
             )]
+        } else if let Some((window_handle, restore_minimized)) =
+            parse_switchable_window_id(&target.entry.id)
+        {
+            vec![QuickLaunchActionItem::builtin(
+                QuickLaunchBuiltinActionItem {
+                    action: QuickLaunchAction::SwitchWindow {
+                        window_handle,
+                        restore_minimized,
+                    },
+                    label: "切换到窗口",
+                    icon: MaterialIcon::OpenInNew,
+                },
+            )]
         } else {
             QUICK_LAUNCH_ACTIONS
                 .iter()
@@ -564,6 +605,41 @@ impl QuickLaunchActionMode {
             .is_some_and(QuickLaunchActionItem::is_activatable)
         {
             self.current_level_mut().selected = selected;
+        }
+    }
+
+    pub(crate) fn move_page(&mut self, direction: isize, step: usize) -> bool {
+        let visible = self.visible_actions();
+        if visible.is_empty() {
+            return false;
+        }
+        let current = self.selected().min(visible.len() - 1);
+        let target = if direction < 0 {
+            current.saturating_sub(step)
+        } else {
+            current.saturating_add(step).min(visible.len() - 1)
+        };
+        let resolved = if direction < 0 {
+            (0..=target)
+                .rev()
+                .find(|&index| visible[index].is_activatable())
+                .or_else(|| {
+                    ((target + 1)..visible.len()).find(|&index| visible[index].is_activatable())
+                })
+        } else {
+            (target..visible.len())
+                .find(|&index| visible[index].is_activatable())
+                .or_else(|| {
+                    (0..target)
+                        .rev()
+                        .find(|&index| visible[index].is_activatable())
+                })
+        };
+        if let Some(next) = resolved {
+            self.current_level_mut().selected = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -748,8 +824,17 @@ pub(crate) fn quick_launch_action_available(
                                 || extension.eq_ignore_ascii_case("lnk")
                         }))
         }
+        QuickLaunchAction::SwitchWindow { window_handle, .. } => *window_handle > 0,
         QuickLaunchAction::Shell { .. } => true,
     }
+}
+
+pub(crate) fn parse_switchable_window_id(entry_id: &str) -> Option<(i64, bool)> {
+    let rest = entry_id.strip_prefix("switchable-window:")?;
+    let (handle_str, minimized_str) = rest.split_once(':')?;
+    let window_handle = handle_str.parse::<i64>().ok()?;
+    let restore_minimized = minimized_str == "1";
+    (window_handle > 0).then_some((window_handle, restore_minimized))
 }
 
 pub(crate) fn quick_launch_action_for_enter(secondary: bool, shift: bool) -> QuickLaunchAction {
@@ -765,7 +850,12 @@ pub(crate) fn quick_launch_primary_action(
     secondary: bool,
     shift: bool,
 ) -> QuickLaunchAction {
-    if result.prepared_command().is_some() {
+    if let Some((window_handle, restore_minimized)) = parse_switchable_window_id(&result.entry.id) {
+        QuickLaunchAction::SwitchWindow {
+            window_handle,
+            restore_minimized,
+        }
+    } else if result.prepared_command().is_some() {
         QuickLaunchAction::Open
     } else if result.copy_text().is_some() {
         QuickLaunchAction::CopyResult
@@ -784,6 +874,13 @@ pub(crate) struct QuickLaunchResultCapabilities {
 pub(crate) fn quick_launch_result_capabilities(
     result: &SearchResult,
 ) -> QuickLaunchResultCapabilities {
+    if result.entry.id.starts_with("switchable-window:") {
+        return QuickLaunchResultCapabilities {
+            preview: false,
+            shell_actions: false,
+            shell_icon: !result.entry.target.trim().is_empty(),
+        };
+    }
     let uses_native_file_integration =
         result.opens_target() && !is_settings_target(result) && !is_packaged_application(result);
     QuickLaunchResultCapabilities {
@@ -827,7 +924,7 @@ pub(crate) fn shell_action_for(
         | QuickLaunchAction::CopyResult
         | QuickLaunchAction::CopyCommand => None,
         QuickLaunchAction::RunElevated => Some(ShellOpenAction::RunElevated),
-        QuickLaunchAction::Shell { .. } => None,
+        QuickLaunchAction::SwitchWindow { .. } | QuickLaunchAction::Shell { .. } => None,
     }
 }
 
@@ -836,6 +933,17 @@ pub(crate) fn platform_command_for_action(
     action: &QuickLaunchAction,
     owner_window_handle: i64,
 ) -> Option<PlatformCommand> {
+    if let Some((window_handle, restore_minimized)) = parse_switchable_window_id(&result.entry.id) {
+        return match action {
+            QuickLaunchAction::Open | QuickLaunchAction::SwitchWindow { .. } => Some(
+                PlatformCommand::SwitchToWindow(nxtools_protocol::SwitchToWindowCommand {
+                    window_handle,
+                    restore_minimized,
+                }),
+            ),
+            _ => None,
+        };
+    }
     if is_packaged_application(result) {
         return (matches!(action, QuickLaunchAction::Open) && result.opens_target()).then(|| {
             PlatformCommand::OpenShellTarget(OpenShellTargetCommand {
@@ -908,6 +1016,15 @@ pub(crate) fn platform_command_for_action(
                 window_handle: *window_handle,
                 target_directory: target_directory.clone(),
                 host_context_id: host_context_id.clone(),
+            },
+        )),
+        QuickLaunchAction::SwitchWindow {
+            window_handle,
+            restore_minimized,
+        } => Some(PlatformCommand::SwitchToWindow(
+            nxtools_protocol::SwitchToWindowCommand {
+                window_handle: *window_handle,
+                restore_minimized: *restore_minimized,
             },
         )),
         QuickLaunchAction::Shell {

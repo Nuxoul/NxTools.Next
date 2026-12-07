@@ -35,7 +35,7 @@ internal static class ArchiveWorkerAdmission
         if (request.Password is { } password) reservation.Text(password, creating ? 16384 : ArchiveWorkerRunner.FrameLimit, "invalid_request");
         var guards = new List<IDisposable>();
         try {
-            var sources = CopyList(request.SourcePaths, 32, 32767 * 3, 32 * 32767 * 3, "invalid_create_request", reservation, guards);
+            var sources = CopyList(request.SourcePaths, 4096, 32767 * 3, 2 << 20, ArchiveWorkerRunner.IsModification(request.Operation) ? "invalid_edit_request" : "invalid_create_request", reservation, guards);
             var patterns = CopyList(request.ZipOptions?.ExcludePatterns, 32, 1024, 8192, "invalid_create_request", reservation, guards);
             var treePatterns = CopyList(request.TreeOptions?.ExcludePatterns, 32, 1024, 8192, "invalid_create_request", reservation, guards);
             var overwrites = CopyTargets(request.ConfirmedOverwrites, reservation, guards);
@@ -65,7 +65,7 @@ internal static class ArchiveWorkerAdmission
                 throw new ArchiveOutputException("reclamation_invalid_request");
             Protocol.ArchiveJobModify? jobModify = null;
             if(request.JobModify is {} edit) {
-                if(!ArchiveWorkerRunner.IsModification(request.Operation) || !request.JobExecution || edit.Browser?.Valid!=true || !ArchiveWorkerRunner.ModificationFormatMatches(request.Operation,edit.Browser.Format) || edit.Ordinals is null || edit.Ordinals.Length>4096 || edit.Value?.Length>65535 || sources?.Count>31) throw new ArchiveOutputException("invalid_edit_request");
+                if(!ArchiveWorkerRunner.IsModification(request.Operation) || !request.JobExecution || edit.Browser?.Valid!=true || !ArchiveWorkerRunner.ModificationFormatMatches(request.Operation,edit.Browser.Format) || edit.Ordinals is null || edit.Ordinals.Length>4096 || edit.Value?.Length>65535 || sources?.Count>4096) throw new ArchiveOutputException("invalid_edit_request");
                 jobModify=System.Text.Json.JsonSerializer.Deserialize<Protocol.ArchiveJobModify>(System.Text.Json.JsonSerializer.Serialize(edit,Protocol.JsonDefaults.Options),Protocol.JsonDefaults.Options);
                 if(!Protocol.ArchiveJobWire.ValidModify(jobModify,1+(sources?.Count??0)) || (edit.Action is "add" or "replace_content" ? sources is not {Count:>0} : sources is not null))throw new ArchiveOutputException("invalid_edit_request");
             }

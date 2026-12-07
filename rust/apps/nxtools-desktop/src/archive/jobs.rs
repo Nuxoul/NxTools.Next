@@ -2474,7 +2474,7 @@ impl ArchiveApplication {
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty()
-            || paths.len() > 32
+            || paths.len() > nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
             || paths
                 .iter()
                 .any(|path| !nxtools_protocol::archive_job::valid_job_path(path))

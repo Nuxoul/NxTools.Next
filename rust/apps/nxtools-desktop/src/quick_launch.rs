@@ -30,8 +30,8 @@ use nxtools_core::{
 use nxtools_finder::query_requests_file_index;
 use nxtools_finder::{
     ApplicationCatalogSnapshot, ApplicationSource, CatalogStatus, ExternalSearchEntry,
-    FinderCatalog, QuickLaunchHistorySummary, RecentDirectory, SearchResult, SearchResultAction,
-    query_requests_file_index_with_commands, scan_application_roots,
+    ExternalSearchItem, FinderCatalog, QuickLaunchHistorySummary, RecentDirectory, SearchResult,
+    SearchResultAction, query_requests_file_index_with_commands, scan_application_roots,
 };
 use nxtools_ipc::{PlatformBridge, PlatformBridgeError, PlatformNotification};
 use nxtools_protocol::{
@@ -45,6 +45,7 @@ use nxtools_protocol::{
     QuickLaunchPanelRequest, SetQuickLaunchHotKeyRecordingCommand, SetWindowBoundsCommand,
     SetWindowNoActivateCommand, SetWindowPositionCommand, SetWindowTopmostCommand,
     SetWindowVisibilityCommand, ShellActionItem, ShellActionMenu, ShellOpenAction,
+    SwitchableWindowEntry, SwitchableWindowList,
 };
 use tracing::{error, info, warn};
 
@@ -247,10 +248,21 @@ impl QuickLaunchHotkeyLifecycle {
     }
 }
 
+struct PendingSwitchableWindowsQuery {
+    id: uuid::Uuid,
+    connection: u64,
+    popup_session_id: uuid::Uuid,
+    started_at: Instant,
+}
+
 pub(crate) struct QuickLaunchApplication {
     catalog: Rc<RefCell<FinderCatalog>>,
     catalog_refresh_in_progress: bool,
+    last_catalog_refresh_at: Option<Instant>,
     pending_installed_applications: Option<installed_applications::PendingInstalledApplications>,
+    switchable_windows: Vec<SwitchableWindowEntry>,
+    switchable_windows_session: Option<uuid::Uuid>,
+    pending_switchable_windows: Option<PendingSwitchableWindowsQuery>,
     platform: Rc<PlatformBridge>,
     indexer: Rc<IndexerBridge>,
     config: AppConfig,
@@ -403,10 +415,15 @@ impl QuickLaunchApplication {
         log_dir: PathBuf,
         notifications: Entity<NotificationCenter>,
     ) -> Self {
+        let index_generation_counter = search::IndexGenerationCounter::default();
         Self {
             catalog: Rc::new(RefCell::new(catalog)),
             catalog_refresh_in_progress: false,
+            last_catalog_refresh_at: None,
             pending_installed_applications: None,
+            switchable_windows: Vec::new(),
+            switchable_windows_session: None,
+            pending_switchable_windows: None,
             platform,
             indexer,
             config,
@@ -433,7 +450,9 @@ impl QuickLaunchApplication {
             recording_desired: false,
             pending_actions: HashMap::new(),
             pending_auto_quick_switches: HashMap::new(),
-            file_dialog_search: FileDialogSearchSession::default(),
+            file_dialog_search: FileDialogSearchSession::with_generation_counter(
+                index_generation_counter.clone(),
+            ),
             navigation_foreground_guard: None,
             popup_session_id: uuid::Uuid::new_v4(),
             active_summon: None,
@@ -455,7 +474,7 @@ impl QuickLaunchApplication {
             last_sent_index_settings: None,
             configuration_status: "等待 Windows 适配器".into(),
             index_status: None,
-            index_search: IndexSearchSession::default(),
+            index_search: IndexSearchSession::with_generation_counter(index_generation_counter),
             pending_index_search: None,
             last_local_search_us: None,
             last_count_status_log: None,
@@ -1574,6 +1593,7 @@ impl QuickLaunchApplication {
                         stage = "disconnected", elapsed_ms = started.elapsed().as_millis());
                 }
                 self.pending_hotkey = None;
+                self.pending_switchable_windows = None;
                 if let Some((correlation_id, started, _revision)) =
                     self.pending_keyboard_reenable.take()
                 {
@@ -1814,7 +1834,9 @@ impl QuickLaunchApplication {
             | PlatformEvent::ClipboardPanelRequested(_)
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
             | PlatformEvent::MouseGesture(_)
-            | PlatformEvent::BlueLightFilter(_) => {}
+            | PlatformEvent::BlueLightFilter(_)
+            | PlatformEvent::FullscreenStateChanged(_)
+            | PlatformEvent::TrayContextMenuRequested(_) => {}
         }
     }
 
@@ -1982,6 +2004,9 @@ impl QuickLaunchApplication {
         cx: &mut Context<Self>,
     ) {
         if self.installed_applications_result(correlation_id, &result, cx) {
+            return;
+        }
+        if self.switchable_windows_result(correlation_id, &result, cx) {
             return;
         }
         if self.popup_presentation_result(correlation_id, &result, cx) {
@@ -2484,7 +2509,10 @@ impl QuickLaunchApplication {
                 }
                 ActionSuccessPolicy::KeepOpen => {
                     if targets_current_session && let Some(popup) = self.popup.clone() {
-                        let message = format!("已复制路径：{}", pending_action.target);
+                        let message = keep_open_copy_status_message(
+                            &pending_action.action,
+                            &pending_action.target,
+                        );
                         let _ = popup.window.update(cx, |_, window, app| {
                             let _ = popup.panel.update(app, |panel, cx| {
                                 panel.set_status(message, cx);
@@ -2792,6 +2820,10 @@ impl QuickLaunchApplication {
         if query.trim().is_empty() {
             return Vec::new();
         }
+        if let Some(filter) = window_switcher_filter(query) {
+            let own_hwnd = self.popup.as_ref().map(|popup| popup.native_window_handle);
+            return window_switcher_results(&self.switchable_windows, filter, own_hwnd);
+        }
         let indexed = if self.index_search.query == query {
             self.index_search.items.as_slice()
         } else {
@@ -2800,11 +2832,11 @@ impl QuickLaunchApplication {
         if recent_modified_filter(query).is_some() {
             return recent_modified_results(indexed);
         }
-        let indexed = indexed_search_entries(indexed);
+        let indexed = indexed_search_items(indexed);
         let provisional = self.index_search.query == query && !self.index_search.complete;
         self.merge_extension_rows(
             query,
-            self.unified_catalog_results(query, &indexed, provisional),
+            self.unified_catalog_results_with_metadata(query, &indexed, provisional),
         )
     }
 
@@ -2840,6 +2872,193 @@ impl QuickLaunchApplication {
         })
     }
 
+    fn unified_catalog_results_with_metadata(
+        &self,
+        query: &str,
+        indexed: &[ExternalSearchItem],
+        provisional: bool,
+    ) -> Vec<SearchResult> {
+        let catalog = self.catalog.borrow();
+        let results = if provisional {
+            catalog.search_with_packages_normal_metadata(
+                query,
+                indexed,
+                &self.config.quick_launch.custom_commands,
+                &self.config.extensions,
+                RESULT_LIMIT,
+            )
+        } else {
+            catalog.search_with_packages_metadata(
+                query,
+                indexed,
+                &self.config.quick_launch.custom_commands,
+                &self.config.extensions,
+                RESULT_LIMIT,
+            )
+        };
+        results.unwrap_or_else(|error| {
+            error!(%error, query_length = query.chars().count(), "quick-launch metadata search failed");
+            Vec::new()
+        })
+    }
+
+    fn ensure_switchable_windows_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.switchable_windows_session == Some(self.popup_session_id) {
+            return false;
+        }
+        if self
+            .pending_switchable_windows
+            .as_ref()
+            .is_some_and(|pending| pending.popup_session_id == self.popup_session_id)
+        {
+            return true;
+        }
+        let Some(connection) = self.platform.connection_generation() else {
+            return false;
+        };
+        let id = uuid::Uuid::new_v4();
+        let session_id = self.popup_session_id;
+        self.pending_switchable_windows = Some(PendingSwitchableWindowsQuery {
+            id,
+            connection,
+            popup_session_id: session_id,
+            started_at: Instant::now(),
+        });
+        info!(
+            event = "quick_launch.window_switcher.enumerate.accepted",
+            correlation_id = %id,
+            connection
+        );
+        if self
+            .platform
+            .send_command_with_id(PlatformCommand::QuerySwitchableWindows, id)
+            .is_err()
+        {
+            if let Some(pending) = self.pending_switchable_windows.take() {
+                warn!(
+                    event = "quick_launch.window_switcher.enumerate.completed",
+                    correlation_id = %pending.id,
+                    success = false,
+                    reason = "dispatch_failed",
+                    elapsed_ms = pending.started_at.elapsed().as_millis() as u64
+                );
+            }
+            return false;
+        }
+        cx.spawn(async move |owner, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(3))
+                .await;
+            let _ = owner.update(cx, |application, cx| {
+                if application
+                    .pending_switchable_windows
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == id)
+                {
+                    if let Some(pending) = application.pending_switchable_windows.take() {
+                        warn!(
+                            event = "quick_launch.window_switcher.enumerate.completed",
+                            correlation_id = %pending.id,
+                            success = false,
+                            reason = "timeout",
+                            elapsed_ms = pending.started_at.elapsed().as_millis() as u64
+                        );
+                    }
+                    application.refresh_window_switcher_panel(cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    fn switchable_windows_result(
+        &mut self,
+        id: uuid::Uuid,
+        result: &PlatformCommandResult,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .pending_switchable_windows
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
+            return false;
+        }
+        let pending = self
+            .pending_switchable_windows
+            .take()
+            .expect("matching window switcher request");
+        let current = self.feature_enabled()
+            && self.popup_session_id == pending.popup_session_id
+            && self.platform.connection_generation() == Some(pending.connection);
+        let parsed = current
+            .then_some(result)
+            .filter(|result| result.success)
+            .and_then(|result| result.data.as_deref())
+            .and_then(|data| serde_json::from_str::<SwitchableWindowList>(data).ok());
+        let elapsed_ms = pending.started_at.elapsed().as_millis() as u64;
+        if let Some(list) = parsed {
+            let count = list.items.len();
+            self.switchable_windows = list.items;
+            self.switchable_windows_session = Some(pending.popup_session_id);
+            info!(
+                event = "quick_launch.window_switcher.enumerate.completed",
+                correlation_id = %pending.id,
+                success = true,
+                window_count = count,
+                elapsed_ms
+            );
+            self.refresh_window_switcher_panel(cx);
+        } else {
+            warn!(
+                event = "quick_launch.window_switcher.enumerate.completed",
+                correlation_id = %pending.id,
+                success = false,
+                native_error_code = ?result.native_error_code,
+                elapsed_ms
+            );
+            if current {
+                self.refresh_window_switcher_panel(cx);
+            }
+        }
+        true
+    }
+
+    fn refresh_window_switcher_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.popup.clone() else {
+            return;
+        };
+        let panel_state = popup
+            .panel
+            .update(cx, |panel, cx| {
+                (
+                    panel.is_open,
+                    panel.action_mode.is_none(),
+                    panel.search_input.read(cx).value().to_string(),
+                )
+            })
+            .ok();
+        let Some((true, true, query)) = panel_state else {
+            return;
+        };
+        let Some(filter) = window_switcher_filter(&query) else {
+            return;
+        };
+        let own_hwnd = Some(popup.native_window_handle);
+        let results = window_switcher_results(&self.switchable_windows, filter, own_hwnd);
+        self.request_icons(&results[..results.len().min(ICON_PREFETCH_LIMIT)], cx);
+        let _ = popup.panel.update(cx, |panel, cx| {
+            if !panel.is_open
+                || panel.action_mode.is_some()
+                || panel.search_input.read(cx).value().as_ref() != query
+            {
+                return;
+            }
+            panel.replace_results(results, cx);
+        });
+    }
+
     fn cancel_index_search(&mut self, reason: &'static str, cx: &mut Context<Self>) {
         let Some(cancel) = self.pending_index_search.take() else {
             return;
@@ -2868,6 +3087,20 @@ impl QuickLaunchApplication {
             };
         }
         let local_search_started = Instant::now();
+        if let Some(filter) = window_switcher_filter(query) {
+            self.cancel_index_search("window_switcher_mode", cx);
+            self.index_search.complete = true;
+            self.index_search.terminal_published = true;
+            let pending = self.ensure_switchable_windows_requested(cx);
+            let own_hwnd = self.popup.as_ref().map(|popup| popup.native_window_handle);
+            let results = window_switcher_results(&self.switchable_windows, filter, own_hwnd);
+            self.request_icons(&results[..results.len().min(ICON_PREFETCH_LIMIT)], cx);
+            self.last_local_search_us = Some(elapsed_microseconds(local_search_started));
+            return QuickLaunchSearchUpdate {
+                pending: pending && results.is_empty(),
+                results,
+            };
+        }
         self.begin_extension_providers(query, cx);
         let recent_mode = recent_modified_filter(query).is_some();
         let local_normal_hit = if recent_mode {
@@ -3051,10 +3284,23 @@ impl QuickLaunchApplication {
     }
 
     fn request_catalog_refresh(&mut self, cx: &mut Context<Self>) {
-        self.request_installed_applications(cx);
+        self.request_catalog_refresh_with_policy(false, cx);
+    }
+
+    fn request_catalog_refresh_with_policy(&mut self, force: bool, cx: &mut Context<Self>) {
+        const CATALOG_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
         if self.catalog_refresh_in_progress {
             return;
         }
+        if !force
+            && self
+                .last_catalog_refresh_at
+                .is_some_and(|last| last.elapsed() < CATALOG_REFRESH_COOLDOWN)
+        {
+            return;
+        }
+        self.last_catalog_refresh_at = Some(Instant::now());
+        self.request_installed_applications(cx);
         self.catalog_refresh_in_progress = true;
         let roots = self.catalog.borrow().roots().to_vec();
         let background = cx.background_executor().clone();
@@ -4135,6 +4381,14 @@ impl QuickLaunchApplication {
         }
     }
 
+    pub(crate) fn summon_panel_from_tray(
+        &mut self,
+        request: QuickLaunchPanelRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_panel(request, cx);
+    }
+
     fn toggle_panel(&mut self, request: QuickLaunchPanelRequest, cx: &mut Context<Self>) {
         if !self.feature_enabled() {
             return;
@@ -4388,6 +4642,8 @@ impl QuickLaunchApplication {
         self.index_search.invalidate();
         self.cancel_index_search("hidden", cx);
         self.popup_session_id = uuid::Uuid::new_v4();
+        self.switchable_windows_session = None;
+        self.pending_switchable_windows = None;
         self.active_summon = None;
         self.navigation_foreground_guard = None;
         self.pending_window_activation.clear();

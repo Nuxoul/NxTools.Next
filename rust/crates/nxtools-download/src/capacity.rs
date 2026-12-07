@@ -93,11 +93,26 @@ impl StorageCapacityProbe for SystemStorageCapacityProbe {
     }
 }
 
+pub fn available_storage_bytes(path: &Path) -> Option<u64> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    SystemStorageCapacityProbe.available_space(path)
+}
+
 #[cfg(windows)]
 fn path_starts_with(path: &Path, mount_point: &Path) -> bool {
-    path.to_string_lossy()
-        .to_lowercase()
-        .starts_with(&mount_point.to_string_lossy().to_lowercase())
+    let normalized_path = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let normalized_mount = mount_point
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase();
+    if normalized_path.starts_with(&normalized_mount) {
+        return true;
+    }
+    normalized_mount
+        .strip_suffix('\\')
+        .is_some_and(|drive| normalized_path == drive)
 }
 
 #[cfg(not(windows))]

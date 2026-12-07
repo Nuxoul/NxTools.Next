@@ -47,8 +47,12 @@ internal sealed class ProcessWindowPickCoordinator : IDisposable
         return completion.Task;
     }
 
+    internal bool IsLoopRunningForTest { get { lock (_gate) return _thread is not null; } }
+
     private void Loop()
     {
+        var currentThread = Thread.CurrentThread;
+        var idleExit = false;
         try
         {
             using var context = new ApplicationContext();
@@ -69,18 +73,31 @@ internal sealed class ProcessWindowPickCoordinator : IDisposable
                 lock (_gate) stopping = _disposed;
                 if (stopping) _controller.Stop();
                 _controller.Tick();
-                if (stopping && !_controller.Occupied) context.ExitThread();
+                if (_controller.Occupied) return;
+                lock (_gate)
+                {
+                    if (_pending.Count > 0) return;
+                    if (ReferenceEquals(_thread, currentThread)) _thread = null;
+                    if (_disposed) _exited = true;
+                    else idleExit = true;
+                }
+                timer.Stop();
+                context.ExitThread();
             };
             timer.Start();
             Application.Run(context);
         }
         finally
         {
-            _controller.Stop();
+            if (!idleExit) _controller.Stop();
             lock (_gate)
             {
-                _exited = true;
-                while (_pending.TryDequeue(out var pending)) pending.Fail();
+                if (ReferenceEquals(_thread, currentThread)) _thread = null;
+                if (!idleExit || _disposed)
+                {
+                    _exited = true;
+                    while (_pending.TryDequeue(out var pending)) pending.Fail();
+                }
             }
         }
     }

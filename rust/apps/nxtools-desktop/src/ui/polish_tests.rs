@@ -343,9 +343,11 @@ impl Render for HistoryKeyboardFixture {
                 extension_actions: Vec::new(),
                 extension_feedback: None,
                 ocr_available: false,
+                paste_queue_position: None,
                 suppressed_summon_modifiers: Rc::new(std::cell::Cell::new(
                     gpui_kit::Modifiers::default(),
                 )),
+                scroll_hover_recovery: Rc::new(std::cell::Cell::new(false)),
             },
         ))
     }

@@ -28,17 +28,6 @@ pub(super) fn render_card(
     let enabled =
         blue_light_filter::current(cx).is_some_and(|owner| owner.read(cx).settings().enabled);
     let theme = this.theme;
-    let toggle = cx.listener(|_, _, _, cx| {
-        let owner = blue_light_filter::current(cx).map(|owner| owner.downgrade());
-        cx.defer(move |cx| {
-            if let Some(owner) = owner.and_then(|owner| owner.upgrade()) {
-                owner.update(cx, |owner, cx| {
-                    let next = !owner.settings().enabled;
-                    owner.set_enabled(next, cx);
-                });
-            }
-        });
-    });
     let switch_toggle = cx.listener(|_, requested: &bool, _, cx| {
         let requested = *requested;
         let owner = blue_light_filter::current(cx).map(|owner| owner.downgrade());
@@ -59,7 +48,6 @@ pub(super) fn render_card(
         theme,
         window,
         cx,
-        toggle,
         switch_toggle,
     )
 }

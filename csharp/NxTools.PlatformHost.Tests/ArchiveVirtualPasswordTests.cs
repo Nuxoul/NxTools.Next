@@ -272,8 +272,10 @@ internal static class ArchiveVirtualPasswordTests
         await using var reads = ArchiveReadSession.ForOwnedTestPackage(root);
         await using var entries = ArchiveEntrySession.ForOwnedTestPackage(root); var prompts = Prompts(entries);
         var pending = entries.Dispatch(Wire(command)); var prompt = await prompts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(20));
-        Check(Answer(reads, entries, prompt, WrongSecret), "admit ZIP wrong attempt once");
-        var failed = Result(await pending.WaitAsync(TimeSpan.FromSeconds(30))); Check(!failed.Success && failed.CleanupComplete && entries.AuthorizationCountForFixture == 0 && !prompts.Reader.TryRead(out _), "ZIP authentication/data ambiguity is terminal, not guessed WrongPassword"); NoOutputs(root);
+        Check(prompt.ErrorCode == "PasswordRequired" && Answer(reads, entries, prompt, WrongSecret), "admit ZIP wrong attempt 1");
+        var secondPrompt = await prompts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+        Check(secondPrompt.ErrorCode == "WrongPassword" && secondPrompt.Ticket != prompt.Ticket && Answer(reads, entries, secondPrompt, WrongSecret), "ZIP verifier mismatch retries with fresh WrongPassword ticket");
+        var failed = Result(await pending.WaitAsync(TimeSpan.FromSeconds(30))); Check(!failed.Success && failed.Code == "wrong_password" && failed.CleanupComplete && entries.AuthorizationCountForFixture == 0 && !prompts.Reader.TryRead(out _), "ZIP wrong password terminates cleanly after bounded retries"); NoOutputs(root);
         command = command with { OperationId = Guid.NewGuid() }; prompts = Prompts(entries);
         using var cleanupEntered = new ManualResetEventSlim(); using var releaseCleanup = new ManualResetEventSlim();
         entries.CleanupCheckpointForFixture(() => { cleanupEntered.Set(); Check(releaseCleanup.Wait(TimeSpan.FromSeconds(20)), "bounded cleanup release"); });

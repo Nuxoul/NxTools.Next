@@ -14,7 +14,7 @@ internal static class ArchiveIntegrationServiceTests
 {
     private const string Executable = @"C:\NxTools\NxTools.exe";
 
-    internal static Task ProductCompositionAppliesOnlyExplicitRequests()
+    internal static async Task ProductCompositionAppliesOnlyExplicitRequests()
     {
         var store = new FakeArchiveIntegrationStore();
         var ledger = new MemoryLedger();
@@ -34,7 +34,8 @@ internal static class ArchiveIntegrationServiceTests
         var reverted = service.ExecuteBounded(Command("revert", 4, false, false), Guid.NewGuid());
         Check(reverted.State == "reverted" && ledger.Facts is null && store.SnapshotValues().Count == 0 && notified == 2,
             "explicit product Revert uses original exact owned transaction");
-        return Task.CompletedTask;
+        await ArchiveWin11ContextMenuTests.SparseManifestValidationAndCapabilityBoundary();
+        await ArchiveWin11ContextMenuTests.CapabilityGatedFallbackAndApplyRevertLifecycle();
     }
 
     internal static async Task ProductDispatchDoesNotBlockReader()

@@ -37,6 +37,7 @@ mod theme;
 #[cfg(test)]
 mod theme_graphite_tests;
 mod tools;
+mod tray_menu;
 mod ui;
 #[cfg(test)]
 mod windows_icon;
@@ -308,6 +309,7 @@ fn run(
             notifications.update(cx, |center, cx| {
                 center.set_position(app_config.system.notification_position, cx);
                 center.set_duration_seconds(app_config.system.notification_duration_seconds, cx);
+                center.set_suppress_in_fullscreen(app_config.suppress_panel_in_fullscreen(), cx);
             });
             if let Some(success) = migration_result {
                 notifications.update(cx, |center, cx| {
@@ -455,9 +457,6 @@ fn run(
             clipboard.update(cx, |clipboard, _| {
                 clipboard.bind_downloads(downloads.downgrade());
             });
-            downloads.update(cx, |downloads, cx| {
-                downloads.open_taskbar_overlay(cx);
-            });
             cx.set_global(ClipboardApplicationGlobal::new(clipboard.clone()));
             if let Some(receiver) = extension_ui_calls {
                 crate::extensions::ui_host::start_ui_host(receiver, cx);
@@ -503,7 +502,29 @@ fn run(
                     let close_behavior = Rc::clone(&close_behavior);
                     let native_window_handle =
                         crate::ui::native_window_handle(window).unwrap_or_default();
-                    window.on_window_should_close(cx, move |_, _| {
+                    let main_window = cx.new(|cx| {
+                        let mut view = MainWindow::new(
+                            clipboard_for_window,
+                            quick_launch_for_window,
+                            downloads_for_window,
+                            MainWindowShellContext {
+                                settings: network_settings_for_window,
+                                platform: Some(Rc::clone(&platform_bridge_for_window)),
+                                system_settings: Rc::clone(&system_settings),
+                            },
+                            notifications.clone(),
+                            window,
+                            cx,
+                        );
+                        view.set_initial_window_visible(main_show);
+                        view
+                    });
+                    crate::main_window::register_main_window_visibility(
+                        main_window.downgrade(),
+                        cx,
+                    );
+                    let close_main_window = main_window.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
                         let correlation_id = uuid::Uuid::new_v4();
                         info!(event = "desktop.window.close.requested", %correlation_id,
                             source = "native", surface = "main", window_handle = native_window_handle,
@@ -520,22 +541,14 @@ fn run(
                             ),
                             correlation_id,
                         );
+                        if hidden.is_ok() {
+                            let main = close_main_window.clone();
+                            cx.defer(move |cx| {
+                                let _ = main
+                                    .update(cx, |main, cx| main.set_window_visible(false, cx));
+                            });
+                        }
                         hidden.is_err()
-                    });
-                    let main_window = cx.new(|cx| {
-                        MainWindow::new(
-                            clipboard_for_window,
-                            quick_launch_for_window,
-                            downloads_for_window,
-                            MainWindowShellContext {
-                                settings: network_settings_for_window,
-                                platform: Some(Rc::clone(&platform_bridge_for_window)),
-                                system_settings: Rc::clone(&system_settings),
-                            },
-                            notifications.clone(),
-                            window,
-                            cx,
-                        )
                     });
                     if offer_integration_setup {
                         let main = main_window.clone();
@@ -1040,7 +1053,7 @@ fn protected_package_matches_release(release: &Path, protected: &Path) -> Result
     let Some(protected_directory) = protected.parent() else {
         return Ok(false);
     };
-    for name in [
+    for relative in [
         "NxTools.Indexer.exe",
         "NxTools.PlatformHost.exe",
         "NxTools.ArchiveWorker.exe",
@@ -1048,11 +1061,20 @@ fn protected_package_matches_release(release: &Path, protected: &Path) -> Result
         "NxTools.ShellSelectionHelper.dll",
         "NxTools.ShellSelectionHelper.deps.json",
         "NxTools.ShellSelectionHelper.runtimeconfig.json",
+        "fonts/SarasaUiSC-Regular.ttf",
+        "fonts/OFL-Sarasa-Gothic.txt",
+        "win11-shell/AppxManifest.xml",
+        "win11-shell/NxTools.ShellSparse.msix",
+        "win11-shell/Assets/Square44x44Logo.png",
+        "win11-shell/Assets/Square150x150Logo.png",
     ] {
-        if !matching_files(
-            &release_directory.join(name),
-            &protected_directory.join(name),
-        )? {
+        let mut left = release_directory.to_path_buf();
+        let mut right = protected_directory.to_path_buf();
+        for segment in relative.split('/') {
+            left.push(segment);
+            right.push(segment);
+        }
+        if !matching_files(&left, &right)? {
             return Ok(false);
         }
     }
@@ -1060,7 +1082,13 @@ fn protected_package_matches_release(release: &Path, protected: &Path) -> Result
 }
 
 fn matching_files(left: &Path, right: &Path) -> Result<bool> {
-    if !left.is_file() || !right.is_file() {
+    let Ok(left_meta) = std::fs::metadata(left) else {
+        return Ok(false);
+    };
+    let Ok(right_meta) = std::fs::metadata(right) else {
+        return Ok(false);
+    };
+    if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
         return Ok(false);
     }
     Ok(file_sha256(left)? == file_sha256(right)?)
@@ -1233,6 +1261,12 @@ mod protected_desktop_tests {
         let protected_dir = temp.path().join("protected");
         std::fs::create_dir_all(&release_dir).expect("release directory");
         std::fs::create_dir_all(&protected_dir).expect("protected directory");
+        std::fs::create_dir_all(release_dir.join("fonts")).expect("release fonts directory");
+        std::fs::create_dir_all(protected_dir.join("fonts")).expect("protected fonts directory");
+        std::fs::create_dir_all(release_dir.join("win11-shell").join("Assets"))
+            .expect("release win11-shell assets directory");
+        std::fs::create_dir_all(protected_dir.join("win11-shell").join("Assets"))
+            .expect("protected win11-shell assets directory");
         for (name, bytes) in [
             ("NxTools.exe", b"approved desktop".as_slice()),
             ("NxTools.Indexer.exe", b"approved indexer".as_slice()),
@@ -1260,34 +1294,95 @@ mod protected_desktop_tests {
                 "NxTools.ShellSelectionHelper.runtimeconfig.json",
                 b"current archive member".as_slice(),
             ),
+            (
+                "fonts/SarasaUiSC-Regular.ttf",
+                b"bundled ui font".as_slice(),
+            ),
+            (
+                "fonts/OFL-Sarasa-Gothic.txt",
+                b"bundled ui font license".as_slice(),
+            ),
+            (
+                "win11-shell/AppxManifest.xml",
+                b"win11 shell manifest".as_slice(),
+            ),
+            (
+                "win11-shell/NxTools.ShellSparse.msix",
+                b"win11 shell sparse package".as_slice(),
+            ),
+            (
+                "win11-shell/Assets/Square44x44Logo.png",
+                b"win11 shell 44 logo".as_slice(),
+            ),
+            (
+                "win11-shell/Assets/Square150x150Logo.png",
+                b"win11 shell 150 logo".as_slice(),
+            ),
         ] {
             std::fs::write(release_dir.join(name), bytes).expect("release binary");
             std::fs::write(protected_dir.join(name), bytes).expect("protected binary");
         }
         let release = release_dir.join("NxTools.exe");
         let protected = protected_dir.join("NxTools.exe");
-        for name in [
-            "NxTools.ArchiveWorker.exe",
-            "NxTools.ShellSelectionHelper.exe",
-            "NxTools.ShellSelectionHelper.dll",
-            "NxTools.ShellSelectionHelper.deps.json",
-            "NxTools.ShellSelectionHelper.runtimeconfig.json",
+        for (name, expected_bytes) in [
+            (
+                "NxTools.ArchiveWorker.exe",
+                b"current archive member".as_slice(),
+            ),
+            (
+                "NxTools.ShellSelectionHelper.exe",
+                b"current archive member".as_slice(),
+            ),
+            (
+                "NxTools.ShellSelectionHelper.dll",
+                b"current archive member".as_slice(),
+            ),
+            (
+                "NxTools.ShellSelectionHelper.deps.json",
+                b"current archive member".as_slice(),
+            ),
+            (
+                "NxTools.ShellSelectionHelper.runtimeconfig.json",
+                b"current archive member".as_slice(),
+            ),
+            (
+                "fonts/SarasaUiSC-Regular.ttf",
+                b"bundled ui font".as_slice(),
+            ),
+            (
+                "fonts/OFL-Sarasa-Gothic.txt",
+                b"bundled ui font license".as_slice(),
+            ),
+            (
+                "win11-shell/AppxManifest.xml",
+                b"win11 shell manifest".as_slice(),
+            ),
+            (
+                "win11-shell/NxTools.ShellSparse.msix",
+                b"win11 shell sparse package".as_slice(),
+            ),
+            (
+                "win11-shell/Assets/Square44x44Logo.png",
+                b"win11 shell 44 logo".as_slice(),
+            ),
+            (
+                "win11-shell/Assets/Square150x150Logo.png",
+                b"win11 shell 150 logo".as_slice(),
+            ),
         ] {
             std::fs::remove_file(protected_dir.join(name)).expect("remove protected member");
             assert!(
                 !protected_package_matches_release(&release, &protected)
-                    .expect("missing archive release member rejects redirect")
+                    .expect("missing release member rejects redirect")
             );
-            std::fs::write(release_dir.join(name), b"current archive member")
-                .expect("release archive member");
-            std::fs::write(protected_dir.join(name), b"old archive member")
-                .expect("old protected archive member");
+            std::fs::write(release_dir.join(name), expected_bytes).expect("release member");
+            std::fs::write(protected_dir.join(name), b"old release member")
+                .expect("old protected member");
             assert!(
                 !protected_package_matches_release(&release, &protected)
-                    .expect("mixed archive release member rejects redirect")
+                    .expect("mixed release member rejects redirect")
             );
-            std::fs::write(protected_dir.join(name), b"current archive member")
-                .expect("matching archive member");
+            std::fs::write(protected_dir.join(name), expected_bytes).expect("matching member");
         }
         assert!(protected_package_matches_release(&release, &protected).expect("complete package"));
         std::fs::write(protected_dir.join("NxTools.Indexer.exe"), b"older indexer")
@@ -1296,5 +1391,31 @@ mod protected_desktop_tests {
             !protected_package_matches_release(&release, &protected)
                 .expect("compare different packages")
         );
+    }
+
+    #[test]
+    fn matching_files_rejects_missing_directories_and_mismatched_lengths_before_hashing() {
+        let temp = tempfile::tempdir().expect("matching_files fixture");
+        let dir = temp.path().join("subdir");
+        std::fs::create_dir_all(&dir).expect("create directory");
+        let left = temp.path().join("left.bin");
+        let right = temp.path().join("right.bin");
+        let different_len = temp.path().join("short.bin");
+        let same_len_different = temp.path().join("same_len_diff.bin");
+        let missing = temp.path().join("missing.bin");
+
+        std::fs::write(&left, b"abcdef").expect("write left");
+        std::fs::write(&right, b"abcdef").expect("write right");
+        std::fs::write(&different_len, b"abc").expect("write short");
+        std::fs::write(&same_len_different, b"abcxyz").expect("write diff same len");
+
+        assert!(matching_files(&left, &right).expect("identical files match"));
+        assert!(!matching_files(&left, &different_len).expect("different lengths fail"));
+        assert!(
+            !matching_files(&left, &same_len_different).expect("same length different bytes fail")
+        );
+        assert!(!matching_files(&left, &missing).expect("missing file fails"));
+        assert!(!matching_files(&left, &dir).expect("directory fails"));
+        assert!(!matching_files(&dir, &dir).expect("two directories fail"));
     }
 }

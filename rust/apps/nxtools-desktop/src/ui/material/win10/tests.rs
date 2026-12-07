@@ -16,7 +16,7 @@ const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
 
 const HWND_TOP: *mut c_void = std::ptr::null_mut();
-const HWND_BOTTOM: *mut c_void = 1isize as *mut c_void;
+const HWND_BOTTOM: *mut c_void = std::ptr::without_provenance_mut(1);
 const HWND_TOPMOST: *mut c_void = (-1isize) as *mut c_void;
 const HWND_NOTOPMOST: *mut c_void = (-2isize) as *mut c_void;
 

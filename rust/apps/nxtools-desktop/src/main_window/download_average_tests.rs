@@ -126,6 +126,7 @@ impl gpui_kit::Render for AverageRowView {
                 finishing: None,
             }),
             None,
+            crate::main_window::download_page::DownloadListColumnConfig::default(),
         )
     }
 }

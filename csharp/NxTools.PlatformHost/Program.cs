@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
@@ -120,7 +121,7 @@ internal static class Program
             ProtocolConstants.DefaultPipeName,
             platformAdapter,
             log);
-        var parentMonitor = MonitorParentAsync(parentProcessId, shutdown);
+        var parentMonitor = MonitorParentAsync(parentProcessId, shutdown, log);
 
         try
         {
@@ -232,9 +233,10 @@ internal static class Program
         return null;
     }
 
-    private static async Task MonitorParentAsync(
+    internal static async Task MonitorParentAsync(
         int? parentProcessId,
-        CancellationTokenSource shutdown)
+        CancellationTokenSource shutdown,
+        IPlatformLog? log = null)
     {
         if (parentProcessId is null)
         {
@@ -245,14 +247,32 @@ internal static class Program
         {
             using var parent = Process.GetProcessById(parentProcessId.Value);
             await parent.WaitForExitAsync(shutdown.Token);
-            await shutdown.CancelAsync();
-        }
-        catch (ArgumentException)
-        {
+            try
+            {
+                log?.Write("info", "process.parent_exited", fields: new Dictionary<string, object?>
+                {
+                    ["parent_pid"] = parentProcessId.Value
+                });
+            }
+            catch { }
             await shutdown.CancelAsync();
         }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
         {
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            try
+            {
+                log?.Write("warning", "process.parent_monitor_ended", fields: new Dictionary<string, object?>
+                {
+                    ["parent_pid"] = parentProcessId.Value,
+                    ["exception_type"] = error.GetType().FullName,
+                    ["native_error_code"] = error is Win32Exception win32 ? win32.NativeErrorCode : error.HResult
+                });
+            }
+            catch { }
+            await shutdown.CancelAsync();
         }
     }
 }

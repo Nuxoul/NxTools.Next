@@ -207,7 +207,7 @@ fn production_embedded_packages_match_all_manifest_listed_sources() {
         .join("../../..")
         .join("docs/extensions/examples");
     let previews = nxtools_extensions::bundled_previews().expect("production compiled resources");
-    assert_eq!(previews.len(), 3);
+    assert_eq!(previews.len(), 4);
     for preview in previews {
         let name = preview
             .manifest
@@ -220,4 +220,21 @@ fn production_embedded_packages_match_all_manifest_listed_sources() {
         assert_eq!(preview.code_files, source.code_files);
         assert!(preview.code_directory.is_none());
     }
+}
+
+#[test]
+fn bundled_workflow_starter_preview_exposes_ten_templates_and_readme() {
+    let preview = nxtools_extensions::bundled_workflow_starter_preview()
+        .expect("bundled workflow starter preview");
+    assert_eq!(
+        preview.manifest.id,
+        nxtools_extensions::WORKFLOW_STARTERS_PACKAGE_ID
+    );
+    assert!(preview.manifest.runtime.is_none());
+    assert!(preview.manifest.files.is_empty());
+    assert!(preview.code_files.is_empty());
+    assert_eq!(preview.manifest.handlers.len(), 10);
+    let readme = nxtools_extensions::bundled_workflow_starter_readme();
+    assert!(readme.contains("动作入门示例"));
+    assert!(readme.contains("clipboard-clean"));
 }

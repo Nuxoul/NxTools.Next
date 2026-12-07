@@ -28,7 +28,11 @@ impl QuickLaunchApplication {
         self.cancel_extension_providers();
         self.extension_providers.query = query.into();
         self.extension_providers.keyword = false;
-        if query.trim().is_empty() || recent_modified_filter(query).is_some() {
+        if query.trim().is_empty()
+            || recent_modified_filter(query).is_some()
+            || window_switcher_filter(query).is_some()
+            || nxtools_finder::FileQuery::parse(query).has_structured_filters()
+        {
             return;
         }
         let Some(service) = cx

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui_kit::{AssetSource, SharedString};
@@ -19,16 +20,76 @@ gpui_kit::assets::icon_assets!(
 
 pub struct NxToolsAssets;
 
-const SARASA_UI_REGULAR: &[u8] = include_bytes!("../assets/fonts/SarasaUiSC-Regular.ttf");
 pub(crate) const SARASA_FONT_LICENSE: &str = include_str!("../assets/fonts/OFL-Sarasa-Gothic.txt");
+
+fn exe_fonts_directory() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|parent| parent.join("fonts"))
+}
+
+fn dev_fonts_directory() -> Option<PathBuf> {
+    if cfg!(any(debug_assertions, test)) {
+        Some(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("fonts"),
+        )
+    } else {
+        None
+    }
+}
+
+fn read_external_font_from_candidates(
+    exe_fonts_dir: Option<&Path>,
+    dev_fonts_dir: Option<&Path>,
+    file_name: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    for directory in [exe_fonts_dir, dev_fonts_dir].into_iter().flatten() {
+        let candidate = directory.join(file_name);
+        match std::fs::read(&candidate) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn read_external_font_file(file_name: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let exe_dir = exe_fonts_directory();
+    let dev_dir = dev_fonts_directory();
+    read_external_font_from_candidates(exe_dir.as_deref(), dev_dir.as_deref(), file_name)
+}
 
 pub(crate) fn register_fonts(cx: &gpui_kit::App) -> Result<()> {
     let correlation = uuid::Uuid::new_v4();
     let started = std::time::Instant::now();
     tracing::info!(event = "desktop.fonts.register.started", correlation_id = %correlation, font_count = 1);
-    let result = cx
-        .text_system()
-        .add_fonts(vec![Cow::Borrowed(SARASA_UI_REGULAR)]);
+    let bytes = match read_external_font_file("SarasaUiSC-Regular.ttf") {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            tracing::warn!(
+                event = "desktop.fonts.register.missing",
+                correlation_id = %correlation,
+                font_file = "SarasaUiSC-Regular.ttf",
+                elapsed_ms = started.elapsed().as_millis() as u64
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "desktop.fonts.register.read_failed",
+                correlation_id = %correlation,
+                font_file = "SarasaUiSC-Regular.ttf",
+                native_error_code = error.raw_os_error(),
+                elapsed_ms = started.elapsed().as_millis() as u64
+            );
+            return Ok(());
+        }
+    };
+    let result = cx.text_system().add_fonts(vec![Cow::Owned(bytes)]);
     tracing::info!(event = "desktop.fonts.register.finished", correlation_id = %correlation,
         success = result.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
     result
@@ -36,9 +97,46 @@ pub(crate) fn register_fonts(cx: &gpui_kit::App) -> Result<()> {
 
 impl AssetSource for NxToolsAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            "fonts/SarasaUiSC-Regular.ttf" => {
+                match read_external_font_file("SarasaUiSC-Regular.ttf") {
+                    Ok(Some(bytes)) => return Ok(Some(Cow::Owned(bytes))),
+                    Ok(None) => {
+                        tracing::warn!(
+                            event = "desktop.assets.font.missing",
+                            font_file = "SarasaUiSC-Regular.ttf"
+                        );
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "desktop.assets.font.read_failed",
+                            font_file = "SarasaUiSC-Regular.ttf",
+                            native_error_code = error.raw_os_error()
+                        );
+                        return Err(error.into());
+                    }
+                }
+            }
+            "fonts/OFL-Sarasa-Gothic.txt" => {
+                match read_external_font_file("OFL-Sarasa-Gothic.txt") {
+                    Ok(Some(bytes)) => return Ok(Some(Cow::Owned(bytes))),
+                    Ok(None) => {
+                        return Ok(Some(Cow::Borrowed(SARASA_FONT_LICENSE.as_bytes())));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "desktop.assets.font.read_failed",
+                            font_file = "OFL-Sarasa-Gothic.txt",
+                            native_error_code = error.raw_os_error()
+                        );
+                        return Ok(Some(Cow::Borrowed(SARASA_FONT_LICENSE.as_bytes())));
+                    }
+                }
+            }
+            _ => {}
+        }
         let bytes: Option<&'static [u8]> = match path {
-            "fonts/SarasaUiSC-Regular.ttf" => Some(SARASA_UI_REGULAR),
-            "fonts/OFL-Sarasa-Gothic.txt" => Some(SARASA_FONT_LICENSE.as_bytes()),
             "material-symbols/calculate.svg" => {
                 Some(include_bytes!("../assets/material-symbols/calculate.svg"))
             }
@@ -217,14 +315,14 @@ mod tests {
     use crate::icons::{CaptionIcon, MaterialIcon};
 
     #[test]
-    fn bundled_sarasa_regular_and_full_license_use_embedded_assets() {
+    fn external_sarasa_regular_and_full_license_load_on_demand() {
         let font = NxToolsAssets
             .load("fonts/SarasaUiSC-Regular.ttf")
             .expect("font asset")
             .expect("bundled Regular");
         assert!(
-            matches!(font, Cow::Borrowed(_)),
-            "font bytes must live for the application lifetime"
+            matches!(font, Cow::Owned(_)),
+            "external font bytes must be loaded on demand instead of embedded statically"
         );
         assert_eq!(font.len(), 24_049_996);
         assert_eq!(&font[..4], &[0, 1, 0, 0]);
@@ -240,11 +338,52 @@ mod tests {
         assert!(SARASA_FONT_LICENSE.contains("OTHER DEALINGS IN THE FONT SOFTWARE."));
     }
 
+    #[test]
+    fn external_font_loader_prefers_exe_dir_falls_back_to_dev_and_handles_missing() {
+        let temp = std::env::temp_dir().join(format!("nxtools-font-test-{}", uuid::Uuid::new_v4()));
+        let exe_fonts = temp.join("exe_fonts");
+        let dev_fonts = temp.join("dev_fonts");
+        std::fs::create_dir_all(&exe_fonts).expect("create exe fonts dir");
+        std::fs::create_dir_all(&dev_fonts).expect("create dev fonts dir");
+
+        let missing = read_external_font_from_candidates(
+            Some(&exe_fonts),
+            Some(&dev_fonts),
+            "SarasaUiSC-Regular.ttf",
+        )
+        .expect("missing file should not error");
+        assert!(missing.is_none());
+
+        std::fs::write(dev_fonts.join("SarasaUiSC-Regular.ttf"), b"dev-font")
+            .expect("write dev font");
+        let from_dev = read_external_font_from_candidates(
+            Some(&exe_fonts),
+            Some(&dev_fonts),
+            "SarasaUiSC-Regular.ttf",
+        )
+        .expect("dev fallback read")
+        .expect("dev font bytes");
+        assert_eq!(from_dev, b"dev-font");
+
+        std::fs::write(exe_fonts.join("SarasaUiSC-Regular.ttf"), b"exe-font")
+            .expect("write exe font");
+        let from_exe = read_external_font_from_candidates(
+            Some(&exe_fonts),
+            Some(&dev_fonts),
+            "SarasaUiSC-Regular.ttf",
+        )
+        .expect("exe dir read")
+        .expect("exe font bytes");
+        assert_eq!(from_exe, b"exe-font");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
     #[gpui_kit::test]
     fn bundled_sarasa_registration_uses_the_existing_text_system(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        cx.update(|cx| register_fonts(cx).expect("register static bundled Regular"));
+        cx.update(|cx| register_fonts(cx).expect("register external bundled Regular"));
     }
 
     #[test]

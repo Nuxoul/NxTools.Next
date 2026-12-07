@@ -14,6 +14,7 @@ pub(super) struct CurrencyState {
     network: Option<nxtools_network::NetworkPolicy>,
     queued: Option<(CurrencyNoticeToken, Vec<Amount>)>,
     daily_task: Option<gpui_kit::Task<()>>,
+    suppressed_copy: Option<(String, Instant)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CurrencyNoticeToken {
@@ -25,6 +26,7 @@ struct CurrencyNoticeToken {
 pub(crate) struct CurrencyStatus {
     pub enabled: bool,
     pub target: String,
+    pub yen_symbol_currency: nxtools_core::YenSymbolCurrency,
     pub busy: bool,
     pub date: Option<String>,
     pub updated_at: Option<String>,
@@ -74,6 +76,7 @@ impl ClipboardApplication {
         CurrencyStatus {
             enabled: settings.enabled,
             target: settings.target.clone(),
+            yen_symbol_currency: settings.yen_symbol_currency,
             busy: self.currency.pending.is_some(),
             date: self.currency.rates.as_ref().map(|rates| rates.date.clone()),
             updated_at: self
@@ -145,6 +148,29 @@ impl ClipboardApplication {
         target: String,
         cx: &mut Context<Self>,
     ) {
+        let yen_symbol_currency = self.config.clipboard.currency_conversion.yen_symbol_currency;
+        self.set_currency_settings_with_yen(enabled, target, yen_symbol_currency, cx);
+    }
+    pub(crate) fn set_currency_yen_symbol(
+        &mut self,
+        yen_symbol_currency: nxtools_core::YenSymbolCurrency,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.config.clipboard.currency_conversion.clone();
+        self.set_currency_settings_with_yen(
+            current.enabled,
+            current.target,
+            yen_symbol_currency,
+            cx,
+        );
+    }
+    fn set_currency_settings_with_yen(
+        &mut self,
+        enabled: bool,
+        target: String,
+        yen_symbol_currency: nxtools_core::YenSymbolCurrency,
+        cx: &mut Context<Self>,
+    ) {
         let target = target.trim().to_ascii_uppercase();
         if !self.currency_catalog().contains_key(&target)
             && target != self.config.clipboard.currency_conversion.target
@@ -152,8 +178,11 @@ impl ClipboardApplication {
             return;
         }
         match AppConfig::update_section(&self.config_path, |config| {
-            config.clipboard.currency_conversion =
-                nxtools_core::CurrencyConversionSettings { enabled, target };
+            config.clipboard.currency_conversion = nxtools_core::CurrencyConversionSettings {
+                enabled,
+                target,
+                yen_symbol_currency,
+            };
         }) {
             Ok(merged) => {
                 self.config.clipboard.currency_conversion = merged.clipboard.currency_conversion;
@@ -291,11 +320,65 @@ impl ClipboardApplication {
             && self.config.clipboard.currency_conversion.enabled
             && !self.capture_pause.blocks(nxtools_ipc::unix_time_ms())
     }
+    pub(crate) fn copy_currency_result(&mut self, text: String, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let correlation_id = uuid::Uuid::new_v4();
+        let line_count = trimmed.lines().count();
+        self.arm_action_capture_suppression(correlation_id, ClipboardAction::CopyOnly);
+        self.currency.suppressed_copy = Some((trimmed.to_owned(), Instant::now()));
+        let sent = self
+            .platform
+            .send_command_with_id_correlated(
+                PlatformCommand::PasteText(nxtools_protocol::PasteTextCommand {
+                    text,
+                    paste_after_write: false,
+                    target_window_handle: 0,
+                    target_focus_window_handle: 0,
+                }),
+                correlation_id,
+                correlation_id,
+            )
+            .is_ok();
+        if !sent {
+            if self
+                .capture_suppression
+                .as_ref()
+                .is_some_and(|s| s.command_id == Some(correlation_id))
+            {
+                self.capture_suppression = None;
+            }
+            self.currency.suppressed_copy = None;
+        }
+        info!(
+            event = "tools.currency.copy_result",
+            correlation_id = %correlation_id,
+            success = sent,
+            line_count,
+            "currency conversion result copy dispatched"
+        );
+        cx.notify();
+    }
     pub(super) fn handle_currency_capture(&mut self, text: &str, cx: &mut Context<Self>) {
         if !self.currency_notice_is_current(self.currency_notice_token()) {
             return;
         }
-        let Some(amounts) = currency::parse_amounts_in(text, self.currency_catalog()) else {
+        if let Some((suppressed, at)) = &self.currency.suppressed_copy {
+            let elapsed = at.elapsed();
+            if elapsed <= Duration::from_secs(5) && text.trim() == suppressed {
+                self.currency.suppressed_copy = None;
+                return;
+            }
+            if elapsed > Duration::from_secs(5) {
+                self.currency.suppressed_copy = None;
+            }
+        }
+        let yen_currency = self.config.clipboard.currency_conversion.yen_symbol_currency;
+        let Some(amounts) =
+            currency::parse_amounts_with_yen(text, self.currency_catalog(), yen_currency)
+        else {
             return;
         };
         let target = &self.config.clipboard.currency_conversion.target;
@@ -310,21 +393,42 @@ impl ClipboardApplication {
             self.refresh_currency_rates(false, cx);
             if self.currency.pending.is_none() {
                 self.currency.queued = None;
-                self.notify_currency_message("暂无可用汇率，请在汇率换算设置中更新数据".into(), cx);
+                self.notify_currency_message(
+                    "暂无可用汇率，请在汇率换算设置中更新数据".into(),
+                    None,
+                    cx,
+                );
             }
         }
     }
     fn notify_currency_amounts(&self, amounts: Vec<Amount>, cx: &mut Context<Self>) {
         let target = &self.config.clipboard.currency_conversion.target;
-        let message = match &self.currency.rates {
-            Some(rates) => rates
-                .message(&amounts, target, nxtools_ipc::unix_time_ms())
-                .unwrap_or_else(|| "当前汇率数据不含所需币种，请更新数据后重试".into()),
-            None => "暂无可用汇率，请在汇率换算设置中更新数据".into(),
-        };
-        self.notify_currency_message(message, cx);
+        match &self.currency.rates {
+            Some(rates) => {
+                match rates.format_conversion(&amounts, target, nxtools_ipc::unix_time_ms()) {
+                    Some((message, copy_text)) => {
+                        self.notify_currency_message(message, Some(copy_text), cx);
+                    }
+                    None => self.notify_currency_message(
+                        "当前汇率数据不含所需币种，请更新数据后重试".into(),
+                        None,
+                        cx,
+                    ),
+                }
+            }
+            None => self.notify_currency_message(
+                "暂无可用汇率，请在汇率换算设置中更新数据".into(),
+                None,
+                cx,
+            ),
+        }
     }
-    fn notify_currency_message(&self, message: String, cx: &mut Context<Self>) {
+    fn notify_currency_message(
+        &self,
+        message: String,
+        copy_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let owner = cx.entity().downgrade();
         let token = self.currency_notice_token();
         let notifications = self.notifications.clone();
@@ -334,9 +438,30 @@ impl ClipboardApplication {
                 .upgrade()
                 .is_some_and(|owner| owner.read(cx).currency_notice_is_current(token))
             {
-                notifications.update(cx, |center, cx| {
-                    center.show_info(id, "汇率换算", message, cx)
-                });
+                let mut note = crate::notifications::AppNotification::new(
+                    id,
+                    crate::notifications::NotificationLevel::Info,
+                    "汇率换算",
+                    message,
+                );
+                if let Some(copy_text) = copy_text {
+                    let owner_for_copy = owner.clone();
+                    note = note.actions(vec![crate::notifications::NotificationAction::new(
+                        "复制结果",
+                        move |_, cx| {
+                            let owner_for_copy = owner_for_copy.clone();
+                            let copy_text = copy_text.clone();
+                            cx.defer(move |cx| {
+                                if let Some(owner) = owner_for_copy.upgrade() {
+                                    owner.update(cx, |owner, cx| {
+                                        owner.copy_currency_result(copy_text, cx);
+                                    });
+                                }
+                            });
+                        },
+                    )]);
+                }
+                notifications.update(cx, |center, cx| center.push(note, cx));
             }
         });
     }

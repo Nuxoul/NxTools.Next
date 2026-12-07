@@ -1035,3 +1035,85 @@ fn material_notification_frame_waits_for_transparent_receipt_and_timeout_rejects
         "late receipt cannot reveal retired popup"
     );
 }
+
+#[gpui_kit::test]
+fn p0_fullscreen_quiet_mode_suppresses_and_restores_screen_notifications(cx: &mut TestAppContext) {
+    let (center, host, endpoint, _) = fixture(cx);
+    center.update(cx, |center, cx| {
+        center.set_suppress_in_fullscreen(true, cx);
+        center.show_progress("fs-notice", "下载完成", "fullscreen test", cx);
+    });
+    cx.run_until_parked();
+    let surface = host.read_with(cx, |host, _| host.surface.as_ref().expect("surface").window);
+    settle_native_fixture(&host, &endpoint, surface, cx, 16);
+    assert!(
+        host.read_with(cx, |host, _| host.visible),
+        "notification popup should be visible before fullscreen"
+    );
+
+    host.update(cx, |host, cx| {
+        host.handle(
+            PlatformNotification::Event(nxtools_protocol::PlatformEvent::FullscreenStateChanged(
+                nxtools_protocol::FullscreenStateChanged {
+                    is_fullscreen: true,
+                    reason: "presentation_mode".into(),
+                    process_id: 777,
+                },
+            )),
+            cx,
+        );
+    });
+    settle_native_fixture(&host, &endpoint, surface, cx, 12);
+    assert!(
+        !host.read_with(cx, |host, _| host.visible),
+        "entering fullscreen quiet mode must hide the active notification popup"
+    );
+
+    center.update(cx, |center, cx| {
+        center.show_progress("fs-notice-2", "下载完成", "suppressed while fullscreen", cx);
+    });
+    settle_native_fixture(&host, &endpoint, surface, cx, 8);
+    assert!(
+        !host.read_with(cx, |host, _| host.visible),
+        "new notifications must stay hidden while fullscreen quiet mode is active"
+    );
+
+    host.update(cx, |host, cx| {
+        host.handle(
+            PlatformNotification::Event(nxtools_protocol::PlatformEvent::FullscreenStateChanged(
+                nxtools_protocol::FullscreenStateChanged {
+                    is_fullscreen: false,
+                    reason: "normal".into(),
+                    process_id: 0,
+                },
+            )),
+            cx,
+        );
+    });
+    settle_native_fixture(&host, &endpoint, surface, cx, 16);
+    assert!(
+        host.read_with(cx, |host, _| host.visible),
+        "exiting fullscreen quiet mode must restore pending screen notifications"
+    );
+
+    center.update(cx, |center, cx| {
+        center.set_suppress_in_fullscreen(false, cx);
+    });
+    host.update(cx, |host, cx| {
+        host.handle(
+            PlatformNotification::Event(nxtools_protocol::PlatformEvent::FullscreenStateChanged(
+                nxtools_protocol::FullscreenStateChanged {
+                    is_fullscreen: true,
+                    reason: "exclusive_d3d_fullscreen".into(),
+                    process_id: 888,
+                },
+            )),
+            cx,
+        );
+    });
+    settle_native_fixture(&host, &endpoint, surface, cx, 10);
+    assert!(
+        host.read_with(cx, |host, _| host.visible),
+        "disabling suppress_in_fullscreen must allow screen notifications during fullscreen"
+    );
+}

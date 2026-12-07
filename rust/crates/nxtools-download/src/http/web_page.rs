@@ -84,6 +84,25 @@ impl ContentGuard {
     }
 }
 
+pub(crate) fn probe_returns_unexpected_web_page(
+    request: &DownloadRequest,
+    prior_probe: Option<&DownloadProbe>,
+    candidate_probe: &DownloadProbe,
+) -> bool {
+    let Some(candidate_mime) = candidate_probe.content_type.as_deref() else {
+        return false;
+    };
+    if !is_html_type(candidate_mime) {
+        return false;
+    }
+    let name = request
+        .file_name
+        .as_deref()
+        .or_else(|| prior_probe.and_then(|probe| probe.file_name.as_deref()));
+    let prior_mime = prior_probe.and_then(|probe| probe.content_type.as_deref());
+    expects_binary(name, prior_mime) || prior_mime.is_some_and(|mime| !is_html_type(mime))
+}
+
 fn is_html_type(value: &str) -> bool {
     let mime = value.split(';').next().unwrap_or_default().trim();
     mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")

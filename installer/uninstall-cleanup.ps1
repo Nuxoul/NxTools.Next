@@ -389,7 +389,7 @@ function Remove-NxToolsKnownProjectData([string]$ConfigRoot, [string]$DataRoot, 
         Remove-NxToolsOwnedFile $entry.FullName
     }
     foreach ($name in @('downloads.sqlite3', 'downloads.sqlite3-wal', 'downloads.sqlite3-shm',
-        'quick-launch.db', 'quick-launch.db-wal', 'quick-launch.db-shm')) {
+        'quick-launch.db', 'quick-launch.db-wal', 'quick-launch.db-shm', 'archive-win11-menu-profile.json')) {
         Remove-NxToolsOwnedFile (Join-Path $DataRoot $name)
     }
     foreach ($name in @('desktop.lock', 'desktop.hints', 'indexer.lock', 'indexer.hints')) {

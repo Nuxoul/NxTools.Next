@@ -384,6 +384,7 @@ fn desktop_management_drawer_mismatched_native_client_never_reveals(cx: &mut Tes
 fn desktop_management_drawer_disable_retires_old_receipts_and_hover_timer(cx: &mut TestAppContext) {
     let (owner, endpoint, _dir, id) = fixture(cx);
     let policy = next(&endpoint);
+    let window = owner.read_with(cx, |owner, _| owner.surfaces[&id].window);
     owner.update(cx, |owner, cx| {
         owner.drawer_hover(id, true, true, cx);
         owner.settings.enabled = false;
@@ -391,11 +392,14 @@ fn desktop_management_drawer_disable_retires_old_receipts_and_hover_timer(cx: &m
     });
     cx.executor().advance_clock(Duration::from_secs(1));
     deliver(&owner, policy.id, success(None), cx);
-    assert_eq!(
-        owner.read_with(cx, |owner, _| owner.surfaces[&id].phase),
-        Phase::Hidden
+    assert!(
+        owner.read_with(cx, |owner, _| owner.surfaces.is_empty()),
+        "disabling desktop management must destroy and clear all basket surfaces"
     );
-    assert!(!owner.read_with(cx, |owner, _| owner.surfaces[&id].expanded));
+    assert!(
+        !cx.update(|cx| cx.windows().contains(&window)),
+        "disabling desktop management must remove basket GPUI windows"
+    );
     while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
         assert!(matches!(
             envelope.message,
@@ -404,6 +408,15 @@ fn desktop_management_drawer_disable_retires_old_receipts_and_hover_timer(cx: &m
             ))
         ));
     }
+
+    owner.update(cx, |owner, cx| {
+        owner.settings.enabled = true;
+        owner.sync_drawers(cx);
+    });
+    cx.run_until_parked();
+    let recreated = owner.read_with(cx, |owner, _| owner.surfaces[&id].window);
+    assert_ne!(recreated, window);
+    assert!(cx.update(|cx| cx.windows().contains(&recreated)));
 }
 
 #[gpui_kit::test]

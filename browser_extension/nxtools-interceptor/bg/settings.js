@@ -73,6 +73,58 @@ function actionApi() {
 }
 
 const DROP_TARGET_POSITIONS = new Set(["left-top", "left-bottom", "right-top", "right-bottom", "center-top", "center-bottom"]);
+const BYPASS_SHORTCUTS = new Set(["none", "alt", "ctrl+alt", "shift+alt"]);
+const MEDIA_OVERLAY_SCALES = new Set([80, 100, 120]);
+
+function sanitizeExcludedSiteToken(token) {
+  const raw = String(token || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.includes("*")) {
+    const stripped = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0].replace(/:\d+$/, "");
+    if (!stripped || !/^[a-z0-9.*-]+$/.test(stripped) || !/[a-z0-9]/.test(stripped)) {
+      return "";
+    }
+    return stripped;
+  }
+  return siteHostKey(raw.includes("://") ? raw : `https://${raw}`);
+}
+
+function excludedSiteMatchesHost(pattern, host) {
+  if (!pattern || !host) return false;
+  if (!pattern.includes("*")) {
+    return pattern === host;
+  }
+  if (pattern.startsWith("*.") && !pattern.slice(2).includes("*")) {
+    const suffix = pattern.slice(1);
+    return host.length > suffix.length && host.endsWith(suffix);
+  }
+  const regexText = "^" + pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*") + "$";
+  try {
+    return new RegExp(regexText).test(host);
+  } catch {
+    return false;
+  }
+}
+
+function recordBypassHint(tabId) {
+  const expiresAt = Date.now() + BYPASS_HINT_TTL_MS;
+  lastGlobalBypassUntil = expiresAt;
+  if (Number.isInteger(tabId) && tabId > 0) {
+    bypassUntilByTab.set(tabId, expiresAt);
+  }
+}
+
+function isBypassActive(tabId) {
+  const now = Date.now();
+  if (Number.isInteger(tabId) && tabId > 0) {
+    const tabUntil = bypassUntilByTab.get(tabId) || 0;
+    if (now <= tabUntil) {
+      return true;
+    }
+    bypassUntilByTab.delete(tabId);
+  }
+  return now <= lastGlobalBypassUntil;
+}
 
 function clampSettingNumber(value, min, max, fallback) {
   const number = Number(value);
@@ -96,6 +148,10 @@ function sanitizeSettings(input) {
   }
   const position = String(source.dropTargetPosition || "").toLowerCase();
   next.dropTargetPosition = DROP_TARGET_POSITIONS.has(position) ? position : DEFAULT_SETTINGS.dropTargetPosition;
+  const bypass = String(source.bypassShortcut || "").toLowerCase();
+  next.bypassShortcut = BYPASS_SHORTCUTS.has(bypass) ? bypass : DEFAULT_SETTINGS.bypassShortcut;
+  const scale = Number(source.mediaOverlayScale);
+  next.mediaOverlayScale = MEDIA_OVERLAY_SCALES.has(scale) ? scale : DEFAULT_SETTINGS.mediaOverlayScale;
   next.dropTargetWidth = clampSettingNumber(source.dropTargetWidth, 96, 360, DEFAULT_SETTINGS.dropTargetWidth);
   next.dropTargetHeight = clampSettingNumber(source.dropTargetHeight, 48, 220, DEFAULT_SETTINGS.dropTargetHeight);
   next.captureFileTypes = captureRuleTokens(source.captureFileTypes)
@@ -103,7 +159,7 @@ function sanitizeSettings(input) {
   next.captureMinimumKiB = clampSettingNumber(source.captureMinimumKiB, 0,
     Math.floor(Number.MAX_SAFE_INTEGER / 1024), DEFAULT_SETTINGS.captureMinimumKiB);
   next.captureExcludedSites = [...new Set(captureRuleTokens(source.captureExcludedSites)
-    .map(site => siteHostKey(site.includes("://") ? site : `https://${site}`)).filter(Boolean))].join("\n");
+    .map(sanitizeExcludedSiteToken).filter(Boolean))].join("\n");
   next.captureExcludedAddresses = captureRuleTokens(source.captureExcludedAddresses, /[\r\n]+/).join("\n");
   return next;
 }
@@ -160,11 +216,17 @@ async function automaticCaptureDecision(item, settings) {
   if (!settings.interceptDownloads || await getCapturePaused()) {
     return { state: "skipped", reason: "temporarily_paused" };
   }
+  if (settings.bypassShortcut !== "none" && isBypassActive(item.tabId)) {
+    return { state: "skipped", reason: "bypass_hotkey" };
+  }
   const urls = [item.referrer, item.url, item.finalUrl].filter(value => typeof value === "string" && value);
   const sites = captureRuleTokens(settings.captureExcludedSites);
   const addresses = captureRuleTokens(settings.captureExcludedAddresses, /[\r\n]+/);
   if (!isSiteEnabled(item.referrer, item.finalUrl, item.url) ||
-      urls.some(value => sites.includes(siteHostKey(value))) ||
+      urls.some(value => {
+        const host = siteHostKey(value);
+        return sites.some(pattern => excludedSiteMatchesHost(pattern, host));
+      }) ||
       urls.some(value => addresses.some(part => value.toLowerCase().includes(part)))) {
     return { state: "skipped", reason: "rule_excluded" };
   }
@@ -191,7 +253,10 @@ function automaticCaptureFallback(outcome) {
   return { ok: false, accepted: false, fallbackToBrowser: true,
     data: { handoffState: outcome.state, reason: outcome.reason },
     message: outcome.reason === "temporarily_paused"
-      ? "自动接管已暂停，交还浏览器下载" : "自动接管规则已排除，交还浏览器下载" };
+      ? "自动接管已暂停，交还浏览器下载"
+      : outcome.reason === "bypass_hotkey"
+        ? "已按住快捷键跳过本次接管，交还浏览器下载"
+        : "自动接管规则已排除，交还浏览器下载" };
 }
 
 function setBadge(text, color) {

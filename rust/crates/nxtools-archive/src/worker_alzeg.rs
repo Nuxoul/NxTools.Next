@@ -5,7 +5,7 @@ mod dlz;
 mod egg;
 mod solid;
 mod volumes;
-pub(crate) use egg::Egg;
+pub(crate) use egg::{Egg, egg_requires_password};
 
 use crate::{
     ArchiveEntry, ArchiveError, EntryId, EntryKind, NameEncoding, NameProvenance, OperationControl,
@@ -243,7 +243,7 @@ impl Alz {
             let (encoded, _, invalid) = encoding_rs::EUC_KR.encode(password);
             let encoded = zeroize::Zeroizing::new(encoded.into_owned());
             if invalid {
-                return Err(ArchiveError::AuthenticationOrDataError);
+                return Err(ArchiveError::WrongPassword);
             }
             let packed = member
                 .packed
@@ -276,6 +276,77 @@ impl Alz {
             }
         })?;
         Ok(member.expanded)
+    }
+}
+
+/// Header-only ALZ encryption inspection without payload decoding or full-file hashing.
+pub(crate) fn alz_requires_password(
+    request: &WorkerRequest,
+    control: &OperationControl,
+) -> Result<bool> {
+    let check = (|| -> Result<bool> {
+        let limits = crate::worker_browser::decode_limits(request);
+        if request.volume_paths.len() > 1 {
+            let sources = crate::worker_codecs::volumes::SourceSet::open_formats(request, control)?;
+            let (_, entries) = Alz::open(request, control, &sources)?;
+            return Ok(entries.iter().any(|entry| entry.encrypted));
+        }
+        let mut input = File::open(&request.path)?;
+        let length = input.metadata()?.len();
+        if length < 24 {
+            return Ok(false);
+        }
+        let header = exact::<8>(&mut input)?;
+        if &header[..4] != b"ALZ\x01" || header[4..6] != [10, 0] || header[6..] != [0, 0] {
+            return Ok(false);
+        }
+        let end = length - 16;
+        let mut count = 0u64;
+        while input.stream_position()? < end {
+            control.checkpoint()?;
+            if count >= limits.max_entries {
+                return Ok(false);
+            }
+            let signature = exact::<4>(&mut input)?;
+            if &signature == b"ELZ\x01" {
+                break;
+            }
+            if &signature != b"BLZ\x01" {
+                return Ok(false);
+            }
+            let fixed = exact::<9>(&mut input)?;
+            let name_length = u64::from(u16::from_le_bytes([fixed[0], fixed[1]]));
+            let flags = fixed[7];
+            if flags & 1 != 0 {
+                return Ok(true);
+            }
+            let width = usize::from(flags >> 4);
+            if !matches!(width, 0 | 1 | 2 | 4 | 8) || flags & 6 != 0 {
+                return Ok(false);
+            }
+            let packed = if width == 0 {
+                0
+            } else {
+                let _ = exact::<6>(&mut input)?;
+                let packed = sized(&mut input, width)?;
+                let _ = sized(&mut input, width)?;
+                packed
+            };
+            let next = input
+                .stream_position()?
+                .checked_add(name_length)
+                .and_then(|value| value.checked_add(packed))
+                .filter(|value| *value <= end)
+                .ok_or(ArchiveError::CorruptArchive)?;
+            input.seek(SeekFrom::Start(next))?;
+            count += 1;
+        }
+        Ok(false)
+    })();
+    match check {
+        Ok(encrypted) => Ok(encrypted),
+        Err(ArchiveError::Cancelled) => Err(ArchiveError::Cancelled),
+        Err(_) => Ok(false),
     }
 }
 

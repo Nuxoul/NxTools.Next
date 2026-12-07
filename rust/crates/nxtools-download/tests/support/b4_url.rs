@@ -33,11 +33,13 @@ impl UrlServer {
         let held = Arc::new(AtomicUsize::new(0));
         let hold = Arc::new(AtomicBool::new(true));
         let fail = Arc::new(AtomicBool::new(true));
+        let expire_old = Arc::new(AtomicBool::new(false));
         let (shutdown, mut stopping) = tokio::sync::oneshot::channel();
         let observed = requests.clone();
         let active = held.clone();
         let holding = hold.clone();
         let failing = fail.clone();
+        let expiring = expire_old.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
@@ -50,6 +52,7 @@ impl UrlServer {
                         let active = active.clone();
                         let holding = holding.clone();
                         let failing = failing.clone();
+                        let expiring = expiring.clone();
                         connections.spawn(async move {
                             let mut bytes = Vec::new();
                             while !bytes.ends_with(b"\r\n\r\n") {
@@ -89,6 +92,36 @@ impl UrlServer {
                                 let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                                 return;
                             }
+                            if path == "/expire-old" {
+                                expiring.store(true, Ordering::Release);
+                                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                return;
+                            }
+                            if path == "/expiring-old" && expiring.load(Ordering::Acquire) {
+                                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                return;
+                            }
+                            if path == "/dead-410" {
+                                let _ = stream.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                return;
+                            }
+                            if path == "/html-login" {
+                                let html = b"<!doctype html><html><body>Login required</body></html>";
+                                let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nETag: \"resume-static\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", html.len());
+                                if stream.write_all(headers.as_bytes()).await.is_ok() && !head {
+                                    let _ = stream.write_all(html).await;
+                                }
+                                return;
+                            }
+                            if path == "/fresh-auth" {
+                                let has_cookie = observed.lock().expect("request facts").last().is_some_and(|req| {
+                                    req.to_ascii_lowercase().contains("cookie: fresh=2\r\n")
+                                });
+                                if !has_cookie {
+                                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                    return;
+                                }
+                            }
                             if path == "/failed" && failing.load(Ordering::Acquire) {
                                 let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                                 return;
@@ -109,6 +142,10 @@ impl UrlServer {
                                 "Last-Modified: Mon, 27 Jul 2026 00:00:00 GMT\r\n"
                             } else if path == "/changed" {
                                 "ETag: \"different-resource\"\r\nLast-Modified: Mon, 27 Jul 2026 00:00:00 GMT\r\n"
+                            } else if path == "/mirror-etag" {
+                                "ETag: \"mirror-cdn-2\"\r\n"
+                            } else if path == "/wrong-length" {
+                                "ETag: W/\"resume-static\"\r\n"
                             } else {
                                 "ETag: \"resume-static\"\r\nLast-Modified: Mon, 27 Jul 2026 00:00:00 GMT\r\n"
                             };
@@ -120,13 +157,20 @@ impl UrlServer {
                                 }
                                 true
                             });
-                            let body: &[u8] = if path == "/changed" { &[b'y'; 256 * 1024] } else { CONTENT };
+                            let body: &[u8] = if path == "/changed" {
+                                &[b'y'; 256 * 1024]
+                            } else if path == "/wrong-length" {
+                                &[b'x'; 128 * 1024]
+                            } else {
+                                CONTENT
+                            };
                             let (status, range_header, body) = if let Some((start,end)) = range {
                                 assert!(start <= end && end < body.len());
                                 ("206 Partial Content", format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len()), &body[start..=end])
                             } else { ("200 OK", String::new(), body) };
                             let supports = if path == "/no-range" { "" } else { "Accept-Ranges: bytes\r\n" };
-                            let headers = format!("HTTP/1.1 {status}\r\n{range_header}{identity}{supports}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let content_type = "Content-Type: application/octet-stream\r\n";
+                            let headers = format!("HTTP/1.1 {status}\r\n{content_type}{range_header}{identity}{supports}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                             if stream.write_all(headers.as_bytes()).await.is_err() || head { return; }
                             if path == "/partial-old" && range != Some((0,0)) {
                                 let prefix = body.len().min(64 * 1024);

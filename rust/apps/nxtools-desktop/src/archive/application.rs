@@ -30,7 +30,8 @@ mod space_requests;
 use browser_host::BrowserHost;
 use entry::{Lease, PendingEntry};
 pub(crate) use launch_entry::{
-    extract_from_window, handle_launch_intent, new_from_window, open_internal,
+    DownloadArchiveDispatch, dispatch_from_download, extract_from_window, handle_launch_intent,
+    has_active_jobs, new_from_window, open_internal,
 };
 #[cfg(test)]
 #[path = "entry_tests.rs"]
@@ -329,6 +330,7 @@ pub(crate) struct ArchiveApplication {
     password_dialogs: HashMap<Uuid, password::PasswordDialog>,
     jobs: jobs::Jobs,
     integrations: HashMap<Uuid, shell_integration::PendingIntegration>,
+    last_win11_primary_menu: Option<shell_integration::Win11PrimaryMenuStatus>,
     _poll: Option<Task<()>>,
     _drain: Task<()>,
     _ui_changes: Option<Task<()>>,
@@ -444,6 +446,7 @@ impl ArchiveApplication {
             passwords: HashMap::new(),
             jobs: jobs::Jobs::default(),
             integrations: HashMap::new(),
+            last_win11_primary_menu: None,
             _poll: poll,
             _drain: drain,
             _ui_changes: None,
@@ -1242,8 +1245,10 @@ impl ArchiveApplication {
         source: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        let max_sources = nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS;
+        let max_utf8_bytes = nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_UTF8_BYTES;
         if paths.is_empty()
-            || paths.len() > 32
+            || paths.len() > max_sources
             || paths.iter().any(|path| {
                 path.to_str()
                     .is_none_or(|path| !nxtools_protocol::archive_job::valid_job_path(path))
@@ -1251,22 +1256,44 @@ impl ArchiveApplication {
         {
             self.incoming_notice(
                 id,
-                "一次最多拖入 32 个有效来源；未截断文件列表。".into(),
+                format!("一次最多拖入 {max_sources} 个有效来源；未截断文件列表。"),
                 cx,
             );
             return;
         }
+        let drop_utf8_bytes = paths
+            .iter()
+            .try_fold(0usize, |total, path| total.checked_add(path.to_str()?.len()));
+        let Some(drop_utf8_bytes) = drop_utf8_bytes.filter(|&bytes| bytes <= max_utf8_bytes)
+        else {
+            self.incoming_notice(
+                id,
+                "拖入来源路径总长度超出单次限制；未截断文件列表。".into(),
+                cx,
+            );
+            return;
+        };
         let frozen_target = self.drop_add_target(id, &paths, cx);
         let Some(slot) = self.windows.get(&id) else {
             return;
         };
         let generation = slot.generation;
+        let add_utf8_overflow = slot
+            .path
+            .to_str()
+            .and_then(|path| path.len().checked_add(drop_utf8_bytes))
+            .is_none_or(|total| total > max_utf8_bytes);
         let frozen_target = Rc::new(std::cell::RefCell::new(frozen_target));
         let add_reason = slot
             .view
             .read_with(cx, |view, _| view.edit_reason())
             .unwrap_or(Some("原压缩包已关闭".into()))
-            .or_else(|| (paths.len() > 31).then(|| "Add 最多接受 31 个来源".into()))
+            .or_else(|| {
+                (paths.len() > max_sources).then(|| format!("Add 最多接受 {max_sources} 个来源"))
+            })
+            .or_else(|| {
+                add_utf8_overflow.then(|| "添加来源路径总长度超出单次限制，请分批添加。".into())
+            })
             .or_else(|| {
                 frozen_target
                     .borrow()
@@ -1277,11 +1304,15 @@ impl ArchiveApplication {
         let owner = cx.entity().downgrade();
         cx.defer(move |cx| {
             let _ = source.update(cx, |_, window, cx| {
-                use gpui_kit::ParentElement;
+                use gpui_kit::base::TestSupportExt as _;
+                use gpui_kit::{
+                    InteractiveElement as _, ParentElement, Role, StatefulInteractiveElement as _,
+                };
                 use gpui_kit::component::{
                     Sizable, WindowExt,
                     button::Button,
                     dialog::{DialogAction, DialogClose, DialogFooter},
+                    label::Label,
                 };
                 let owner_open = owner.clone();
                 let owner_add = owner.clone();
@@ -1300,12 +1331,20 @@ impl ArchiveApplication {
                     let open_path = open_path.clone();
                     let frozen_target = frozen_target.clone();
                     let closing_target = frozen_target.clone();
+                    let body = add_reason.as_ref().map_or_else(
+                        || "选择打开首项、使用全部来源新建，或添加到当前压缩包。".to_owned(),
+                        |reason| format!("可打开首项或使用全部来源新建。无法添加：{reason}"),
+                    );
                     dialog
                         .title("拖入文件")
-                        .child(add_reason.as_ref().map_or_else(
-                            || "选择打开首项、使用全部来源新建，或添加到当前压缩包。".to_owned(),
-                            |reason| format!("可打开首项或使用全部来源新建。无法添加：{reason}"),
-                        ))
+                        .child(
+                            gpui_kit::div()
+                                .id("archive-drop-reason")
+                                .role(Role::Label)
+                                .aria_label(body.clone())
+                                .test_support()
+                                .child(Label::new(body).whitespace_normal()),
+                        )
                         .footer(
                             DialogFooter::new()
                                 .child(DialogClose::new().trigger(|button| button.label("取消")))

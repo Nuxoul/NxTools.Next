@@ -81,6 +81,56 @@ pub struct ExternalSearchEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSearchItem {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub source: ApplicationSource,
+    pub is_directory: bool,
+    pub size_bytes: Option<u64>,
+    pub modified_at_unix_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct ExternalCandidate<'a> {
+    id: &'a str,
+    name: &'a str,
+    target: &'a str,
+    source: ApplicationSource,
+    is_directory: bool,
+    size_bytes: Option<u64>,
+    modified_at_unix_ms: Option<i64>,
+}
+
+impl<'a> From<&'a ExternalSearchEntry> for ExternalCandidate<'a> {
+    fn from(entry: &'a ExternalSearchEntry) -> Self {
+        Self {
+            id: &entry.id,
+            name: &entry.name,
+            target: &entry.target,
+            source: entry.source,
+            is_directory: false,
+            size_bytes: None,
+            modified_at_unix_ms: None,
+        }
+    }
+}
+
+impl<'a> From<&'a ExternalSearchItem> for ExternalCandidate<'a> {
+    fn from(item: &'a ExternalSearchItem) -> Self {
+        Self {
+            id: &item.id,
+            name: &item.name,
+            target: &item.target,
+            source: item.source,
+            is_directory: item.is_directory,
+            size_bytes: item.size_bytes,
+            modified_at_unix_ms: item.modified_at_unix_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchResultAction {
     OpenTarget,
     CopyText { text: String },
@@ -241,14 +291,21 @@ struct ApplicationMatchMaterial {
     folded_name: String,
     initialism: String,
     pinyin_initials: String,
+    alt_pinyin_initials: Vec<String>,
 }
 
 impl ApplicationMatchMaterial {
     fn build(entry: &ApplicationEntry) -> Self {
+        let mut variants = pinyin::pinyin_initial_variants(&entry.name).into_iter();
+        let pinyin_initials = variants
+            .next()
+            .unwrap_or_else(|| pinyin::pinyin_initials(&entry.name));
+        let alt_pinyin_initials = variants.collect();
         Self {
             folded_name: entry.name.to_lowercase(),
             initialism: application_initialism(&entry.name),
-            pinyin_initials: pinyin::pinyin_initials(&entry.name),
+            pinyin_initials,
+            alt_pinyin_initials,
         }
     }
 }
@@ -416,7 +473,11 @@ impl FinderCatalog {
         if !normal.is_empty() || limit == 0 {
             return Ok(normal);
         }
-        let variants = FileQuery::parse(query).homophone_variants();
+        let parsed = FileQuery::parse(query);
+        if parsed.has_structured_filters() {
+            return Ok(normal);
+        }
+        let variants = parsed.homophone_variants();
         if variants.is_empty() {
             return Ok(normal);
         }
@@ -466,6 +527,77 @@ impl FinderCatalog {
         Ok(self.rank_results(matches, &normalized_query, limit))
     }
 
+    /// Metadata-aware full search supporting structured `ext:`/`size:`/`dm:` filters.
+    pub fn search_with_sources_metadata(
+        &self,
+        query: &str,
+        external_items: &[ExternalSearchItem],
+        custom_commands: &[nxtools_core::CustomCommandSettings],
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let normal = self.search_with_sources_normal_metadata(
+            query,
+            external_items,
+            custom_commands,
+            limit,
+        )?;
+        if !normal.is_empty() || limit == 0 {
+            return Ok(normal);
+        }
+        let parsed = FileQuery::parse(query);
+        if parsed.has_structured_filters() {
+            return Ok(normal);
+        }
+        let variants = parsed.homophone_variants();
+        if variants.is_empty() {
+            return Ok(normal);
+        }
+        let normalized_query = normalize(query);
+        let matches = self
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.as_str(),
+                    entry.name.as_str(),
+                    entry.target.as_str(),
+                    entry.source,
+                )
+            })
+            .chain(external_items.iter().map(|item| {
+                (
+                    item.id.as_str(),
+                    item.name.as_str(),
+                    item.target.as_str(),
+                    item.source,
+                )
+            }))
+            .filter_map(|(id, name, target, source)| {
+                let score = variants
+                    .iter()
+                    .filter_map(|variant| variant.score(name, target))
+                    .max()?;
+                let usage = self.usage_for(id, &normalized_query);
+                Some(SearchResult {
+                    entry: ApplicationEntry {
+                        id: id.into(),
+                        name: name.into(),
+                        target: target.into(),
+                        source,
+                    },
+                    action: SearchResultAction::OpenTarget,
+                    subtitle: Some(format!("同音近似匹配 · {target}")),
+                    score,
+                    activation_count: usage.activation_count,
+                    last_activated_at_unix_ms: usage.last_activated_at_unix_ms,
+                    query_activation_count: usage.query_activation_count,
+                    last_query_activation_at_unix_ms: usage.last_query_activation_at_unix_ms,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(self.rank_results(matches, &normalized_query, limit))
+    }
+
     /// Ordinary provider phase, before all providers have completed.
     pub fn search_with_sources_normal(
         &self,
@@ -474,7 +606,25 @@ impl FinderCatalog {
         custom_commands: &[nxtools_core::CustomCommandSettings],
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
-        let matches = self.search_candidates(query, external_entries, custom_commands, limit)?;
+        let external: Vec<ExternalCandidate<'_>> = external_entries
+            .iter()
+            .map(ExternalCandidate::from)
+            .collect();
+        let matches = self.search_candidates_internal(query, &external, custom_commands, limit)?;
+        Ok(self.rank_results(matches, query, limit))
+    }
+
+    /// Metadata-aware ordinary provider phase, preserving ranking order for structured filters.
+    pub fn search_with_sources_normal_metadata(
+        &self,
+        query: &str,
+        external_items: &[ExternalSearchItem],
+        custom_commands: &[nxtools_core::CustomCommandSettings],
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let external: Vec<ExternalCandidate<'_>> =
+            external_items.iter().map(ExternalCandidate::from).collect();
+        let matches = self.search_candidates_internal(query, &external, custom_commands, limit)?;
         Ok(self.rank_results(matches, query, limit))
     }
 
@@ -485,18 +635,50 @@ impl FinderCatalog {
         custom_commands: &[nxtools_core::CustomCommandSettings],
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
+        let external: Vec<ExternalCandidate<'_>> = external_entries
+            .iter()
+            .map(ExternalCandidate::from)
+            .collect();
+        self.search_candidates_internal(query, &external, custom_commands, limit)
+    }
+
+    pub(crate) fn search_candidates_metadata(
+        &self,
+        query: &str,
+        external_items: &[ExternalSearchItem],
+        custom_commands: &[nxtools_core::CustomCommandSettings],
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let external: Vec<ExternalCandidate<'_>> =
+            external_items.iter().map(ExternalCandidate::from).collect();
+        self.search_candidates_internal(query, &external, custom_commands, limit)
+    }
+
+    fn search_candidates_internal(
+        &self,
+        query: &str,
+        external_entries: &[ExternalCandidate<'_>],
+        custom_commands: &[nxtools_core::CustomCommandSettings],
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
         let mut matches = Vec::new();
-        self.visit_search_candidates(query, external_entries, custom_commands, limit, |result| {
-            matches.push(result);
-            true
-        })?;
+        self.visit_search_candidates_internal(
+            query,
+            external_entries,
+            custom_commands,
+            limit,
+            |result| {
+                matches.push(result);
+                true
+            },
+        )?;
         Ok(matches)
     }
 
-    fn visit_search_candidates(
+    fn visit_search_candidates_internal(
         &self,
         query: &str,
-        external_entries: &[ExternalSearchEntry],
+        external_entries: &[ExternalCandidate<'_>],
         custom_commands: &[nxtools_core::CustomCommandSettings],
         limit: usize,
         mut visit: impl FnMut(SearchResult) -> bool,
@@ -506,8 +688,13 @@ impl FinderCatalog {
         }
         let raw_query = query;
         let file_query = FileQuery::parse(raw_query);
-        let calculator_answer = calculator_answer(query);
-        let environment_variable = environment_variable::environment_variable_targets(query);
+        let has_structured_filters = file_query.has_structured_filters();
+        let calculator_answer = (!has_structured_filters)
+            .then(|| calculator_answer(query))
+            .flatten();
+        let environment_variable = (!has_structured_filters)
+            .then(|| environment_variable::environment_variable_targets(query))
+            .flatten();
         let query = normalize(query);
         if query.is_empty() {
             return Ok(());
@@ -520,8 +707,10 @@ impl FinderCatalog {
             }
             return Ok(());
         }
-        let command_results = matching_custom_commands(raw_query, custom_commands)
+        let command_results = (!has_structured_filters)
+            .then(|| matching_custom_commands(raw_query, custom_commands))
             .into_iter()
+            .flatten()
             .take(limit)
             .enumerate()
             .filter_map(|(index, (command, input))| {
@@ -559,6 +748,11 @@ impl FinderCatalog {
                 .iter()
                 .zip(&self.match_materials)
                 .filter_map(|(entry, material)| {
+                    if has_structured_filters
+                        && !file_query.can_match_application_target(&entry.target)
+                    {
+                        return None;
+                    }
                     let direct_score = file_query
                         .score_prepared(&entry.name, &material.folded_name, &entry.target)
                         .into_iter()
@@ -576,7 +770,26 @@ impl FinderCatalog {
                     let textual_score = direct_score
                         .filter(|score| *score >= 2_000)
                         .or_else(|| {
-                            file_query.score_literal(&material.pinyin_initials, &entry.target)
+                            file_query
+                                .score_literal(&material.pinyin_initials, &entry.target)
+                                .into_iter()
+                                .chain(
+                                    material
+                                        .alt_pinyin_initials
+                                        .iter()
+                                        .filter_map(|initials| {
+                                            file_query.score_literal(initials, &entry.target)
+                                        })
+                                        .max()
+                                        .map(|score| {
+                                            if score >= 5_500 {
+                                                score.saturating_sub(10)
+                                            } else {
+                                                score.min(1_900)
+                                            }
+                                        }),
+                                )
+                                .max()
                         })
                         .or_else(|| {
                             file_query
@@ -634,13 +847,21 @@ impl FinderCatalog {
             }
         }
         let external = external_entries.iter().filter_map(|entry| {
-            let textual_score = file_query.score(&entry.name, &entry.target)?;
-            let usage = self.usage_for(&entry.id, &query);
+            if !file_query.matches_metadata(
+                entry.name,
+                entry.is_directory,
+                entry.size_bytes,
+                entry.modified_at_unix_ms,
+            ) {
+                return None;
+            }
+            let textual_score = file_query.score(entry.name, entry.target)?;
+            let usage = self.usage_for(entry.id, &query);
             Some(SearchResult {
                 entry: ApplicationEntry {
-                    id: entry.id.clone(),
-                    name: entry.name.clone(),
-                    target: entry.target.clone(),
+                    id: entry.id.to_owned(),
+                    name: entry.name.to_owned(),
+                    target: entry.target.to_owned(),
                     source: entry.source,
                 },
                 action: SearchResultAction::OpenTarget,
@@ -1560,6 +1781,80 @@ mod tests {
     }
 
     #[test]
+    fn catalog_matches_rare_and_polyphonic_pinyin_initials() {
+        let (_directory, catalog) = catalog_with_files(&[
+            "哔哩哔哩.lnk",
+            "重庆政务.lnk",
+            "招商银行.lnk",
+            "网易云音乐.lnk",
+        ]);
+        for (query, expected) in [
+            ("blbl", "哔哩哔哩"),
+            ("^bl", "哔哩哔哩"),
+            ("cq", "重庆政务"),
+            ("^cq", "重庆政务"),
+            ("yh", "招商银行"),
+            ("zsyh", "招商银行"),
+            ("yy", "网易云音乐"),
+            ("wyyyy", "网易云音乐"),
+        ] {
+            let results = catalog.search(query, 10).expect("pinyin catalog search");
+            let names = results
+                .iter()
+                .map(|result| result.entry.name.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                names.contains(&expected),
+                "query {query:?} must match {expected:?}, got {names:?}"
+            );
+        }
+        // Exact/prefix polyphonic initial matches must stay in good_match (>= 2_000)
+        // so applications rank ahead of unactivated ordinary files.
+        for (query, expected) in [
+            ("cq", "重庆政务"),
+            ("zsyh", "招商银行"),
+            ("wyyyy", "网易云音乐"),
+        ] {
+            let app_result = catalog
+                .search(query, 10)
+                .expect("polyphonic app search")
+                .into_iter()
+                .find(|result| result.entry.name == expected)
+                .expect("matched polyphonic app");
+            assert!(
+                app_result.score >= 2_000,
+                "polyphonic app {expected:?} for {query:?} must reach good_match tier, got {}",
+                app_result.score
+            );
+            let file_name = format!("{query}.txt");
+            let file_path = format!("C:\\Work\\{file_name}");
+            let ordinary_file = SearchResult {
+                entry: ApplicationEntry {
+                    id: format!("indexed:{file_path}"),
+                    name: file_name.clone(),
+                    target: file_path.clone(),
+                    source: ApplicationSource::IndexedFile,
+                },
+                action: SearchResultAction::OpenTarget,
+                subtitle: None,
+                score: FileQuery::parse(query)
+                    .score(&file_name, &file_path)
+                    .expect("ordinary file score"),
+                activation_count: 0,
+                last_activated_at_unix_ms: None,
+                query_activation_count: 0,
+                last_query_activation_at_unix_ms: None,
+            };
+            let ranked = catalog.rank_results(vec![ordinary_file, app_result], query, 10);
+            assert_eq!(
+                ranked.first().map(|item| item.entry.name.as_str()),
+                Some(expected),
+                "polyphonic app {expected:?} must rank ahead of ordinary unactivated file for {query:?}"
+            );
+        }
+    }
+
+    #[test]
     fn r8_catalog_search_preserves_legacy_scores_rank_and_history_after_mutation() {
         let (directory, mut catalog) = catalog_with_files(&[
             "Visual Studio Code.lnk",
@@ -1754,5 +2049,43 @@ mod tests {
             Some("Alpha")
         );
         assert_eq!(catalog.status().errors, ["start menu unavailable"]);
+    }
+
+    #[test]
+    fn metadata_search_applies_structured_filters_without_false_app_hits() {
+        let (_directory, catalog) = catalog_with_files(&["Alpha.lnk"]);
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let items = vec![
+            ExternalSearchItem {
+                id: "file:1".into(),
+                name: "annual-report.pdf".into(),
+                target: r"D:\annual-report.pdf".into(),
+                source: ApplicationSource::IndexedFile,
+                is_directory: false,
+                size_bytes: Some(12_000_000),
+                modified_at_unix_ms: Some(now_ms),
+            },
+            ExternalSearchItem {
+                id: "file:2".into(),
+                name: "summary.docx".into(),
+                target: r"D:\summary.docx".into(),
+                source: ApplicationSource::IndexedFile,
+                is_directory: false,
+                size_bytes: Some(250_000),
+                modified_at_unix_ms: Some(now_ms - 5 * 86_400_000),
+            },
+        ];
+
+        let pdfs = catalog
+            .search_with_sources_metadata("ext:pdf size:>10mb dm:today", &items, &[], 10)
+            .expect("structured search");
+        assert_eq!(pdfs.len(), 1);
+        assert_eq!(pdfs[0].entry.name, "annual-report.pdf");
+
+        let small_docx = catalog
+            .search_with_sources_metadata("ext:pdf;docx size:<500kb", &items, &[], 10)
+            .expect("ext+size search");
+        assert_eq!(small_docx.len(), 1);
+        assert_eq!(small_docx[0].entry.name, "summary.docx");
     }
 }

@@ -152,7 +152,7 @@ internal static class TrustedUninstallCleanupTests
                 "NxTools.exe", "NxTools.PlatformHost.exe", "NxTools.Indexer.exe", "NxTools.BrowserHost.exe",
                 "NxTools.Cli.exe", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md",
                 "browser_extension/nxtools-interceptor/manifest.json"
-            }.Concat(TrustedReleaseManifestTests.ArchiveMembers))
+            }.Concat(TrustedReleaseManifestTests.FontMembers).Concat(TrustedReleaseManifestTests.Win11ShellMembers).Concat(TrustedReleaseManifestTests.ArchiveMembers))
             {
                 var path = Path.Combine(package, name.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);

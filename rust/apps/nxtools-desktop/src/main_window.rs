@@ -85,7 +85,7 @@ mod archive_page;
 #[cfg(test)]
 mod archive_page_tests;
 mod clipboard_page;
-mod download_page;
+pub(crate) mod download_page;
 mod extensions_page;
 #[cfg(test)]
 mod hotkey_reset_tests;
@@ -102,7 +102,9 @@ use self::clipboard_page::*;
 pub(crate) use self::download_page::projection_tests;
 use self::download_page::*;
 pub(crate) use self::download_page::{download_failure_summary, format_duration};
+#[cfg(test)]
 use self::quick_launch_page::*;
+pub(crate) use self::quick_launch_page::QuickLaunchSettingsPage;
 
 #[cfg(test)]
 const QUICK_FIND_SCROLL_EASING: f32 = 0.42;
@@ -133,6 +135,9 @@ const DOWNLOAD_PROGRESS_COLUMN_WIDTH: f32 = DOWNLOAD_TRANSFERRED_COLUMN_WIDTH
 const DOWNLOAD_STATUS_COLUMN_WIDTH: f32 = 68.0;
 const DOWNLOAD_CATEGORY_COLUMN_WIDTH: f32 = 64.0;
 const DOWNLOAD_CREATED_COLUMN_WIDTH: f32 = 68.0;
+const DOWNLOAD_SAVE_PATH_COLUMN_WIDTH: f32 = 148.0;
+const DOWNLOAD_COMPLETED_COLUMN_WIDTH: f32 = 68.0;
+const DOWNLOAD_DURATION_COLUMN_WIDTH: f32 = 64.0;
 pub(crate) struct MainWindow {
     theme: Theme,
     shell: ShellState,
@@ -148,12 +153,18 @@ pub(crate) struct MainWindow {
     system_settings: Rc<RefCell<SystemSettings>>,
     notifications: Entity<NotificationCenter>,
     download_search_input: gpui_kit::Entity<InputState>,
+    download_expected_hash_input: gpui_kit::Entity<InputState>,
+    download_hash_input_task: Option<DownloadTaskId>,
+    download_file_hash: download_page::DownloadFileHashState,
     custom_command_keyword: gpui_kit::Entity<InputState>,
     custom_command_title: gpui_kit::Entity<InputState>,
     custom_command_program: gpui_kit::Entity<InputState>,
     custom_command_arguments: gpui_kit::Entity<InputState>,
     custom_command_working_directory: gpui_kit::Entity<InputState>,
     quick_launch_settings_page: QuickLaunchSettingsPage,
+    quick_launch_settings_page_synced: QuickLaunchSettingsPage,
+    quick_launch_settings_state: gpui_kit::Entity<gpui_kit::component::setting::SettingsState>,
+    clipboard_settings_state: gpui_kit::Entity<gpui_kit::component::setting::SettingsState>,
     exclusion_focus: FocusHandle,
     selected_index_exclusion: Option<usize>,
     selected_custom_command: Option<usize>,
@@ -162,8 +173,13 @@ pub(crate) struct MainWindow {
     selected_download_task: Option<DownloadTaskId>,
     selected_download_tasks: HashSet<DownloadTaskId>,
     download_selection_anchor: Option<DownloadTaskId>,
+    download_row_drag_candidate: Option<download_page::DownloadRowDragCandidate>,
+    download_row_drag_suppress_click: bool,
+    #[cfg(test)]
+    download_drag_hwnd_override: Option<i64>,
     download_filter: DownloadTaskFilter,
     download_sort: DownloadSortState,
+    download_columns: DownloadListColumnConfig,
     download_list_scroll: UniformListScrollHandle,
     tools_scroll: ScrollHandle,
     tool_settings_windows: HashMap<&'static str, AnyWindowHandle>,
@@ -195,12 +211,36 @@ pub(crate) struct MainWindow {
     integration_setup_offered: bool,
     integration_setup_window: Option<AnyWindowHandle>,
     about_window: Option<AnyWindowHandle>,
+    window_visible: bool,
 }
 
 pub(crate) struct MainWindowShellContext {
     pub(crate) settings: Option<Entity<NetworkSettingsApplication>>,
     pub(crate) platform: Option<Rc<PlatformBridge>>,
     pub(crate) system_settings: Rc<RefCell<SystemSettings>>,
+}
+
+struct MainWindowVisibilityGlobal(gpui_kit::WeakEntity<MainWindow>);
+
+impl gpui_kit::Global for MainWindowVisibilityGlobal {}
+
+pub(crate) fn register_main_window_visibility(
+    main_window: gpui_kit::WeakEntity<MainWindow>,
+    cx: &mut App,
+) {
+    cx.set_global(MainWindowVisibilityGlobal(main_window));
+}
+
+pub(crate) fn notify_main_window_visibility(visible: bool, cx: &mut App) {
+    let Some(main_window) = cx
+        .try_global::<MainWindowVisibilityGlobal>()
+        .map(|global| global.0.clone())
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = main_window.update(cx, |main, cx| main.set_window_visible(visible, cx));
+    });
 }
 impl MainWindow {
     pub(crate) fn render_tools(
@@ -209,6 +249,25 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         tools_page::render_tools(self, window, cx)
+    }
+
+    pub(crate) fn set_initial_window_visible(&mut self, visible: bool) {
+        self.window_visible = visible;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_visible(&self) -> bool {
+        self.window_visible
+    }
+
+    pub(crate) fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        if visible {
+            cx.notify();
+        }
     }
 
     pub(crate) fn new(
@@ -222,6 +281,10 @@ impl MainWindow {
     ) -> Self {
         let download_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名或地址"));
+        let download_expected_hash_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴预期 MD5 或 SHA-256（支持 sha256: / md5: 前缀）")
+        });
         let initial_custom_command = quick_launch.upgrade().and_then(|application| {
             application
                 .read(cx)
@@ -339,11 +402,10 @@ impl MainWindow {
         let download_batch_selection = downloads.upgrade().map(|application| {
             cx.subscribe(
                 &application,
-                |_, _, event: &crate::downloads::DownloadApplicationEvent, cx| {
-                    if let crate::downloads::DownloadApplicationEvent::SelectBatchFailures {
+                |this, _, event: &crate::downloads::DownloadApplicationEvent, cx| match event {
+                    crate::downloads::DownloadApplicationEvent::SelectBatchFailures {
                         task_ids,
-                    } = event
-                    {
+                    } => {
                         let task_ids = task_ids.clone();
                         let owner = cx.entity().downgrade();
                         cx.defer(move |cx| {
@@ -356,9 +418,23 @@ impl MainWindow {
                             });
                         });
                     }
+                    crate::downloads::DownloadApplicationEvent::TaskProgressUpdated { .. }
+                        if this.shell.active_module() == MainModule::Downloads
+                            && this.window_visible =>
+                    {
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             )
         });
+        let window_activation_subscription =
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && !this.window_visible {
+                    this.window_visible = true;
+                    cx.notify();
+                }
+            });
         let quick_launch_event_subscription = quick_launch.upgrade().map(|application| {
             cx.subscribe_in(
                 &application,
@@ -407,7 +483,17 @@ impl MainWindow {
                 },
             )
         });
+        let download_expected_hash_subscription = cx.subscribe_in(
+            &download_expected_hash_input,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let detail_release = cx.on_release(|this, cx| {
+            this.cancel_download_file_hash();
             if let Some(scope) = this.download_detail_scope.take() {
                 scope.retire();
                 let application = this.downloads.clone();
@@ -440,7 +526,10 @@ impl MainWindow {
                     cx.notify();
                 }
             });
-        let mut subscriptions = vec![download_search_subscription];
+        let mut subscriptions = vec![
+            download_search_subscription,
+            download_expected_hash_subscription,
+        ];
         subscriptions.extend(clipboard_subscription);
         subscriptions.extend(quick_launch_subscription);
         subscriptions.extend(downloads_subscription);
@@ -450,6 +539,7 @@ impl MainWindow {
         subscriptions.push(detail_release);
         subscriptions.push(detail_close);
         subscriptions.push(hotkey_focus_subscription);
+        subscriptions.push(window_activation_subscription);
         let initial_download_sort = downloads
             .clone()
             .upgrade()
@@ -463,6 +553,15 @@ impl MainWindow {
                     key,
                     descending: descending.unwrap_or_else(|| key.default_descending()),
                 }
+            })
+            .unwrap_or_default();
+        let initial_download_columns = downloads
+            .clone()
+            .upgrade()
+            .map(|application| {
+                DownloadListColumnConfig::from_saved(
+                    application.read(cx).task_list_visible_columns(),
+                )
             })
             .unwrap_or_default();
         let extension_application = quick_launch.upgrade().map(|quick| {
@@ -489,6 +588,10 @@ impl MainWindow {
             let (config, path) = application.read(cx).extension_config_snapshot();
             cx.new(|cx| archive_page::ArchiveSettingsView::new(config.archive, path, window, cx))
         });
+        let clipboard_settings_state =
+            cx.new(|cx| gpui_kit::component::setting::SettingsState::new(window, cx));
+        let quick_launch_settings_state =
+            cx.new(|cx| gpui_kit::component::setting::SettingsState::new(window, cx));
         let mut main_window = Self {
             theme: Theme::zed_dark(),
             shell: ShellState::default(),
@@ -505,14 +608,21 @@ impl MainWindow {
             integration_setup_offered: false,
             integration_setup_window: None,
             about_window: None,
+            window_visible: true,
             notifications,
             download_search_input,
+            download_expected_hash_input,
+            download_hash_input_task: None,
+            download_file_hash: download_page::DownloadFileHashState::default(),
             custom_command_keyword,
             custom_command_title,
             custom_command_program,
             custom_command_arguments,
             custom_command_working_directory,
             quick_launch_settings_page: QuickLaunchSettingsPage::default(),
+            quick_launch_settings_page_synced: QuickLaunchSettingsPage::default(),
+            quick_launch_settings_state,
+            clipboard_settings_state,
             exclusion_focus: cx.focus_handle(),
             selected_index_exclusion: None,
             selected_custom_command: initial_custom_command.as_ref().map(|_| 0),
@@ -521,8 +631,13 @@ impl MainWindow {
             selected_download_task: None,
             selected_download_tasks: HashSet::new(),
             download_selection_anchor: None,
+            download_row_drag_candidate: None,
+            download_row_drag_suppress_click: false,
+            #[cfg(test)]
+            download_drag_hwnd_override: None,
             download_filter: DownloadTaskFilter::default(),
             download_sort: initial_download_sort,
+            download_columns: initial_download_columns,
             download_list_scroll: UniformListScrollHandle::new(),
             tools_scroll: ScrollHandle::new(),
             tool_settings_windows: HashMap::new(),
@@ -593,7 +708,7 @@ impl Render for MainWindow {
             .relative()
             .overflow_hidden()
             .track_focus(&self.hotkey_focus)
-            .on_key_down(cx.listener(|this, event, _window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.recording_hotkey.is_some() {
                     this.handle_hotkey_recording(event, cx);
                 }

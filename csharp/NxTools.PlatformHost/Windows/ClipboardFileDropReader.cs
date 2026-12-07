@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using NxTools.PlatformHost.Protocol;
 
 namespace NxTools.PlatformHost.Windows;
@@ -22,9 +23,23 @@ internal interface IClipboardFileDropAccess
 internal static partial class ClipboardFileDropReader
 {
     private const uint CfHdrop = 15;
-    private const int MaxPathCount = 32;
-    private const int MaxBytes = 131072;
-    private const int MaxListBytes = 32 * (32767 + 1) * 2 + 24;
+    internal const int MaxPathCount = 4096;
+    internal const int MaxBytes = 262144;
+    private const int MaxListBytes = 16 << 20;
+
+    internal static bool FitsCommandResultFrame(string[] paths, out string serializedData,
+        Guid? operationId = null, Guid? sessionId = null, ulong generation = ulong.MaxValue)
+    {
+        serializedData = JsonSerializer.Serialize(
+            new ArchiveClipboardResult(1, operationId ?? Guid.Empty, sessionId ?? Guid.Empty, generation, paths),
+            JsonDefaults.Options);
+        var commandResult = new WindowsCommandResult(true, Data: serializedData);
+        var envelope = ProtocolEnvelope.Create(
+            "platform_command_result",
+            new { commandResult.Success, commandResult.Error, commandResult.NativeErrorCode, commandResult.Data },
+            Guid.Empty);
+        return JsonSerializer.SerializeToUtf8Bytes(envelope, JsonDefaults.Options).Length <= ProtocolConstants.MaxFrameBytes;
+    }
 
     private sealed class NativeAccess : IClipboardFileDropAccess
     {
@@ -101,6 +116,7 @@ internal static partial class ClipboardFileDropReader
                 if (bytes > MaxBytes) throw new ClipboardFileDropException("clipboard_limit");
                 paths[index] = path;
             }
+            if (!FitsCommandResultFrame(paths, out _)) throw new ClipboardFileDropException("clipboard_limit");
             return paths;
         }
         finally { _ = GlobalUnlock(handle); }

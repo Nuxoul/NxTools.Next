@@ -58,10 +58,35 @@ internal static class PlatformEventEnvelopeFactory
                 Event = "tray_action_requested",
                 Data = new { tray.CorrelationId, tray.Action }
             }, tray.CorrelationId),
+            TrayContextMenuRequestedEvent trayMenu => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "tray_context_menu_requested",
+                Data = new
+                {
+                    trayMenu.CorrelationId,
+                    trayMenu.CursorX,
+                    trayMenu.CursorY,
+                    trayMenu.WorkAreaLeft,
+                    trayMenu.WorkAreaTop,
+                    trayMenu.WorkAreaRight,
+                    trayMenu.WorkAreaBottom,
+                    trayMenu.Dpi
+                }
+            }, trayMenu.CorrelationId),
             ForegroundChangedEvent foreground => ProtocolEnvelope.Create("platform_event", new
             {
                 Event = "foreground_changed",
                 Data = foreground.Context
+            }),
+            FullscreenStateChangedEvent fullscreen => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "fullscreen_state_changed",
+                Data = new
+                {
+                    fullscreen.IsFullscreen,
+                    fullscreen.Reason,
+                    fullscreen.ProcessId
+                }
             }),
             GlobalPointerPressedEvent pointer => ProtocolEnvelope.Create("platform_event", new
             {

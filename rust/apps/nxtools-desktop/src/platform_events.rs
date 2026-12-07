@@ -29,6 +29,7 @@ pub(crate) struct PlatformEventDispatcher {
     quick_launch: Entity<QuickLaunchApplication>,
     downloads: Entity<DownloadApplication>,
     pending_tray_restore: Option<PendingTrayRestore>,
+    tray_menu_window: Option<gpui_kit::AnyWindowHandle>,
     silent_startup_wait: Option<SilentStartupWait>,
     main_preparation: Option<MainWindowPreparation>,
     main_preparation_failed: bool,
@@ -113,6 +114,7 @@ impl PlatformEventDispatcher {
             quick_launch: targets.quick_launch,
             downloads: targets.downloads,
             pending_tray_restore: None,
+            tray_menu_window: None,
             silent_startup_wait,
             main_preparation,
             main_preparation_failed: false,
@@ -226,18 +228,58 @@ impl PlatformEventDispatcher {
             }
             PlatformNotification::Event(PlatformEvent::TrayActionRequested(request)) => {
                 let started_at = Instant::now();
+                let action_name = match request.action {
+                    TrayAction::Open => "open",
+                    TrayAction::PauseAllDownloads => "pause_all_downloads",
+                    TrayAction::ResumeAllDownloads => "resume_all_downloads",
+                    TrayAction::ToggleDownloadSpeedLimit => "toggle_download_speed_limit",
+                    TrayAction::OpenNewDownload => "open_new_download",
+                    TrayAction::Exit => "exit",
+                };
                 info!(
                     event = "product.shell.tray_action_started",
                     correlation_id = %request.correlation_id,
-                    action = match request.action {
-                        TrayAction::Open => "open",
-                        TrayAction::Exit => "exit",
-                    },
+                    action = action_name,
                     "notification-area action accepted"
                 );
                 match request.action {
                     TrayAction::Open if self.main_window_handle != 0 => {
                         self.begin_main_window_restore(request.correlation_id, started_at, cx);
+                    }
+                    TrayAction::PauseAllDownloads => {
+                        let downloads = self.downloads.downgrade();
+                        let correlation_id = request.correlation_id;
+                        cx.defer(move |cx| {
+                            let _ = downloads.update(cx, |application, cx| {
+                                application.pause_all_downloads_from_tray(correlation_id, cx);
+                            });
+                        });
+                    }
+                    TrayAction::ResumeAllDownloads => {
+                        let downloads = self.downloads.downgrade();
+                        let correlation_id = request.correlation_id;
+                        cx.defer(move |cx| {
+                            let _ = downloads.update(cx, |application, cx| {
+                                application.resume_all_downloads_from_tray(correlation_id, cx);
+                            });
+                        });
+                    }
+                    TrayAction::ToggleDownloadSpeedLimit => {
+                        let downloads = self.downloads.downgrade();
+                        let correlation_id = request.correlation_id;
+                        cx.defer(move |cx| {
+                            let _ = downloads.update(cx, |application, cx| {
+                                application.toggle_speed_limit_from_tray(correlation_id, cx);
+                            });
+                        });
+                    }
+                    TrayAction::OpenNewDownload => {
+                        let downloads = self.downloads.downgrade();
+                        cx.defer(move |cx| {
+                            let _ = downloads.update(cx, |application, cx| {
+                                application.open_new_download_window(cx);
+                            });
+                        });
                     }
                     action if tray_action_exits(action) => {
                         info!(
@@ -259,6 +301,18 @@ impl PlatformEventDispatcher {
                     ),
                     TrayAction::Exit => unreachable!("exit handled by the typed route above"),
                 }
+            }
+            PlatformNotification::Event(PlatformEvent::TrayContextMenuRequested(request)) => {
+                let targets = crate::tray_menu::TrayMenuTargets {
+                    platform: self.platform.clone(),
+                    main_window_handle: self.main_window_handle,
+                    downloads: self.downloads.clone(),
+                    global_settings: self.global_settings.clone(),
+                    quick_launch: self.quick_launch.clone(),
+                    clipboard: self.clipboard.clone(),
+                    request: *request,
+                };
+                crate::tray_menu::open_tray_context_menu(&mut self.tray_menu_window, targets, cx);
             }
             PlatformNotification::Event(_) => {}
         }
@@ -321,8 +375,18 @@ impl PlatformEventDispatcher {
         &mut self,
         command_id: Uuid,
         result: &nxtools_protocol::PlatformCommandResult,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
+        let visibility_succeeded = self
+            .pending_tray_restore
+            .as_ref()
+            .is_some_and(|pending| pending.visibility_command_id == command_id)
+            && result.success;
+        if visibility_succeeded {
+            // Mark the main window visible as soon as SetWindowVisibility(true) succeeds,
+            // even if Windows subsequently refuses foreground focus activation.
+            crate::main_window::notify_main_window_visibility(true, cx);
+        }
         match advance_tray_restore(&mut self.pending_tray_restore, command_id, result) {
             TrayRestoreTransition::Unmatched => return false,
             TrayRestoreTransition::Pending => {}
@@ -634,5 +698,152 @@ mod tray_tests {
         assert!(pending.is_none());
         assert!(tray_action_exits(TrayAction::Exit));
         assert!(!tray_action_exits(TrayAction::Open));
+    }
+
+    #[gpui_kit::test]
+    fn audit3_tray_restore_marks_main_window_visible_without_focus_activation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext, WeakEntity};
+        use std::cell::RefCell;
+
+        cx.update(gpui_kit::init);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config = nxtools_core::AppConfig::default();
+        let config_path = temp.path().join("config.json");
+        config.save_to(&config_path).expect("save config");
+        let (bridge, endpoint) = platform_bridge(16);
+        endpoint.set_connected_for_contract_test(true);
+        let platform = Rc::new(bridge);
+        let notifications = cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+        let downloads = cx.update(|cx| {
+            cx.new(|cx| {
+                crate::downloads::DownloadApplication::new(
+                    nxtools_download::DownloadEngine::open_in_memory().expect("engine"),
+                    Rc::clone(&platform),
+                    notifications.clone(),
+                    crate::downloads::DownloadRuntimeContext {
+                        fallback_default_directory: temp.path().to_path_buf(),
+                        config: config.clone(),
+                        config_path: config_path.clone(),
+                        log_directory: temp.path().to_path_buf(),
+                        database_path: temp.path().join("downloads.sqlite3"),
+                        ffmpeg_install_directory: temp.path().join("ffmpeg"),
+                    },
+                    cx,
+                )
+            })
+        });
+        let catalog = nxtools_finder::FinderCatalog::open(temp.path().join("history.db"), &[])
+            .expect("catalog");
+        let (indexer, _indexer_endpoint) = crate::runtime::indexer_bridge(8);
+        let quick_launch = cx.update(|cx| {
+            cx.new(|_| {
+                crate::quick_launch::QuickLaunchApplication::new(
+                    catalog,
+                    Rc::clone(&platform),
+                    Rc::new(indexer),
+                    config.clone(),
+                    config_path.clone(),
+                    temp.path().join("logs"),
+                    notifications.clone(),
+                )
+            })
+        });
+        let global_settings = cx.update(|cx| {
+            cx.new(|_| {
+                crate::network_settings::NetworkSettingsApplication::new(
+                    nxtools_network::NetworkPolicy::new(config.network.clone())
+                        .expect("network policy"),
+                    config.clone(),
+                    config_path.clone(),
+                    notifications.clone(),
+                    Some(Rc::clone(&platform)),
+                    Rc::new(RefCell::new(nxtools_core::SystemSettings::default())),
+                    false,
+                )
+            })
+        });
+
+        let downloads_weak = downloads.downgrade();
+        let (main_window, _surface) = cx.add_window_view(move |window, cx| {
+            let mut main = crate::main_window::MainWindow::new(
+                WeakEntity::new_invalid(),
+                WeakEntity::new_invalid(),
+                downloads_weak,
+                crate::main_window::MainWindowShellContext {
+                    settings: None,
+                    platform: None,
+                    system_settings: Rc::new(RefCell::new(nxtools_core::SystemSettings::default())),
+                },
+                notifications,
+                window,
+                cx,
+            );
+            main.set_initial_window_visible(false);
+            main
+        });
+        cx.update(|cx| {
+            crate::main_window::register_main_window_visibility(main_window.downgrade(), cx)
+        });
+        assert!(
+            !main_window.read_with(cx, |main, _| main.window_visible()),
+            "silent-start MainWindow must initialize window_visible to false"
+        );
+
+        let dispatcher = cx.update(|cx| {
+            cx.new(|cx| {
+                PlatformEventDispatcher::new(
+                    Rc::clone(&platform),
+                    None,
+                    4242,
+                    false,
+                    PlatformApplicationTargets {
+                        clipboard: WeakEntity::new_invalid(),
+                        quick_launch,
+                        downloads,
+                        global_settings,
+                    },
+                    None,
+                    cx,
+                )
+            })
+        });
+
+        let correlation_id = Uuid::new_v4();
+        let pending = enqueue_tray_restore(&platform, 4242, correlation_id, Instant::now())
+            .expect("enqueue tray restore");
+        let visible_cmd_id = pending.visibility_command_id;
+        let activate_cmd_id = pending.activation_command_id;
+        dispatcher.update(cx, |dispatcher, cx| {
+            dispatcher.pending_tray_restore = Some(pending);
+            assert!(dispatcher.handle_tray_restore_result(
+                visible_cmd_id,
+                &PlatformCommandResult {
+                    success: true,
+                    error: None,
+                    native_error_code: None,
+                    data: None,
+                },
+                cx,
+            ));
+            // Simulate Windows refusing foreground focus activation after showing the window.
+            assert!(dispatcher.handle_tray_restore_result(
+                activate_cmd_id,
+                &PlatformCommandResult {
+                    success: false,
+                    error: Some("foreground lock denied".into()),
+                    native_error_code: Some(0),
+                    data: None,
+                },
+                cx,
+            ));
+        });
+        cx.run_until_parked();
+
+        assert!(
+            main_window.read_with(cx, |main, _| main.window_visible()),
+            "tray restore must mark MainWindow visible once SetWindowVisibility(true) succeeds, even without foreground focus"
+        );
     }
 }

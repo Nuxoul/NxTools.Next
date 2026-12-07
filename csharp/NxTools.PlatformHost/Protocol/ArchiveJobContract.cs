@@ -190,8 +190,10 @@ internal static class ArchiveJobWire {
             return true;
         }catch(Windows.Archive.ArchiveOutputException){return false;}
     }
+    internal const int MaxSourcePaths = 4096;
+    internal const int MaxSourceUtf8Bytes = 262144;
     internal static bool ValidModify(ArchiveJobModify? edit,int paths) {
-        if(paths is <1 or >32 || edit?.Browser.Valid!=true || edit.Browser.Format is not ("Zip" or "SevenZ" or "Tar" or "TarGz" or "TarXz") || edit.Ordinals is null || edit.Ordinals.Length>4096 || edit.Ordinals.Distinct().Count()!=edit.Ordinals.Length)return false;
+        if(paths is <1 or >(MaxSourcePaths + 1) || edit?.Browser.Valid!=true || edit.Browser.Format is not ("Zip" or "SevenZ" or "Tar" or "TarGz" or "TarXz") || edit.Ordinals is null || edit.Ordinals.Length>4096 || edit.Ordinals.Distinct().Count()!=edit.Ordinals.Length)return false;
         if(edit.SourcePrefix is {} prefix && (edit.Browser.Format is not ("SevenZ" or "Tar" or "TarGz" or "TarXz") || edit.Action!="rename" || edit.Ordinals.Length!=1 || edit.Value?.EndsWith('/')!=true || !ModifyTargetValid(prefix,true)))return false;
         return edit.Action switch {
             "add"=>edit.Ordinals.Length==0 && paths>1 && (edit.Value is null || ModifyTargetValid(edit.Value,true)),
@@ -225,7 +227,7 @@ internal static class ArchiveJobWire {
     }
     internal static JsonElement Data(ProtocolEnvelope envelope,string command) {
         CheckDuplicates(envelope.Payload);
-        if(JsonSerializer.SerializeToUtf8Bytes(envelope.Payload).Length>262144 || envelope.Payload.EnumerateObject().Any(p=>p.Name is not ("command" or "data")) || envelope.Payload.GetProperty("command").GetString()!=command)throw new InvalidDataException();
+        if(Encoding.UTF8.GetByteCount(envelope.Payload.GetRawText())>ProtocolConstants.MaxFrameBytes || envelope.Payload.EnumerateObject().Any(p=>p.Name is not ("command" or "data")) || envelope.Payload.GetProperty("command").GetString()!=command)throw new InvalidDataException();
         return envelope.Payload.GetProperty("data");
     }
     private static void CheckDuplicates(JsonElement value) {
@@ -234,7 +236,8 @@ internal static class ArchiveJobWire {
     }
     private static bool Valid(ArchiveJobRequest r) {
         if(r.Readmission is {} admission && (r.Kind!="extract" || admission.LogicalId==Guid.Empty || admission.ExpectedSource is {} source && (source.Native.Length is <1 or >256 || source.Native.Any(c=>c>127 || char.IsControl(c)) || source.Digest.Length!=32 || source.Digest.Any(b=>b>255))))return false;
-        if(r.Limits is null || !r.Limits.Valid || r.Codepage is not (0 or 65001 or 936 or 950 or 932 or 949 or 437 or 1250 or 1251 or 1252) || r.Paths.Length is <1 or >32 || r.Paths.Any(p=>!PathValid(p)) || r.Paths.Sum(p=>Encoding.UTF8.GetByteCount(p))>131072)return false;
+        var maxPaths = r.Kind == "modify" ? MaxSourcePaths + 1 : MaxSourcePaths;
+        if(r.Limits is null || !r.Limits.Valid || r.Codepage is not (0 or 65001 or 936 or 950 or 932 or 949 or 437 or 1250 or 1251 or 1252) || r.Paths.Length < 1 || r.Paths.Length > maxPaths || r.Paths.Any(p=>!PathValid(p)) || r.Paths.Sum(p=>Encoding.UTF8.GetByteCount(p))>MaxSourceUtf8Bytes)return false;
         if(r.Kind=="test")return r.Paths.Length==1 && r.Destination is null && r.Extract is null && r.Create is null && r.Modify is null;
         if(r.Kind=="modify")return r.Destination is null && r.Extract is null && r.Create is null && r.Readmission is null && ValidModify(r.Modify,r.Paths.Length);
         if(!PathValid(r.Destination) || r.Modify is not null)return false;

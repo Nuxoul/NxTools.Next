@@ -18,13 +18,14 @@ VENDORS = {
         "src/text/format/markdown.rs", "src/text/node.rs",
     ]),
     "gpui-pre": ("vendor/gpui-pre-0315", "0.3.15", [
-        "src/app.rs", "src/elements/list.rs", "src/scene.rs", "src/style.rs",
+        "Cargo.toml", "src/app.rs", "src/elements/list.rs", "src/scene.rs", "src/style.rs",
     ]),
     "gpui-pre-macros": ("vendor/gpui-pre-macros-0315", "0.3.15", [
         "src/derive_inspector_reflection.rs",
     ]),
     "gpui-pre-windows": ("vendor/gpui-pre-windows-0315", "0.3.15", [
-        "src/directx_renderer.rs", "src/events.rs", "src/shaders.hlsl", "src/window.rs",
+        "Cargo.toml", "src/directx_devices.rs", "src/directx_renderer.rs", "src/events.rs",
+        "src/platform.rs", "src/shaders.hlsl", "src/window.rs",
     ]),
 }
 
@@ -103,7 +104,29 @@ def main():
     base = ROOT / VENDORS["gpui-base"][0]
     require("struct VirtualizedTableBody" in (base / "src/text/node.rs").read_text("utf-8"), "large table row virtualization missing")
     require("fn parse_mdast_chunked(" in (base / "src/text/format/markdown.rs").read_text("utf-8"), "large table chunked mdast parse missing")
-    print("PASS GPUI release: coherent Kit 0.12.0/pre 0.3.15; approved Component/Base/core/macros/Windows vendor deltas (1/2/4/1/4 files)")
+
+    expected_image_features = {"bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"}
+    pre_manifest = tomllib.loads((ROOT / VENDORS["gpui-pre"][0] / "Cargo.toml").read_text("utf-8"))
+    require(set(pre_manifest["dependencies"]["image"]["features"]) == expected_image_features, "gpui-pre image features drifted")
+    win_manifest = tomllib.loads((ROOT / VENDORS["gpui-pre-windows"][0] / "Cargo.toml").read_text("utf-8"))
+    win_deps = win_manifest["target"]['cfg(target_os = "windows")']["dependencies"]
+    require(set(win_deps["image"]["features"]) == expected_image_features, "gpui-pre-windows image features drifted")
+    require("Win32_Graphics_Dxgi" in win_deps["windows"]["features"], "Win32_Graphics_Dxgi feature missing")
+
+    devices_src = (ROOT / VENDORS["gpui-pre-windows"][0] / "src/directx_devices.rs").read_text("utf-8")
+    require("IDXGIDevice3" in devices_src and "pub(crate) fn trim(&self)" in devices_src and "dxgi_device.Trim()" in devices_src, "DirectXDevices::trim missing")
+
+    platform_src = (ROOT / VENDORS["gpui-pre-windows"][0] / "src/platform.rs").read_text("utf-8")
+    window_src = (ROOT / VENDORS["gpui-pre-windows"][0] / "src/window.rs").read_text("utf-8")
+    require("fn frame_waker(&self)" in window_src and "frame_demand" in window_src, "WindowsWindow::frame_waker hidden-frame demand missing")
+    vsync_loop = platform_src.split("fn begin_vsync_thread(&self)", 1)[1].split("fn encode_restart_arguments(", 1)[0]
+    presentable_branch = vsync_loop.split("if presentable {", 1)[1].split("} else", 1)[0]
+    after_presentable_branch = vsync_loop.split("if presentable {", 1)[1].split("} else", 1)[1]
+    require("RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)" in presentable_branch, "RedrawWindow must live inside if presentable")
+    require("if hwnd.frame_demand.swap(false, Ordering::AcqRel)" in after_presentable_branch, "non-presentable RedrawWindow must be strictly gated on frame_demand")
+    require("WM_GPUI_TRIM_DXGI_DEVICE" in platform_src and "fn trim_dxgi_if_all_hidden(&self)" in platform_src and "devices.trim()" in platform_src, "all-hidden DXGI trim wiring missing")
+
+    print("PASS GPUI release: coherent Kit 0.12.0/pre 0.3.15; approved Component/Base/core/macros/Windows vendor deltas (1/2/5/1/7 files)")
     print("Scope: source/lock/provenance only; compiled/native/physical/visual acceptance is separate.")
 
 

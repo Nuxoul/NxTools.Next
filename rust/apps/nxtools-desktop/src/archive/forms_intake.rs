@@ -1,6 +1,7 @@
 //! Local input intent over the original application's bounded native requests.
 use super::*;
 use nxtools_protocol::archive_clipboard::ArchiveClipboardCommand;
+use nxtools_protocol::archive_job::{MAX_ARCHIVE_SOURCE_PATHS, MAX_ARCHIVE_SOURCE_UTF8_BYTES};
 
 pub(super) fn valid_source_roots<'a>(
     paths: impl IntoIterator<Item = &'a str>,
@@ -12,7 +13,7 @@ pub(super) fn valid_source_roots<'a>(
         || paths.len() > limit
         || paths.iter().any(|path| !valid_job_path(path))
         || paths.iter().map(|path| path.len()).sum::<usize>() + archive.map_or(0, str::len)
-            > 131_072
+            > MAX_ARCHIVE_SOURCE_UTF8_BYTES
     {
         return false;
     }
@@ -123,7 +124,11 @@ impl OperationForm {
         cx.notify();
     }
     pub(super) fn accept_sources(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        if !valid_source_roots(paths.iter().map(String::as_str), 32, None) {
+        if !valid_source_roots(
+            paths.iter().map(String::as_str),
+            MAX_ARCHIVE_SOURCE_PATHS,
+            None,
+        ) {
             self.error = Some("来源列表无效或超出上限；本次未添加任何来源。".into());
             return;
         }
@@ -132,7 +137,7 @@ impl OperationForm {
             Draft::Modify(draft) if draft.action == ArchiveJobModifyAction::Add => {
                 if !valid_source_roots(
                     draft.added.iter().chain(&paths).map(String::as_str),
-                    31,
+                    MAX_ARCHIVE_SOURCE_PATHS,
                     Some(&draft.source.to_string_lossy()),
                 ) {
                     self.error =

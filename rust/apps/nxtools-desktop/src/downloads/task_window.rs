@@ -3,10 +3,12 @@ use super::*;
 use crate::ui::components::tooltip::bounded_text_tooltip;
 use crate::ui::metrics::ordinary_rem;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::description_list::DescriptionList;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 #[path = "task_window_details.rs"]
 mod details;
@@ -20,15 +22,15 @@ pub(crate) fn download_task_window_phase_layout(
 ) -> DownloadTaskWindowPhaseLayout {
     match phase {
         DownloadWindowPhase::Progress => DownloadTaskWindowPhaseLayout {
-            size: size(px(440.0), px(184.0)),
+            size: size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_PROGRESS_HEIGHT)),
             selector: "download-task-window-phase-progress",
         },
         DownloadWindowPhase::Failed => DownloadTaskWindowPhaseLayout {
-            size: size(px(440.0), px(196.0)),
+            size: size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_FAILED_HEIGHT)),
             selector: "download-task-window-phase-failed",
         },
         DownloadWindowPhase::Completed => DownloadTaskWindowPhaseLayout {
-            size: size(px(440.0), px(184.0)),
+            size: size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_COMPLETED_HEIGHT)),
             selector: "download-task-window-phase-completed",
         },
     }
@@ -51,9 +53,9 @@ pub(crate) fn download_task_window_size_for_details(
 ) -> gpui_kit::Size<gpui_kit::Pixels> {
     if phase == DownloadWindowPhase::Progress {
         if details_expanded {
-            size(px(440.0), px(TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT))
+            size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT))
         } else {
-            size(px(440.0), px(TASK_WINDOW_PROGRESS_HEIGHT))
+            size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_PROGRESS_HEIGHT))
         }
     } else {
         download_task_window_size(phase)
@@ -371,6 +373,16 @@ impl Render for DownloadTaskWindowView {
             let reveal_application = application.clone();
             let open_with_application = application.clone();
             let drag_application = application.clone();
+            let archive_application = application.clone();
+            let is_archive_artifact =
+                super::archive_handoff::completed_archive_artifact_path(&task).is_some();
+            let archive_format_badge = is_archive_artifact
+                .then(|| archive_format_badge_label(&name))
+                .flatten();
+            let completed_size_label = task.total_bytes.map(format_download_size).unwrap_or_else(
+                || format_download_size(task.downloaded_bytes),
+            );
+            let copy_path_value = final_path.clone();
             let drag_spec = CompletedTaskWindowAction::Drag.spec();
             return download_task_window_shell(
                 theme,
@@ -383,53 +395,92 @@ impl Render for DownloadTaskWindowView {
                     .px_4()
                     .py_2()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .justify_center()
                     .gap_2()
                     .child(
                         div()
-                            .size(ordinary_rem(34.0))
-                            .flex_none()
-                            .rounded(px(RADIUS_FLOATING))
-                            .bg(theme.accent_soft)
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap_3()
                             .child(
-                                Icon::new(MaterialIcon::Check)
-                                    .size(ordinary_rem(18.0))
-                                    .text_color(theme.success),
+                                div()
+                                    .size(ordinary_rem(36.0))
+                                    .flex_none()
+                                    .rounded(px(RADIUS_FLOATING))
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(MaterialIcon::Check)
+                                            .size(ordinary_rem(18.0))
+                                            .text_color(theme.success),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "download-complete-summary".into())
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(task_window_filename(
+                                        "download-complete-name",
+                                        name.clone(),
+                                        theme,
+                                        2,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "download-complete-size".into()
+                                                    })
+                                                    .text_size(ordinary_rem(TEXT_LABEL))
+                                                    .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.success)
+                                                    .child(completed_size_label),
+                                            )
+                                            .when_some(archive_format_badge, |row, badge| {
+                                                row.child(Tag::secondary().xsmall().child(badge))
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
                         div()
-                            .debug_selector(|| "download-complete-summary".into())
+                            .w_full()
                             .min_w_0()
-                            .flex_1()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(RADIUS_CONTROL))
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border_subtle)
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(task_window_filename(
-                                "download-complete-name",
-                                name.clone(),
-                                theme,
-                                2,
-                            ))
+                            .items_center()
+                            .gap_1p5()
                             .child(
-                                div()
-                                    .debug_selector(|| "download-complete-size".into())
-                                    .text_size(ordinary_rem(TEXT_LABEL))
-                                    .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
-                                    .text_color(theme.success)
-                                    .child(
-                                        task.total_bytes.map(format_download_size).unwrap_or_else(
-                                            || format_download_size(task.downloaded_bytes),
-                                        ),
-                                    ),
+                                Icon::new(MaterialIcon::Folder)
+                                    .size(ordinary_rem(14.0))
+                                    .text_color(theme.icon_muted),
                             )
                             .child(
                                 div()
                                     .id("download-complete-path")
                                     .debug_selector(|| "download-complete-path".into())
+                                    .flex_1()
                                     .min_w_0()
                                     .text_size(ordinary_rem(TEXT_LABEL))
                                     .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
@@ -442,6 +493,20 @@ impl Render for DownloadTaskWindowView {
                                         true,
                                     ))
                                     .child(final_path),
+                            )
+                            .child(
+                                Button::new("download-complete-copy-path")
+                                    .debug_selector(|| "download-complete-copy-path".into())
+                                    .icon(Icon::new(MaterialIcon::ContentCopy).size(px(13.0)))
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("复制保存路径")
+                                    .accessibility_label("复制保存路径")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                            copy_path_value.clone(),
+                                        ));
+                                    }),
                             ),
                     ),
                 DialogFooter::new()
@@ -464,6 +529,75 @@ impl Render for DownloadTaskWindowView {
                             .tooltip_selector
                             .expect("completed drag action tooltip selector"),
                     ))
+                    .when(is_archive_artifact, |footer| {
+                        let archive_app = archive_application.clone();
+                        footer.child(
+                            Button::new("download-complete-archive-actions")
+                                .debug_selector(|| "download-complete-archive-actions".into())
+                                .icon(Icon::new(MaterialIcon::FolderZip))
+                                .label("压缩包")
+                                .small()
+                                .outline()
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomLeft,
+                                    move |menu, _, _| {
+                                        let open_app = archive_app.clone();
+                                        let extract_app = archive_app.clone();
+                                        let test_app = archive_app.clone();
+                                        menu.min_w(px(176.0))
+                                            .item(
+                                                PopupMenuItem::new("在压缩包中查看")
+                                                    .icon(Icon::new(MaterialIcon::FolderZip))
+                                                    .on_click(move |_, _, cx| {
+                                                        let app = open_app.clone();
+                                                        cx.defer(move |cx| {
+                                                            app.update(cx, |app, cx| {
+                                                                app.invoke_archive_action(
+                                                                    task_id,
+                                                                    super::archive_handoff::DownloadArchiveAction::Open,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("解压到同名文件夹")
+                                                    .icon(Icon::new(MaterialIcon::Folder))
+                                                    .on_click(move |_, _, cx| {
+                                                        let app = extract_app.clone();
+                                                        cx.defer(move |cx| {
+                                                            app.update(cx, |app, cx| {
+                                                                app.invoke_archive_action(
+                                                                    task_id,
+                                                                    super::archive_handoff::DownloadArchiveAction::ExtractToFolder,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("校验压缩包完整性")
+                                                    .icon(Icon::new(MaterialIcon::Check))
+                                                    .on_click(move |_, _, cx| {
+                                                        let app = test_app.clone();
+                                                        cx.defer(move |cx| {
+                                                            app.update(cx, |app, cx| {
+                                                                app.invoke_archive_action(
+                                                                    task_id,
+                                                                    super::archive_handoff::DownloadArchiveAction::TestIntegrity,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        });
+                                                    }),
+                                            )
+                                    },
+                                ),
+                        )
+                    })
+                    .child(div().flex_1())
                     .child(
                         completed_task_window_action(CompletedTaskWindowAction::Reveal, theme, cx)
                             .on_click(move |_, _, cx| {
@@ -527,6 +661,8 @@ impl Render for DownloadTaskWindowView {
             let cancel_application = application.clone();
             let primary_application = application.clone();
             let redownload_application = application.clone();
+            let failed_source_view = cx.entity().downgrade();
+            let can_refresh_url = task.task.request().media.is_none();
             let fault = task.error.as_ref();
             use nxtools_download::DownloadFaultCode;
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -582,26 +718,64 @@ impl Render for DownloadTaskWindowView {
                     .py_2()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .justify_center()
+                    .gap_2()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
                             .child(
-                                Icon::new(MaterialIcon::Download)
-                                    .size(ordinary_rem(16.0))
-                                    .text_color(theme.danger),
+                                div()
+                                    .size(ordinary_rem(32.0))
+                                    .flex_none()
+                                    .rounded(px(RADIUS_FLOATING))
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(MaterialIcon::Download)
+                                            .size(ordinary_rem(16.0))
+                                            .text_color(theme.danger),
+                                    ),
                             )
                             .child(
-                                task_window_filename(
-                                    "download-window-failed-name",
-                                    name.clone(),
-                                    theme,
-                                    2,
-                                )
-                                .flex_1(),
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(task_window_filename(
+                                        "download-window-failed-name",
+                                        name.clone(),
+                                        theme,
+                                        1,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("download-window-failed-path")
+                                            .debug_selector(|| "download-window-failed-path".into())
+                                            .min_w_0()
+                                            .text_size(ordinary_rem(TEXT_LABEL))
+                                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                                            .text_color(theme.text_secondary)
+                                            .truncate()
+                                            .flex_none()
+                                            .aria_label(destination.clone())
+                                            .tooltip(bounded_text_tooltip(
+                                                "download-failed-path-tooltip",
+                                                destination.clone(),
+                                                true,
+                                            ))
+                                            .child(destination.clone()),
+                                    ),
                             ),
                     )
                     .child(
@@ -612,28 +786,9 @@ impl Render for DownloadTaskWindowView {
                                     "download-window-destination-conflict".into()
                                 })
                             })
-                            .text_size(ordinary_rem(TEXT_LABEL))
-                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
-                            .text_color(theme.danger)
-                            .child(status_text),
-                    )
-                    .child(
-                        div()
-                            .id("download-window-failed-path")
-                            .debug_selector(|| "download-window-failed-path".into())
-                            .min_w_0()
-                            .text_size(ordinary_rem(TEXT_LABEL))
-                            .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
-                            .text_color(theme.text_secondary)
-                            .truncate()
+                            .w_full()
                             .flex_none()
-                            .aria_label(destination.clone())
-                            .tooltip(bounded_text_tooltip(
-                                "download-failed-path-tooltip",
-                                destination.clone(),
-                                true,
-                            ))
-                            .child(destination.clone()),
+                            .child(Alert::error("download-window-failure-alert", status_text).small()),
                     ),
                 DialogFooter::new()
                     .size_full()
@@ -657,6 +812,25 @@ impl Render for DownloadTaskWindowView {
                                 });
                             }),
                     )
+                    .child(div().flex_1())
+                    .when(!conflict && can_refresh_url, |footer| {
+                        let source_view = failed_source_view.clone();
+                        footer.child(
+                            Button::new("download-window-replace-url")
+                                .debug_selector(|| "download-window-replace-url".into())
+                                .label("刷新链接")
+                                .small()
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    let view = source_view.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.open_source_draft(window, cx)
+                                        });
+                                    });
+                                }),
+                        )
+                    })
                     .child(
                         crate::ui::components::action::primary_action_button(
                             "download-window-failed-retry",
@@ -918,6 +1092,11 @@ impl Render for DownloadTaskWindowView {
             .map_or("选项".to_owned(), |action| {
                 format!("选项 · {}", super::completion_action_label(action))
             });
+        let speed_text = if transferring {
+            format!("{}/s", format_download_size(speed))
+        } else {
+            "—".into()
+        };
         download_task_window_shell(
             theme,
             DownloadWindowPhase::Progress,
@@ -927,11 +1106,11 @@ impl Render for DownloadTaskWindowView {
                 .size_full()
                 .overflow_hidden()
                 .px_4()
-                .pt_1()
-                .pb_0()
+                .py_1()
                 .flex()
                 .flex_col()
-                .gap_0()
+                .when(!details_expanded, |body| body.justify_center())
+                .gap_1p5()
                 .child(
                     div()
                         .debug_selector(|| "download-window-progress-identity".into())
@@ -940,12 +1119,24 @@ impl Render for DownloadTaskWindowView {
                         .h(ordinary_rem(36.0))
                         .flex_none()
                         .flex()
-                        .items_start()
-                        .gap_2()
+                        .items_center()
+                        .gap_2p5()
                         .child(
-                            Icon::new(MaterialIcon::Download)
-                                .size(ordinary_rem(16.0))
-                                .text_color(status_color),
+                            div()
+                                .size(ordinary_rem(32.0))
+                                .flex_none()
+                                .rounded(px(RADIUS_FLOATING))
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(MaterialIcon::Download)
+                                        .size(ordinary_rem(16.0))
+                                        .text_color(status_color),
+                                ),
                         )
                         .child(
                             div()
@@ -960,15 +1151,25 @@ impl Render for DownloadTaskWindowView {
                                     1,
                                 ))
                                 .child(
-                                    DescriptionList::horizontal()
-                                        .small()
-                                        .bordered(false)
-                                        .columns(1)
-                                        .label_width(ordinary_rem(44.0))
-                                        .item(
-                                            monitor_metric_text("服务器", "label", "服务器".into()),
-                                            server_information_value(&task, theme),
-                                            1,
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(ordinary_rem(TEXT_LABEL))
+                                                .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                                                .text_color(theme.text_muted)
+                                                .child("服务器"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(server_information_value(&task, theme)),
                                         ),
                                 ),
                         )
@@ -981,7 +1182,7 @@ impl Render for DownloadTaskWindowView {
                                     } else {
                                         MaterialIcon::ExpandMore
                                     })
-                                    .size(ordinary_rem(16.0)),
+                                    .size(ordinary_rem(15.0)),
                                 )
                                 .accessibility_label(if details_expanded {
                                     "收起详情"
@@ -993,7 +1194,7 @@ impl Render for DownloadTaskWindowView {
                                 } else {
                                     "展开详情"
                                 })
-                                .ghost()
+                                .outline()
                                 .xsmall()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if !this.details_expanded {
@@ -1005,76 +1206,118 @@ impl Render for DownloadTaskWindowView {
                 )
                 .child(
                     div()
-                        .debug_selector(|| "download-window-progress-track".into())
                         .w_full()
-                        .h(ordinary_rem(16.0))
                         .flex_none()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(RADIUS_FLOATING))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border_subtle)
                         .flex()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
+                        .gap_1()
                         .child(
                             div()
-                                .debug_selector(|| "download-window-progress-component".into())
-                                .flex_1()
-                                .min_w_0()
-                                .h_1()
+                                .debug_selector(|| "download-window-progress-track".into())
+                                .w_full()
+                                .h(ordinary_rem(16.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    Progress::new("download-task-window-progress")
-                                        .xsmall()
-                                        .value(ratio.unwrap_or(0.0) * 100.0)
-                                        .loading(
-                                            status == DownloadStatus::Finalizing && ratio.is_none(),
-                                        )
-                                        .color(status_color)
-                                        .accessibility_label("任务汇总进度"),
+                                    div()
+                                        .debug_selector(|| {
+                                            "download-window-progress-component".into()
+                                        })
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_1()
+                                        .child(
+                                            Progress::new("download-task-window-progress")
+                                                .xsmall()
+                                                .value(ratio.unwrap_or(0.0) * 100.0)
+                                                .loading(
+                                                    status == DownloadStatus::Finalizing
+                                                        && ratio.is_none(),
+                                                )
+                                                .color(status_color)
+                                                .accessibility_label("任务汇总进度"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| {
+                                            "download-window-progress-percent".into()
+                                        })
+                                        .id("download-window-progress-percent")
+                                        .role(gpui_kit::Role::Label)
+                                        .aria_label(progress_badge.clone())
+                                        .text_size(ordinary_rem(TEXT_BODY))
+                                        .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(status_color)
+                                        .flex_none()
+                                        .test_support()
+                                        .child(progress_badge),
                                 ),
                         )
                         .child(
                             div()
-                                .debug_selector(|| "download-window-progress-percent".into())
-                                .id("download-window-progress-percent")
-                                .role(gpui_kit::Role::Label)
-                                .aria_label(progress_badge.clone())
-                                .text_size(ordinary_rem(TEXT_BODY))
-                                .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+                                .debug_selector(|| "download-window-progress-metrics".into())
+                                .w_full()
+                                .h(ordinary_rem(16.0))
                                 .flex_none()
-                                .test_support()
-                                .child(progress_badge),
-                        ),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "download-window-progress-metrics".into())
-                        .w_full()
-                        .flex_none()
-                        .child(
-                            DescriptionList::horizontal()
-                                .small()
-                                .bordered(false)
-                                .columns(2)
-                                .label_width(ordinary_rem(44.0))
-                                .item(
-                                    monitor_metric_text("已下载", "label", "已下载".into()),
-                                    monitor_metric_text("已下载", "value", progress_text),
-                                    1,
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(monitor_metric_label(theme, "已下载"))
+                                        .child(monitor_metric_text(
+                                            "已下载",
+                                            "value",
+                                            progress_text,
+                                            theme.text,
+                                            false,
+                                        )),
                                 )
-                                .item(
-                                    monitor_metric_text("速度", "label", "速度".into()),
-                                    monitor_metric_text(
-                                        "速度",
-                                        "value",
-                                        if transferring {
-                                            format!("{}/s", format_download_size(speed))
-                                        } else {
-                                            "—".into()
-                                        },
-                                    ),
-                                    1,
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(monitor_metric_label(theme, "速度"))
+                                        .child(monitor_metric_text(
+                                            "速度",
+                                            "value",
+                                            speed_text,
+                                            theme.text,
+                                            transferring,
+                                        )),
                                 )
-                                .item(
-                                    monitor_metric_text("剩余", "label", "剩余".into()),
-                                    monitor_metric_text("剩余", "value", eta),
-                                    1,
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(monitor_metric_label(theme, "剩余"))
+                                        .child(monitor_metric_text(
+                                            "剩余",
+                                            "value",
+                                            eta,
+                                            theme.text_secondary,
+                                            false,
+                                        )),
                                 ),
                         ),
                 )
@@ -1215,10 +1458,44 @@ fn server_information_value(task: &DownloadEngineTask, theme: Theme) -> AnyEleme
         .into_any_element()
 }
 
-/// The collapsed progress window height (34 titlebar + 106 body + 44 footer).
-pub(crate) const TASK_WINDOW_PROGRESS_HEIGHT: f32 = 184.0;
+/// Secondary download task window standard width.
+pub(crate) const TASK_WINDOW_WIDTH: f32 = 480.0;
+/// The collapsed progress window height (34 titlebar + 126 body + 44 footer).
+pub(crate) const TASK_WINDOW_PROGRESS_HEIGHT: f32 = 204.0;
+/// The failed task window height.
+pub(crate) const TASK_WINDOW_FAILED_HEIGHT: f32 = 214.0;
+/// The completed task window height.
+pub(crate) const TASK_WINDOW_COMPLETED_HEIGHT: f32 = 204.0;
 /// The expanded height adds a bounded, vertically scrollable semantic part table.
-pub(crate) const TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT: f32 = 400.0;
+pub(crate) const TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT: f32 = 440.0;
+
+fn archive_format_badge_label(file_name: &str) -> Option<&'static str> {
+    let lower = file_name.trim().to_ascii_lowercase();
+    for (suffix, badge) in [
+        (".tar.gz", "TAR.GZ"),
+        (".tar.xz", "TAR.XZ"),
+        (".tar.bz2", "TAR.BZ2"),
+        (".tar.zst", "TAR.ZST"),
+        (".tgz", "TGZ"),
+        (".txz", "TXZ"),
+        (".tbz2", "TBZ2"),
+        (".tbz", "TBZ"),
+        (".tzst", "TZST"),
+        (".zip", "ZIP"),
+        (".7z", "7Z"),
+        (".rar", "RAR"),
+        (".tar", "TAR"),
+        (".gz", "GZ"),
+        (".xz", "XZ"),
+        (".bz2", "BZ2"),
+        (".zst", "ZST"),
+    ] {
+        if lower.ends_with(suffix) {
+            return Some(badge);
+        }
+    }
+    None
+}
 
 fn observe_task_display(
     sampler: &mut ProgressDisplaySampler,
@@ -1271,7 +1548,28 @@ fn task_window_filename(
         .test_support()
 }
 
-fn monitor_metric_text(label: &'static str, role: &'static str, text: String) -> AnyElement {
+fn monitor_metric_label(theme: Theme, label: &'static str) -> AnyElement {
+    div()
+        .id(gpui_kit::SharedString::from(format!(
+            "download-window-metric-{label}-label"
+        )))
+        .debug_selector(move || format!("download-window-metric-{label}-label"))
+        .flex_none()
+        .h(ordinary_rem(16.0))
+        .text_size(ordinary_rem(TEXT_LABEL))
+        .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+        .text_color(theme.text_muted)
+        .child(label)
+        .into_any_element()
+}
+
+fn monitor_metric_text(
+    label: &'static str,
+    role: &'static str,
+    text: String,
+    color: gpui_kit::Rgba,
+    emphasized: bool,
+) -> AnyElement {
     div()
         .id(gpui_kit::SharedString::from(format!(
             "download-window-metric-{label}-{role}"
@@ -1281,6 +1579,8 @@ fn monitor_metric_text(label: &'static str, role: &'static str, text: String) ->
         .h(ordinary_rem(16.0))
         .text_size(ordinary_rem(TEXT_BODY))
         .line_height(ordinary_rem(LINE_HEIGHT_LABEL))
+        .text_color(color)
+        .when(emphasized, |value| value.font_weight(FontWeight::SEMIBOLD))
         .aria_label(text.clone())
         .tooltip(bounded_text_tooltip(
             format!("download-window-metric-{label}-{role}-tooltip"),

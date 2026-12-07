@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Windows.Automation;
 using NxTools.PlatformHost.Windows;
 
 namespace NxTools.PlatformHost.Tests;
@@ -81,20 +80,30 @@ internal static class PassivePreviewAcceptanceTests
         var clientMatches = client.Right == width && client.Bottom == height;
         if (GetForegroundWindow() != before) throw new InvalidOperationException("Passive final-bounds/show stole foreground.");
         Console.WriteLine($"NATIVE_CLIENT dpi={dpi} width={client.Right} height={client.Bottom} expected_width={width} expected_height={height} matches={clientMatches} foreground_unchanged=true");
-        var root = AutomationElement.FromHandle(primary);
-        AutomationElement? input = null;
-        AutomationElement? action = null;
-        for (var attempt = 0; attempt < 10; attempt++)
+        var uiaOk = BoundedStaOperationRunner.TryRunMta("NxTools.Tests.PassivePreviewUia", TimeSpan.FromSeconds(5), _ =>
         {
-            input = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Synthetic search input"));
-            action = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Synthetic acceptance action"));
-            if (input is not null && action is not null) break;
-            Thread.Sleep(100);
-        }
-        if (input is null || action is null) throw new InvalidOperationException("Actual UIA did not expose the synthetic named input/action.");
-        Console.WriteLine($"NATIVE_UIA input_type={input.Current.ControlType.Id} action_type={action.Current.ControlType.Id} input_focusable={input.Current.IsKeyboardFocusable}");
-        if (!input.Current.IsKeyboardFocusable || action.Current.ControlType != ControlType.Button)
-            throw new InvalidOperationException("Actual UIA control roles/focus capability mismatch.");
+            using var automation = new NativeUiAutomation();
+            for (var attempt = 0; attempt < 10; attempt++)
+            {
+                using var root = automation.ElementFromHandle(primary);
+                using var inputCond = automation.NameCondition("Synthetic search input");
+                using var actionCond = automation.NameCondition("Synthetic acceptance action");
+                using var input = root?.FindFirst(inputCond, treeScope: 4);
+                using var action = root?.FindFirst(actionCond, treeScope: 4);
+                if (input is not null && action is not null)
+                {
+                    var inputType = input.ControlType;
+                    var actionType = action.ControlType;
+                    var inputFocusable = input.IsKeyboardFocusable;
+                    Console.WriteLine($"NATIVE_UIA input_type={inputType} action_type={actionType} input_focusable={inputFocusable}");
+                    return inputFocusable && actionType == 50000;
+                }
+                Thread.Sleep(100);
+            }
+            return false;
+        }, out var uiaMatched, out var uiaError);
+        if (!uiaOk || !uiaMatched)
+            throw new InvalidOperationException(uiaError ?? "Actual UIA did not expose the expected synthetic input/action roles or focus capability.");
         var hidden = WindowsPlatformAdapter.SetNativeWindowVisibilityForTest(passive.ToInt64(), false);
         if (!hidden.Success || IsWindowVisible(passive)) throw new InvalidOperationException("Passive hide failed.");
         // Reapply and re-show the same owned HWND: no recreation or stale old size.

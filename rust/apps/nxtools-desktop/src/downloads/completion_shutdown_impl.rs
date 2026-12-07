@@ -29,7 +29,13 @@ impl DownloadApplication {
                 .flatten();
             let final_path = detail
                 .as_ref()
-                .and_then(|detail| detail.task.final_path.as_ref());
+                .and_then(|detail| detail.task.final_path.as_ref())
+                .or(task.final_path.as_ref());
+            if status == DownloadStatus::Completed
+                && let Some(archive_path) = final_path
+            {
+                self.maybe_queue_auto_extract_archive(task.task.id(), archive_path.clone(), cx);
+            }
             let display_name = final_path
                 .and_then(|path| path.file_name())
                 .and_then(|name| name.to_str())
@@ -102,12 +108,95 @@ impl DownloadApplication {
         }
     }
 
-    fn dispatch_completion_feedback_batch(
+    pub(crate) fn is_fullscreen_quiet_active(&self, cx: &App) -> bool {
+        self.fullscreen_quiet && self.notifications.read(cx).suppress_in_fullscreen()
+    }
+
+    pub(crate) fn flush_deferred_fullscreen_popups(&mut self, cx: &mut Context<Self>) {
+        if self.is_fullscreen_quiet_active(cx) {
+            return;
+        }
+        let deferred_feedback = std::mem::take(&mut self.deferred_fullscreen_feedback);
+        if !deferred_feedback.is_empty() {
+            let mut merged = CompletionFeedbackBatch {
+                completed_count: 0,
+                failed_count: 0,
+                directories: Vec::new(),
+                suppressed_directory_count: 0,
+                single_display_name: None,
+                single_error_message: None,
+            };
+            let single_group_id = (deferred_feedback.len() == 1)
+                .then(|| deferred_feedback[0].1)
+                .flatten();
+            let mut seen_directories = HashSet::new();
+            for (batch, _) in deferred_feedback {
+                merged.completed_count += batch.completed_count;
+                merged.failed_count += batch.failed_count;
+                merged.suppressed_directory_count += batch.suppressed_directory_count;
+                if merged.single_display_name.is_none() {
+                    merged.single_display_name = batch.single_display_name;
+                }
+                if merged.single_error_message.is_none() {
+                    merged.single_error_message = batch.single_error_message;
+                }
+                for directory in batch.directories {
+                    let key = directory.to_string_lossy().to_ascii_lowercase();
+                    if seen_directories.insert(key) {
+                        if merged.directories.len() < crate::completion_actions::MAX_REVEALED_DIRECTORIES {
+                            merged.directories.push(directory);
+                        } else {
+                            merged.suppressed_directory_count += 1;
+                        }
+                    }
+                }
+            }
+            if merged.completed_count + merged.failed_count > 1 {
+                merged.single_display_name = None;
+                merged.single_error_message = None;
+            }
+            info!(
+                event = "download.completion_feedback.flushed_after_fullscreen",
+                completed_count = merged.completed_count,
+                failed_count = merged.failed_count,
+                directory_count = merged.directories.len(),
+                "deferred download completion feedback flushed after exiting fullscreen"
+            );
+            self.dispatch_completion_feedback_batch(merged, single_group_id, cx);
+        }
+        let deferred_windows = std::mem::take(&mut self.deferred_fullscreen_task_windows);
+        if deferred_windows.len() == 1 {
+            let (task_id, phase) = deferred_windows[0];
+            let still_matches = self
+                .task(task_id)
+                .is_some_and(|task| download_window_phase(task.task.status()) == phase);
+            if still_matches && !self.task_windows.contains_key(&task_id) {
+                let directive = self
+                    .task_window_lifecycle
+                    .reopen_terminal_fallback(task_id, phase);
+                self.apply_task_window_directive(task_id, directive, cx);
+            }
+        }
+        self.flush_deferred_fullscreen_archive_extracts(cx);
+    }
+
+    pub(super) fn dispatch_completion_feedback_batch(
         &mut self,
         batch: CompletionFeedbackBatch,
         group_id: Option<uuid::Uuid>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_fullscreen_quiet_active(cx) {
+            if self.deferred_fullscreen_feedback.len() < 64 {
+                self.deferred_fullscreen_feedback.push((batch, group_id));
+            }
+            info!(
+                event = "download.completion_feedback.deferred_fullscreen",
+                deferred_count = self.deferred_fullscreen_feedback.len(),
+                "download completion feedback deferred while fullscreen quiet mode is active"
+            );
+            return;
+        }
         let correlation_id = group_id.unwrap_or_else(uuid::Uuid::new_v4);
         let started_at = Instant::now();
         let sound_enabled =
@@ -337,11 +426,15 @@ impl DownloadApplication {
     ) {
         match snapshot {
             Some(snapshot) => {
+                let archive_busy = self.has_pending_archive_extracts(cx);
                 let transition = self.completion_actions.evaluate_completion_in_slot(
                     snapshot,
                     Instant::now(),
-                    self.pending_shutdown_command.is_none(),
+                    self.pending_shutdown_command.is_none() && !archive_busy,
                 );
+                if archive_busy {
+                    self.schedule_archive_shutdown_recheck(cx);
+                }
                 self.apply_shutdown_transition(transition, cx);
             }
             None => {

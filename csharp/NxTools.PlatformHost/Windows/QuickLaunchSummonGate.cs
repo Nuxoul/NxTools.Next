@@ -247,6 +247,32 @@ internal static class QuickLaunchSummonGate
             : (FullscreenSuppressionKind.None, reason);
     }
 
+    internal static (bool Quiet, string Reason) EvaluateNotificationQuietMode(
+        FullscreenSummonObservation observation)
+    {
+        if (observation.Notification is { Succeeded: true, State: var state })
+        {
+            switch (state)
+            {
+                case 1:
+                    return (true, "not_present_locked");
+                case 2:
+                    return (true, "fullscreen_busy");
+                case RunningD3dFullscreenState:
+                    return (true, "exclusive_d3d_fullscreen");
+                case 4:
+                    return (true, "presentation_mode");
+                case 6:
+                    return (true, "quiet_time");
+            }
+        }
+
+        var (kind, reason) = Classify(observation);
+        return kind != FullscreenSuppressionKind.None
+            ? (true, reason)
+            : (false, reason);
+    }
+
     private static QuickLaunchSummonDecision Decision(
         Guid correlationId,
         QuickLaunchSummonTrigger trigger,

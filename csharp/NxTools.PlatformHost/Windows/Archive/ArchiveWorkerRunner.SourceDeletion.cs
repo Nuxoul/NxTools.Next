@@ -54,7 +54,7 @@ internal sealed partial class ArchiveWorkerRunner
                     if (reason != "eligible") return reason is "consent_missing" or "cancelled" or "selected_only" or "members_skipped" or
                         "empty_source_set" or "coverage_incomplete" or "members_excluded" or "directory_coverage_unproven" or "lifecycle_incomplete" or "already_consumed" ? reason : "invalid_evidence";
                     var ids = value.GetProperty("source_ids");
-                    if (ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() is < 1 or > 32 || ids.GetArrayLength() != sources.Length) return "source_set_mismatch";
+                    if (ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() is < 1 or > 4096 || ids.GetArrayLength() != sources.Length) return "source_set_mismatch";
                     var expected = sources.Select(source => source.Id).ToHashSet();
                     if (expected.Count != sources.Length) return "source_set_mismatch";
                     foreach (var id in ids.EnumerateArray()) if (!expected.Remove(id.GetGuid())) return "source_set_mismatch";

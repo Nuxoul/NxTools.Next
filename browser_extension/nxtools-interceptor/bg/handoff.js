@@ -317,6 +317,9 @@ async function sendUrl(url, options = {}) {
 }
 
 async function sendResource(resourceId, overrides = {}) {
+  if (typeof ensurePersistentResourcesLoaded === "function") {
+    await ensurePersistentResourcesLoaded();
+  }
   const resource = resourcesById.get(resourceId);
   if (!resource) {
     sendExtensionLog("warn", "send_resource_missing", "Popup 请求发送资源但缓存中不存在", {
@@ -357,6 +360,29 @@ async function sendResource(resourceId, overrides = {}) {
     width: Number(overrides.width || 0) > 0 ? Number(overrides.width || 0) : Number(resource.width || 0),
     height: Number(overrides.height || 0) > 0 ? Number(overrides.height || 0) : Number(resource.height || 0)
   };
+  let livePageUrl = "";
+  let livePageTitle = "";
+  if (!outboundResource.referer && !outboundResource.pageUrl &&
+      Number.isInteger(outboundResource.tabId) && outboundResource.tabId > 0 &&
+      typeof tabInfo === "function") {
+    const liveTab = await tabInfo(outboundResource.tabId);
+    if (liveTab?.url && /^https?:\/\//i.test(liveTab.url)) {
+      livePageUrl = liveTab.url;
+      livePageTitle = String(liveTab.title || "");
+    }
+  }
+  const outboundHeaders = { ...(outboundResource.requestHeaders || {}) };
+  const effectiveReferer = outboundResource.referer || livePageUrl;
+  if (effectiveReferer && !outboundHeaders.referer && !outboundHeaders.Referer) {
+    outboundHeaders.referer = effectiveReferer;
+  }
+  const hasExplicitCookieContext = Object.hasOwn(outboundResource, "cookieContext") &&
+    outboundResource.cookieContext !== undefined;
+  const cookieSource = hasExplicitCookieContext
+    ? { cookieContext: outboundResource.cookieContext }
+    : (Number.isInteger(outboundResource.tabId) && outboundResource.tabId > 0
+      ? { tabId: outboundResource.tabId }
+      : { cookieContext: null });
 
   resource.pendingBatchHandoffId ||= nextRequestId();
   const result = await NxToolsBatchHandoffPolicy.runSingleResourceHandoff({
@@ -366,13 +392,13 @@ async function sendResource(resourceId, overrides = {}) {
       handoffId,
       url: outboundResource.url,
       fileName: buildResourceFileName(outboundResource),
-      headers: outboundResource.requestHeaders,
+      headers: outboundHeaders,
       size: outboundResource.size,
       supportsRange: outboundResource.supportsRange,
-      contextUrl: outboundResource.pageUrl || outboundResource.referer || "",
-      sourcePageUrl: outboundResource.pageUrl || "",
-      sourcePageTitle: outboundResource.pageTitle || "",
-      cookieSource: { cookieContext: outboundResource.cookieContext ?? null }
+      contextUrl: outboundResource.pageUrl || effectiveReferer || "",
+      sourcePageUrl: outboundResource.pageUrl || livePageUrl || "",
+      sourcePageTitle: outboundResource.pageTitle || livePageTitle || "",
+      cookieSource
     }),
     resolveCurrentResource: (resourceId) => resourcesById.get(resourceId)
   });
@@ -381,6 +407,9 @@ async function sendResource(resourceId, overrides = {}) {
 }
 
 async function sendResourcesBatch(resourceIds) {
+  if (typeof ensurePersistentResourcesLoaded === "function") {
+    await ensurePersistentResourcesLoaded();
+  }
   const resources = [...new Set(Array.isArray(resourceIds) ? resourceIds.map(String) : [])]
     .map((resourceId) => resourcesById.get(resourceId))
     .filter(Boolean);
@@ -405,6 +434,7 @@ async function sendResourcesBatch(resourceIds) {
 
   const settings = await getSettings();
   const handoffToResource = new Map();
+  const liveTabsByTabId = new Map();
   const items = [];
   for (const resource of selection.items) {
     resource.pendingBatchHandoffId ||= nextRequestId();
@@ -417,12 +447,40 @@ async function sendResourcesBatch(resourceIds) {
       resource.url,
       resource.mime
     );
+    let livePageUrl = "";
+    let livePageTitle = "";
+    if (!resource.referer && !resource.pageUrl &&
+        Number.isInteger(resource.tabId) && resource.tabId > 0 &&
+        typeof tabInfo === "function") {
+      if (!liveTabsByTabId.has(resource.tabId)) {
+        liveTabsByTabId.set(resource.tabId, await tabInfo(resource.tabId));
+      }
+      const liveTab = liveTabsByTabId.get(resource.tabId);
+      if (liveTab?.url && /^https?:\/\//i.test(liveTab.url)) {
+        livePageUrl = liveTab.url;
+        livePageTitle = String(liveTab.title || "");
+      }
+    }
+    const outboundHeaders = { ...(resource.requestHeaders || {}) };
+    const effectiveReferer = resource.referer || resource.pageUrl || livePageUrl;
+    if (effectiveReferer && !outboundHeaders.referer && !outboundHeaders.Referer) {
+      outboundHeaders.referer = effectiveReferer;
+    }
+    const effectivePageUrl = resource.pageUrl || livePageUrl;
+    const effectivePageTitle = resource.pageTitle || livePageTitle;
+    const hasExplicitCookieContext = Object.hasOwn(resource, "cookieContext") &&
+      resource.cookieContext !== undefined;
+    const cookieSource = hasExplicitCookieContext
+      ? { cookieContext: resource.cookieContext }
+      : (Number.isInteger(resource.tabId) && resource.tabId > 0
+        ? { tabId: resource.tabId }
+        : { cookieContext: null });
     const headers = await enrichHeadersForDownload(
       resource.url,
-      resource.requestHeaders,
+      outboundHeaders,
       settings,
-      resource.pageUrl || resource.referer || "",
-      { cookieContext: resource.cookieContext ?? null }
+      effectivePageUrl || effectiveReferer || "",
+      cookieSource
     );
     const headerPayload = headerObjectToPayload(headers, settings);
     items.push({
@@ -430,9 +488,9 @@ async function sendResourcesBatch(resourceIds) {
       url: resource.url,
       fileName,
       ...headerPayload,
-      ...(settings.includeRequestHeaders ? { referrer: resource.referer || resource.pageUrl || "" } : {}),
-      ...(resource.pageUrl ? { sourcePageUrl: resource.pageUrl,
-        ...(resource.pageTitle ? { sourcePageTitle: resource.pageTitle } : {}) } : {}),
+      ...(settings.includeRequestHeaders ? { referrer: effectiveReferer || effectivePageUrl || "" } : {}),
+      ...(effectivePageUrl ? { sourcePageUrl: effectivePageUrl,
+        ...(effectivePageTitle ? { sourcePageTitle: effectivePageTitle } : {}) } : {}),
       size: Number(resource.size || 0),
       startImmediately: false,
       openDialog: false
@@ -499,11 +557,183 @@ async function sendResourcesBatch(resourceIds) {
   };
 }
 
-async function mergeResources(resourceIds) {
+function normalizeMergedMp4FileName(rawName, videoResource) {
+  const baseName = cleanFileName(rawName || "")
+    || cleanFileName(videoResource?.pageTitle || "")
+    || cleanFileName(buildResourceFileName(videoResource) || "")
+    || `merged-${Date.now()}.mp4`;
+  if (/\.mp4$/i.test(baseName)) {
+    return baseName;
+  }
+  if (/\.(m4s|m4a|m4v|ts|webm|flv|mkv)$/i.test(baseName)) {
+    return baseName.replace(/\.(m4s|m4a|m4v|ts|webm|flv|mkv)$/i, ".mp4");
+  }
+  return `${baseName}.mp4`;
+}
+
+async function preparePairedTrackPayload(resource, settings) {
+  let livePageUrl = "";
+  let livePageTitle = "";
+  if (!resource.referer && !resource.pageUrl &&
+      Number.isInteger(resource.tabId) && resource.tabId > 0 &&
+      typeof tabInfo === "function") {
+    const liveTab = await tabInfo(resource.tabId);
+    if (liveTab?.url && /^https?:\/\//i.test(liveTab.url)) {
+      livePageUrl = liveTab.url;
+      livePageTitle = String(liveTab.title || "");
+    }
+  }
+  const outboundHeaders = { ...(resource.requestHeaders || {}) };
+  const effectiveReferer = resource.referer || resource.pageUrl || livePageUrl;
+  if (effectiveReferer && !outboundHeaders.referer && !outboundHeaders.Referer) {
+    outboundHeaders.referer = effectiveReferer;
+  }
+  const hasExplicitCookieContext = Object.hasOwn(resource, "cookieContext") &&
+    resource.cookieContext !== undefined;
+  const cookieSource = hasExplicitCookieContext
+    ? { cookieContext: resource.cookieContext }
+    : (Number.isInteger(resource.tabId) && resource.tabId > 0
+      ? { tabId: resource.tabId }
+      : { cookieContext: null });
+  const contextUrl = resource.pageUrl || effectiveReferer || "";
+  const enrichedHeaders = await enrichHeadersForDownload(
+    resource.url,
+    outboundHeaders,
+    settings,
+    contextUrl,
+    cookieSource
+  );
+  const headerPayload = headerObjectToPayload(enrichedHeaders, settings);
   return {
-    ok: false,
-    message: "音视频合并将在 HLS/DASH 阶段接入；当前版本不会创建两个无法自动合并的任务"
+    payload: {
+      url: resource.url,
+      ...headerPayload,
+      size: Number(resource.size || 0)
+    },
+    sourcePageUrl: resource.pageUrl || livePageUrl || "",
+    sourcePageTitle: resource.pageTitle || livePageTitle || ""
   };
+}
+
+async function mergeResources(resourceIds) {
+  if (typeof ensurePersistentResourcesLoaded === "function") {
+    await ensurePersistentResourcesLoaded();
+  }
+  const ids = [...new Set(Array.isArray(resourceIds) ? resourceIds.map(String) : [])];
+  const resources = ids.map((id) => resourcesById.get(id)).filter(Boolean);
+  if (resources.length !== 2) {
+    return { ok: false, message: "需要选择一条视频轨和一条音频轨才能合并下载" };
+  }
+  if (resources.some((resource) => resource.mediaInspection?.state === "inspecting")) {
+    return { ok: false, message: "所选资源仍在检查，请完成后再合并" };
+  }
+  if (resources.some((resource) => resource.mediaInspection?.state === "protected")) {
+    return { ok: false, message: "所选资源包含受保护媒体，无法合并下载" };
+  }
+  if (resources.some((resource) => !isHttpUrl(resource?.url))) {
+    return { ok: false, message: "音视频合并仅支持 HTTP/HTTPS 网络流" };
+  }
+  for (const resource of resources) {
+    const invalidGoogleVideoReason = googleVideoInvalidReason(resource.url);
+    if (invalidGoogleVideoReason) {
+      return {
+        ok: false,
+        message: "捕获到的媒体直链已过期，请让视频播放几秒后重新选择资源"
+      };
+    }
+  }
+  const kinds = resources.map((resource) =>
+    typeof resourceMediaKind === "function" ? resourceMediaKind(resource) : ""
+  );
+  let videoResource = null;
+  let audioResource = null;
+  if (kinds[0] === "video" && kinds[1] === "audio") {
+    videoResource = resources[0];
+    audioResource = resources[1];
+  } else if (kinds[0] === "audio" && kinds[1] === "video") {
+    videoResource = resources[1];
+    audioResource = resources[0];
+  } else {
+    return { ok: false, message: "无法识别成对的视频轨与音频轨，请重新选择" };
+  }
+
+  const settings = await getSettings();
+  await ensureDispositionNamesRestored();
+  const handoffId = nextRequestId();
+  const [videoPrepared, audioPrepared] = await Promise.all([
+    preparePairedTrackPayload(videoResource, settings),
+    preparePairedTrackPayload(audioResource, settings)
+  ]);
+  const dispositionName = dispositionFileNameForUrl(videoResource.url);
+  const fileName = normalizeMergedMp4FileName(
+    dispositionName || buildResourceFileName(videoResource),
+    videoResource
+  );
+  const sourcePageUrl = videoPrepared.sourcePageUrl || audioPrepared.sourcePageUrl || "";
+  const sourcePageTitle = videoPrepared.sourcePageTitle || audioPrepared.sourcePageTitle || "";
+
+  sendExtensionLog("info", "handoff_prepare", "准备发送双轨合并下载任务到 NxTools", {
+    url: videoResource.url,
+    fileName,
+    size: Number(videoResource.size || 0) + Number(audioResource.size || 0),
+    pairedTracks: true
+  }, 15000, handoffId);
+
+  try {
+    const result = await sendDesktopRequest("create_paired_task", {
+      payload: {
+        source: "browser_extension",
+        handoffId,
+        openDialog: settings.openDialog,
+        startImmediately: !settings.openDialog,
+        fileName,
+        ...(sourcePageUrl ? { sourcePageUrl, ...(sourcePageTitle ? { sourcePageTitle } : {}) } : {}),
+        video: videoPrepared.payload,
+        audio: audioPrepared.payload
+      }
+    }, 15000, handoffId);
+    const outcome = NxToolsHandoffPolicy.handoffOutcome(result, handoffId);
+    sendExtensionLog(result?.ok === false ? "warn" : "info", "handoff_result", result?.ok === false
+      ? "双轨合并任务发送到 NxTools 失败"
+      : "双轨合并任务已发送到 NxTools", {
+      url: videoResource.url,
+      reason: result?.message || "",
+      pairedTracks: true
+    }, result?.ok === false ? 0 : 15000, handoffId);
+    if (outcome.state === "awaiting_confirmation") {
+      return { ...result, message: "确认窗口已打开，尚未创建任务" };
+    }
+    if (outcome.state !== "persisted") {
+      return {
+        ...result,
+        ok: false,
+        accepted: false,
+        data: { ...result?.data, handoffState: outcome.state, reason: outcome.reason },
+        message: result?.message || result?.error || "NxTools 未确认接收合并下载任务"
+      };
+    }
+    for (const resource of [videoResource, audioResource]) {
+      NxToolsBatchHandoffPolicy.applyAcceptedHandoff({
+        resourceId: resource.id,
+        handoffId,
+        observedResource: resource,
+        resolveCurrentResource: (resourceId) => resourcesById.get(resourceId)
+      });
+    }
+    schedulePersistResources();
+    return {
+      ...result,
+      ok: true,
+      accepted: true,
+      message: "音视频合并任务已发送到 NxTools"
+    };
+  } catch (error) {
+    sendExtensionLog("error", "handoff_failed", "双轨合并任务发送到 NxTools 异常", {
+      url: videoResource.url,
+      reason: error instanceof Error ? error.message : String(error)
+    }, 0, handoffId);
+    throw error;
+  }
 }
 
 function emitBrowserHandoffState(status) {

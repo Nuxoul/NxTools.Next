@@ -447,3 +447,167 @@ fn mapped_publication_stale_compaction_does_not_replace_advanced_snapshot() {
         vec![r"C:\Archive\Revised.xlsx"]
     );
 }
+
+#[test]
+fn streaming_compaction_matches_eager_v3_bytes_and_skips_throwaway_search_data() {
+    let directory = tempdir().expect("isolated streaming compaction cache");
+    let base_path = directory.path().join("volume-433a5c-100.idx");
+    let mut entries = Vec::with_capacity(64);
+    for dir in 0..4_u64 {
+        entries.push(entry(100 + dir, 5, &format!(r"C:\Dir{dir:02}"), true));
+        for item in 0..15_u64 {
+            let reference = 1000 + dir * 15 + item;
+            entries.push(entry(
+                reference,
+                100 + dir,
+                &format!(r"C:\Dir{dir:02}\item-{:02}.txt", item % 4),
+                false,
+            ));
+        }
+    }
+    let initial = MftSnapshot::from_entries(r"C:\", Some(17), Some(100), entries);
+    persist_snapshot(&initial, &base_path).expect("initial base");
+    let (mapped, journal, cursor, visible) =
+        MappedSnapshot::open(&base_path, r"C:\").expect("mapped base");
+    let mut input =
+        MftSnapshot::from_mapped(r"C:\".into(), journal, cursor, visible, mapped, base_path);
+    input.overlay.deleted.insert(1000);
+    input.overlay.deleted.insert(1005);
+    input.overlay.replacements.insert(
+        1001,
+        entry(1001, 100, r"C:\Dir00\renamed-01.txt", false).into(),
+    );
+    input.overlay.replacements.insert(
+        9000,
+        entry(9000, 101, r"C:\Dir01\created-extra.txt", false).into(),
+    );
+    input.next_usn = Some(150);
+
+    let eager_path = directory.path().join("eager-200.idx");
+    let eager = super::super::compact_snapshot(&input);
+    persist_snapshot(&eager, &eager_path).expect("eager v3 base");
+
+    let streamed_path = directory.path().join("streamed-200.idx");
+    let observed_shell = std::cell::Cell::new(false);
+    let streamed = compact_system_snapshot_with(&input, |shell| {
+        assert!(shell.search_data.is_none());
+        assert!(shell.owned_entries().is_none());
+        assert!(shell.owned_name_masks.is_none());
+        assert!(shell.reference_index.is_empty());
+        assert!(shell.children_index.is_empty());
+        observed_shell.set(true);
+        persist_at(shell, &streamed_path)
+    })
+    .expect("streaming compaction");
+    assert!(observed_shell.get());
+    assert_mapped_compacted(&streamed);
+    let references = (0..streamed.base_len())
+        .map(|row| {
+            streamed
+                .base_entry(row)
+                .expect("mapped row")
+                .identity
+                .expect("persisted identity")
+                .file_reference
+        })
+        .collect::<Vec<_>>();
+    assert!(references.windows(2).all(|pair| pair[0] < pair[1]));
+    let dir00_children = streamed.base_children(100);
+    assert!(dir00_children.contains(&1001));
+    assert!(!dir00_children.contains(&1000));
+    assert!(streamed.base_children(101).contains(&9000));
+    let auxiliary = streamed
+        .search_data
+        .as_ref()
+        .expect("compacted mapped search data");
+    assert!(
+        auxiliary
+            .candidates(&nxtools_finder::FileQuery::parse("'renamed-01"))
+            .is_some_and(|groups| !groups.is_empty())
+    );
+    assert_eq!(
+        fs::read(&eager_path).expect("eager bytes"),
+        fs::read(&streamed_path).expect("streamed bytes"),
+        "streaming compaction must produce byte-identical .idx v3 output"
+    );
+    assert_eq!(streamed.visible_len(), eager.visible_len());
+    assert_eq!(streamed.base_len(), eager.base_len());
+    assert_eq!(streamed.next_usn, Some(150));
+    assert!(streamed.visible_entry(1000).is_none());
+    assert_eq!(
+        streamed.visible_entry(1001).expect("replaced row").name,
+        "renamed-01.txt"
+    );
+    assert_eq!(
+        streamed.visible_entry(9000).expect("created row").name,
+        "created-extra.txt"
+    );
+}
+
+#[test]
+fn streaming_compaction_avoids_entry_clones_and_throwaway_search_data_allocations() {
+    let directory = tempdir().expect("isolated compaction allocation cache");
+    let base_path = directory.path().join("volume-433a5c-100.idx");
+    let rows = 256_usize;
+    let entries = (0..rows as u64)
+        .map(|index| {
+            entry(
+                1_000 + index,
+                5,
+                &format!(
+                    r"C:\Work\folder-{:02}\document-{:03}.txt",
+                    index % 32,
+                    index % 128
+                ),
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    let initial = MftSnapshot::from_entries(r"C:\", Some(17), Some(100), entries);
+    persist_snapshot(&initial, &base_path).expect("initial base");
+    let (mapped, journal, cursor, visible) =
+        MappedSnapshot::open(&base_path, r"C:\").expect("mapped base");
+    let mut input =
+        MftSnapshot::from_mapped(r"C:\".into(), journal, cursor, visible, mapped, base_path);
+    for deleted in 1_000..1_016_u64 {
+        input.overlay.deleted.insert(deleted);
+    }
+    input.overlay.replacements.insert(
+        1_100,
+        entry(1_100, 5, r"C:\Work\replaced-document.txt", false).into(),
+    );
+    input.overlay.replacements.insert(
+        99_000,
+        entry(99_000, 5, r"C:\Work\added-document.txt", false).into(),
+    );
+    input.next_usn = Some(150);
+
+    let eager_path = directory.path().join("eager-200.idx");
+    let (_, eager_allocations) = crate::mft::allocation_probe::measure(|| {
+        let eager = super::super::compact_snapshot(&input);
+        persist_snapshot(&eager, &eager_path).expect("eager persist");
+    });
+
+    let streamed_path = directory.path().join("streamed-200.idx");
+    let (_, streamed_allocations) = crate::mft::allocation_probe::measure(|| {
+        let mut shell = MftSnapshot::compaction_shell(&input);
+        assert!(shell.search_data.is_none());
+        persist_snapshot(&shell, &streamed_path).expect("streaming persist");
+        shell.set_cache_path(streamed_path.clone());
+    });
+
+    assert_eq!(
+        fs::read(&eager_path).expect("eager bytes"),
+        fs::read(&streamed_path).expect("streamed bytes")
+    );
+    assert!(
+        eager_allocations.requested_bytes
+            >= streamed_allocations.requested_bytes + rows * std::mem::size_of::<MftEntry>(),
+        "streaming compaction must eliminate MftEntry cloning and throwaway BaseSearchData allocations: eager={eager_allocations:?} streamed={streamed_allocations:?}"
+    );
+    assert!(
+        eager_allocations.peak_bytes
+            >= streamed_allocations.peak_bytes + rows * std::mem::size_of::<MftEntry>() / 2,
+        "streaming compaction must sharply reduce peak temporary memory: eager={eager_allocations:?} streamed={streamed_allocations:?}"
+    );
+}

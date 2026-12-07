@@ -355,4 +355,53 @@ internal static class ArchiveJobTests {
             Console.WriteLine("EMPTY-DIRECTORY no-output cases=6 preparation=3 terminal-guards=3");
         }finally{Directory.Delete(root,true);}
     }
+
+    internal static async Task ProductionJobsAdmitUnlimitedTimeoutAndPreserveFixtureOverride()
+    {
+        var root = Package();
+        try {
+            var source = Path.Combine(root, "input.txt"); File.WriteAllText(source, "hello-timeout-0");
+            var output = Path.Combine(root, "out"); Directory.CreateDirectory(output);
+
+            // 1. Direct non-Job ArchiveWorkerRunner still rejects TimeoutMs == 0.
+            var rejected = new List<ArchiveWorkerEvent>();
+            using (var directRunner = ArchiveWorkerRunner.ForPackage(rejected.Add)) {
+                Check(!directRunner.Start(new(Guid.NewGuid(), "create_zip", source, 0,
+                    new { max_entries = 100 }, OutputRoot: output, CreateName: "direct.zip",
+                    CompressionLevel: "normal", TimeoutMs: 0, ZipOptions: new("deflate", "none"))),
+                    "non-Job direct worker must still reject TimeoutMs == 0");
+                Check(rejected.Single().Category == "invalid_request", "direct TimeoutMs == 0 rejected as invalid_request");
+            }
+
+            // 2. Production ArchiveJobSession admits create_7z and test with TimeoutMs == 0 (no 30s hard kill).
+            await using var jobs = ArchiveJobSession.ForOwnedTestPackage(root);
+            var createCmd = Start(new() {
+                Kind = "create", Paths = [source], Destination = output, Codepage = 0, Limits = new(),
+                Create = new() { Format = "seven_z", Level = "fast", Name = "created.7z", StripSingleRoot = false, TestAfterCreate = false, ExcludePatterns = [] }
+            });
+            Check(jobs.Dispatch(Wire(createCmd)).Success, "production create_7z admitted with TimeoutMs == 0");
+            var createTerminal = await Finish(jobs);
+            Check(createTerminal.Outcome == "succeeded" && createTerminal.FilesCommitted == 1 && createTerminal.CleanupComplete,
+                $"production create_7z succeeded: outcome={createTerminal.Outcome} code={createTerminal.Code}");
+
+            var createdArchive = Path.Combine(output, "created.7z");
+            var testCmd = Start(new() {
+                Kind = "test", Paths = [createdArchive], Codepage = 0, Limits = new()
+            });
+            Check(jobs.Dispatch(Wire(testCmd)).Success, "production test admitted with TimeoutMs == 0");
+            var testTerminal = await Finish(jobs);
+            Check(testTerminal.Outcome == "succeeded" && testTerminal.FilesVerified == 1 && testTerminal.CleanupComplete,
+                $"production test succeeded: outcome={testTerminal.Outcome} code={testTerminal.Code}");
+
+            // 3. ConfigureControlFixture still overrides TimeoutMs for short-timeout test fixtures.
+            await using var fixtureJobs = ArchiveJobSession.ForOwnedTestPackage(root);
+            fixtureJobs.ConfigureControlFixture(15000);
+            var secondTest = Start(new() {
+                Kind = "test", Paths = [createdArchive], Codepage = 0, Limits = new()
+            });
+            Check(fixtureJobs.Dispatch(Wire(secondTest)).Success, "fixture-overridden timeout job admitted");
+            var secondTerminal = await Finish(fixtureJobs);
+            Check(secondTerminal.Outcome == "succeeded" && secondTerminal.CleanupComplete, "fixture-overridden timeout job completed");
+        } finally { Directory.Delete(root, true); }
+    }
 }

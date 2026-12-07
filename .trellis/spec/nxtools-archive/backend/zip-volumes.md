@@ -44,9 +44,10 @@ Ordinary ZIP edits use immutable source/revision/entry IDs, not visible row indi
 central extras, attributes, comments, encryption headers/data/descriptors and unchanged raw names
 remain exact. Rename rewrites name/UTF8/Unicode-CRC and relocation rewrites disk/offset/ZIP64 fields.
 Known safe extras have a finite allowlist; unknown potentially dependent structures, SFX, application
-containers, damaged and split archives reject before native edits. Add uses original plain Deflate
-writer (Stored directory records), explicitly disclosed in the existing form; no automatic new-entry
-encryption. Existing encrypted entries retain original encoded records. Source MOTW/ordinary DOS
+containers, damaged and split archives reject before native edits. Add uses Deflate for plain
+ZIPs and AES-256 with the archive password for encrypted ZIPs (Stored unencrypted directory
+records), preserving source DOS last_modified_time and explicitly disclosing this in the form.
+Existing encrypted entries retain original encoded records. Source MOTW/ordinary DOS
 bits use the existing native owner; no arbitrary ADS/ACL/filesystem-flag preservation claim.
 
 Edit-only source FILE handoff follows approved contract: complete verified candidate -> all worker

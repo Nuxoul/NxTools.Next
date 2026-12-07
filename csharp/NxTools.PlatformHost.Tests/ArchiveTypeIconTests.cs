@@ -1,3 +1,6 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using NxTools.PlatformHost.Protocol;
 using NxTools.PlatformHost.Windows;
 
@@ -83,15 +86,13 @@ internal static class ArchiveTypeIconTests
                         value => ShellIconExtractor.Extract(value, CancellationToken.None, cache));
                     Assert(large.Success && large.Data is not null, "High-resolution type query returns PNG.");
                     using var imageStream = File.OpenRead(large.Data!);
-                    var image = new System.Windows.Media.Imaging.PngBitmapDecoder(imageStream,
-                        System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-                        System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames[0];
-                    Assert(image.PixelWidth >= size && image.PixelHeight >= size,
-                        $"Requested {size}px type icon must not enlarge a {image.PixelWidth}x{image.PixelHeight}px Shell bitmap.");
+                    using var image = System.Drawing.Image.FromStream(imageStream, false, true);
+                    Assert(image.Width >= size && image.Height >= size,
+                        $"Requested {size}px type icon must not enlarge a {image.Width}x{image.Height}px Shell bitmap.");
                     if (target == "nxtools-file-type:.zip" && size == 96)
                         Assert(large.Data != legacyPath, "Large Shell icons must not reuse the legacy low-resolution cache key.");
-                    Assert(image.PixelWidth <= 256 && image.PixelHeight <= 256, "Native icon pixels remain bounded.");
-                    Console.WriteLine($"ICON requested={size} actual={image.PixelWidth}x{image.PixelHeight}");
+                    Assert(image.Width <= 256 && image.Height <= 256, "Native icon pixels remain bounded.");
+                    Console.WriteLine($"ICON requested={size} actual={image.Width}x{image.Height}");
                     var reused = ShellIconExtractor.ExtractOnSta(largeCommand,
                         value => ShellIconExtractor.Extract(value, CancellationToken.None, cache));
                     Assert(reused.Success && reused.Data == large.Data, "Large type icons reuse their bounded cache entry.");
@@ -154,10 +155,8 @@ internal static class ArchiveTypeIconTests
             var recovered = ExtractWith(new IconCache(root));
             Assert(recovered.Success && recovered.Data == first.Data, "A corrupt cached PNG must be rebuilt in the same request.");
             using var stream = File.OpenRead(recovered.Data!);
-            var image = new System.Windows.Media.Imaging.PngBitmapDecoder(stream,
-                System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-                System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames[0];
-            Assert(image.PixelWidth >= 48 && image.PixelHeight >= 48, "Recovered cache must contain real native icon pixels.");
+            using var image = System.Drawing.Image.FromStream(stream, false, true);
+            Assert(image.Width >= 48 && image.Height >= 48, "Recovered cache must contain real native icon pixels.");
         }
         finally
         {
@@ -191,10 +190,8 @@ internal static class ArchiveTypeIconTests
                     value => ShellIconExtractor.Extract(value, CancellationToken.None, cache));
                 Assert(result.Success && result.Data is not null, "Both executable type and completed executable must resolve.");
                 using var stream = File.OpenRead(result.Data!);
-                var image = new System.Windows.Media.Imaging.PngBitmapDecoder(stream,
-                    System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames[0];
-                Assert(image.PixelWidth > 0 && image.PixelHeight > 0, "Native executable icon must be a readable PNG.");
+                using var image = System.Drawing.Image.FromStream(stream, false, true);
+                Assert(image.Width > 0 && image.Height > 0, "Native executable icon must be a readable PNG.");
             }
         }
         finally
@@ -204,18 +201,25 @@ internal static class ArchiveTypeIconTests
         return Task.CompletedTask;
     }
 
+    private static Bitmap CreateBgra32Bitmap(byte[] pixels, int width, int height)
+    {
+        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try { Marshal.Copy(pixels, 0, data.Scan0, pixels.Length); }
+        finally { bitmap.UnlockBits(data); }
+        return bitmap;
+    }
+
     internal static Task SmallArtworkOnJumboCanvasUsesExtraLarge()
     {
         var pixels = new byte[256 * 256 * 4];
         for (var y = 3; y < 43; y++)
             for (var x = 4; x < 44; x++) pixels[(y * 256 + x) * 4 + 3] = 255;
-        var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(256, 256, 96, 96,
-            System.Windows.Media.PixelFormats.Bgra32, null, pixels, 256 * 4);
+        using var bitmap = CreateBgra32Bitmap(pixels, 256, 256);
         Assert(ShellIconExtractor.HasSmallArtworkOnJumboCanvas(bitmap),
             "256px icon with only 40px artwork must select the 48px image list.");
         pixels[(200 * 256 + 200) * 4 + 3] = 255;
-        var full = System.Windows.Media.Imaging.BitmapSource.Create(256, 256, 96, 96,
-            System.Windows.Media.PixelFormats.Bgra32, null, pixels, 256 * 4);
+        using var full = CreateBgra32Bitmap(pixels, 256, 256);
         Assert(!ShellIconExtractor.HasSmallArtworkOnJumboCanvas(full),
             "Artwork spanning more than 48px must retain the jumbo icon.");
         Assert(ShellIconExtractor.ImageListSizeFor(48) == 2,

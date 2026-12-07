@@ -144,6 +144,23 @@ impl LinkPanelView {
         self.arm_auto_hide(window_handle, cx);
     }
 
+    pub(crate) fn pause_auto_hide(&mut self) {
+        self.auto_hide_task = None;
+    }
+
+    pub(crate) fn sync_auto_hide(
+        &mut self,
+        hovered: bool,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered || self.expanded {
+            self.pause_auto_hide();
+        } else if self.auto_hide_task.is_none() {
+            self.arm_auto_hide(window_handle, cx);
+        }
+    }
+
     /// The window closes ITSELF after the dwell time. Every app-side close
     /// went through an entity update; when the stored handle went stale the
     /// removal silently failed and the visible window leaked forever — the
@@ -152,6 +169,10 @@ impl LinkPanelView {
     /// owning Window (Context cannot reach it), so construction sites pass
     /// it in.
     pub(crate) fn arm_auto_hide(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        if self.expanded {
+            self.auto_hide_task = None;
+            return;
+        }
         let dwell = std::time::Duration::from_millis(self.auto_hide_ms);
         // Dropping the previous task retires its capture before arming the next
         // dwell; an earlier timer must never close a restaged generation.
@@ -173,7 +194,19 @@ impl Render for LinkPanelView {
             1
         };
         let needs_expander = self.links.len() > 1 && !self.expanded;
+        let hovered_cell = window
+            .use_keyed_state("link-panel-hovered", cx, |_, _| {
+                std::rc::Rc::new(std::cell::Cell::new(false))
+            })
+            .read(cx)
+            .clone();
+        if hovered_cell.get() || self.expanded {
+            self.pause_auto_hide();
+        }
+        let hovered_for_cb = hovered_cell.clone();
+        let hovered_for_collapse = hovered_cell.clone();
         let mut container = div()
+            .id("link-panel-root")
             .debug_selector(|| "link-panel".into())
             .size_full()
             .bg(theme.surface)
@@ -183,7 +216,13 @@ impl Render for LinkPanelView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .py(px(SPACING_4));
+            .py(px(SPACING_4))
+            .on_hover(cx.listener(move |this, is_hovered: &bool, window, cx| {
+                let hovered = *is_hovered;
+                hovered_for_cb.set(hovered);
+                let handle = this.window_handle.unwrap_or_else(|| window.window_handle());
+                this.sync_auto_hide(hovered, handle, cx);
+            }));
         let mut rows = div().w_full().flex().flex_col();
         for (index, link) in self.links.iter().enumerate().take(visible_count) {
             let application = application.clone();
@@ -393,6 +432,7 @@ impl Render for LinkPanelView {
                     .mx(px(SPACING_4))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.expanded = true;
+                        this.pause_auto_hide();
                         let source = this.window_handle.unwrap_or_else(|| window.window_handle());
                         let total_rows = this.links.len();
                         let application = this.application.clone();
@@ -412,6 +452,7 @@ impl Render for LinkPanelView {
                     )),
             );
         }
+        let can_collapse = self.expanded && self.links.len() > 1;
         container = container.child(
             div()
                 .debug_selector(|| "link-panel-footer".into())
@@ -423,7 +464,40 @@ impl Render for LinkPanelView {
                     StatusBar::new()
                         .h_full()
                         .flex_none()
-                        .left(Label::new(format!("{} 个链接", self.links.len()))),
+                        .left(Label::new(format!("{} 个链接", self.links.len())))
+                        .when(can_collapse, |bar| {
+                            bar.right(
+                                Button::new("link-panel-collapse")
+                                    .debug_selector(|| "link-panel-collapse".into())
+                                    .ghost()
+                                    .xsmall()
+                                    .label("收起")
+                                    .accessibility_label("收起链接列表")
+                                    .on_click(cx.listener(move |this, _event, window, cx| {
+                                        this.expanded = false;
+                                        let source = this
+                                            .window_handle
+                                            .unwrap_or_else(|| window.window_handle());
+                                        this.sync_auto_hide(
+                                            hovered_for_collapse.get(),
+                                            source,
+                                            cx,
+                                        );
+                                        let total_rows = this.links.len();
+                                        let application = this.application.clone();
+                                        cx.defer(move |cx| {
+                                            if let Some(application) = application.upgrade() {
+                                                application.update(cx, |application, cx| {
+                                                    application.request_link_panel_collapse(
+                                                        source, total_rows, cx,
+                                                    );
+                                                });
+                                            }
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 ),
         );
         let _ = application;
@@ -542,6 +616,120 @@ mod tests {
                 DetectedLinkKind::LocalFile
             )
             .is_none()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hover_and_expanded_states_pause_auto_hide_and_resume_after_leave_and_collapse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Modifiers, point, size};
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::apply_component_theme);
+        cx.executor().allow_parking();
+        let executor = cx.executor();
+        let windows_before = cx.windows().len();
+
+        let (root_view, window) = cx.add_window_view(|window, cx| {
+            let handle = window.window_handle();
+            let view = cx.new(|cx| {
+                let mut view = LinkPanelView {
+                    links: vec![
+                        DetectedLinkRow {
+                            display: "https://example.com/1".into(),
+                            copy_value: "https://example.com/1".into(),
+                            kind: DetectedLinkKind::Web,
+                        },
+                        DetectedLinkRow {
+                            display: "https://example.com/2".into(),
+                            copy_value: "https://example.com/2".into(),
+                            kind: DetectedLinkKind::Web,
+                        },
+                    ],
+                    application: gpui_kit::WeakEntity::new_invalid(),
+                    expanded: false,
+                    auto_hide_ms: 200,
+                    window_handle: Some(handle),
+                    auto_hide_task: None,
+                };
+                view.arm_auto_hide(handle, cx);
+                view
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let panel_view = window.read(|cx| {
+            root_view
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<LinkPanelView>()
+                .expect("link panel view")
+        });
+        window.simulate_resize(size(px(LINK_PANEL_WIDTH), px(link_panel_height(2, false))));
+        window.refresh().expect("collapsed panel rendered");
+
+        // 1. Hovering inside pauses auto-hide well past the 200ms dwell.
+        let panel_bounds = window.debug_bounds("link-panel").expect("panel bounds");
+        window.simulate_mouse_move(panel_bounds.center(), None, Modifiers::default());
+        window.run_until_parked();
+        assert!(window.read(|cx| panel_view.read(cx).auto_hide_task.is_none()));
+        executor.advance_clock(std::time::Duration::from_millis(500));
+        window.run_until_parked();
+        assert_eq!(
+            window.read(|cx| cx.windows().len()),
+            windows_before + 1,
+            "hovered panel must remain open past dwell timeout"
+        );
+
+        // 2. Expanding keeps auto-hide paused even after pointer moves outside.
+        let expander = window
+            .debug_bounds("link-panel-expander")
+            .expect("expander bounds");
+        window.simulate_click(expander.center(), Modifiers::default());
+        window.simulate_resize(size(px(LINK_PANEL_WIDTH), px(link_panel_height(2, true))));
+        window.refresh().expect("expanded panel rendered");
+        window.simulate_mouse_move(
+            point(px(LINK_PANEL_WIDTH + 40.0), px(400.0)),
+            None,
+            Modifiers::default(),
+        );
+        window.run_until_parked();
+        executor.advance_clock(std::time::Duration::from_millis(500));
+        window.run_until_parked();
+        assert_eq!(
+            window.read(|cx| cx.windows().len()),
+            windows_before + 1,
+            "expanded panel must remain open even after pointer leaves"
+        );
+
+        // 3. Collapsing and leaving restarts the fresh dwell timer and closes cleanly.
+        let collapse = window
+            .debug_bounds("link-panel-collapse")
+            .expect("collapse button");
+        window.simulate_click(collapse.center(), Modifiers::default());
+        window.simulate_mouse_move(
+            point(px(LINK_PANEL_WIDTH + 40.0), px(400.0)),
+            None,
+            Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(window.read(|cx| !panel_view.read(cx).expanded));
+        assert!(window.read(|cx| panel_view.read(cx).auto_hide_task.is_some()));
+
+        executor.advance_clock(std::time::Duration::from_millis(120));
+        window.run_until_parked();
+        assert_eq!(
+            window.read(|cx| cx.windows().len()),
+            windows_before + 1,
+            "restarted timer must not fire before full dwell elapses"
+        );
+
+        executor.advance_clock(std::time::Duration::from_millis(120));
+        window.run_until_parked();
+        assert_eq!(
+            cx.windows().len(),
+            windows_before,
+            "unhovered collapsed panel closes once restarted dwell elapses"
         );
     }
 }

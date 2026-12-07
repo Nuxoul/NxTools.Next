@@ -245,16 +245,16 @@ internal static class ClipboardStagingTests
         internal readonly Channel<WindowsPlatformEvent> Events = Channel.CreateBounded<WindowsPlatformEvent>(1);
         internal readonly WindowsPlatformAdapter.EventWindow Window;
         internal Fixture(Func<ClipboardContentOperations, ClipboardContentOperations>? change = null, IPlatformLog? log = null,
-            ClipboardCaptureLimits? limits = null, long? publicationByteLimit = null)
+            ClipboardCaptureLimits? limits = null, long? publicationByteLimit = null, Func<uint>? sequence = null)
         {
             Run = ClipboardStagingDirectory.Create(Root, Environment.ProcessId);
             var content = new ClipboardContentOperations((_, _) => [], () => [], () => new System.Drawing.Bitmap(2, 2),
                 () => "fixture", ClipboardImageEncoding.SavePng, ClipboardNativeBuffers.WriteFile,
                 (uint _, out string? error) => { error = null; return null; });
             Window = new(Events.Writer, log ?? NullPlatformLog.Instance, new ClipboardCaptureOperations(
-                () => 0, () => 1, () => Source, (_, _) => { }, () => { }, () => { }), change?.Invoke(content) ?? content, Run, limits, publicationByteLimit);
+                () => 0, sequence ?? (() => 1u), () => Source, (_, _) => { }, () => { }, () => { }), change?.Invoke(content) ?? content, Run, limits, publicationByteLimit);
         }
-        internal void Capture() => Window.ReadClipboardContent(Source, 1);
+        internal void Capture(uint sequenceBefore = 1) => Window.ReadClipboardContent(Source, sequenceBefore);
         internal IEnumerable<string> PayloadFiles() => Directory.Exists(Run.DirectoryPath)
             ? Directory.EnumerateFiles(Run.DirectoryPath).Where(file => Path.GetExtension(file) is ".png" or ".bin") : [];
         public void Dispose()

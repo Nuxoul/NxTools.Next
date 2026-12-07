@@ -13,6 +13,11 @@ internal static class HelperIdentity
 {
     internal const string ExecutableName = "NxTools.ShellSelectionHelper.exe";
     internal const string DesktopExecutableName = "NxTools.exe";
+    internal const string Win11PackageName = "NxTools.Next.ShellContextMenu";
+    internal const string Win11PackagePublisher = "CN=NxTools";
+    internal const string Win11PackageFamilyName = "NxTools.Next.ShellContextMenu_8zn9ybdgdzx28";
+    internal const string Win11VerbId = "NxToolsArchiveMenu";
+    internal static readonly Guid RootCommandClsid = new("6B7A4F21-9D38-4E6B-A8B2-71C4E90D52F3");
 
     internal static readonly IReadOnlyDictionary<ShellVerb, Guid> VerbClasses = new Dictionary<ShellVerb, Guid>
     {
@@ -26,6 +31,23 @@ internal static class HelperIdentity
         [ShellVerb.CompressZip] = new("0E30B5E0-6767-4FFB-8198-D748035B3E6D"),
         [ShellVerb.CompressSevenZ] = new("55CCFF86-9D14-4750-9497-7A8D586A6402"),
     };
+
+    internal static bool TryVerbFromWireName(string wireName, out ShellVerb verb)
+    {
+        switch (wireName)
+        {
+            case "open": verb = ShellVerb.Open; return true;
+            case "extract_smart": verb = ShellVerb.ExtractSmart; return true;
+            case "extract_here": verb = ShellVerb.ExtractHere; return true;
+            case "extract_name": verb = ShellVerb.ExtractName; return true;
+            case "extract_dialog": verb = ShellVerb.ExtractDialog; return true;
+            case "test": verb = ShellVerb.Test; return true;
+            case "create": verb = ShellVerb.Compress; return true;
+            case "create_zip": verb = ShellVerb.CompressZip; return true;
+            case "create_7z": verb = ShellVerb.CompressSevenZ; return true;
+            default: verb = default; return false;
+        }
+    }
 
     /// <summary>Existing Desktop launch-ingress vocabulary; paths follow as separate argv items.</summary>
     internal static IReadOnlyList<string> IntentArguments(ShellVerb verb) => verb switch
@@ -221,6 +243,11 @@ internal static class LocalServer
                 if (hr < 0) throw new COMException("Class object registration failed.", hr);
                 cookies.Add(cookie);
             }
+            var rootId = HelperIdentity.RootCommandClsid;
+            hr = CoRegisterClassObject(ref rootId, new ArchiveSelectionClassFactory(ShellVerb.Compress, forwarder, log, lifetime, isRoot: true),
+                ClsctxLocalServer, RegclsMultipleUse | RegclsSuspended, out var rootCookie);
+            if (hr < 0) throw new COMException("Root class object registration failed.", hr);
+            cookies.Add(rootCookie);
             hr = CoResumeClassObjects();
             if (hr < 0) throw new COMException("Class object resume failed.", hr);
             log.Write("shell_selection.server_started", correlation, new Dictionary<string, object?> { ["classes"] = cookies.Count });
@@ -265,7 +292,7 @@ internal static class LocalServer
                 DispatchMessage(ref message);
             }
             // F-AC02: a held LockServer(true) is an activation exactly like a live object.
-            var held = lifetime.LiveObjects > 0 || lifetime.ServerLocks > 0;
+            var held = lifetime.LiveObjects > 0 || lifetime.LiveSubObjects > 0 || lifetime.ServerLocks > 0;
             if (held) activated = true;
             if (activated && wait == 0 && !held) return;
             if (!activated && DateTime.UtcNow >= deadline) return;

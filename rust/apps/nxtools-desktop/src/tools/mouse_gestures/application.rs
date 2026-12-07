@@ -4,7 +4,7 @@
 
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use gpui_kit::{AnyWindowHandle, Context, WeakEntity};
+use gpui_kit::{AnyWindowHandle, Context, Subscription, WeakEntity};
 use nxtools_core::{
     AppConfig, AppGestureProfile, GestureAction, GestureBuiltinAction, GestureTriggerButton,
     GestureWindowOperation, MouseGesturesSettings, default_mouse_gesture_bindings,
@@ -58,7 +58,9 @@ pub(crate) struct MouseGesturesApplication {
     last_committed_session: Option<Uuid>,
     hud: Option<HudSurface>,
     hud_opening: bool,
+    hud_generation: u64,
     pending_hud: Option<(HudContent, HudPlacement)>,
+    _quit_subscription: Option<Subscription>,
     clipboard: WeakEntity<ClipboardApplication>,
     quick_launch: WeakEntity<QuickLaunchApplication>,
     pending_pick: Option<PendingScenePick>,
@@ -88,7 +90,9 @@ impl MouseGesturesApplication {
             last_committed_session: None,
             hud: None,
             hud_opening: false,
+            hud_generation: 0,
             pending_hud: None,
+            _quit_subscription: None,
             clipboard,
             quick_launch,
             pending_pick: None,
@@ -132,6 +136,12 @@ impl MouseGesturesApplication {
     }
 
     pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
+        if self._quit_subscription.is_none() {
+            self._quit_subscription = Some(cx.on_app_quit(|owner, cx| {
+                owner.destroy_hud(cx);
+                async {}
+            }));
+        }
         self.sync_native_configuration(cx);
     }
 
@@ -145,7 +155,7 @@ impl MouseGesturesApplication {
             self.paused = false;
             self.active_session = None;
             self.active_trail.clear();
-            self.hide_hud(cx);
+            self.destroy_hud(cx);
         }
         self.save_settings(next, Uuid::new_v4(), cx);
     }
@@ -258,7 +268,7 @@ impl MouseGesturesApplication {
                             owner.paused = false;
                             owner.active_session = None;
                             owner.active_trail.clear();
-                            owner.hide_hud(cx);
+                            owner.destroy_hud(cx);
                         }
                         owner.sync_native_configuration(cx);
                         owner.last_edit = Some((correlation, true));
@@ -366,7 +376,7 @@ impl MouseGesturesApplication {
             PlatformNotification::Disconnected { .. } => {
                 self.active_session = None;
                 self.active_trail.clear();
-                self.hide_hud(cx);
+                self.destroy_hud(cx);
                 if let Some(pick) = self.pending_pick.take() {
                     let window = pick.overlay.window;
                     cx.defer(move |cx| {
@@ -417,7 +427,12 @@ impl MouseGesturesApplication {
     fn handle_gesture_event(&mut self, event: MouseGestureEvent, cx: &mut Context<Self>) {
         match event.phase {
             MouseGesturePhase::Started | MouseGesturePhase::Trail | MouseGesturePhase::Updated => {
-                if !self.settings.enabled || self.paused {
+                if !self.settings.enabled {
+                    self.active_trail.clear();
+                    self.destroy_hud(cx);
+                    return;
+                }
+                if self.paused {
                     self.active_trail.clear();
                     self.hide_hud(cx);
                     return;
@@ -770,6 +785,9 @@ impl MouseGesturesApplication {
         placement: HudPlacement,
         cx: &mut Context<Self>,
     ) {
+        if !self.settings.enabled || self.paused {
+            return;
+        }
         if let Some(hud) = self.hud.as_mut() {
             self.pending_hud = None;
             let platform = Rc::clone(&self.platform);
@@ -782,26 +800,40 @@ impl MouseGesturesApplication {
             return;
         }
         self.hud_opening = true;
+        let generation = self.hud_generation;
         let owner = cx.entity().downgrade();
         let session = self.active_session;
         cx.defer(move |cx| {
             let opened = HudSurface::open(cx);
             let _ = owner.update(cx, |owner, cx| {
+                if owner.hud_generation != generation {
+                    if let Ok(surface) = opened {
+                        surface.destroy(&owner.platform, cx);
+                    }
+                    return;
+                }
                 owner.hud_opening = false;
                 let Ok(mut surface) = opened else {
                     owner.pending_hud = None;
                     return;
                 };
-                if owner.active_session == session
+                if owner.settings.enabled
+                    && !owner.paused
+                    && owner.active_session == session
                     && owner.active_session.is_some()
                     && let Some((latest_content, latest_placement)) = owner.pending_hud.take()
                 {
                     let platform = Rc::clone(&owner.platform);
                     surface.show_or_update(latest_content, latest_placement, &platform, cx);
+                    owner.hud = Some(surface);
                 } else {
                     owner.pending_hud = None;
+                    if owner.settings.enabled {
+                        owner.hud = Some(surface);
+                    } else {
+                        surface.destroy(&owner.platform, cx);
+                    }
                 }
-                owner.hud = Some(surface);
             });
         });
     }
@@ -811,6 +843,16 @@ impl MouseGesturesApplication {
         if let Some(hud) = self.hud.as_mut() {
             let platform = Rc::clone(&self.platform);
             hud.hide(&platform, cx);
+        }
+    }
+
+    fn destroy_hud(&mut self, cx: &mut Context<Self>) {
+        self.hud_generation = self.hud_generation.wrapping_add(1);
+        self.hud_opening = false;
+        self.pending_hud = None;
+        if let Some(hud) = self.hud.take() {
+            let platform = Rc::clone(&self.platform);
+            hud.destroy(&platform, cx);
         }
     }
 

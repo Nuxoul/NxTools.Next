@@ -19,6 +19,7 @@ internal static class NativeUiaCom
     internal static readonly Guid AutomationId = new("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee");
     internal static readonly Guid Automation2Id = new("34723aff-0c9d-49d0-9896-7ab52df8cd8a");
     internal static readonly Guid ValuePatternId = new("a94cd8b1-0844-4cd6-9d2d-640537ab39e9");
+    internal static readonly Guid ExpandCollapsePatternId = new("619be086-1f4e-4ee4-bafa-210128738730");
     internal static readonly Guid TextPatternId = new("32eba289-3583-42c9-9c59-3b6d9a1e9b6a");
 
     internal static T Method<T>(nint pointer, int slot) where T : Delegate =>
@@ -53,6 +54,8 @@ internal static class NativeUiaCom
         return pointer == 0 ? null : pointer;
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    internal delegate int NoArg(nint self);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int NoArgOut(nint self, out nint result);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -94,6 +97,14 @@ internal static class NativeUiaCom
     internal static extern void SysFreeString(nint value);
     [DllImport("oleaut32.dll", ExactSpelling = true)]
     internal static extern uint SysStringLen(nint value);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayGetLBound(nint array, uint dimension, out int lBound);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayGetUBound(nint array, uint dimension, out int uBound);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayGetElement(nint array, ref int index, out int element);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayDestroy(nint array);
 }
 
 // 24-byte x64 VARIANT: vt at offset 0; the BSTR union arm at offset 8.
@@ -178,16 +189,22 @@ internal sealed class NativeUiAutomation : IDisposable
         return new NativeUiaTreeWalker(NativeUiaCom.Required(hr, walker));
     }
 
-    internal NativeUiaCondition AutomationIdCondition(string id)
+    internal NativeUiaCondition AutomationIdCondition(string id) => StringPropertyCondition(30011, id);
+
+    internal NativeUiaCondition ClassNameCondition(string className) => StringPropertyCondition(30012, className);
+
+    internal NativeUiaCondition NameCondition(string name) => StringPropertyCondition(30005, name);
+
+    private NativeUiaCondition StringPropertyCondition(int propertyId, string value)
     {
-        ArgumentNullException.ThrowIfNull(id);
-        var bstr = Marshal.StringToBSTR(id);
+        ArgumentNullException.ThrowIfNull(value);
+        var bstr = Marshal.StringToBSTR(value);
         var variant = new NativeUiaVariant { Type = 8, Bstr = bstr }; // VT_BSTR
         try
         {
             var client = Client;
             var hr = NativeUiaCom.Method<NativeUiaCom.PropertyCondition>(client, 23)(
-                client, 30011, variant, out var condition);
+                client, propertyId, variant, out var condition);
             return new NativeUiaCondition(NativeUiaCom.Required(hr, condition));
         }
         finally
@@ -329,6 +346,75 @@ internal sealed class NativeUiaElement(nint ownedPointer) : NativeUiaReference(o
         }
     }
 
+    internal int ControlType
+    {
+        get
+        {
+            var pointer = Handle;
+            NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(pointer, 21)(pointer, out var controlType));
+            return controlType;
+        }
+    }
+
+    internal string Name
+    {
+        get
+        {
+            var pointer = Handle;
+            var hr = NativeUiaCom.Method<NativeUiaCom.NoArgOut>(pointer, 23)(pointer, out var bstr);
+            try
+            {
+                NativeUiaCom.Check(hr);
+                return bstr == 0 ? string.Empty : Marshal.PtrToStringBSTR(bstr);
+            }
+            finally
+            {
+                if (bstr != 0) NativeUiaCom.SysFreeString(bstr);
+            }
+        }
+    }
+
+    internal bool IsKeyboardFocusable
+    {
+        get
+        {
+            var pointer = Handle;
+            NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(pointer, 27)(pointer, out var focusable));
+            return focusable != 0;
+        }
+    }
+
+    internal int[]? RuntimeId()
+    {
+        var pointer = Handle;
+        var hr = NativeUiaCom.Method<NativeUiaCom.NoArgOut>(pointer, 4)(pointer, out var array);
+        if (hr < 0 || array == 0)
+        {
+            if (array != 0) _ = NativeUiaCom.SafeArrayDestroy(array);
+            if (hr is NativeUiaCom.ElementNotAvailable or NativeUiaCom.NotSupported) return null;
+            NativeUiaCom.Check(hr);
+            return null;
+        }
+        try
+        {
+            NativeUiaCom.Check(NativeUiaCom.SafeArrayGetLBound(array, 1, out var lower));
+            NativeUiaCom.Check(NativeUiaCom.SafeArrayGetUBound(array, 1, out var upper));
+            var count = upper - lower + 1;
+            if (count <= 0 || count > 64) return null;
+            var id = new int[count];
+            for (var i = 0; i < count; i++)
+            {
+                var index = lower + i;
+                NativeUiaCom.Check(NativeUiaCom.SafeArrayGetElement(array, ref index, out id[i]));
+            }
+            return id;
+        }
+        finally
+        {
+            _ = NativeUiaCom.SafeArrayDestroy(array);
+        }
+    }
+
     internal NativeUiaElement Clone()
     {
         var pointer = Handle;
@@ -336,11 +422,11 @@ internal sealed class NativeUiaElement(nint ownedPointer) : NativeUiaReference(o
         return new NativeUiaElement(pointer);
     }
 
-    internal NativeUiaElement? FindFirst(NativeUiaCondition condition)
+    internal NativeUiaElement? FindFirst(NativeUiaCondition condition, int treeScope = 7)
     {
         var pointer = Handle;
         var hr = NativeUiaCom.Method<NativeUiaCom.ScopeConditionOut>(pointer, 5)(
-            pointer, 7, condition.Handle, out var found); // TreeScope_Subtree
+            pointer, treeScope, condition.Handle, out var found);
         var owned = NativeUiaCom.Optional(hr, found);
         return owned is nint element ? new NativeUiaElement(element) : null;
     }
@@ -381,6 +467,34 @@ internal sealed class NativeUiaElement(nint ownedPointer) : NativeUiaReference(o
             NativeUiaCom.Check(hr);
         }
         return pattern == 0 ? null : new NativeUiaValuePattern(pattern);
+    }
+
+    internal NativeUiaExpandCollapsePattern? ExpandCollapsePattern()
+    {
+        var pointer = Handle;
+        var iid = NativeUiaCom.ExpandCollapsePatternId;
+        var hr = NativeUiaCom.Method<NativeUiaCom.PatternAs>(pointer, 14)(
+            pointer, 10005, ref iid, out var pattern); // UIA_ExpandCollapsePatternId
+        if (hr is NativeUiaCom.NotSupported or NativeUiaCom.NoInterface)
+        {
+            if (pattern != 0) Marshal.Release(pattern);
+            return null;
+        }
+        if (hr < 0)
+        {
+            if (pattern != 0) Marshal.Release(pattern);
+            NativeUiaCom.Check(hr);
+        }
+        return pattern == 0 ? null : new NativeUiaExpandCollapsePattern(pattern);
+    }
+}
+
+internal sealed class NativeUiaExpandCollapsePattern(nint ownedPointer) : NativeUiaReference(ownedPointer)
+{
+    internal void Expand()
+    {
+        var pointer = Handle;
+        NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.NoArg>(pointer, 3)(pointer));
     }
 }
 

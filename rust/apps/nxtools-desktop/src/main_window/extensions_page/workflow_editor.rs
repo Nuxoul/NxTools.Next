@@ -53,6 +53,13 @@ use procedure::ProcedureMenu;
 use trial::Trial;
 
 #[derive(Clone)]
+pub(super) struct StarterSeed {
+    pub(super) handler: Handler,
+    pub(super) name: String,
+    pub(super) description: String,
+}
+
+#[derive(Clone)]
 pub(super) struct EditorRunRequest {
     pub definition: WorkflowDefinition,
     pub input: WorkflowInput,
@@ -115,9 +122,10 @@ pub(in crate::main_window) struct WorkflowEditor {
     scroll: ScrollHandle,
     anchor: Option<Uuid>,
     menu: Option<ProcedureMenu>,
-    dialog_open: bool,
+    pub(super) dialog_open: bool,
     trial: Option<Trial>,
     saved: Snapshot,
+    seeded_unpersisted: bool,
     pending_save: Option<(u64, Snapshot)>,
     operation_error: Option<String>,
     validation_error: Option<String>,
@@ -152,6 +160,18 @@ impl WorkflowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_seed(application, package, handler_id, None, window, cx)
+    }
+
+    pub(super) fn new_with_seed(
+        application: Entity<ExtensionApplication>,
+        package: Option<InstalledPackage>,
+        handler_id: Option<String>,
+        starter: Option<StarterSeed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let seeded_unpersisted = package.is_none() && starter.is_some();
         let (package_id, expected_hash, saved) = if let Some(package) = package {
             let manifest = package.manifest;
             let handler = manifest
@@ -171,6 +191,21 @@ impl WorkflowEditor {
                     definition,
                     name: manifest.name,
                     description: manifest.description,
+                    handler,
+                    selection: Vec::new(),
+                },
+            )
+        } else if let Some(seed) = starter {
+            let mut handler = seed.handler;
+            handler.id = format!("starter-{}", Uuid::new_v4().simple());
+            let definition = workflow(&handler.action).cloned().unwrap_or_default();
+            (
+                format!("workflow.{}", Uuid::new_v4().simple()),
+                None,
+                Snapshot {
+                    definition,
+                    name: seed.name,
+                    description: seed.description,
                     handler,
                     selection: Vec::new(),
                 },
@@ -241,6 +276,7 @@ impl WorkflowEditor {
             dialog_open: false,
             trial: None,
             saved,
+            seeded_unpersisted,
             pending_save: None,
             operation_error: None,
             validation_error,
@@ -295,12 +331,13 @@ impl WorkflowEditor {
         self.trial.as_ref().is_some_and(|trial| trial.active)
     }
 
-    fn locked(&self) -> bool {
+    pub(super) fn locked(&self) -> bool {
         self.running() || self.pending_save.is_some()
     }
 
     fn dirty(&self, cx: &App) -> bool {
-        self.definition() != &self.saved.definition
+        self.seeded_unpersisted
+            || self.definition() != &self.saved.definition
             || self.name.read(cx).value().trim() != self.saved.name
             || self.description.read(cx).value().as_ref() != self.saved.description
             || self.current_handler() != self.saved.handler
@@ -376,14 +413,57 @@ impl WorkflowEditor {
         (reads, writes)
     }
 
+    pub(super) fn apply_starter_template(
+        &mut self,
+        mut template: Handler,
+        name: String,
+        description: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locked() {
+            return;
+        }
+        let Some(definition) = workflow(&template.action).cloned() else {
+            return;
+        };
+        self.checkpoint = self.snapshot(cx);
+        if self.expected_hash.is_some() {
+            template.id = self.registration.id.clone();
+        } else {
+            template.id = format!("starter-{}", Uuid::new_v4().simple());
+        }
+        self.registration = template;
+        self.draft = WorkflowDraft::new(definition);
+        self.inline_step = None;
+        self.inspector_mode = InspectorMode::Entry;
+        self.name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.description
+            .update(cx, |input, cx| input.set_value(description, window, cx));
+        self.changed(cx);
+    }
+
     pub(super) fn variable_usage_counts(&self, variable_id: Uuid) -> (usize, usize) {
+        use nxtools_extensions::workflow::{TextBinding, ValueBinding};
         let mut reads = 0;
         let mut writes = 0;
-        for step in &self.definition().steps {
+        let definition = self.definition();
+        for step in &definition.steps {
             let (r, w) = Self::step_uses_variable(step, variable_id);
             reads += usize::from(r);
             writes += usize::from(w);
         }
+        let result_reads = definition.result.bindings().into_iter().any(|binding| {
+            matches!(binding, TextBinding::Variable { variable_id: id } if *id == variable_id)
+        }) || definition
+            .result
+            .value_bindings()
+            .into_iter()
+            .any(|binding| {
+                matches!(binding, ValueBinding::Variable { variable_id: id } if *id == variable_id)
+            });
+        reads += usize::from(result_reads);
         (reads, writes)
     }
 
@@ -605,6 +685,7 @@ impl WorkflowEditor {
             if let Some(package) = package {
                 self.expected_hash = Some(package.content_hash.clone());
                 self.saved = submitted;
+                self.seeded_unpersisted = false;
                 self.operation_error =
                     (!applied).then(|| "已写入配置，但扩展运行时未能应用。".into());
                 return;
@@ -672,29 +753,29 @@ fn input(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState>
     cx.new(|cx| InputState::new(window, cx).default_value(value))
 }
 
-fn error_message(definition: &WorkflowDefinition, error: WorkflowError) -> String {
+fn effect_error_message(
+    code: nxtools_extensions::workflow::WorkflowEffectErrorCode,
+) -> &'static str {
+    use nxtools_extensions::workflow::WorkflowEffectErrorCode as Effect;
+    match code {
+        Effect::Unavailable => "当前操作不可用，请检查对应功能是否已就绪",
+        Effect::Busy => "操作正忙，请稍后重试",
+        Effect::TimedOut => "操作超时，请稍后重试",
+        Effect::Cancelled => "操作已取消",
+        Effect::SourceUnavailable => "源记录或目标对象已不存在",
+        Effect::EmptySelection => "未选择任何内容",
+        Effect::Rejected => "输入内容不符合要求，已被拒绝",
+        Effect::NativeFailed => "系统执行失败，请重试",
+        Effect::StorageFailed => "保存结果失败，请检查存储后重试",
+        Effect::Failed => "执行失败，请重试",
+    }
+}
+
+pub(super) fn error_code_message(
+    code: nxtools_extensions::workflow::WorkflowErrorCode,
+) -> SharedString {
     use nxtools_extensions::workflow::WorkflowErrorCode as Code;
-    let step = error.step_id.and_then(|id| {
-        definition
-            .steps
-            .iter()
-            .enumerate()
-            .find(|(_, step)| step.id == id)
-    });
-    let field = match error.field {
-        Some("text") => "文本",
-        Some("message") => "消息",
-        Some("title") => "标题",
-        Some("find") => "查找文字",
-        Some("replace") => "替换文字",
-        Some("name") => "步骤名称",
-        Some("comment") => "备注",
-        Some("steps") => "步骤",
-        Some("version") => "版本",
-        Some("id") => "步骤标识",
-        Some(_) | None => "操作",
-    };
-    let reason: SharedString = match error.code {
+    match code {
         Code::UnsupportedVersion => "不支持此版本".into(),
         Code::TooManySteps => "最多可添加 64 个步骤".into(),
         Code::DuplicateStepId => "步骤标识重复".into(),
@@ -706,7 +787,7 @@ fn error_message(definition: &WorkflowDefinition, error: WorkflowError) -> Strin
         Code::TextTooLarge => "超出文本长度限制".into(),
         Code::BlankText => "不能只包含空白".into(),
         Code::NulText => "不能包含空字符".into(),
-        Code::Effect(code) => code.to_string().into(),
+        Code::Effect(code) => effect_error_message(code).into(),
         Code::ProducerNotExecuted => {
             "引用的步骤在本次分支或循环中未执行，请改用有默认值的变量".into()
         }
@@ -733,7 +814,31 @@ fn error_message(definition: &WorkflowDefinition, error: WorkflowError) -> Strin
         Code::IncompatibleAction => "此操作不适用于当前入口".into(),
         Code::IncompatibleResult => "业务结果不适用于当前入口".into(),
         Code::InvalidResult => "业务结果无效，请检查必填项与类型".into(),
+    }
+}
+
+fn error_message(definition: &WorkflowDefinition, error: WorkflowError) -> String {
+    let step = error.step_id.and_then(|id| {
+        definition
+            .steps
+            .iter()
+            .enumerate()
+            .find(|(_, step)| step.id == id)
+    });
+    let field = match error.field {
+        Some("text") => "文本",
+        Some("message") => "消息",
+        Some("title") => "标题",
+        Some("find") => "查找文字",
+        Some("replace") => "替换文字",
+        Some("name") => "步骤名称",
+        Some("comment") => "备注",
+        Some("steps") => "步骤",
+        Some("version") => "版本",
+        Some("id") => "步骤标识",
+        Some(_) | None => "操作",
     };
+    let reason = error_code_message(error.code);
     let native = error
         .native_code
         .map_or(String::new(), |code| format!("（系统错误 {code}）"));

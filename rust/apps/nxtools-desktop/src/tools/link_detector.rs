@@ -32,6 +32,11 @@ pub(crate) struct DetectedLink {
 }
 
 const MAX_CANDIDATES: usize = 128;
+const UNC_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
+const MAX_INFLIGHT_UNC_PROBES: usize = 4;
+
+static INFLIGHT_UNC_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Copy)]
 enum TargetSource {
@@ -42,14 +47,124 @@ enum TargetSource {
     WholePath,
 }
 
+fn probe_local_metadata(path: &str) -> Option<DetectedLinkKind> {
+    let metadata = std::path::Path::new(path).metadata().ok()?;
+    Some(if metadata.is_dir() {
+        DetectedLinkKind::LocalDirectory
+    } else {
+        DetectedLinkKind::LocalFile
+    })
+}
+
+fn unc_server_key(path: &str) -> Option<String> {
+    let rest = if path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        &path[8..]
+    } else {
+        path.strip_prefix("\\\\")?
+    };
+    let server = rest.split(['\\', '/']).next()?;
+    (!server.is_empty()).then(|| server.to_ascii_lowercase())
+}
+
+struct UncProbeGuard;
+
+impl Drop for UncProbeGuard {
+    fn drop(&mut self) {
+        INFLIGHT_UNC_PROBES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_unc_probe_slot() -> Option<UncProbeGuard> {
+    let mut current = INFLIGHT_UNC_PROBES.load(std::sync::atomic::Ordering::Acquire);
+    while current < MAX_INFLIGHT_UNC_PROBES {
+        match INFLIGHT_UNC_PROBES.compare_exchange_weak(
+            current,
+            current + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(UncProbeGuard),
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
+
+fn probe_unc_bounded(
+    path: &str,
+    timeout: std::time::Duration,
+    probe: impl FnOnce(&str) -> Option<DetectedLinkKind> + Send + 'static,
+) -> Result<Option<DetectedLinkKind>, ()> {
+    let Some(guard) = try_acquire_unc_probe_slot() else {
+        tracing::warn!(
+            event = "tools.link_detector.unc_probe_saturated",
+            max_inflight = MAX_INFLIGHT_UNC_PROBES,
+            "skipping UNC metadata probe while previous probes are still blocked"
+        );
+        return Err(());
+    };
+    let owned = path.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("link-unc-probe".into())
+        .spawn(move || {
+            let _guard = guard;
+            let result = probe(&owned);
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return Err(());
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(kind) => Ok(kind),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!(
+                event = "tools.link_detector.unc_probe_timeout",
+                timeout_ms = timeout.as_millis() as u64,
+                inflight = INFLIGHT_UNC_PROBES.load(std::sync::atomic::Ordering::Acquire),
+                "UNC metadata probe timed out; skipping offline share"
+            );
+            Err(())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+    }
+}
+
 pub(crate) fn detect_links(text: &str) -> Vec<DetectedLink> {
+    detect_links_with_unc_probe_budget(text, UNC_PROBE_TIMEOUT, probe_local_metadata)
+}
+
+pub(crate) fn detect_links_with_unc_probe_budget(
+    text: &str,
+    unc_timeout: std::time::Duration,
+    probe: impl Fn(&str) -> Option<DetectedLinkKind> + Send + Sync + Clone + 'static,
+) -> Vec<DetectedLink> {
+    let mut timed_out_servers = std::collections::HashSet::new();
     detect_links_with_path_kind(text, |path| {
-        let metadata = std::path::Path::new(path).metadata().ok()?;
-        Some(if metadata.is_dir() {
-            DetectedLinkKind::LocalDirectory
+        if looks_like_unc_path(path) {
+            let server = unc_server_key(path);
+            if server
+                .as_ref()
+                .is_some_and(|host| timed_out_servers.contains(host))
+            {
+                return None;
+            }
+            let probe = probe.clone();
+            match probe_unc_bounded(path, unc_timeout, move |target| probe(target)) {
+                Ok(kind) => kind,
+                Err(()) => {
+                    if let Some(host) = server {
+                        timed_out_servers.insert(host);
+                    }
+                    None
+                }
+            }
         } else {
-            DetectedLinkKind::LocalFile
-        })
+            probe(path)
+        }
     })
 }
 
@@ -384,7 +499,7 @@ fn classify(
             return None;
         }
         let url = parse_http_url(&format!("https://{candidate}"))?;
-        if !looks_like_bare_domain(&url) {
+        if !looks_like_bare_domain(candidate, authority, &url) {
             return None;
         }
     }
@@ -464,11 +579,394 @@ fn parse_http_url(candidate: &str) -> Option<url::Url> {
     Some(url)
 }
 
-const KNOWN_TLDS: [&str; 12] = [
-    "com", "net", "org", "io", "dev", "app", "cn", "me", "tv", "cc", "xyz", "info",
+const KNOWN_TLDS: &[&str] = &[
+    "com", "net", "org", "io", "dev", "app", "cn", "me", "tv", "cc", "xyz", "info", "ai", "rs",
+    "co", "so", "gg", "sh", "edu", "gov", "jp", "uk", "de", "fr", "ca", "au", "kr", "hk", "tw",
+    "sg", "in", "ru", "nl", "se", "ch", "it", "es", "br", "top", "cloud", "tech", "site",
+    "online", "store", "shop", "pro", "pub", "run", "one", "vip", "fun", "art", "blog", "news",
+    "wiki", "live", "page", "link", "tools", "codes", "space", "world", "today", "works",
+    "studio", "design", "digital", "network", "systems", "software", "finance", "im", "to", "ly",
+    "fm", "is", "ac", "id", "be", "cz", "eu", "us", "biz", "name", "mobi", "asia", "club", "icu",
 ];
 
-fn looks_like_bare_domain(url: &url::Url) -> bool {
+const BARE_RS_SOURCE_STEMS: &[&str] = &[
+    "main",
+    "lib",
+    "mod",
+    "build",
+    "test",
+    "tests",
+    "bench",
+    "benches",
+    "foo",
+    "bar",
+    "baz",
+    "app",
+    "application",
+    "cli",
+    "ui",
+    "view",
+    "views",
+    "widget",
+    "widgets",
+    "window",
+    "panel",
+    "dialog",
+    "menu",
+    "theme",
+    "style",
+    "layout",
+    "render",
+    "config",
+    "settings",
+    "state",
+    "store",
+    "model",
+    "models",
+    "schema",
+    "types",
+    "error",
+    "errors",
+    "result",
+    "context",
+    "client",
+    "server",
+    "worker",
+    "service",
+    "manager",
+    "controller",
+    "handler",
+    "router",
+    "engine",
+    "runtime",
+    "session",
+    "driver",
+    "adapter",
+    "bridge",
+    "channel",
+    "stream",
+    "reader",
+    "writer",
+    "buffer",
+    "queue",
+    "pool",
+    "cache",
+    "db",
+    "storage",
+    "history",
+    "export",
+    "import",
+    "edit",
+    "editor",
+    "search",
+    "query",
+    "filter",
+    "parser",
+    "lexer",
+    "codec",
+    "protocol",
+    "format",
+    "message",
+    "messages",
+    "event",
+    "events",
+    "command",
+    "commands",
+    "action",
+    "actions",
+    "task",
+    "tasks",
+    "job",
+    "jobs",
+    "util",
+    "utils",
+    "helper",
+    "helpers",
+    "common",
+    "core",
+    "base",
+    "prelude",
+    "macros",
+    "ffi",
+    "sys",
+    "os",
+    "fs",
+    "io",
+    "net",
+    "http",
+    "ipc",
+    "rpc",
+    "api",
+    "auth",
+    "crypto",
+    "hash",
+    "log",
+    "logs",
+    "metrics",
+    "debug",
+    "mock",
+    "fake",
+    "fixture",
+    "fixtures",
+    "compat",
+    "legacy",
+    "init",
+    "setup",
+    "index",
+    "node",
+    "nodes",
+    "tree",
+    "graph",
+    "list",
+    "table",
+    "cell",
+    "row",
+    "column",
+    "item",
+    "items",
+    "entry",
+    "entries",
+    "page",
+    "pages",
+    "tab",
+    "tabs",
+    "icon",
+    "icons",
+    "font",
+    "color",
+    "image",
+    "text",
+    "markdown",
+    "html",
+    "css",
+    "json",
+    "xml",
+    "yaml",
+    "toml",
+    "path",
+    "file",
+    "files",
+    "dir",
+    "process",
+    "thread",
+    "sync",
+    "async",
+    "lock",
+    "timer",
+    "clock",
+    "time",
+    "date",
+    "math",
+    "num",
+    "str",
+    "string",
+    "bytes",
+    "vec",
+    "map",
+    "set",
+    "slice",
+    "iter",
+    "option",
+    "hello",
+    "demo",
+    "sample",
+    "draft",
+    "temp",
+    "tmp",
+];
+
+const BARE_CC_SOURCE_STEMS: &[&str] = &[
+    "main", "lib", "mod", "test", "tests", "foo", "bar", "baz", "util", "utils", "app", "core",
+    "base", "client", "server", "parser", "lexer", "helper", "common", "init", "config", "types",
+    "error", "engine", "worker", "handler", "impl", "hello", "bench", "driver", "module",
+    "plugin", "node", "graph", "tree", "list", "map", "set", "hash", "sort", "math", "io", "net",
+    "fs", "os", "sys", "win", "linux", "unix",
+];
+
+const BARE_SH_SCRIPT_STEMS: &[&str] = &[
+    "install",
+    "uninstall",
+    "build",
+    "rebuild",
+    "run",
+    "start",
+    "stop",
+    "restart",
+    "deploy",
+    "setup",
+    "init",
+    "bootstrap",
+    "entrypoint",
+    "configure",
+    "config",
+    "clean",
+    "check",
+    "test",
+    "tests",
+    "lint",
+    "fmt",
+    "format",
+    "release",
+    "publish",
+    "package",
+    "pack",
+    "backup",
+    "restore",
+    "migrate",
+    "sync",
+    "update",
+    "upgrade",
+    "download",
+    "upload",
+    "fetch",
+    "pull",
+    "push",
+    "dev",
+    "prod",
+    "serve",
+    "watch",
+    "bench",
+    "verify",
+    "validate",
+    "gen",
+    "generate",
+    "script",
+    "scripts",
+    "tool",
+    "tools",
+    "env",
+    "export",
+    "import",
+    "docker",
+    "ci",
+    "cd",
+    "main",
+    "lib",
+    "mod",
+    "common",
+    "util",
+    "utils",
+    "helper",
+    "helpers",
+    "foo",
+    "bar",
+    "baz",
+];
+
+const BARE_SO_LIBRARY_STEMS: &[&str] = &[
+    "foo", "bar", "test", "main", "mod", "plugin", "module", "driver", "native", "core", "app",
+];
+
+// TLDs that heavily collide with ordinary code property/method accesses when written as bare
+// `identifier.tld` tokens without a URL scheme, port, path, query, or fragment.
+const CODE_COLLIDING_BARE_TLDS: &[&str] = &[
+    "id", "name", "run", "is", "to", "in", "link", "page", "store",
+];
+
+const CODE_OBJECT_PREFIXES: &[&str] = &[
+    "std", "user", "file", "rect", "task", "log", "console", "self", "window", "document",
+    "config", "state", "item", "node", "data", "app", "err", "res", "req", "ctx", "sys", "os",
+    "fs", "net", "io", "this", "super", "cls", "obj", "src", "dst", "doc", "dom", "pkg", "mod",
+    "logger", "tracing", "debug", "warn", "error", "view", "panel", "dialog", "box", "margin",
+    "padding", "border", "scroll", "offset", "client", "screen", "bounds", "frame", "layout",
+    "style", "pos", "elem", "el", "btn", "tab", "row", "col", "key", "val", "map", "list", "tree",
+    "form", "auth", "session", "token", "cache", "queue", "pool", "worker", "server", "router",
+    "handler", "service", "manager", "engine", "runtime", "driver", "adapter", "stream", "reader",
+    "writer", "proc", "buf", "msg", "evt", "cmd", "arg", "args", "opt", "opts", "cfg", "db", "sql",
+    "api", "sdk", "cli", "gui", "ui", "env", "dir", "path", "url", "http", "foo", "bar", "baz",
+    "test", "demo", "sample", "main", "lib",
+];
+
+fn is_bare_code_identifier_or_filename(
+    candidate: &str,
+    authority: &str,
+    tld: &str,
+    host: &str,
+) -> bool {
+    let has_url_context = candidate.contains('/')
+        || candidate.contains('?')
+        || candidate.contains('#')
+        || authority.contains(':');
+    if has_url_context {
+        return false;
+    }
+
+    let raw_host = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .trim_end_matches('.');
+    let raw_labels: Vec<&str> = raw_host.split('.').collect();
+    if raw_labels.len() < 2 {
+        return true;
+    }
+
+    // Reject code namespaces / member accesses like System.Net, System.IO, System.App, Task.Run
+    // where the TLD label contains uppercase letters, or any label uses internal camelCase (myVar.top).
+    if raw_labels
+        .last()
+        .is_some_and(|raw_tld| raw_tld.bytes().any(|byte| byte.is_ascii_uppercase()))
+    {
+        return true;
+    }
+    if raw_labels.iter().any(|label| {
+        label
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase())
+            && label.bytes().any(|byte| byte.is_ascii_uppercase())
+    }) {
+        return true;
+    }
+
+    let is_classic_web_tld = matches!(tld, "com" | "org" | "edu" | "gov");
+    if !is_classic_web_tld
+        && raw_labels.iter().any(|label| {
+            label
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_uppercase())
+                && label.bytes().any(|byte| byte.is_ascii_lowercase())
+        })
+    {
+        return true;
+    }
+
+    if CODE_COLLIDING_BARE_TLDS.contains(&tld) {
+        return true;
+    }
+
+    // Reject bare 2-label source/script/shared-library filenames colliding with real TLDs (.rs/.cc/.sh/.so)
+    // as well as common `self.*` and lowercase code object accesses (e.g. `std.io`, `rect.top`, `log.info`).
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    if labels.first().copied() == Some("self") {
+        return true;
+    }
+    if !is_classic_web_tld
+        && (labels.first().copied() == Some("std")
+            || labels
+                .get(labels.len().saturating_sub(2))
+                .is_some_and(|obj| CODE_OBJECT_PREFIXES.contains(obj)))
+    {
+        return true;
+    }
+    if labels.len() == 2 {
+        let stem = labels[0];
+        match tld {
+            "rs" if BARE_RS_SOURCE_STEMS.contains(&stem) => return true,
+            "cc" if BARE_CC_SOURCE_STEMS.contains(&stem) => return true,
+            "sh" if BARE_SH_SCRIPT_STEMS.contains(&stem) => return true,
+            "so" if stem.starts_with("lib") || BARE_SO_LIBRARY_STEMS.contains(&stem) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+fn looks_like_bare_domain(candidate: &str, authority: &str, url: &url::Url) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
@@ -479,10 +977,14 @@ fn looks_like_bare_domain(url: &url::Url) -> bool {
     let Some(tld) = parts.next() else {
         return false;
     };
-    KNOWN_TLDS.contains(&tld)
-        && parts
+    if !KNOWN_TLDS.contains(&tld)
+        || parts
             .next()
-            .is_some_and(|label| !label.bytes().all(|byte| byte.is_ascii_digit()))
+            .is_none_or(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    !is_bare_code_identifier_or_filename(candidate, authority, tld, host)
 }
 
 fn looks_like_local_path(candidate: &str) -> bool {
@@ -1116,5 +1618,194 @@ mod tests {
             "unsupported schemes must not probe drive suffixes"
         );
         assert!(links.is_empty());
+    }
+
+    #[test]
+    fn expanded_tlds_match_while_code_identifiers_and_source_filenames_are_excluded() {
+        for domain in [
+            "openai.ai",
+            "docs.rs",
+            "example.co",
+            "notion.so",
+            "discord.gg",
+            "brew.sh",
+            "mit.edu",
+            "nasa.gov",
+            "yahoo.co.jp",
+            "bbc.co.uk",
+            "heise.de",
+            "example.top",
+            "example.cloud",
+            "example.tech",
+            "lib.rs/crates/serde",
+            "https://lib.rs",
+            "https://System.Net/docs",
+            "GitHub.com",
+        ] {
+            let links = detect_links(domain);
+            assert_eq!(links.len(), 1, "expected web domain: {domain}");
+            assert_eq!(links[0].copy_value, domain);
+            assert_eq!(links[0].kind, DetectedLinkKind::Web);
+        }
+
+        for non_link in [
+            "System.Net",
+            "System.IO",
+            "System.App",
+            "System.Net.Http",
+            "Task.Run",
+            "myVar.top",
+            "main.cc",
+            "lib.rs",
+            "mod.rs",
+            "build.rs",
+            "install.sh",
+            "libc.so",
+            "foo.py",
+            "index.js",
+            "Cargo.toml",
+        ] {
+            assert!(
+                detect_links(non_link).is_empty(),
+                "code identifier or source filename must be excluded: {non_link}"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_unc_probe_times_out_within_budget_without_blocking_urls() {
+        let started = std::time::Instant::now();
+        let links = detect_links_with_unc_probe_budget(
+            "\\\\offline-host\\share\\a.txt\n\\\\offline-host\\share\\b.txt\nhttps://example.com/ok",
+            std::time::Duration::from_millis(60),
+            |path| {
+                if path.starts_with(r"\\offline-host") {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+                Some(DetectedLinkKind::LocalFile)
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "offline UNC probe must time out quickly and short-circuit same host (took {elapsed:?})"
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].copy_value, "https://example.com/ok");
+
+        let fast_unc = detect_links_with_unc_probe_budget(
+            r"\\online-host\share\report.txt",
+            std::time::Duration::from_millis(200),
+            |_| Some(DetectedLinkKind::LocalFile),
+        );
+        assert_eq!(fast_unc.len(), 1);
+        assert_eq!(fast_unc[0].kind, DetectedLinkKind::LocalFile);
+    }
+
+    #[test]
+    fn bare_code_property_identifiers_are_excluded_while_scheme_and_path_urls_still_match() {
+        for non_link in [
+            "std.io",
+            "std.net",
+            "user.id",
+            "file.name",
+            "rect.top",
+            "task.run",
+            "log.info",
+            "console.info",
+            "self.id",
+            "self.name",
+            "self.io",
+            "self.app",
+            "self.com",
+            "window.top",
+            "document.info",
+            "config.app",
+            "state.is",
+            "item.id",
+            "node.io",
+            "data.store",
+            "app.run",
+            "err.info",
+            "res.to",
+            "req.in",
+            "ctx.net",
+            "sys.io",
+            "os.sh",
+            "fs.rs",
+            "go.to",
+            "nav.link",
+            "next.page",
+            "User.id",
+            "File.name",
+            "Rect.top",
+            "Task.run",
+            "Log.info",
+            "Console.info",
+            "Std.io",
+            "System.net",
+        ] {
+            assert!(
+                detect_links(non_link).is_empty(),
+                "code identifier must not match as a bare web link: {non_link}"
+            );
+        }
+
+        for valid_url in [
+            "https://std.io/docs",
+            "https://user.id/profile",
+            "https://rect.top",
+            "https://console.info/feed",
+            "std.io/docs",
+            "user.id/profile",
+            "app.store/checkout",
+            "my.page?view=1",
+            "go.to/target#section",
+            "example.top:8443",
+            "GitHub.com",
+            "example.top",
+        ] {
+            let links = detect_links(valid_url);
+            assert_eq!(links.len(), 1, "valid URL must still match: {valid_url}");
+            assert_eq!(links[0].copy_value, valid_url);
+            assert_eq!(links[0].kind, DetectedLinkKind::Web);
+        }
+    }
+
+    #[test]
+    fn extended_unc_paths_resolve_server_key_and_isolate_timeouts_per_host() {
+        assert_eq!(
+            unc_server_key(r"\\?\UNC\Server\Share\file.txt").as_deref(),
+            Some("server")
+        );
+        assert_eq!(
+            unc_server_key(r"\\?\unc\OTHER-HOST/Share/file.txt").as_deref(),
+            Some("other-host")
+        );
+        assert_eq!(
+            unc_server_key(r"\\PlainServer\Share\file.txt").as_deref(),
+            Some("plainserver")
+        );
+
+        let started = std::time::Instant::now();
+        let links = detect_links_with_unc_probe_budget(
+            "\\\\?\\UNC\\offline-host\\share\\a.txt\n\\\\?\\unc\\offline-host\\share\\b.txt\n\\\\offline-host\\share\\c.txt\n\\\\?\\UNC\\online-host\\share\\ok.txt",
+            std::time::Duration::from_millis(60),
+            |path| {
+                if path.to_ascii_lowercase().contains("offline-host") {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    return Some(DetectedLinkKind::LocalFile);
+                }
+                Some(DetectedLinkKind::LocalFile)
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "extended UNC timeout must short-circuit same host without blocking other hosts (took {elapsed:?})"
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].copy_value, r"\\?\UNC\online-host\share\ok.txt");
+        assert_eq!(links[0].kind, DetectedLinkKind::LocalFile);
     }
 }

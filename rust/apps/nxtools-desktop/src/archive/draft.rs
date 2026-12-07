@@ -153,8 +153,13 @@ impl CreateDraft {
         self.name = format!("{stem}.{}", self.output_extension());
     }
     pub fn options(&self) -> Result<CreateOptions, String> {
-        if self.sources.is_empty() || self.sources.len() > 32 {
-            return Err("请选择 1–32 个来源；不会丢弃超出的输入。".into());
+        if self.sources.is_empty()
+            || self.sources.len() > nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
+        {
+            return Err(format!(
+                "请选择 1–{} 个来源；不会丢弃超出的输入。",
+                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS
+            ));
         }
         if self.self_extracting && self.format != ArchiveCreateFormat::Zip {
             return Err("只有 ZIP 支持创建自解压压缩包。".into());

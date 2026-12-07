@@ -8,6 +8,32 @@ use nxtools_protocol::archive_shell_integration::{
 
 pub(crate) type IntegrationReply = Rc<dyn Fn(IntegrationOutcome, &mut App)>;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Win11PrimaryMenuStatus {
+    pub status: String,
+    pub active: bool,
+    pub capability: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub package_full_name: Option<String>,
+    #[serde(default)]
+    pub failure: Option<String>,
+    #[serde(default)]
+    pub native_error_code: Option<i32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ObservedIntegrationEnvelope {
+    #[serde(default)]
+    win11_primary_menu: Option<Win11PrimaryMenuStatus>,
+}
+
+pub(crate) fn latest_win11_status(cx: &App) -> Option<Win11PrimaryMenuStatus> {
+    cx.try_global::<ArchiveGlobal>()
+        .and_then(|g| g.0.read(cx).last_win11_primary_menu.clone())
+}
+
 /// Typed outcome delivered on a later application turn to the requesting view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IntegrationOutcome {
@@ -184,6 +210,7 @@ impl ArchiveApplication {
         let Some(pending) = self.integrations.remove(&correlation_id) else {
             return false;
         };
+        let mut win11_status: Option<Win11PrimaryMenuStatus> = None;
         let outcome =
             if !result.success {
                 IntegrationOutcome::NotDelivered("native_command_failed")
@@ -195,26 +222,51 @@ impl ArchiveApplication {
                 }
             } else {
                 match result.data.as_deref().and_then(|data| {
-                    serde_json::from_str::<ArchiveShellIntegrationResult>(data).ok()
+                    let parsed = serde_json::from_str::<ArchiveShellIntegrationResult>(data).ok()?;
+                    win11_status = serde_json::from_str::<ObservedIntegrationEnvelope>(data)
+                        .ok()
+                        .and_then(|env| env.win11_primary_menu);
+                    Some(parsed)
                 }) {
                     Some(observed) if observed.validate().is_ok() => {
                         IntegrationOutcome::Observed(observed)
                     }
-                    _ => IntegrationOutcome::NotDelivered("invalid_response"),
+                    _ => {
+                        win11_status = None;
+                        IntegrationOutcome::NotDelivered("invalid_response")
+                    }
                 }
             };
+        if pending.action.is_some() {
+            self.last_win11_primary_menu = match &outcome {
+                IntegrationOutcome::Observed(_) => win11_status.clone(),
+                _ => None,
+            };
+        }
         let state = match &outcome {
             IntegrationOutcome::Observed(observed) => format!("{:?}", observed.state),
             IntegrationOutcome::NotDelivered(reason) => (*reason).to_owned(),
             IntegrationOutcome::DefaultAppsOpened => "default_apps_opened".into(),
         };
-        tracing::info!(event = "archive.shell_integration.request_finished", %correlation_id, action = ?pending.action, outcome = %state, native_error_code = ?result.native_error_code, elapsed_ms = pending.started.elapsed().as_millis() as u64, "archive integration request finished");
+        tracing::info!(
+            event = "archive.shell_integration.request_finished",
+            %correlation_id,
+            action = ?pending.action,
+            outcome = %state,
+            win11_status = ?win11_status.as_ref().map(|w| w.status.as_str()),
+            win11_active = ?win11_status.as_ref().map(|w| w.active),
+            win11_capability = ?win11_status.as_ref().map(|w| w.capability.as_str()),
+            native_error_code = ?result.native_error_code,
+            elapsed_ms = pending.started.elapsed().as_millis() as u64,
+            "archive integration request finished"
+        );
         let reply = pending.reply;
         cx.defer(move |cx| reply(outcome, cx));
         true
     }
 
     pub(super) fn integrations_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.last_win11_primary_menu = None;
         for (_, pending) in self.integrations.drain() {
             let reply = pending.reply;
             cx.defer(move |cx| reply(IntegrationOutcome::NotDelivered("disconnected"), cx));
@@ -387,6 +439,96 @@ mod tests {
             Some(&IntegrationOutcome::NotDelivered("disconnected"))
         );
         assert!(owner.read_with(cx, |app, _| app.integrations.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn win11_primary_menu_status_is_tracked_truthfully_and_cleared_on_disconnect(
+        cx: &mut TestAppContext,
+    ) {
+        let (owner, endpoint) = super::super::tests::setup(cx);
+        let seen = Rc::new(RefCell::new(Vec::<IntegrationOutcome>::new()));
+        let record = |seen: &Rc<RefCell<Vec<IntegrationOutcome>>>| -> IntegrationReply {
+            let seen = seen.clone();
+            Rc::new(move |outcome, _| seen.borrow_mut().push(outcome))
+        };
+        let desired = ArchiveShellIntegrationSettings {
+            classic_cascade: true,
+            open_with: true,
+            extensions: vec![".zip".into()],
+            desired_revision: 5,
+            ..Default::default()
+        };
+
+        owner.update(cx, |app, cx| {
+            app.request_integration(
+                ArchiveShellIntegrationAction::Apply,
+                desired.clone(),
+                record(&seen),
+                cx,
+            )
+        });
+        let apply_cmd = endpoint
+            .try_receive_command_for_contract_test()
+            .expect("apply command");
+        owner.update(cx, |app, cx| {
+            app.notification(
+                reply(
+                    r#"{"version":1,"state":"applied","desired_revision":5,"applied_revision":5,"applied_values":12,"removed":0,"restored":0,"preserved":0,"failure":null,"win11_primary_menu":{"status":"fallback_classic","active":false,"capability":"unsigned_developer_mode_disabled","mode":null,"package_full_name":null,"failure":"unsigned_and_developer_mode_off","native_error_code":null}}"#,
+                    apply_cmd.id,
+                ),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let fallback = owner.read_with(cx, |app, _| app.last_win11_primary_menu.clone());
+        assert_eq!(
+            fallback,
+            Some(Win11PrimaryMenuStatus {
+                status: "fallback_classic".into(),
+                active: false,
+                capability: "unsigned_developer_mode_disabled".into(),
+                mode: None,
+                package_full_name: None,
+                failure: Some("unsigned_and_developer_mode_off".into()),
+                native_error_code: None,
+            })
+        );
+
+        owner.update(cx, |app, cx| {
+            app.request_integration(
+                ArchiveShellIntegrationAction::Status,
+                desired.clone(),
+                record(&seen),
+                cx,
+            )
+        });
+        let status_cmd = endpoint
+            .try_receive_command_for_contract_test()
+            .expect("status command");
+        owner.update(cx, |app, cx| {
+            app.notification(
+                reply(
+                    r#"{"version":1,"state":"applied","desired_revision":5,"applied_revision":5,"applied_values":12,"removed":0,"restored":0,"preserved":0,"failure":null,"win11_primary_menu":{"status":"active","active":true,"capability":"developer_mode_external_location","mode":"developer_mode","package_full_name":"NxTools.Next.ShellContextMenu_0.7.8.0_x64__8zn9ybdgdzx28","failure":null,"native_error_code":null}}"#,
+                    status_cmd.id,
+                ),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let active = owner.read_with(cx, |app, _| app.last_win11_primary_menu.clone());
+        assert!(active.as_ref().is_some_and(|w| w.active && w.status == "active"));
+
+        owner.update(cx, |app, cx| {
+            app.notification(
+                PlatformNotification::Disconnected {
+                    generation: 2,
+                    pending_command_ids: vec![],
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |app, _| app.last_win11_primary_menu.is_none()));
     }
 }
 

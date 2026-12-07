@@ -6,6 +6,11 @@
     <RootNamespace>NxTools.PlatformHost.Tests</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <Target Name="RemoveWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
   <ItemGroup>
     <ProjectReference Include="..\NxTools.PlatformHost\NxTools.PlatformHost.csproj" />
     <ProjectReference Include="..\NxTools.ShellSelectionHelper\NxTools.ShellSelectionHelper.csproj" />

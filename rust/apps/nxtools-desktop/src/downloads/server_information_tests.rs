@@ -300,6 +300,7 @@ fn server_info_media_peer_absent_and_blob_are_truthful(cx: &mut TestAppContext) 
         DownloadMediaProbe::Hls(nxtools_download::HlsProbe {
             is_master: false,
             variants: Vec::new(),
+            audio_tracks: Vec::new(),
         }),
         DownloadMediaProbe::Dash(nxtools_download::DashProbe {
             video_tracks: Vec::new(),

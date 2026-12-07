@@ -21,19 +21,20 @@ use crate::storage::{
 };
 use crate::{
     ArtifactAllocation, BrowserBlob, DOWNLOAD_COMMAND_PROTOCOL_VERSION, DownloadBatchAction,
-    DownloadBatchItemResult, DownloadCommand, DownloadCommandEnvelope, DownloadCommandOutcome,
-    DownloadCommandResult, DownloadEvent, DownloadEventEnvelope, DownloadEventSequencer,
-    DownloadFault, DownloadFaultCode, DownloadFinishingProgress, DownloadFinishingStage,
-    DownloadHttpPolicy, DownloadHttpPolicyError, DownloadOrganizationPolicy,
-    DownloadOrganizationPolicyError, DownloadProbe, DownloadProgress, DownloadRateLimitError,
-    DownloadRateLimiter, DownloadRequest, DownloadRequestError, DownloadRequestMedia,
-    DownloadSegment, DownloadSegmentError, DownloadSegmentProgress, DownloadSegmentState,
-    DownloadSegmentTransferControl, DownloadStatus, DownloadStorageCapacityError,
-    DownloadStorageError, DownloadStorageRequirement, DownloadSubmitMode, DownloadTask,
-    DownloadTaskAction, DownloadTaskError, DownloadTaskId, DownloadTransferContext,
-    DownloadTransferControl, DownloadWeekday, FfmpegInstallControl, FfmpegInstallOperation,
-    HttpDownloadClient, HttpDownloadError, NetworkPolicy, NetworkPolicyError, RequestOrigin,
-    SegmentedArtifact, SqliteDownloadStore, TransferPlan, TransferPlanError, TransferProtocol,
+    DownloadBatchItemResult, DownloadCertificatePolicy, DownloadCommand, DownloadCommandEnvelope,
+    DownloadCommandOutcome, DownloadCommandResult, DownloadEvent, DownloadEventEnvelope,
+    DownloadEventSequencer, DownloadFault, DownloadFaultCode, DownloadFinishingProgress,
+    DownloadFinishingStage, DownloadHttpPolicy, DownloadHttpPolicyError,
+    DownloadOrganizationPolicy, DownloadOrganizationPolicyError, DownloadProbe, DownloadProgress,
+    DownloadRateLimitError, DownloadRateLimiter, DownloadRequest, DownloadRequestError,
+    DownloadRequestMedia, DownloadSegment, DownloadSegmentError, DownloadSegmentProgress,
+    DownloadSegmentState, DownloadSegmentTransferControl, DownloadStatus,
+    DownloadStorageCapacityError, DownloadStorageError, DownloadStorageRequirement,
+    DownloadSubmitMode, DownloadTask, DownloadTaskAction, DownloadTaskError, DownloadTaskId,
+    DownloadTransferContext, DownloadTransferControl, DownloadWeekday, FfmpegInstallControl,
+    FfmpegInstallOperation, HttpDownloadClient, HttpDownloadError, NetworkPolicy,
+    NetworkPolicyError, RequestOrigin, SegmentedArtifact, SqliteDownloadStore, TransferPlan,
+    TransferPlanError, TransferProtocol,
 };
 
 static DOWNLOAD_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -58,9 +59,65 @@ impl DownloadEngine {
 
 type OperationHttpClients = HashMap<(u64, String, bool), (HttpDownloadClient, Instant)>;
 
+const RECENT_PROBE_CACHE_CAPACITY: usize = 16;
+const RECENT_PROBE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, PartialEq, Eq)]
+struct RecentProbeKey {
+    source_url: String,
+    headers: Vec<(String, String)>,
+    cookie: Option<String>,
+    referrer: Option<String>,
+    source_page_url: Option<String>,
+    certificate_policy: DownloadCertificatePolicy,
+    connection_scope: crate::http::HttpConnectionScope,
+}
+
+impl RecentProbeKey {
+    fn from_request(
+        request: &DownloadRequest,
+        connection_scope: crate::http::HttpConnectionScope,
+    ) -> Self {
+        Self {
+            source_url: request.source_url.clone(),
+            headers: request
+                .headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect(),
+            cookie: request.cookie.clone(),
+            referrer: request.referrer.clone(),
+            source_page_url: request.source_page.as_ref().map(|page| page.url.clone()),
+            certificate_policy: request.certificate_policy,
+            connection_scope,
+        }
+    }
+}
+
+fn fallback_file_name_from_source_url(source_url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(source_url)
+        && let Some(segment) = parsed
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+    {
+        let candidate = segment.trim();
+        if !candidate.is_empty() && crate::is_safe_windows_file_name(candidate) {
+            return candidate.to_owned();
+        }
+    }
+    "download.bin".to_owned()
+}
+
+struct RecentProbeEntry {
+    key: RecentProbeKey,
+    probe: DownloadProbe,
+    recorded_at: Instant,
+}
+
 pub(crate) struct DownloadEngineInner {
     http_template: HttpDownloadClient,
     http_clients: Mutex<OperationHttpClients>,
+    recent_probes: Mutex<VecDeque<RecentProbeEntry>>,
     connection_ceilings: Mutex<connection_ceiling::ConnectionCeilings>,
     network_policy: NetworkPolicy,
     download_http_policy: DownloadHttpPolicy,
@@ -167,13 +224,16 @@ mod connection_ceiling;
 mod controlled_handoff;
 mod dash_runner;
 mod hls_runner;
+mod paired_tracks_runner;
 mod paused_url;
 mod projection;
 mod queue;
+mod remote_zip_runner;
 mod resolution;
 pub(crate) mod segment_planner;
 mod segment_workers;
 mod segmented_runner;
+mod task_mutation;
 
 #[cfg(test)]
 mod connection_experiments;
@@ -187,6 +247,8 @@ pub use queue::daily_schedule_window_contains;
 
 pub(crate) use dash_runner::*;
 pub(crate) use hls_runner::*;
+pub(crate) use paired_tracks_runner::*;
+pub(crate) use remote_zip_runner::*;
 pub(crate) use segmented_runner::*;
 
 impl TransferRateSampler {
@@ -488,6 +550,7 @@ impl DownloadEngine {
                 http_template: http,
                 connection_ceilings: Mutex::new(connection_ceiling::ConnectionCeilings::default()),
                 http_clients: Mutex::new(HashMap::new()),
+                recent_probes: Mutex::new(VecDeque::new()),
                 network_policy,
                 download_http_policy,
                 download_organization_policy: DownloadOrganizationPolicy::from_download_settings(
@@ -1045,6 +1108,9 @@ impl DownloadEngine {
 
         let outcome = match envelope.command {
             DownloadCommand::Probe { request } => self.probe_blocking(request, request_id),
+            DownloadCommand::ProbeRemoteZip { request, probe } => {
+                self.probe_remote_zip_blocking(request, probe, request_id)
+            }
             DownloadCommand::ProbeResolved {
                 request,
                 resolution,
@@ -1061,6 +1127,7 @@ impl DownloadEngine {
                 mode,
                 idempotency_key,
                 resolution,
+                skip_probe,
             } => self
                 .submit_resolved_correlated(
                     request,
@@ -1070,6 +1137,7 @@ impl DownloadEngine {
                     request_id,
                     resolution,
                     crate::DownloadResolutionControl::default(),
+                    skip_probe,
                 )
                 .map(|(task_id, duplicate)| {
                     if idempotency_key.is_some() {
@@ -1322,11 +1390,119 @@ impl DownloadEngine {
         .map(DownloadCommandOutcome::Probe)
     }
 
+    fn probe_remote_zip_blocking(
+        &self,
+        request: DownloadRequest,
+        probe: DownloadProbe,
+        correlation_id: uuid::Uuid,
+    ) -> Result<DownloadCommandOutcome, DownloadEngineError> {
+        let started = Instant::now();
+        let certificate_policy = request.certificate_policy;
+        let client = self.inner.http_for_operation_traced(certificate_policy);
+        let (proxy_mode, proxy_source) =
+            client
+                .as_ref()
+                .map_or(("unavailable", "policy"), |(client, _)| {
+                    (
+                        proxy_mode_name(client.network_proxy_mode()),
+                        client.network_proxy_source(),
+                    )
+                });
+        info!(
+            event = "download.remote_zip.probe.started",
+            %correlation_id,
+            proxy_mode,
+            proxy_source,
+            certificate_policy = certificate_policy_name(certificate_policy),
+            total_archive_bytes = probe.total_bytes.unwrap_or_default(),
+            "remote ZIP directory probe started"
+        );
+        let result = (|| {
+            request.validate()?;
+            let client = client?.0;
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let inner = Arc::clone(&self.inner);
+            self.inner.spawn_owned_worker(async move {
+                let result = {
+                    let future = client.probe_remote_zip(&request, &probe);
+                    tokio::pin!(future);
+                    loop {
+                        tokio::select! {
+                            result = &mut future => break result.map_err(DownloadEngineError::from),
+                            () = tokio::time::sleep(Duration::from_millis(10)) => {
+                                if inner.draining.load(Ordering::SeqCst) {
+                                    break Err(DownloadEngineError::Draining);
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = sender.send(result);
+            })?;
+            receiver
+                .recv()
+                .map_err(|error| DownloadEngineError::Runtime(error.to_string()))?
+        })();
+        match result {
+            Ok(preview) => {
+                let supported_count = preview
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.supported)
+                    .count();
+                info!(
+                    event = "download.remote_zip.probe.completed",
+                    %correlation_id,
+                    proxy_mode,
+                    proxy_source,
+                    entry_count = preview.entries.len(),
+                    supported_count,
+                    bytes_fetched = preview.bytes_fetched,
+                    zip64 = preview.zip64,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "remote ZIP directory probe completed"
+                );
+                Ok(DownloadCommandOutcome::RemoteZipPreview(Box::new(preview)))
+            }
+            Err(error) => {
+                warn!(
+                    event = "download.remote_zip.probe.failed",
+                    %correlation_id,
+                    proxy_mode,
+                    proxy_source,
+                    error_kind = probe_error_kind(&error),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "remote ZIP directory probe failed"
+                );
+                Err(error)
+            }
+        }
+    }
+
     fn probe_effective_blocking(
         &self,
         request: DownloadRequest,
         correlation_id: uuid::Uuid,
         operation: Option<crate::DownloadResolutionOperation>,
+    ) -> Result<DownloadProbe, DownloadEngineError> {
+        self.probe_effective_blocking_with_cache(request, correlation_id, operation, true)
+    }
+
+    fn probe_effective_blocking_uncached(
+        &self,
+        request: DownloadRequest,
+        correlation_id: uuid::Uuid,
+        operation: Option<crate::DownloadResolutionOperation>,
+    ) -> Result<DownloadProbe, DownloadEngineError> {
+        self.probe_effective_blocking_with_cache(request, correlation_id, operation, false)
+    }
+
+    fn probe_effective_blocking_with_cache(
+        &self,
+        request: DownloadRequest,
+        correlation_id: uuid::Uuid,
+        operation: Option<crate::DownloadResolutionOperation>,
+        record_recent_cache: bool,
     ) -> Result<DownloadProbe, DownloadEngineError> {
         let started = Instant::now();
         let certificate_policy = request.certificate_policy;
@@ -1352,6 +1528,13 @@ impl DownloadEngine {
             "download resource probe started"
         );
         let mut stage_timings = None;
+        let cache_key = record_recent_cache
+            .then(|| {
+                client.as_ref().ok().map(|(client, _)| {
+                    RecentProbeKey::from_request(&request, client.connection_scope())
+                })
+            })
+            .flatten();
         let result =
             (|| {
                 request.validate()?;
@@ -1385,6 +1568,9 @@ impl DownloadEngine {
             });
         match result {
             Ok(probe) => {
+                if let Some(key) = cache_key {
+                    self.inner.record_recent_probe(key, &probe);
+                }
                 let (media_kind, variant_count) = match probe.media.as_ref() {
                     Some(crate::DownloadMediaProbe::Hls(hls)) => ("hls", hls.variants.len()),
                     Some(crate::DownloadMediaProbe::Dash(dash)) => (
@@ -1470,6 +1656,14 @@ impl DownloadEngine {
             }
             DownloadTaskAction::SetCompletionIntention { intention } => {
                 self.set_task_completion_intention(task_id, intention, correlation_id)?;
+                Ok(task_id)
+            }
+            DownloadTaskAction::MoveDirectory { target_directory } => {
+                self.move_task_directory_correlated(task_id, target_directory, correlation_id)?;
+                Ok(task_id)
+            }
+            DownloadTaskAction::RenameFile { file_name } => {
+                self.rename_task_file_correlated(task_id, file_name, correlation_id)?;
                 Ok(task_id)
             }
             DownloadTaskAction::Remove { delete_artifact } => {
@@ -1642,6 +1836,7 @@ impl DownloadEngine {
                 mode: crate::DownloadResolutionMode::Resolve,
             },
             crate::DownloadResolutionControl::default(),
+            false,
         )
     }
 
@@ -1664,6 +1859,7 @@ impl DownloadEngine {
             correlation_id,
             resolution,
             control,
+            false,
         )
     }
 
@@ -1677,6 +1873,7 @@ impl DownloadEngine {
         correlation_id: uuid::Uuid,
         resolution: crate::DownloadResolutionOptions,
         control: crate::DownloadResolutionControl,
+        skip_probe: bool,
     ) -> Result<(DownloadTaskId, bool), DownloadEngineError> {
         let request_fingerprint = idempotency_key
             .map(|_| crate::storage::request_fingerprint(&request))
@@ -1703,11 +1900,22 @@ impl DownloadEngine {
         let prepared =
             self.prepare_request_resolution(request, resolution, control, correlation_id)?;
         request = prepared.request.clone();
-        self.resolve_missing_file_name_with_operation(
-            &mut request,
-            correlation_id,
-            Some(prepared.operation.clone()),
-        )?;
+        if skip_probe {
+            if request.file_name.is_none() {
+                let raw = fallback_file_name_from_source_url(&request.source_url);
+                request.file_name = request
+                    .media
+                    .as_ref()
+                    .and_then(|media| automatic_media_file_name(media, None, Some(&raw)))
+                    .or(Some(raw));
+            }
+        } else {
+            self.resolve_missing_file_name_with_operation(
+                &mut request,
+                correlation_id,
+                Some(prepared.operation.clone()),
+            )?;
+        }
         self.check_request_resolution(&prepared)?;
         let _scheduler = self
             .inner
@@ -1746,6 +1954,7 @@ impl DownloadEngine {
         let scheduled_at_unix_ms = request.scheduled_at_unix_ms;
         let mut task = DownloadTask::new(request, origin, now);
         task.set_resolution(prepared.provenance.clone());
+        task.set_skip_probe(skip_probe);
         let task_id = task.id();
         let transfer = StoredTransferState::default();
         let is_eligible = mode == DownloadSubmitMode::StartNow && !delayed_until_due;
@@ -1877,36 +2086,93 @@ impl DownloadEngine {
             purpose = "acceptance_file_name",
             "download acceptance file-name probe started"
         );
+        if let Ok(client) = client.as_ref()
+            && let Some(cached) = self
+                .inner
+                .peek_recent_probe(request, client.connection_scope())
+            && let Some(file_name) = cached.file_name
+        {
+            let resolved_name = request
+                .media
+                .as_ref()
+                .and_then(|media| automatic_media_file_name(media, None, Some(&file_name)))
+                .unwrap_or(file_name);
+            request.file_name = Some(resolved_name);
+            info!(
+                event = "download.probe.completed",
+                %correlation_id,
+                proxy_mode,
+                proxy_source,
+                certificate_policy = certificate_policy_name(certificate_policy),
+                elapsed_ms = started_at.elapsed().as_millis(),
+                purpose = "acceptance_file_name",
+                probe_reused = true,
+                "download acceptance file-name reused recent probe"
+            );
+            return Ok(());
+        }
+        let cache_key = client
+            .as_ref()
+            .ok()
+            .map(|client| RecentProbeKey::from_request(request, client.connection_scope()));
         let probe_request = request.clone();
-        let result = (|| {
+        let result: Result<(DownloadProbe, bool), DownloadEngineError> = (|| {
             let client = client?;
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let inner = Arc::clone(&self.inner);
             self.inner.spawn_owned_worker(async move {
-                    let result = {
-                        let future = client.probe(&probe_request);
-                        tokio::pin!(future);
-                        loop {
-                            tokio::select! {
-                                result = &mut future => break result.map_err(DownloadEngineError::from),
-                                () = tokio::time::sleep(Duration::from_millis(10)) => {
-                                    if inner.draining.load(Ordering::SeqCst) { break Err(DownloadEngineError::Draining); }
-                                    if let Some(operation) = &operation
-                                        && let Err(error) = operation.check() { break Err(error.into()); }
-                                }
+                let result = {
+                    let future = async {
+                        let probe = client.probe(&probe_request).await?;
+                        let mut hls_has_map = false;
+                        if let Some(DownloadRequestMedia::Hls(hls)) = probe_request.media.as_ref()
+                            && hls.audio_playlist_url.is_none()
+                            && let Ok((playlist, _)) = client
+                                .load_hls_media_playlist(&probe_request, &hls.playlist_url)
+                                .await
+                        {
+                            hls_has_map = playlist.segments.iter().any(|s| s.map.is_some());
+                        }
+                        Ok::<_, HttpDownloadError>((probe, hls_has_map))
+                    };
+                    tokio::pin!(future);
+                    loop {
+                        tokio::select! {
+                            result = &mut future => break result.map_err(DownloadEngineError::from),
+                            () = tokio::time::sleep(Duration::from_millis(10)) => {
+                                if inner.draining.load(Ordering::SeqCst) { break Err(DownloadEngineError::Draining); }
+                                if let Some(operation) = &operation
+                                    && let Err(error) = operation.check() { break Err(error.into()); }
                             }
                         }
-                    };
-                    let _ = sender.send(result);
-                })?;
+                    }
+                };
+                let _ = sender.send(result);
+            })?;
             receiver
                 .recv()
                 .map_err(|error| DownloadEngineError::Runtime(error.to_string()))?
         })();
-        let file_name = match result.and_then(|probe| {
-            probe
+        let file_name = match result.and_then(|(probe, hls_has_map)| {
+            if let Some(key) = cache_key {
+                self.inner.record_recent_probe(key, &probe);
+            }
+            let raw_name = probe
                 .file_name
-                .ok_or(DownloadRequestError::InvalidFileName.into())
+                .ok_or::<DownloadEngineError>(DownloadRequestError::InvalidFileName.into())?;
+            if let Some(media) = request.media.as_ref()
+                && let Some(mut resolved) = automatic_media_file_name(media, None, Some(&raw_name))
+            {
+                if hls_has_map {
+                    let mut path = PathBuf::from(&resolved);
+                    path.set_extension("mp4");
+                    if let Some(mp4) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                        resolved = mp4;
+                    }
+                }
+                return Ok(resolved);
+            }
+            Ok(raw_name)
         }) {
             Ok(file_name) => file_name,
             Err(error) => {
@@ -1980,7 +2246,11 @@ impl DownloadEngine {
         let media_finalizing = state.task.status() == DownloadStatus::Finalizing
             && matches!(
                 state.task.request().media.as_ref(),
-                Some(DownloadRequestMedia::Dash(_) | DownloadRequestMedia::Hls(_))
+                Some(
+                    DownloadRequestMedia::Dash(_)
+                        | DownloadRequestMedia::Hls(_)
+                        | DownloadRequestMedia::PairedTracks(_)
+                )
             );
         if !matches!(
             state.task.status(),
@@ -2548,7 +2818,11 @@ impl DownloadEngine {
             DownloadStatus::Finalizing
                 if matches!(
                     state.task.request().media.as_ref(),
-                    Some(DownloadRequestMedia::Dash(_) | DownloadRequestMedia::Hls(_))
+                    Some(
+                        DownloadRequestMedia::Dash(_)
+                            | DownloadRequestMedia::Hls(_)
+                            | DownloadRequestMedia::PairedTracks(_)
+                    )
                 ) =>
             {
                 state
@@ -2615,6 +2889,18 @@ impl DownloadEngine {
                         elapsed_ms = started_at.elapsed().as_millis(),
                         "DASH task-owned artifact cleanup completed"
                     );
+                } else if matches!(
+                    state.task.request().media.as_ref(),
+                    Some(DownloadRequestMedia::PairedTracks(_))
+                ) {
+                    remove_paired_owned_artifacts(
+                        state.task.request(),
+                        task_id,
+                        state.transfer.temporary_path.as_deref(),
+                        correlation_id,
+                        "cancelled",
+                        started_at,
+                    )?;
                 } else {
                     remove_task_temporary_artifact(state);
                 }
@@ -2704,6 +2990,18 @@ impl DownloadEngine {
                 elapsed_ms = started_at.elapsed().as_millis(),
                 "DASH task-owned artifact cleanup completed"
             );
+        } else if matches!(
+            snapshot.task.request().media.as_ref(),
+            Some(DownloadRequestMedia::PairedTracks(_))
+        ) {
+            remove_paired_owned_artifacts(
+                snapshot.task.request(),
+                task_id,
+                snapshot.temporary_path.as_deref(),
+                correlation_id,
+                reason,
+                started_at,
+            )?;
         } else if let Some(temporary_path) = snapshot.temporary_path.as_deref() {
             remove_path_if_exists(temporary_path)?;
         }
@@ -2798,6 +3096,60 @@ impl DownloadEngine {
 }
 
 impl DownloadEngineInner {
+    fn record_recent_probe(&self, key: RecentProbeKey, probe: &DownloadProbe) {
+        if probe.media.is_some() {
+            return;
+        }
+        let Ok(mut cache) = self.recent_probes.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        cache.retain(|entry| {
+            now.saturating_duration_since(entry.recorded_at) <= RECENT_PROBE_TTL && entry.key != key
+        });
+        while cache.len() >= RECENT_PROBE_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back(RecentProbeEntry {
+            key,
+            probe: probe.clone(),
+            recorded_at: now,
+        });
+    }
+
+    fn peek_recent_probe(
+        &self,
+        request: &DownloadRequest,
+        connection_scope: crate::http::HttpConnectionScope,
+    ) -> Option<DownloadProbe> {
+        let key = RecentProbeKey::from_request(request, connection_scope);
+        let Ok(mut cache) = self.recent_probes.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        cache.retain(|entry| now.saturating_duration_since(entry.recorded_at) <= RECENT_PROBE_TTL);
+        cache
+            .iter()
+            .rev()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.probe.clone())
+    }
+
+    pub(crate) fn take_recent_probe(
+        &self,
+        request: &DownloadRequest,
+        connection_scope: crate::http::HttpConnectionScope,
+    ) -> Option<DownloadProbe> {
+        let key = RecentProbeKey::from_request(request, connection_scope);
+        let Ok(mut cache) = self.recent_probes.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        cache.retain(|entry| now.saturating_duration_since(entry.recorded_at) <= RECENT_PROBE_TTL);
+        let position = cache.iter().rposition(|entry| entry.key == key)?;
+        cache.remove(position).map(|entry| entry.probe)
+    }
+
     fn connection_ceiling(
         &self,
         http: &HttpDownloadClient,
@@ -3031,8 +3383,15 @@ fn automatic_media_file_name(
     probed: Option<&str>,
 ) -> Option<String> {
     let (manifest_extension, output_extension) = match media {
-        DownloadRequestMedia::Hls(_) => ("m3u8", "ts"),
+        DownloadRequestMedia::Hls(hls) => {
+            if hls.audio_playlist_url.is_some() {
+                ("m3u8", "mp4")
+            } else {
+                ("m3u8", "ts")
+            }
+        }
         DownloadRequestMedia::Dash(_) => ("mpd", "mp4"),
+        DownloadRequestMedia::RemoteZip(_) | DownloadRequestMedia::PairedTracks(_) => return None,
     };
     let candidate = requested.or(probed)?;
     let mut path = PathBuf::from(candidate);
@@ -3526,6 +3885,7 @@ fn probe_error_kind(error: &DownloadEngineError) -> &'static str {
     match error {
         DownloadEngineError::InvalidRequest(_) => "invalid_request",
         DownloadEngineError::Http(error) => error.kind(),
+        DownloadEngineError::RemoteZip(error) => error.kind(),
         DownloadEngineError::Runtime(_) => "runtime_unavailable",
         _ => "internal",
     }
@@ -3556,6 +3916,8 @@ pub enum DownloadEngineError {
     Storage(#[from] DownloadStorageError),
     #[error(transparent)]
     Http(#[from] HttpDownloadError),
+    #[error(transparent)]
+    RemoteZip(#[from] crate::RemoteZipError),
     #[error(transparent)]
     NetworkPolicy(#[from] NetworkPolicyError),
     #[error(transparent)]
@@ -3739,6 +4101,28 @@ impl DownloadEngineError {
             Self::Http(error) if error.is_retryable_transfer() => {
                 (DownloadFaultCode::Network, true)
             }
+            Self::RemoteZip(
+                crate::RemoteZipError::RangeUnsupported
+                | crate::RemoteZipError::UnsafeEntryPath
+                | crate::RemoteZipError::EncryptedEntry
+                | crate::RemoteZipError::UnsupportedCompression(_)
+                | crate::RemoteZipError::EntryNotFound,
+            ) => (DownloadFaultCode::InvalidRequest, false),
+            Self::RemoteZip(crate::RemoteZipError::DestinationExists(_)) => {
+                (DownloadFaultCode::DestinationExists, false)
+            }
+            Self::RemoteZip(crate::RemoteZipError::Cancelled) => {
+                (DownloadFaultCode::Cancelled, false)
+            }
+            Self::RemoteZip(crate::RemoteZipError::Paused) => {
+                (DownloadFaultCode::InvalidState, false)
+            }
+            Self::RemoteZip(crate::RemoteZipError::Http(error))
+                if error.is_retryable_transfer() =>
+            {
+                (DownloadFaultCode::Network, true)
+            }
+            Self::RemoteZip(_) => (DownloadFaultCode::Protocol, false),
             Self::ResourceChanged(_) => (DownloadFaultCode::Protocol, false),
             Self::Http(_) => (DownloadFaultCode::Protocol, false),
             Self::NetworkPolicy(_) => (DownloadFaultCode::Unavailable, false),
@@ -3769,6 +4153,7 @@ impl DownloadEngineError {
         match self {
             Self::Io(error) => Some(error),
             Self::Http(error) => error.io_error(),
+            Self::RemoteZip(error) => error.io_error(),
             Self::DownloadOrganizationPolicy(DownloadOrganizationPolicyError::Io(error)) => {
                 Some(error)
             }
@@ -4027,6 +4412,7 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: 3128,
                 },
+                site_rules: Vec::new(),
             })
             .expect("switch to a manual proxy");
         let (rebuilt, rebuilt_reused) = engine

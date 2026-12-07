@@ -1,7 +1,7 @@
 //! Automatic deduplication and sync of software-update-recreated desktop shortcuts.
 //! Rust owns matching policy, suppression windows, and notifications; C# owns COM/Shell I/O.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -21,22 +21,6 @@ use super::DesktopManagementApplication;
 use crate::tools::desktop_management::storage;
 
 const SUPPRESSION_WINDOW: Duration = Duration::from_secs(15);
-
-/// Generic system/launcher binaries where matching by target path alone (with empty args)
-/// across different shortcut names would produce false positives.
-const GENERIC_TARGETS: &[&str] = &[
-    "cmd.exe",
-    "powershell.exe",
-    "pwsh.exe",
-    "explorer.exe",
-    "rundll32.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "mshta.exe",
-    "wt.exe",
-    "chrome_proxy.exe",
-    "msedge_proxy.exe",
-];
 
 #[derive(Clone, Debug)]
 pub(super) struct ScannedShortcutFile {
@@ -135,6 +119,40 @@ fn file_name_lower(path: &Path) -> Option<String> {
         .map(|name| name.to_string_lossy().to_lowercase())
 }
 
+fn filter_same_name_candidates(
+    desktop_files: Vec<ScannedShortcutFile>,
+    basket_files: Vec<BasketShortcutCandidate>,
+) -> (Vec<ScannedShortcutFile>, Vec<BasketShortcutCandidate>) {
+    let basket_names: HashSet<String> = basket_files
+        .iter()
+        .filter_map(|file| file_name_lower(&file.path))
+        .collect();
+    let desktop_files: Vec<_> = desktop_files
+        .into_iter()
+        .filter(|file| {
+            file_name_lower(&file.path)
+                .as_deref()
+                .is_some_and(|name| basket_names.contains(name))
+        })
+        .collect();
+    if desktop_files.is_empty() {
+        return (desktop_files, Vec::new());
+    }
+    let desktop_names: HashSet<String> = desktop_files
+        .iter()
+        .filter_map(|file| file_name_lower(&file.path))
+        .collect();
+    let basket_files: Vec<_> = basket_files
+        .into_iter()
+        .filter(|file| {
+            file_name_lower(&file.path)
+                .as_deref()
+                .is_some_and(|name| desktop_names.contains(name))
+        })
+        .collect();
+    (desktop_files, basket_files)
+}
+
 fn display_shortcut_name(path: &Path) -> String {
     let raw = path
         .file_name()
@@ -160,11 +178,26 @@ fn args_compatible(a: Option<&str>, b: Option<&str>) -> bool {
     norm_opt(a) == norm_opt(b)
 }
 
-fn is_generic_target(target_lower: &str) -> bool {
-    Path::new(target_lower)
+fn has_valid_metadata(meta: &DesktopShortcutMetadata) -> bool {
+    norm_opt(meta.target_path.as_deref()).is_some()
+        || norm_opt(meta.app_user_model_id.as_deref()).is_some()
+        || norm_opt(meta.url.as_deref()).is_some()
+}
+
+fn target_file_name_lower(target: Option<&str>) -> Option<String> {
+    let target = target?;
+    Path::new(target)
         .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| GENERIC_TARGETS.contains(&name))
+        .map(|name| name.to_string_lossy().to_lowercase())
+}
+
+fn desktop_target_verified_ok(meta: &DesktopShortcutMetadata) -> bool {
+    if norm_opt(meta.target_path.as_deref()).is_some() {
+        meta.target_exists == Some(true)
+    } else {
+        norm_opt(meta.url.as_deref()).is_some()
+            || norm_opt(meta.app_user_model_id.as_deref()).is_some()
+    }
 }
 
 fn metadata_differs(
@@ -182,11 +215,8 @@ fn metadata_differs(
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MatchRank {
-    NameDesktopOrigin = 5,
-    NameMetadata = 4,
-    AumidDifferentName = 3,
-    UrlDifferentName = 2,
-    TargetAndArgsDifferentName = 1,
+    NameDesktopOrigin = 2,
+    NameMetadata = 1,
 }
 
 fn match_candidate(
@@ -202,50 +232,65 @@ fn match_candidate(
     if storage::same_path(desktop_path, &basket.path) {
         return None;
     }
-    let same_name = file_name_lower(desktop_path) == file_name_lower(&basket.path);
-    let d_target = desktop_meta.and_then(|m| norm_opt(m.target_path.as_deref()));
-    let b_target = basket_meta.and_then(|m| norm_opt(m.target_path.as_deref()));
-    let d_args = desktop_meta.and_then(|m| m.arguments.as_deref());
-    let b_args = basket_meta.and_then(|m| m.arguments.as_deref());
-    let d_aumid = desktop_meta.and_then(|m| norm_opt(m.app_user_model_id.as_deref()));
-    let b_aumid = basket_meta.and_then(|m| norm_opt(m.app_user_model_id.as_deref()));
-    let d_url = desktop_meta.and_then(|m| norm_opt(m.url.as_deref()));
-    let b_url = basket_meta.and_then(|m| norm_opt(m.url.as_deref()));
+    // Never auto-recycle shortcuts with different filenames without explicit user confirmation.
+    if file_name_lower(desktop_path) != file_name_lower(&basket.path) {
+        return None;
+    }
+    // Skip whenever inspection metadata is missing or empty on either side.
+    let d_meta = desktop_meta.filter(|meta| has_valid_metadata(meta))?;
+    let b_meta = basket_meta.filter(|meta| has_valid_metadata(meta))?;
+
+    let d_target = norm_opt(d_meta.target_path.as_deref());
+    let b_target = norm_opt(b_meta.target_path.as_deref());
+    let d_args = d_meta.arguments.as_deref();
+    let b_args = b_meta.arguments.as_deref();
+    let d_aumid = norm_opt(d_meta.app_user_model_id.as_deref());
+    let b_aumid = norm_opt(b_meta.app_user_model_id.as_deref());
+    let d_url = norm_opt(d_meta.url.as_deref());
+    let b_url = norm_opt(b_meta.url.as_deref());
 
     let same_args = args_compatible(d_args, b_args);
     let same_target = d_target.is_some() && d_target == b_target;
     let same_aumid = d_aumid.is_some() && d_aumid == b_aumid;
     let same_url = d_url.is_some() && d_url == b_url;
-    let basket_target_broken = basket_meta.and_then(|m| m.target_exists) == Some(false);
+    let target_conflicts = d_target.is_some() && b_target.is_some() && d_target != b_target;
+    let aumid_conflicts = d_aumid.is_some() && b_aumid.is_some() && d_aumid != b_aumid;
+    let url_conflicts = d_url.is_some() && b_url.is_some() && d_url != b_url;
+    if aumid_conflicts || url_conflicts {
+        return None;
+    }
+
+    let basket_target_broken = b_meta.target_exists == Some(false);
+    let desktop_target_exists = d_meta.target_exists == Some(true);
+    let verified_upgrade = basket_target_broken
+        && desktop_target_exists
+        && same_args
+        && (same_target
+            || same_aumid
+            || (target_file_name_lower(d_target.as_deref()).is_some()
+                && target_file_name_lower(d_target.as_deref())
+                    == target_file_name_lower(b_target.as_deref())));
+
+    if target_conflicts && !verified_upgrade {
+        return None;
+    }
+
+    let identity_matched =
+        same_url || ((same_target || same_aumid) && same_args) || verified_upgrade;
+    if !identity_matched {
+        return None;
+    }
+
     let origin_is_desktop = basket.origin_dir.as_deref().is_some_and(|origin| {
         desktop_dirs
             .iter()
             .any(|desktop_dir| storage::same_path(origin, desktop_dir))
     });
-
-    if same_name {
-        if origin_is_desktop && (same_args || same_aumid || basket_target_broken) {
-            return Some(MatchRank::NameDesktopOrigin);
-        }
-        if ((same_target || same_aumid || basket_target_broken) && same_args) || same_url {
-            return Some(MatchRank::NameMetadata);
-        }
-        return None;
+    if origin_is_desktop {
+        Some(MatchRank::NameDesktopOrigin)
+    } else {
+        Some(MatchRank::NameMetadata)
     }
-
-    if same_aumid && same_args {
-        return Some(MatchRank::AumidDifferentName);
-    }
-    if same_url {
-        return Some(MatchRank::UrlDifferentName);
-    }
-    if same_target && same_args {
-        let target = d_target.as_deref().unwrap_or_default();
-        if !is_generic_target(target) || norm_opt(d_args).is_some() {
-            return Some(MatchRank::TargetAndArgsDifferentName);
-        }
-    }
-    None
 }
 
 pub(super) fn plan_duplicate_syncs(
@@ -254,14 +299,25 @@ pub(super) fn plan_duplicate_syncs(
     basket_files: &[BasketShortcutCandidate],
     metadata: &HashMap<String, DesktopShortcutMetadata>,
 ) -> Vec<PlannedSync> {
-    let mut planned = Vec::new();
+    struct WinningCandidate {
+        order: usize,
+        rank: MatchRank,
+        origin_matches_desktop_dir: bool,
+        desktop_target_ok: bool,
+        modified: Option<SystemTime>,
+        planned: PlannedSync,
+    }
+
+    let mut per_basket: HashMap<String, WinningCandidate> = HashMap::new();
+    let mut next_order = 0usize;
+
     for desktop in desktop_files {
         let d_key = storage::shell_path_string(&desktop.path).to_lowercase();
         let d_meta = metadata.get(&d_key);
         let mut best: Option<(
             MatchRank,
             &BasketShortcutCandidate,
-            Option<&DesktopShortcutMetadata>,
+            &DesktopShortcutMetadata,
         )> = None;
         for basket in basket_files {
             if let Some(parent) = desktop.path.parent()
@@ -271,33 +327,77 @@ pub(super) fn plan_duplicate_syncs(
                 continue;
             }
             let b_key = storage::shell_path_string(&basket.path).to_lowercase();
-            let b_meta = metadata.get(&b_key);
-            if let Some(rank) = match_candidate(&desktop.path, d_meta, basket, b_meta, desktop_dirs)
+            let Some(b_meta) = metadata.get(&b_key) else {
+                continue;
+            };
+            if let Some(rank) =
+                match_candidate(&desktop.path, d_meta, basket, Some(b_meta), desktop_dirs)
                 && best.is_none_or(|(best_rank, _, _)| rank > best_rank)
             {
                 best = Some((rank, basket, b_meta));
             }
         }
-        if let Some((_, basket, b_meta)) = best {
-            let desktop_target_ok = d_meta.and_then(|m| m.target_exists) != Some(false);
-            let basket_target_broken = b_meta.and_then(|m| m.target_exists) == Some(false);
+        if let Some((rank, basket, b_meta)) = best
+            && let Some(d_meta) = d_meta
+        {
+            let desktop_target_ok = desktop_target_verified_ok(d_meta);
+            let basket_target_broken = b_meta.target_exists == Some(false);
             let desktop_newer = matches!(
                 (desktop.modified, basket.modified),
                 (Some(dm), Some(bm)) if dm > bm
             );
             let update_basket_copy = desktop_target_ok
-                && (basket_target_broken || metadata_differs(d_meta, b_meta) || desktop_newer);
-            planned.push(PlannedSync {
-                basket_id: basket.basket_id,
-                desktop_path: desktop.path.clone(),
-                basket_path: basket.path.clone(),
-                display_name: display_shortcut_name(&desktop.path),
-                update_basket_copy,
-                desktop_modified: desktop.modified,
-            });
+                && (basket_target_broken
+                    || metadata_differs(Some(d_meta), Some(b_meta))
+                    || desktop_newer);
+            let origin_matches_desktop_dir = basket
+                .origin_dir
+                .as_deref()
+                .zip(desktop.path.parent())
+                .is_some_and(|(origin, parent)| storage::same_path(origin, parent));
+            let basket_key = storage::shell_path_string(&basket.path).to_lowercase();
+            let candidate = WinningCandidate {
+                order: next_order,
+                rank,
+                origin_matches_desktop_dir,
+                desktop_target_ok,
+                modified: desktop.modified,
+                planned: PlannedSync {
+                    basket_id: basket.basket_id,
+                    desktop_path: desktop.path.clone(),
+                    basket_path: basket.path.clone(),
+                    display_name: display_shortcut_name(&desktop.path),
+                    update_basket_copy,
+                    desktop_modified: desktop.modified,
+                },
+            };
+            next_order += 1;
+
+            let replace = match per_basket.get(&basket_key) {
+                None => true,
+                Some(existing) => {
+                    (
+                        candidate.rank,
+                        candidate.desktop_target_ok,
+                        candidate.origin_matches_desktop_dir,
+                        candidate.modified,
+                    ) > (
+                        existing.rank,
+                        existing.desktop_target_ok,
+                        existing.origin_matches_desktop_dir,
+                        existing.modified,
+                    )
+                }
+            };
+            if replace {
+                per_basket.insert(basket_key, candidate);
+            }
         }
     }
-    planned
+
+    let mut winners: Vec<WinningCandidate> = per_basket.into_values().collect();
+    winners.sort_by_key(|winner| winner.order);
+    winners.into_iter().map(|winner| winner.planned).collect()
 }
 
 fn scan_shortcuts_in_dir(dir: &Path) -> Vec<ScannedShortcutFile> {
@@ -477,6 +577,9 @@ impl DesktopManagementApplication {
             })
             .collect();
 
+        let (desktop_files, basket_files) =
+            filter_same_name_candidates(desktop_files, basket_files);
+
         if desktop_files.is_empty() || basket_files.is_empty() || !self.platform.is_connected() {
             if manual {
                 self.notify_toast(
@@ -561,14 +664,37 @@ impl DesktopManagementApplication {
                 .inspect_receipt
                 .take()
                 .expect("inspect receipt");
-            let mut metadata = HashMap::new();
-            if result.success
-                && let Some(data) = result.data.as_deref()
-                && let Ok(reply) = serde_json::from_str::<DesktopInspectShortcutsReply>(data)
-            {
-                for item in reply.items {
-                    metadata.insert(item.path.to_lowercase(), item);
+            let reply = result
+                .success
+                .then(|| {
+                    result.data.as_deref().and_then(|data| {
+                        serde_json::from_str::<DesktopInspectShortcutsReply>(data).ok()
+                    })
+                })
+                .flatten();
+            let Some(reply) = reply else {
+                tracing::warn!(
+                    event = "desktop_management.shortcut_sync.inspect_failed",
+                    correlation_id = %correlation_id,
+                    native_error_code = ?result.native_error_code,
+                    manual = pending.manual,
+                    "shortcut metadata inspection failed; skipping duplicate sync"
+                );
+                if pending.manual {
+                    self.notify_toast(
+                        "desktop-shortcut-sync-inspect-failed",
+                        crate::notifications::NotificationLevel::Error,
+                        "无法读取快捷方式元数据，已跳过本次自动同步。",
+                        cx,
+                    );
                 }
+                self.pump_dirty_shortcut_sync(cx);
+                cx.notify();
+                return true;
+            };
+            let mut metadata = HashMap::with_capacity(reply.items.len());
+            for item in reply.items {
+                metadata.insert(item.path.to_lowercase(), item);
             }
             let planned = plan_duplicate_syncs(
                 &pending.desktop_dirs,
@@ -894,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_renamed_versioned_shortcut_by_aumid_and_url_shortcuts_by_url() {
+    fn matches_same_name_url_shortcut_and_never_auto_recycles_different_name_shortcuts() {
         let desktop_dir = PathBuf::from(r"C:\Users\Public\Desktop");
         let new_lnk = desktop_dir.join("MyApp 2.0.lnk");
         let old_lnk = PathBuf::from(r"D:\Baskets\a\MyApp 1.0.lnk");
@@ -942,7 +1068,7 @@ mod tests {
             &[desktop_dir],
             &[
                 ScannedShortcutFile {
-                    path: new_lnk.clone(),
+                    path: new_lnk,
                     modified: None,
                 },
                 ScannedShortcutFile {
@@ -959,16 +1085,215 @@ mod tests {
                 },
                 BasketShortcutCandidate {
                     basket_id: Uuid::new_v4(),
-                    path: old_url,
+                    path: old_url.clone(),
                     origin_dir: None,
                     modified: None,
                 },
             ],
             &metadata,
         );
-        assert_eq!(planned.len(), 2);
-        assert!(planned[0].update_basket_copy);
-        assert!(!planned[1].update_basket_copy);
+        assert_eq!(
+            planned.len(),
+            1,
+            "different-filename shortcut must not be auto-recycled without confirmation"
+        );
+        assert_eq!(planned[0].desktop_path, new_url);
+        assert_eq!(planned[0].basket_path, old_url);
+        assert!(!planned[0].update_basket_copy);
+    }
+
+    #[test]
+    fn skips_same_name_conflicting_targets_missing_metadata_and_different_name_same_target() {
+        let desktop_dir = PathBuf::from(r"C:\Users\Alice\Desktop");
+        let basket_id = Uuid::new_v4();
+
+        // 1. Same name + desktop origin, but different live targets -> must NOT overwrite or recycle.
+        let conflict_desktop = desktop_dir.join("Tool.lnk");
+        let conflict_basket = PathBuf::from(r"D:\Baskets\a\Tool.lnk");
+        let conflict_meta: HashMap<_, _> = [
+            meta(
+                &conflict_desktop.to_string_lossy(),
+                Some(r"C:\Tools\NewTool\new_tool.exe"),
+                None,
+                None,
+                None,
+                Some(true),
+            ),
+            meta(
+                &conflict_basket.to_string_lossy(),
+                Some(r"C:\Tools\OldTool\old_tool.exe"),
+                None,
+                None,
+                None,
+                Some(true),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            plan_duplicate_syncs(
+                std::slice::from_ref(&desktop_dir),
+                &[ScannedShortcutFile {
+                    path: conflict_desktop.clone(),
+                    modified: None,
+                }],
+                &[BasketShortcutCandidate {
+                    basket_id,
+                    path: conflict_basket.clone(),
+                    origin_dir: Some(desktop_dir.clone()),
+                    modified: None,
+                }],
+                &conflict_meta,
+            )
+            .is_empty(),
+            "same-name shortcuts with different live targets must never overwrite or recycle"
+        );
+
+        // 2. Missing metadata on either side (e.g. InspectShortcuts truncated/empty) -> must skip.
+        let partial_meta: HashMap<_, _> = [meta(
+            &conflict_desktop.to_string_lossy(),
+            Some(r"C:\Tools\NewTool\new_tool.exe"),
+            None,
+            None,
+            None,
+            Some(true),
+        )]
+        .into_iter()
+        .collect();
+        for missing_meta in [HashMap::new(), partial_meta] {
+            assert!(
+                plan_duplicate_syncs(
+                    std::slice::from_ref(&desktop_dir),
+                    &[ScannedShortcutFile {
+                        path: conflict_desktop.clone(),
+                        modified: None,
+                    }],
+                    &[BasketShortcutCandidate {
+                        basket_id,
+                        path: conflict_basket.clone(),
+                        origin_dir: Some(desktop_dir.clone()),
+                        modified: None,
+                    }],
+                    &missing_meta,
+                )
+                .is_empty(),
+                "missing or empty metadata must never trigger blind sync/recycle"
+            );
+        }
+
+        // 3. Different filename pointing to identical target + args -> must NOT auto-recycle.
+        let alias_desktop = desktop_dir.join("My Custom App Alias.lnk");
+        let original_basket = PathBuf::from(r"D:\Baskets\a\App.lnk");
+        let same_target_meta: HashMap<_, _> = [
+            meta(
+                &alias_desktop.to_string_lossy(),
+                Some(r"C:\Apps\App\app.exe"),
+                Some("--flag"),
+                None,
+                None,
+                Some(true),
+            ),
+            meta(
+                &original_basket.to_string_lossy(),
+                Some(r"C:\Apps\App\app.exe"),
+                Some("--flag"),
+                None,
+                None,
+                Some(true),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            plan_duplicate_syncs(
+                std::slice::from_ref(&desktop_dir),
+                &[ScannedShortcutFile {
+                    path: alias_desktop,
+                    modified: None,
+                }],
+                &[BasketShortcutCandidate {
+                    basket_id,
+                    path: original_basket,
+                    origin_dir: Some(desktop_dir.clone()),
+                    modified: None,
+                }],
+                &same_target_meta,
+            )
+            .is_empty(),
+            "different-filename shortcut with same target must not be auto-recycled"
+        );
+    }
+
+    #[test]
+    fn deduplicates_multiple_desktop_sources_pointing_to_the_same_basket_path() {
+        let user_desktop = PathBuf::from(r"C:\Users\Alice\Desktop");
+        let public_desktop = PathBuf::from(r"C:\Users\Public\Desktop");
+        let user_lnk = user_desktop.join("WeChat.lnk");
+        let public_lnk = public_desktop.join("WeChat.lnk");
+        let basket_lnk = PathBuf::from(r"D:\Baskets\a\WeChat.lnk");
+        let basket_id = Uuid::new_v4();
+
+        let metadata: HashMap<_, _> = [
+            meta(
+                &public_lnk.to_string_lossy(),
+                Some(r"C:\Apps\WeChat\4.0.2\WeChat.exe"),
+                None,
+                None,
+                None,
+                Some(true),
+            ),
+            meta(
+                &user_lnk.to_string_lossy(),
+                Some(r"C:\Apps\WeChat\4.0.2\WeChat.exe"),
+                None,
+                None,
+                None,
+                Some(true),
+            ),
+            meta(
+                &basket_lnk.to_string_lossy(),
+                Some(r"C:\Apps\WeChat\4.0.1\WeChat.exe"),
+                None,
+                None,
+                None,
+                Some(false),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let planned = plan_duplicate_syncs(
+            &[user_desktop.clone(), public_desktop],
+            &[
+                ScannedShortcutFile {
+                    path: public_lnk,
+                    modified: Some(newer),
+                },
+                ScannedShortcutFile {
+                    path: user_lnk.clone(),
+                    modified: Some(older),
+                },
+            ],
+            &[BasketShortcutCandidate {
+                basket_id,
+                path: basket_lnk.clone(),
+                origin_dir: Some(user_desktop),
+                modified: None,
+            }],
+            &metadata,
+        );
+        assert_eq!(
+            planned.len(),
+            1,
+            "at most one sync plan may target a given basket_path per batch"
+        );
+        assert_eq!(planned[0].basket_path, basket_lnk);
+        assert_eq!(
+            planned[0].desktop_path, user_lnk,
+            "origin-matching desktop shortcut should win deduplication"
+        );
     }
 
     #[test]
@@ -1012,5 +1337,64 @@ mod tests {
             &metadata,
         );
         assert!(planned.is_empty());
+    }
+
+    #[test]
+    fn filter_same_name_candidates_intersects_filenames_before_inspect_limit() {
+        let basket_id = Uuid::new_v4();
+        let mut desktop_files: Vec<_> = (0..600)
+            .map(|idx| ScannedShortcutFile {
+                path: PathBuf::from(format!(r"C:\Users\Alice\Desktop\DesktopOnly{idx:03}.lnk")),
+                modified: None,
+            })
+            .collect();
+        desktop_files.push(ScannedShortcutFile {
+            path: PathBuf::from(r"C:\Users\Alice\Desktop\WeChat.lnk"),
+            modified: None,
+        });
+        let mut basket_files: Vec<_> = (0..600)
+            .map(|idx| BasketShortcutCandidate {
+                basket_id,
+                path: PathBuf::from(format!(r"D:\Baskets\a\BasketOnly{idx:03}.lnk")),
+                origin_dir: None,
+                modified: None,
+            })
+            .collect();
+        basket_files.push(BasketShortcutCandidate {
+            basket_id,
+            path: PathBuf::from(r"D:\Baskets\a\wechat.lnk"),
+            origin_dir: None,
+            modified: None,
+        });
+
+        let (matched_desktop, matched_basket) =
+            filter_same_name_candidates(desktop_files, basket_files);
+        assert_eq!(matched_desktop.len(), 1);
+        assert_eq!(matched_basket.len(), 1);
+        assert_eq!(
+            file_name_lower(&matched_desktop[0].path).as_deref(),
+            Some("wechat.lnk")
+        );
+        assert_eq!(
+            file_name_lower(&matched_basket[0].path).as_deref(),
+            Some("wechat.lnk")
+        );
+        assert!(matched_desktop.len() + matched_basket.len() <= MAX_INSPECT_SHORTCUTS);
+
+        // Disjoint sets must return empty so InspectShortcuts is skipped altogether.
+        let (empty_desktop, empty_basket) = filter_same_name_candidates(
+            vec![ScannedShortcutFile {
+                path: PathBuf::from(r"C:\Users\Alice\Desktop\OnlyA.lnk"),
+                modified: None,
+            }],
+            vec![BasketShortcutCandidate {
+                basket_id,
+                path: PathBuf::from(r"D:\Baskets\a\OnlyB.lnk"),
+                origin_dir: None,
+                modified: None,
+            }],
+        );
+        assert!(empty_desktop.is_empty());
+        assert!(empty_basket.is_empty());
     }
 }

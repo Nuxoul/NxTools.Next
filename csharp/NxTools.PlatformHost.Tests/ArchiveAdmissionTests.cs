@@ -147,7 +147,7 @@ internal static class ArchiveAdmissionTests
         var output = Directory.CreateDirectory(Path.Combine(owned.FullName, "output"));
         var valid = new ArchiveWorkerRequest(Guid.NewGuid(), "create_zip", source, 0, new { max_entries = 100 }, OutputRoot: output.FullName, CreateName: "created.zip", CompressionLevel: "normal");
         foreach (var request in new[] {
-            valid with { SourcePaths = Enumerable.Repeat(source, 33).ToArray() },
+            valid with { SourcePaths = Enumerable.Repeat(source, 4097).ToArray() },
             valid with { ZipOptions = new(ExcludePatterns: new[] { new string('a', 1025) }) },
             valid with { SourcePaths = new ChangingPaths(source, source + ".changed") },
             valid with { ConfirmedOverwrites = new Dictionary<string, string> { ["created.zip"] = new string('a', 257) } },

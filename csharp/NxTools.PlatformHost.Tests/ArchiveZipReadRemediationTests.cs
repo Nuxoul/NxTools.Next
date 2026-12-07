@@ -93,7 +93,7 @@ internal static class ArchiveZipReadRemediationTests
                 }, capture);
             var success = mode == "normal" || mode == "crc" && name.Contains("ae2", StringComparison.Ordinal);
             var resource = mode is "entry" or "total" or "metadata";
-            var expectedError = resource ? "ResourceLimit" : mode is "version" or "strength" ? "UnsupportedEncryption" : mode == "local_extra" ? "CorruptArchive" : mode == "missing" ? "PasswordRequired" : mode == "existing" ? "OutputCollision" : mode == "io" ? "IoFailure" : "AuthenticationOrDataError";
+            var expectedError = resource ? "ResourceLimit" : mode is "version" or "strength" ? "UnsupportedEncryption" : mode == "local_extra" ? "CorruptArchive" : mode == "missing" ? "PasswordRequired" : mode == "existing" ? "OutputCollision" : mode == "io" ? "IoFailure" : mode is "wrong" or "salt" or "verifier" ? "WrongPassword" : "AuthenticationOrDataError";
             Require(terminal.Category == (success ? "success" : mode == "cancel" ? "cancelled" : resource ? "resource_limit" : "worker_failure"), "AES terminal: " + name + "/" + mode + "/" + operation + "/" + terminal.Category);
             if (!success && mode != "cancel") Require(frames.Single(f => f.GetProperty("op").GetString() == "failure").GetProperty("error_code").GetString() == expectedError, "AES typed failure: " + name + "/" + mode);
             var committed = operation != "extract" ? 0 : success ? 2 : mode == "empty_mac" ? 1 : 0;

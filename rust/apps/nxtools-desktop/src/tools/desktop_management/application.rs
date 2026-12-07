@@ -21,7 +21,7 @@ mod presentation;
 mod shortcut_sync;
 pub(super) use presentation::{DRAWER_ENTER_DURATION_MS, DRAWER_EXIT_DURATION_MS};
 
-mod operations;
+pub(super) mod operations;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PreferencePatch {
@@ -58,6 +58,15 @@ impl PreferencePatch {
             self.auto_collapse_on_open = next.auto_collapse_on_open;
         }
     }
+}
+
+pub(super) enum PendingMetadataEdit {
+    RecordOrigins(Vec<operations::OriginUpdate>),
+    ItemRenamed {
+        basket: Uuid,
+        old_name: String,
+        new_name: String,
+    },
 }
 
 pub(crate) enum Edit {
@@ -121,6 +130,7 @@ pub(crate) struct DesktopManagementApplication {
     editing: Option<Uuid>,
     editing_preferences: Option<DesktopManagementSettings>,
     queued_preferences: Vec<(Uuid, PreferencePatch)>,
+    pending_metadata_edits: VecDeque<PendingMetadataEdit>,
     listing_active: Option<(Uuid, u64)>,
     listing_queue: VecDeque<Uuid>,
     environment_receipt: Option<Uuid>,
@@ -167,6 +177,7 @@ impl DesktopManagementApplication {
             editing: None,
             editing_preferences: None,
             queued_preferences: Vec::new(),
+            pending_metadata_edits: VecDeque::new(),
             listing_active: None,
             listing_queue: VecDeque::new(),
             environment_receipt: None,
@@ -251,12 +262,38 @@ impl DesktopManagementApplication {
         }
     }
     pub(crate) fn edit(&mut self, edit: Edit, correlation: Uuid, cx: &mut Context<Self>) {
-        if let Edit::Preferences { basket, patch } = edit {
-            self.edit_preferences(basket, patch, correlation, cx);
-            return;
+        match edit {
+            Edit::Preferences { basket, patch } => {
+                self.edit_preferences(basket, patch, correlation, cx);
+                return;
+            }
+            Edit::RecordOrigins(updates) => {
+                self.queue_metadata_edit(
+                    PendingMetadataEdit::RecordOrigins(updates),
+                    correlation,
+                    cx,
+                );
+                return;
+            }
+            Edit::ItemRenamed {
+                basket,
+                old_name,
+                new_name,
+            } => {
+                self.queue_metadata_edit(
+                    PendingMetadataEdit::ItemRenamed {
+                        basket,
+                        old_name,
+                        new_name,
+                    },
+                    correlation,
+                    cx,
+                );
+                return;
+            }
+            _ => {}
         }
         let gesture_order = matches!(&edit, Edit::Order { basket, .. } if self.drag.as_ref().is_some_and(|drag| drag.token == correlation && drag.source == *basket && drag.admitted));
-        let record_origins = matches!(&edit, Edit::RecordOrigins(_) | Edit::ItemRenamed { .. });
         if self.editing.is_some()
             || self.pending_move.is_some()
             || self.restore_scan.is_some()
@@ -267,7 +304,7 @@ impl DesktopManagementApplication {
             || self
                 .drag
                 .as_ref()
-                .is_some_and(|drag| !drag.finished && !gesture_order && !record_origins)
+                .is_some_and(|drag| !drag.finished && !gesture_order)
         {
             self.last_edit = Some((correlation, false));
             self.fail("请等待当前文件操作或配置保存完成。", cx);
@@ -288,10 +325,8 @@ impl DesktopManagementApplication {
         };
         self.editing = Some(correlation);
         self.editing_preferences = None;
-        if !record_origins {
-            self.cancel_drawer_content_exits(cx);
-            self.error = None;
-        }
+        self.cancel_drawer_content_exits(cx);
+        self.error = None;
         self.last_edit = None;
         let started = Instant::now();
         tracing::info!(event="desktop_management.intent.accepted",correlation_id=%correlation,kind="settings","desktop settings update admitted");
@@ -305,34 +340,132 @@ impl DesktopManagementApplication {
                 match result {
                     Ok(settings) => {
                         owner.settings = settings;
-                        if !record_origins {
-                            owner.snapshots.retain(|id, _| owner.settings.baskets.iter().any(|basket| basket.id == *id));
-                            owner.listing_queue.retain(|id| owner.settings.baskets.iter().any(|basket| basket.id == *id));
-                            let ids: Vec<_> = owner.settings.baskets.iter().map(|basket| basket.id).collect();
-                            for id in ids { owner.refresh(id, cx); }
-                            owner.error = None;
-                            if placement_basket.is_none() { owner.sync_drawers(cx); }
-                        }
+                        owner.snapshots.retain(|id, _| owner.settings.baskets.iter().any(|basket| basket.id == *id));
+                        owner.listing_queue.retain(|id| owner.settings.baskets.iter().any(|basket| basket.id == *id));
+                        let ids: Vec<_> = owner.settings.baskets.iter().map(|basket| basket.id).collect();
+                        for id in ids { owner.refresh(id, cx); }
+                        owner.error = None;
+                        if placement_basket.is_none() { owner.sync_drawers(cx); }
                     }
                     Err(message) => {
-                        if !record_origins {
-                            owner.error = Some(message.into());
-                            owner.notify_toast(
-                                "desktop-management-error",
-                                crate::notifications::NotificationLevel::Error,
-                                message,
-                                cx,
-                            );
-                        }
+                        owner.error = Some(message.into());
+                        owner.notify_toast(
+                            "desktop-management-error",
+                            crate::notifications::NotificationLevel::Error,
+                            message,
+                            cx,
+                        );
                     }
                 }
                 if let Some(basket) = placement_basket { owner.restore_drawer_placement(basket,cx); }
-                owner.resume_drawer_retracts(cx);
                 owner.last_edit = Some((correlation, success));
                 tracing::info!(event="desktop_management.settings.completed",correlation_id=%correlation,success,elapsed_ms=started.elapsed().as_millis(),"desktop settings update returned");
+                owner.flush_pending_metadata_edits(cx);
+                owner.resume_drawer_retracts(cx);
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn can_flush_metadata_edits(&self) -> bool {
+        self.editing.is_none()
+            && self.pending_move.is_none()
+            && self.restore_scan.is_none()
+            && self.restore_plan.is_none()
+            && self.picker_receipt.is_none()
+            && self.item_action_receipt.is_none()
+            && self.tab_drag.is_none()
+    }
+
+    fn queue_metadata_edit(
+        &mut self,
+        edit: PendingMetadataEdit,
+        correlation: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_metadata_edits.push_back(edit);
+        if !self.can_flush_metadata_edits() {
+            tracing::info!(
+                event = "desktop_management.metadata_edit.queued",
+                correlation_id = %correlation,
+                pending_count = self.pending_metadata_edits.len(),
+                "queued desktop metadata edit until active operation finishes"
+            );
+            return;
+        }
+        self.flush_pending_metadata_edits_with_correlation(correlation, cx);
+    }
+
+    pub(super) fn flush_pending_metadata_edits(&mut self, cx: &mut Context<Self>) {
+        if self.pending_metadata_edits.is_empty() || !self.can_flush_metadata_edits() {
+            return;
+        }
+        self.flush_pending_metadata_edits_with_correlation(Uuid::new_v4(), cx);
+    }
+
+    fn flush_pending_metadata_edits_with_correlation(
+        &mut self,
+        correlation: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_metadata_edits.is_empty() || !self.can_flush_metadata_edits() {
+            return;
+        }
+        let edits: Vec<_> = self.pending_metadata_edits.drain(..).collect();
+        let batch_len = edits.len();
+        let baseline = self.settings.clone();
+        let config_path = self.config_path.clone();
+        self.editing = Some(correlation);
+        self.editing_preferences = None;
+        let started = Instant::now();
+        tracing::info!(
+            event = "desktop_management.intent.accepted",
+            correlation_id = %correlation,
+            kind = "metadata",
+            batch_len,
+            "desktop metadata update admitted"
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { commit_metadata_edits(edits, &config_path, &baseline) })
+                .await;
+            let _ = this.update(cx, |owner, cx| {
+                if owner.editing != Some(correlation) {
+                    return;
+                }
+                owner.editing = None;
+                let success = result.is_ok();
+                match result {
+                    Ok(settings) => {
+                        owner.settings = settings;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            event = "desktop_management.metadata_edit.failed",
+                            correlation_id = %correlation,
+                            batch_len,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "desktop metadata batch persistence failed"
+                        );
+                    }
+                }
+                tracing::info!(
+                    event = "desktop_management.settings.completed",
+                    correlation_id = %correlation,
+                    kind = "metadata",
+                    batch_len,
+                    success,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "desktop metadata update returned"
+                );
+                owner.flush_pending_metadata_edits(cx);
+                owner.resume_drawer_retracts(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn edit_preferences(
         &mut self,
@@ -461,7 +594,6 @@ impl DesktopManagementApplication {
                         );
                     }
                 }
-                owner.resume_drawer_retracts(cx);
                 owner.last_edit = Some((correlation, success));
                 tracing::info!(
                     event = "desktop_management.settings.completed",
@@ -470,6 +602,8 @@ impl DesktopManagementApplication {
                     elapsed_ms = started.elapsed().as_millis(),
                     "desktop preference update returned"
                 );
+                owner.flush_pending_metadata_edits(cx);
+                owner.resume_drawer_retracts(cx);
                 cx.notify();
             });
         })
@@ -662,6 +796,7 @@ impl DesktopManagementApplication {
                     "Windows 平台已断开。文件不会重放移动；重连后按实际目录刷新。",
                     cx,
                 );
+                self.flush_pending_metadata_edits(cx);
             }
             PlatformNotification::CommandResult {
                 correlation_id,
@@ -698,6 +833,7 @@ impl DesktopManagementApplication {
                     if !result.success {
                         self.fail("目录选择未完成，请重试或输入绝对路径。", cx);
                     }
+                    self.flush_pending_metadata_edits(cx);
                     self.resume_drawer_retracts(cx);
                     cx.notify();
                     return;
@@ -908,6 +1044,41 @@ fn commit_edit(
             desired.auto_sync_desktop_shortcuts = enabled;
         }
         Edit::RecordOrigins(updates) => {
+            apply_metadata_edit(&mut desired, PendingMetadataEdit::RecordOrigins(updates));
+        }
+        Edit::ItemRenamed {
+            basket,
+            old_name,
+            new_name,
+        } => {
+            apply_metadata_edit(
+                &mut desired,
+                PendingMetadataEdit::ItemRenamed {
+                    basket,
+                    old_name,
+                    new_name,
+                },
+            );
+        }
+    }
+    desired.normalize();
+    match AppConfig::merge_desktop_management_settings(config_path, baseline, &desired) {
+        Ok(config) => Ok(config.desktop_management),
+        Err(_) => {
+            if let Some(directory) = created {
+                let _ = storage::remove_empty(&directory);
+            }
+            if let Some(directory) = removed {
+                let _ = std::fs::create_dir(directory);
+            }
+            Err("收纳筐配置保存失败。请检查配置文件后重试；文件内容已保留。")
+        }
+    }
+}
+
+fn apply_metadata_edit(desired: &mut DesktopManagementSettings, edit: PendingMetadataEdit) {
+    match edit {
+        PendingMetadataEdit::RecordOrigins(updates) => {
             for update in updates {
                 let Some(item) = desired
                     .baskets
@@ -947,7 +1118,7 @@ fn commit_edit(
                 }
             }
         }
-        Edit::ItemRenamed {
+        PendingMetadataEdit::ItemRenamed {
             basket,
             old_name,
             new_name,
@@ -976,19 +1147,21 @@ fn commit_edit(
             }
         }
     }
-    desired.normalize();
-    match AppConfig::merge_desktop_management_settings(config_path, baseline, &desired) {
-        Ok(config) => Ok(config.desktop_management),
-        Err(_) => {
-            if let Some(directory) = created {
-                let _ = storage::remove_empty(&directory);
-            }
-            if let Some(directory) = removed {
-                let _ = std::fs::create_dir(directory);
-            }
-            Err("收纳筐配置保存失败。请检查配置文件后重试；文件内容已保留。")
-        }
+}
+
+fn commit_metadata_edits(
+    edits: Vec<PendingMetadataEdit>,
+    config_path: &std::path::Path,
+    baseline: &DesktopManagementSettings,
+) -> Result<DesktopManagementSettings, &'static str> {
+    let mut desired = baseline.clone();
+    for edit in edits {
+        apply_metadata_edit(&mut desired, edit);
     }
+    desired.normalize();
+    AppConfig::merge_desktop_management_settings(config_path, baseline, &desired)
+        .map(|config| config.desktop_management)
+        .map_err(|_| "收纳筐配置保存失败。请检查配置文件后重试；文件内容已保留。")
 }
 
 fn apply_preference_patch(

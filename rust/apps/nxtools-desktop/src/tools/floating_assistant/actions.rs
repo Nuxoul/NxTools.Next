@@ -315,6 +315,7 @@ impl FloatingAssistantApplication {
                     id,
                     cx,
                 );
+                crate::main_window::notify_main_window_visibility(true, cx);
             }
             Route::Download(url) => {
                 let downloads = self.downloads.clone();

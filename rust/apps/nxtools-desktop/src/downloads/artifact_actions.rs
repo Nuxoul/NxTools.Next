@@ -93,6 +93,17 @@ pub(super) fn resolve_download_artifact_target(
     Err("任务还没有可用的最终文件路径。".into())
 }
 
+pub(super) fn preferred_source_page_url(request: &nxtools_download::DownloadRequest) -> String {
+    request
+        .source_page
+        .as_ref()
+        .map(|page| page.url.trim())
+        .filter(|url| !url.is_empty())
+        .or_else(|| request.referrer.as_deref().map(str::trim).filter(|url| !url.is_empty()))
+        .unwrap_or(request.source_url.as_str())
+        .to_owned()
+}
+
 impl DownloadApplication {
     fn final_artifact_path(&self, task_id: DownloadTaskId) -> Result<PathBuf, String> {
         let detail = self
@@ -143,7 +154,7 @@ impl DownloadApplication {
         let Some(task) = self.task(task_id) else {
             return;
         };
-        let target = task.task.request().source_url.clone();
+        let target = preferred_source_page_url(task.task.request());
         let pending = PendingDownloadArtifactAction {
             correlation_id: uuid::Uuid::new_v4(),
             task_id,
@@ -443,6 +454,41 @@ impl DownloadApplication {
             );
         }
         true
+    }
+
+    pub(crate) fn prepare_task_files_drag(
+        &self,
+        task_ids: &[DownloadTaskId],
+    ) -> Option<(Rc<PlatformBridge>, Entity<NotificationCenter>, Vec<String>)> {
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        for &task_id in task_ids {
+            let Some(task) = self.task(task_id) else {
+                continue;
+            };
+            if task.task.status() != DownloadStatus::Completed || !task.has_final_artifact {
+                continue;
+            }
+            let Some(path) = task
+                .final_path
+                .clone()
+                .or_else(|| self.final_artifact_path(task_id).ok())
+                .map(|path| path.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            let key = path.to_ascii_lowercase();
+            if seen.insert(key) {
+                paths.push(path);
+            }
+        }
+        (!paths.is_empty()).then(|| {
+            (
+                Rc::clone(&self.platform),
+                self.notifications.clone(),
+                paths,
+            )
+        })
     }
 
     pub(super) fn begin_task_file_drag(

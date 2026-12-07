@@ -39,9 +39,12 @@ use windows::{
 use crate::*;
 use gpui::*;
 
+const WM_GPUI_TRIM_DXGI_DEVICE: u32 = WM_USER + 12;
+
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    frame_demand: Arc<AtomicBool>,
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
@@ -466,33 +469,72 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
-                            unsafe {
-                                PostMessageW(
-                                    Some(hwnd.as_raw()),
-                                    WM_GPUI_PRESENTABILITY_CHANGED,
-                                    WPARAM(validation_number),
-                                    LPARAM(0),
-                                )
-                            }
-                            .log_err();
-                        }
-                        if let Some(signal_at) = signal_at {
-                            if presentable {
-                                hwnd.frame_signal.record(signal_at, signal_source);
-                            } else {
-                                // Hidden, minimized or cloaked windows may not
-                                // paint until shown, so don't latch a signal.
-                                hwnd.frame_signal.take();
-                            }
-                        }
-                        unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
+                    let mut any_became_hidden = false;
+                    let mut any_presentable = false;
+                    {
+                        let windows = all_windows.read();
+                        for hwnd in windows.iter() {
+                            let presentable = is_window_presentable(hwnd.as_raw());
+                            let was_presentable =
+                                hwnd.presentable.swap(presentable, Ordering::Relaxed);
+                            if was_presentable != presentable {
+                                if !presentable {
+                                    any_became_hidden = true;
+                                }
+                                unsafe {
+                                    PostMessageW(
+                                        Some(hwnd.as_raw()),
+                                        WM_GPUI_PRESENTABILITY_CHANGED,
+                                        WPARAM(validation_number),
+                                        LPARAM(0),
+                                    )
+                                }
                                 .log_err();
+                            }
+                            if presentable {
+                                any_presentable = true;
+                                hwnd.frame_demand.store(false, Ordering::Release);
+                                if let Some(signal_at) = signal_at {
+                                    hwnd.frame_signal.record(signal_at, signal_source);
+                                }
+                                unsafe {
+                                    RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                                        .ok()
+                                        .log_err();
+                                }
+                            } else {
+                                if signal_at.is_some() {
+                                    // Hidden, minimized or cloaked windows may not
+                                    // paint until shown, so don't latch a signal.
+                                    hwnd.frame_signal.take();
+                                }
+                                if hwnd.frame_demand.swap(false, Ordering::AcqRel) {
+                                    // Honor explicit GPUI frame demand (on_next_frame, refresh,
+                                    // or cloaked first-show) without polling idle hidden windows.
+                                    unsafe {
+                                        RedrawWindow(
+                                            Some(hwnd.as_raw()),
+                                            None,
+                                            None,
+                                            RDW_INVALIDATE | RDW_INTERNALPAINT,
+                                        )
+                                        .ok()
+                                        .log_err();
+                                    }
+                                }
+                            }
                         }
+                    }
+                    if any_became_hidden && !any_presentable {
+                        unsafe {
+                            PostMessageW(
+                                Some(platform_window.as_raw()),
+                                WM_GPUI_TRIM_DXGI_DEVICE,
+                                WPARAM(validation_number),
+                                LPARAM(0),
+                            )
+                        }
+                        .log_err();
                     }
                 }
             })
@@ -766,6 +808,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_demand: window.state.frame_demand.clone(),
             presentable: AtomicBool::new(false),
         });
 
@@ -1231,7 +1274,8 @@ impl WindowsPlatformInner {
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
             | WM_GPUI_DISPLAYS_CHANGED
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
+            | WM_GPUI_GPU_DEVICE_LOST
+            | WM_GPUI_TRIM_DXGI_DEVICE => self.handle_gpui_events(msg, wparam, lparam),
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
             WM_QUERYENDSESSION => Some(1),
@@ -1260,6 +1304,10 @@ impl WindowsPlatformInner {
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
             WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_TRIM_DXGI_DEVICE => {
+                self.trim_dxgi_if_all_hidden();
+                Some(0)
+            }
             _ => unreachable!(),
         }
     }
@@ -1310,14 +1358,41 @@ impl WindowsPlatformInner {
             log::error!("Failed to upgrade raw window handles");
             return false;
         };
-        let mut lock = all_windows.write();
-        let index = lock
-            .iter()
-            .position(|handle| handle.as_raw() == target_window)
-            .unwrap();
-        lock.remove(index);
+        let (was_presentable, any_presentable, empty) = {
+            let mut lock = all_windows.write();
+            let index = lock
+                .iter()
+                .position(|handle| handle.as_raw() == target_window)
+                .unwrap();
+            let removed = lock.remove(index);
+            let was_presentable = removed.presentable.load(Ordering::Relaxed);
+            let any_presentable = lock
+                .iter()
+                .any(|handle| is_window_presentable(handle.as_raw()));
+            (was_presentable, any_presentable, lock.is_empty())
+        };
+        if was_presentable && !any_presentable {
+            self.trim_dxgi_if_all_hidden();
+        }
+        empty
+    }
 
-        lock.is_empty()
+    fn any_window_presentable(&self) -> bool {
+        self.raw_window_handles.upgrade().is_some_and(|windows| {
+            windows
+                .read()
+                .iter()
+                .any(|hwnd| is_window_presentable(hwnd.as_raw()))
+        })
+    }
+
+    fn trim_dxgi_if_all_hidden(&self) {
+        if !self.any_window_presentable()
+            && let Some(devices) = self.state.directx_devices.borrow().as_ref()
+        {
+            log::debug!("Trimming DXGI device memory after all windows became non-presentable");
+            devices.trim();
+        }
     }
 
     #[inline]

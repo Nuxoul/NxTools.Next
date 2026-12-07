@@ -1,9 +1,7 @@
-//! Pinyin initial matching for Chinese application names, ported from the
-//! legacy NxTools file-rename service: a CJK character is encoded to GB2312,
-//! its signed two-byte area code falls into one of the 23 level-1 pinyin
-//! ranges, and the range's initial letter becomes the matchable character.
-//! ASCII passes through; characters outside GB2312 stay unchanged, matching
-//! the legacy fallback contract.
+//! Pinyin initial and syllable matching for Chinese application and file names.
+//! Level-1 GB2312 characters preserve their legacy primary initials, while extended
+//! Han characters and polyphonic variants are backed by the built-in 20,992-character
+//! CJK readings table (`readings.bin`). ASCII and non-Han characters pass through unchanged.
 
 use encoding_rs::GBK;
 
@@ -17,9 +15,9 @@ const INITIALS: [char; 23] = [
     'W', 'X', 'Y', 'Z',
 ];
 
-/// Maps every character of `name` to its pinyin initial (ASCII characters and
-/// out-of-table characters pass through), so a query like "jsq" can match a
-/// candidate named "计算器".
+/// Maps every character of `name` to its primary pinyin initial (ASCII and
+/// non-Han characters pass through), so a query like "jsq" matches "计算器"
+/// and "blbl" matches "哔哩哔哩".
 pub(crate) fn pinyin_initials(name: &str) -> String {
     let mut initials = String::with_capacity(name.len());
     for character in name.chars() {
@@ -33,22 +31,97 @@ pub(crate) fn pinyin_initials(name: &str) -> String {
     initials
 }
 
-fn pinyin_initial(character: char) -> char {
+fn gb2312_level1_initial(character: char) -> Option<char> {
     let mut encoded_input = [0_u8; 4];
     let encoded_input = character.encode_utf8(&mut encoded_input);
-    // `encode` returns a Cow that borrows the input; keep the buffer alive in
-    // this scope so the borrow outlives the area-code computation.
     let (encoded, _, had_errors) = GBK.encode(encoded_input);
     if had_errors || encoded.len() != 2 {
-        return character;
+        return None;
     }
     let area_code = i16::from_be_bytes([encoded[0], encoded[1]]);
     for (index, bounds) in AREA_CODE_BOUNDS.windows(2).enumerate() {
         if area_code >= bounds[0] && area_code < bounds[1] {
-            return INITIALS[index];
+            return Some(INITIALS[index]);
         }
     }
-    character
+    None
+}
+
+fn pinyin_initial(character: char) -> char {
+    if let Some(initial) = gb2312_level1_initial(character) {
+        return initial;
+    }
+    readings(character)
+        .next()
+        .and_then(|reading| reading.as_bytes().first().copied())
+        .map(|letter| letter.to_ascii_uppercase() as char)
+        .unwrap_or(character)
+}
+
+/// Bounded deduplicated initial combinations for polyphonic Han names
+/// (e.g. "重庆" -> ["zq", "cq"], "银行" -> ["yx", "yh"], "音乐" -> ["yl", "yy"]).
+/// The first entry always matches `pinyin_initials(name)`.
+pub(crate) fn pinyin_initial_variants(name: &str) -> Vec<String> {
+    const MAX_VARIANTS: usize = 8;
+    let primary = pinyin_initials(name);
+    if name.is_ascii() || name.chars().count() > 64 {
+        return vec![primary];
+    }
+    let mut variants = vec![String::with_capacity(name.len())];
+    for character in name.chars() {
+        if character.is_ascii() {
+            let lower = character.to_ascii_lowercase();
+            for prefix in &mut variants {
+                prefix.push(lower);
+            }
+            continue;
+        }
+        let mut distinct = Vec::with_capacity(4);
+        if let Some(primary_letter) = gb2312_level1_initial(character) {
+            distinct.push(primary_letter.to_ascii_lowercase());
+        }
+        for reading in readings(character) {
+            if let Some(letter) = reading.as_bytes().first().copied() {
+                let lower = letter as char;
+                if !distinct.contains(&lower) {
+                    distinct.push(lower);
+                }
+            }
+        }
+        if distinct.is_empty() {
+            for prefix in &mut variants {
+                prefix.extend(character.to_lowercase());
+            }
+            continue;
+        }
+        if distinct.len() == 1 {
+            let letter = distinct[0];
+            for prefix in &mut variants {
+                prefix.push(letter);
+            }
+            continue;
+        }
+        let mut next = Vec::with_capacity((variants.len() * distinct.len()).min(MAX_VARIANTS));
+        for letter in distinct {
+            for prefix in &variants {
+                if next.len() == MAX_VARIANTS {
+                    break;
+                }
+                let mut combined = String::with_capacity(prefix.len() + 1);
+                combined.push_str(prefix);
+                combined.push(letter);
+                next.push(combined);
+            }
+            if next.len() == MAX_VARIANTS {
+                break;
+            }
+        }
+        variants = next;
+    }
+    if variants.is_empty() {
+        variants.push(primary);
+    }
+    variants
 }
 
 mod data {
@@ -211,13 +284,53 @@ mod tests {
         assert_eq!(pinyin_initials("计算器"), "jsq");
         assert_eq!(pinyin_initials("资源管理器"), "zyglq");
         assert_eq!(pinyin_initials("任务管理器"), "rwglq");
+        assert_eq!(pinyin_initials("哔哩哔哩"), "blbl");
+    }
+
+    #[test]
+    fn polyphonic_and_rare_cjk_names_expose_expected_initial_variants() {
+        assert_eq!(pinyin_initial_variants("哔哩哔哩"), vec!["blbl"]);
+        for sample in ["长", "厦", "曾", "重庆", "银行", "音乐"] {
+            let variants = pinyin_initial_variants(sample);
+            assert_eq!(
+                variants.first().map(String::as_str),
+                Some(pinyin_initials(sample).as_str()),
+                "first variant must always match primary initial for {sample}"
+            );
+        }
+        // Preserve legacy GB2312 level-1 primary initials on polyphonic level-1 chars.
+        assert_eq!(pinyin_initials("长"), "c");
+        assert_eq!(pinyin_initials("厦"), "x");
+        assert_eq!(pinyin_initials("曾"), "z");
+        assert!(pinyin_initial_variants("长").contains(&"z".to_owned()));
+        assert!(pinyin_initial_variants("厦").contains(&"s".to_owned()));
+        assert!(pinyin_initial_variants("曾").contains(&"c".to_owned()));
+        for code in 0x4e00..=0x9fff {
+            let character = char::from_u32(code).expect("Han scalar");
+            if let Some(legacy) = gb2312_level1_initial(character) {
+                assert_eq!(
+                    pinyin_initial(character),
+                    legacy,
+                    "GB2312 level-1 character {character} must keep legacy primary initial"
+                );
+            }
+        }
+        let chongqing = pinyin_initial_variants("重庆");
+        assert!(chongqing.contains(&"cq".to_owned()), "{chongqing:?}");
+        assert!(chongqing.contains(&"zq".to_owned()), "{chongqing:?}");
+        let bank = pinyin_initial_variants("银行");
+        assert!(bank.contains(&"yh".to_owned()), "{bank:?}");
+        assert!(bank.contains(&"yx".to_owned()), "{bank:?}");
+        let music = pinyin_initial_variants("音乐");
+        assert!(music.contains(&"yy".to_owned()), "{music:?}");
+        assert!(music.contains(&"yl".to_owned()), "{music:?}");
     }
 
     #[test]
     fn ascii_and_out_of_table_characters_pass_through() {
         assert_eq!(pinyin_initials("VS Code"), "vs code");
         assert_eq!(pinyin_initials("NxTools"), "nxtools");
-        // Characters without a GBK level-1 pinyin range stay unchanged.
+        // Characters outside the Han readings table stay unchanged.
         assert_eq!(pinyin_initials("\u{3007}"), "\u{3007}");
     }
 

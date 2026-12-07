@@ -8,9 +8,13 @@ namespace NxTools.PlatformHost.Windows;
 
 internal sealed partial class WindowsPlatformAdapter
 {
-    public Task<WindowsCommandResult> PrepareNotificationWindowAsync(PrepareNotificationWindowCommand command,
-        Guid correlationId, CancellationToken cancellationToken) =>
-        PrepareNotificationWindowCoreAsync(command, correlationId, _log, cancellationToken);
+    public async Task<WindowsCommandResult> PrepareNotificationWindowAsync(PrepareNotificationWindowCommand command,
+        Guid correlationId, CancellationToken cancellationToken)
+    {
+        var result = await PrepareNotificationWindowCoreAsync(command, correlationId, _log, cancellationToken).ConfigureAwait(false);
+        if (result.Success) _window?.RegisterNonPointerMonitoredWindow(command.WindowHandle);
+        return result;
+    }
 
     internal static Task<WindowsCommandResult> PrepareNotificationWindowCoreAsync(PrepareNotificationWindowCommand command,
         Guid correlationId, IPlatformLog log, CancellationToken cancellationToken, INotificationWindowNative? native = null)

@@ -532,6 +532,7 @@ internal sealed class PlatformPipeClient(
                 }
                 if (commandName is "pick_extension_setting_path" or "pick_directory" or "pick_program" or
                     "pick_extension_manifest" or "pick_extension_runtime" or "pick_clipboard_archive_path" or
+                    "pick_clipboard_image_save_path" or
                     "pick_clipboard_storage_directory" or "pick_browser_extension_export_path" or "pick_markdown_document" or
                     "pick_markdown_export")
                 {
@@ -588,6 +589,25 @@ internal sealed class PlatformPipeClient(
                         continue;
                     }
                 }
+                if (commandName is "query_switchable_windows" or "switch_to_window" or "pick_clipboard_image_save_path")
+                {
+                    var lane = commandName switch
+                    {
+                        "query_switchable_windows" => "query_installed_applications",
+                        "switch_to_window" => "activate_window",
+                        _ => "pick_clipboard_archive_path",
+                    };
+                    await commandDispatcher.DispatchAsync(
+                        lane,
+                        commandToken => ExecuteCommandAsync(
+                            envelope,
+                            commandName,
+                            outgoing,
+                            commandToken,
+                            desktopProcessId),
+                        cancellationToken);
+                    continue;
+                }
                 try
                 {
                     await commandDispatcher.DispatchAsync(
@@ -639,6 +659,7 @@ internal sealed class PlatformPipeClient(
             "pick_extension_manifest" => PlatformCommandParser.ParsePickExtensionManifest(envelope).SourceProcessId,
             "pick_extension_runtime" => PlatformCommandParser.ParsePickExtensionRuntime(envelope).SourceProcessId,
             "pick_clipboard_archive_path" => PlatformCommandParser.ParsePickClipboardArchivePath(envelope).SourceProcessId,
+            "pick_clipboard_image_save_path" => PlatformCommandParser.ParsePickClipboardImageSavePath(envelope).SourceProcessId,
             "pick_clipboard_storage_directory" => PlatformCommandParser.ParsePickClipboardStorageDirectory(envelope).SourceProcessId,
             "pick_browser_extension_export_path" => PlatformCommandParser.ParsePickBrowserExtensionExportPath(envelope).SourceProcessId,
             _ => throw new InvalidDataException("Not a picker command.")
@@ -1164,8 +1185,12 @@ internal sealed class PlatformPipeClient(
             "query_cursor_monitor" => platformAdapter.QueryCursorMonitor(diagnosticCorrelationId),
             "query_installed_applications" => platformAdapter.QueryInstalledApplications(
                 diagnosticCorrelationId, cancellationToken),
+            "query_switchable_windows" => QuerySwitchableWindowsForEnvelope(
+                envelope, diagnosticCorrelationId, cancellationToken),
             "activate_window" => platformAdapter.ActivateWindow(
                 PlatformCommandParser.ParseActivateWindow(envelope), diagnosticCorrelationId, desktopProcessId),
+            "switch_to_window" => platformAdapter.SwitchToWindow(
+                PlatformCommandParser.ParseSwitchToWindow(envelope), diagnosticCorrelationId, cancellationToken),
             "begin_window_resize" => platformAdapter.BeginWindowResize(
                 PlatformCommandParser.ParseBeginWindowResize(envelope)),
             "begin_window_move" => platformAdapter.BeginWindowMove(
@@ -1222,6 +1247,10 @@ internal sealed class PlatformPipeClient(
             "pick_clipboard_archive_path" => platformAdapter.PickClipboardArchivePath(
                 PlatformCommandParser.ParsePickClipboardArchivePath(envelope),
                 cancellationToken),
+            "pick_clipboard_image_save_path" => platformAdapter.PickClipboardImageSavePath(
+                PlatformCommandParser.ParsePickClipboardImageSavePath(envelope),
+                diagnosticCorrelationId,
+                cancellationToken),
             "pick_clipboard_storage_directory" => platformAdapter.PickClipboardStorageDirectory(
                 PlatformCommandParser.ParsePickClipboardStorageDirectory(envelope),
                 cancellationToken),
@@ -1268,6 +1297,15 @@ internal sealed class PlatformPipeClient(
                 false,
                 $"Unsupported platform command '{command}'.")
         };
+
+    private WindowsCommandResult QuerySwitchableWindowsForEnvelope(
+        ProtocolEnvelope envelope,
+        Guid diagnosticCorrelationId,
+        CancellationToken cancellationToken)
+    {
+        _ = PlatformCommandParser.ParseQuerySwitchableWindows(envelope);
+        return platformAdapter.QuerySwitchableWindows(diagnosticCorrelationId, cancellationToken);
+    }
 
     internal static WindowsCommandResult CreateCommandFailureResult(Exception error)
     {

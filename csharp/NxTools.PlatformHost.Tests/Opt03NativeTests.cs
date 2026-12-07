@@ -224,10 +224,38 @@ internal static class Opt03NativeTests
         var truncated = ClipboardFileDropPayload.Encode(paths)[..^2];
         try { ReadOwnedDrop(truncated); throw new InvalidOperationException("missing terminator accepted"); }
         catch (ClipboardFileDropException failure) { Check(failure.Code == "invalid_clipboard_data", "unterminated whole failure"); }
-        try { ReadOwnedDrop(ClipboardFileDropPayload.Encode(Enumerable.Range(0, 33).Select(i => @"C:\fixture\" + i).ToArray())); throw new InvalidOperationException("33 paths accepted"); }
+        var sixtyFour = Enumerable.Range(0, 64).Select(i => @"C:\fixture\" + i).ToArray();
+        Check(ReadOwnedDrop(ClipboardFileDropPayload.Encode(sixtyFour)).SequenceEqual(sixtyFour), "64 clipboard paths admitted under raised 4096 ceiling");
+        try { ReadOwnedDrop(ClipboardFileDropPayload.Encode(Enumerable.Range(0, 4097).Select(i => @"C:\fixture\" + i).ToArray())); throw new InvalidOperationException("4097 paths accepted"); }
         catch (ClipboardFileDropException failure) { Check(failure.Code == "clipboard_limit", "count budget whole failure"); }
-        try { ReadOwnedDrop(ClipboardFileDropPayload.Encode(Enumerable.Range(0, 32).Select(i => @"C:\fixture\" + new string('x', 4200) + i).ToArray())); throw new InvalidOperationException("aggregate accepted"); }
+        try { ReadOwnedDrop(ClipboardFileDropPayload.Encode(Enumerable.Range(0, 128).Select(i => @"C:\fixture\" + new string('x', 2200) + i).ToArray())); throw new InvalidOperationException("aggregate accepted"); }
         catch (ClipboardFileDropException failure) { Check(failure.Code == "clipboard_limit", "UTF8 budget whole failure"); }
+
+        // Full 256KiB all-Chinese clipboard vector must succeed AND serialize inside a real command_result envelope <= 1MiB.
+        var chineseClipboard = new List<string>();
+        var chineseBytes = 0;
+        for (var i = 0; i < ClipboardFileDropReader.MaxPathCount; i++)
+        {
+            var item = $@"C:\中文剪贴板路径测试目录资料\{i:D4}\项目文档材料归档说明.txt";
+            var itemBytes = Encoding.UTF8.GetByteCount(item);
+            if (chineseBytes + itemBytes > ClipboardFileDropReader.MaxBytes) break;
+            chineseBytes += itemBytes;
+            chineseClipboard.Add(item);
+        }
+        Check(chineseBytes > 250_000 && chineseBytes <= ClipboardFileDropReader.MaxBytes, "Chinese clipboard fixture size");
+        var readChinese = ReadOwnedDrop(ClipboardFileDropPayload.Encode(chineseClipboard.ToArray()));
+        Check(readChinese.SequenceEqual(chineseClipboard), "256KiB all-Chinese clipboard paths admitted");
+        Check(ClipboardFileDropReader.FitsCommandResultFrame(readChinese, out var serializedChinese, command.OperationId, command.SessionId, command.Generation),
+            "256KiB all-Chinese clipboard result must fit 1MiB command_result envelope");
+        var chineseEnvelope = PlatformPipeClient.CreateCommandResultEnvelope(wire, new WindowsCommandResult(true, Data: serializedChinese));
+        var chineseWireBytes = JsonSerializer.SerializeToUtf8Bytes(chineseEnvelope, JsonDefaults.Options).Length;
+        Check(chineseWireBytes <= ProtocolConstants.MaxFrameBytes, $"all-Chinese clipboard command_result exceeded 1MiB: {chineseWireBytes}");
+
+        // Adversarial '&' escaping (7x in nested command_result Data) under UTF-8 cap must cleanly fail clipboard_limit instead of overflowing WriteAsync.
+        var adversarialAmp = Enumerable.Repeat(@"C:\" + new string('&', 25000), 8).ToArray();
+        Check(adversarialAmp.Sum(Encoding.UTF8.GetByteCount) <= ClipboardFileDropReader.MaxBytes, "adversarial clipboard UTF-8 under cap");
+        try { ReadOwnedDrop(ClipboardFileDropPayload.Encode(adversarialAmp)); throw new InvalidOperationException("adversarial frame-overflow clipboard accepted"); }
+        catch (ClipboardFileDropException failure) { Check(failure.Code == "clipboard_limit", "adversarial escaped frame overflow refused as clipboard_limit"); }
         return Task.CompletedTask;
     }
 }

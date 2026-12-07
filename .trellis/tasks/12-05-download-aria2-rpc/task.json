@@ -1,0 +1,39 @@
+{
+  "id": "download-aria2-rpc",
+  "name": "download-aria2-rpc",
+  "title": "Add opt-in loopback aria2 JSON-RPC compatibility server for userscripts and AriaNg",
+  "description": "Expose a default-off, token-authenticated 127.0.0.1 aria2 JSON-RPC 2.0 adapter on top of DownloadEngine so Tampermonkey scripts and AriaNg can push and monitor downloads natively in NxTools.Next.",
+  "status": "pending",
+  "dev_type": "fullstack",
+  "scope": "nxtools-core,nxtools-download,nxtools-download-ipc,nxtools-desktop",
+  "package": "nxtools-download-ipc",
+  "priority": "P2",
+  "creator": "XFiend",
+  "assignee": "XFiend",
+  "createdAt": "2026-12-05",
+  "completedAt": null,
+  "branch": "main",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [
+    "Step 1: Add DownloadAria2RpcSettings to nxtools-core with strict validation and backward-compatible defaults",
+    "Step 2: Implement zero-new-dep loopback HTTP + WebSocket aria2 JSON-RPC server over DownloadEngine",
+    "Step 3: Implement core aria2 RPC method & option mapping + system.multicall + event push",
+    "Step 4: Wire server lifecycle and live reload into DownloadApplication and DownloadSettingsView",
+    "Step 5: Add unit, integration, security, and UI tests and verify all gates"
+  ],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "rust/crates/nxtools-core/src/lib.rs",
+    "rust/crates/nxtools-download/src/message.rs",
+    "rust/crates/nxtools-download/src/engine.rs",
+    "rust/crates/nxtools-download-ipc/src/lib.rs",
+    "rust/apps/nxtools-desktop/src/downloads.rs",
+    "rust/apps/nxtools-desktop/src/downloads/settings_view.rs"
+  ],
+  "notes": "Execute after current P1 download enhancements finish (or on a clean working tree). Do not run concurrent Cargo builds on Windows.",
+  "meta": {}
+}

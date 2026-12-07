@@ -219,38 +219,75 @@ struct SearchIdentity {
     request: nxtools_protocol::IndexSearchCancel,
 }
 
+const fn generation_channel(generation: u64) -> usize {
+    if (generation >> 63) != 0 { 1 } else { 0 }
+}
+
 #[derive(Default)]
-struct SearchWorkerState {
+struct SearchChannelState {
     current: Option<SearchIdentity>,
     pending: Option<SearchJob>,
+}
+
+#[derive(Default)]
+struct SearchWorkerState {
+    channels: [SearchChannelState; 2],
     closed: bool,
     #[cfg(test)]
     observer: Option<SearchObserver>,
 }
 
+fn take_next_pending_job(
+    channels: &mut [SearchChannelState; 2],
+    next_channel: &mut usize,
+) -> Option<(usize, SearchJob)> {
+    let first = *next_channel & 1;
+    let second = 1 - first;
+    for channel in [first, second] {
+        if let Some(job) = channels[channel].pending.take() {
+            *next_channel = 1 - channel;
+            return Some((channel, job));
+        }
+    }
+    None
+}
+
 struct SearchExecutor {
     state: Arc<(Mutex<SearchWorkerState>, Condvar)>,
-    active_task: Arc<AtomicU64>,
+    active_tasks: [Arc<AtomicU64>; 2],
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl SearchExecutor {
+    #[cfg(test)]
     fn start(active_task: Arc<AtomicU64>, events: mpsc::SyncSender<RuntimeEvent>) -> Self {
+        Self::start_channels([active_task, Arc::new(AtomicU64::new(0))], events)
+    }
+
+    fn start_channels(
+        active_tasks: [Arc<AtomicU64>; 2],
+        events: mpsc::SyncSender<RuntimeEvent>,
+    ) -> Self {
         let state = Arc::new((Mutex::new(SearchWorkerState::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
-        let worker_active_task = Arc::clone(&active_task);
+        let worker_active_tasks = [Arc::clone(&active_tasks[0]), Arc::clone(&active_tasks[1])];
         let worker = thread::spawn(move || {
+            let mut next_channel = 0_usize;
             loop {
-                let job = {
+                let (channel, job) = {
                     let (lock, ready) = &*worker_state;
                     let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-                    while state.pending.is_none() && !state.closed {
+                    loop {
+                        if state.closed {
+                            return;
+                        }
+                        if let Some(found) =
+                            take_next_pending_job(&mut state.channels, &mut next_channel)
+                        {
+                            break found;
+                        }
                         state = ready.wait(state).unwrap_or_else(|error| error.into_inner());
                     }
-                    if state.closed {
-                        return;
-                    }
-                    state.pending.take().expect("pending search job")
                 };
                 #[cfg(test)]
                 {
@@ -267,8 +304,8 @@ impl SearchExecutor {
                 let correlation_id = job.request.id;
                 let task_id = job.task_id;
                 let started = Instant::now();
-                run_snapshot_search(job, &worker_active_task, &events);
-                if worker_active_task.load(Ordering::Acquire) != task_id {
+                run_snapshot_search(job, &worker_active_tasks[channel], &events);
+                if worker_active_tasks[channel].load(Ordering::Acquire) != task_id {
                     info!(event = "indexer.search.retired", %correlation_id,
                         elapsed_us = started.elapsed().as_micros() as u64,
                         reason = "cancelled_or_superseded", "search worker released its job");
@@ -277,7 +314,7 @@ impl SearchExecutor {
         });
         Self {
             state,
-            active_task,
+            active_tasks,
             worker: Some(worker),
         }
     }
@@ -286,6 +323,7 @@ impl SearchExecutor {
         let Message::IndexerCommand(IndexerCommand::Search(search)) = &job.request.message else {
             return;
         };
+        let channel = generation_channel(search.generation);
         let identity = SearchIdentity {
             lease: job.lease,
             request: nxtools_protocol::IndexSearchCancel {
@@ -295,28 +333,29 @@ impl SearchExecutor {
         };
         let (lock, ready) = &*self.state;
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-        self.active_task.store(job.task_id, Ordering::Release);
-        state.current = Some(identity);
-        state.pending = Some(job);
+        self.active_tasks[channel].store(job.task_id, Ordering::Release);
+        state.channels[channel].current = Some(identity);
+        state.channels[channel].pending = Some(job);
         ready.notify_one();
     }
 
     fn cancel(&self, lease: u64, request: &nxtools_protocol::IndexSearchCancel) -> bool {
+        let channel = generation_channel(request.generation);
         let mut state = self
             .state
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !state
+        if !state.channels[channel]
             .current
             .as_ref()
             .is_some_and(|current| current.lease == lease && current.request == *request)
         {
             return false;
         }
-        self.active_task.store(0, Ordering::Release);
-        state.current = None;
-        state.pending = None;
+        self.active_tasks[channel].store(0, Ordering::Release);
+        state.channels[channel].current = None;
+        state.channels[channel].pending = None;
         true
     }
 
@@ -326,20 +365,26 @@ impl SearchExecutor {
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.active_task.store(0, Ordering::Release);
-        state.current = None;
-        state.pending = None;
+        for (channel, slot) in state.channels.iter_mut().enumerate() {
+            self.active_tasks[channel].store(0, Ordering::Release);
+            slot.current = None;
+            slot.pending = None;
+        }
     }
 }
 
 impl Drop for SearchExecutor {
     fn drop(&mut self) {
-        self.active_task.store(u64::MAX, Ordering::Release);
+        for active_task in &self.active_tasks {
+            active_task.store(u64::MAX, Ordering::Release);
+        }
         let (lock, ready) = &*self.state;
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
         state.closed = true;
-        state.current = None;
-        state.pending = None;
+        for slot in &mut state.channels {
+            slot.current = None;
+            slot.pending = None;
+        }
         ready.notify_one();
         drop(state);
         if let Some(worker) = self.worker.take() {
@@ -357,7 +402,7 @@ pub struct IndexerService {
     compaction_errors: BTreeMap<String, String>,
     compaction_retries: HashMap<String, CompactionRetry>,
     maintenance: BTreeMap<String, VolumeMaintenance>,
-    active_generation: Option<u64>,
+    active_generations: [Option<u64>; 2],
     snapshots: Arc<Vec<MftSnapshot>>,
     settings: IndexSettings,
     persist_settings: bool,
@@ -445,7 +490,7 @@ impl IndexerService {
             compaction_errors: BTreeMap::new(),
             compaction_retries: HashMap::new(),
             maintenance: BTreeMap::new(),
-            active_generation: None,
+            active_generations: [None, None],
             snapshots: Arc::new(Vec::new()),
             settings: IndexSettings::default(),
             persist_settings: false,
@@ -584,7 +629,7 @@ impl IndexerService {
         &mut self,
         volumes: impl IntoIterator<Item = VolumeDescriptor>,
     ) {
-        let active_generation = self.active_generation;
+        let active_generations = self.active_generations;
         let previous_snapshots = Arc::clone(&self.snapshots);
         let mut discovered = Self::from_volume_descriptors(volumes);
         let retained_snapshots = previous_snapshots
@@ -616,7 +661,7 @@ impl IndexerService {
             .map(|drive| drive.indexed_items)
             .sum();
         discovered.snapshots = Arc::new(retained_snapshots);
-        discovered.active_generation = active_generation;
+        discovered.active_generations = active_generations;
         discovered.settings = self.settings.clone();
         discovered.persist_settings = self.persist_settings;
         discovered.settings_persistence_error = self.settings_persistence_error.clone();
@@ -1029,7 +1074,7 @@ impl IndexerService {
     }
 
     fn begin_client_session(&mut self) {
-        self.active_generation = None;
+        self.active_generations = [None, None];
     }
 
     pub fn handle(&mut self, request: Envelope) -> Vec<Envelope> {
@@ -1122,13 +1167,11 @@ impl IndexerService {
     }
 
     fn accept_search_generation(&mut self, generation: u64) -> bool {
-        if self
-            .active_generation
-            .is_some_and(|active| generation < active)
-        {
+        let channel = generation_channel(generation);
+        if self.active_generations[channel].is_some_and(|active| generation < active) {
             return false;
         }
-        self.active_generation = Some(generation);
+        self.active_generations[channel] = Some(generation);
         true
     }
 
@@ -1513,7 +1556,10 @@ fn search_name_only_with_data(
     let retain_kinds_apart = request.context.retain_kinds_apart
         && request.context.include_files
         && request.context.include_directories;
+    let preferred_dir =
+        normalized_preferred_directory(request.context.preferred_directory.as_deref());
     let cancelled = AtomicBool::new(false);
+    let dropped_candidates = AtomicBool::new(false);
     let candidate_limit = result_limit
         .saturating_mul(NAME_SEARCH_MATERIALIZATION_HEADROOM)
         .max(result_limit);
@@ -1524,6 +1570,8 @@ fn search_name_only_with_data(
         .filter(|(_, snapshot)| index_settings_volume_enabled(settings, &snapshot.mount_point))
         .flat_map(|(snapshot_index, snapshot)| {
             let cancelled = &cancelled;
+            let dropped_candidates = &dropped_candidates;
+            let track_dropped = preferred_dir.is_some();
             let data = snapshot.search_data.as_deref().filter(|_| use_auxiliary);
             let narrowed = data.and_then(|data| data.candidates(query));
             let count = narrowed.as_ref().map_or_else(
@@ -1571,6 +1619,9 @@ fn search_name_only_with_data(
                             return (local, cutoff);
                         };
                         if let Some(group) = group {
+                            if track_dropped && group.rows.len() > candidate_limit {
+                                dropped_candidates.store(true, Ordering::Release);
+                            }
                             // Same-score rows are ascending. Beyond this group's first
                             // headroom rows none can enter the unchanged row top-N.
                             for row in group.rows.iter().take(candidate_limit) {
@@ -1591,10 +1642,16 @@ fn search_name_only_with_data(
                                 }) {
                                     // The retained headroom already proves this and every
                                     // later row in this group cannot survive. No cold filters.
+                                    if track_dropped {
+                                        dropped_candidates.store(true, Ordering::Release);
+                                    }
                                     break;
                                 }
                                 local.push(candidate);
                                 if local.len() >= candidate_limit.saturating_mul(2) {
+                                    if track_dropped {
+                                        dropped_candidates.store(true, Ordering::Release);
+                                    }
                                     prune_name_search_candidates(&mut local, candidate_limit);
                                     cutoff = local.last().copied();
                                 }
@@ -1605,6 +1662,9 @@ fn search_name_only_with_data(
                                 row_index,
                                 score,
                             });
+                            if track_dropped && local.len() >= candidate_limit.saturating_mul(2) {
+                                dropped_candidates.store(true, Ordering::Release);
+                            }
                             prune_name_search_candidates(&mut local, candidate_limit);
                         }
                         (local, cutoff)
@@ -1617,6 +1677,9 @@ fn search_name_only_with_data(
             |mut left, mut right| {
                 left.append(&mut right);
                 recycle_name_search_buffer(right);
+                if preferred_dir.is_some() && left.len() >= candidate_limit.saturating_mul(2) {
+                    dropped_candidates.store(true, Ordering::Release);
+                }
                 prune_name_search_candidates(&mut left, candidate_limit);
                 left
             },
@@ -1626,9 +1689,32 @@ fn search_name_only_with_data(
         recycle_name_search_buffer(name_matches);
         return None;
     }
+    let candidates_dropped = preferred_dir.is_some()
+        && (dropped_candidates.load(Ordering::Acquire) || name_matches.len() > candidate_limit);
     sort_name_search_candidates(&mut name_matches);
     name_matches.truncate(candidate_limit);
     let name_candidates_truncated = name_matches.len() == candidate_limit;
+
+    let preferred_matches = match (preferred_dir.as_deref(), candidates_dropped) {
+        (Some(preferred_directory), true) => {
+            let Some(found) = collect_preferred_directory_candidates(
+                snapshots,
+                settings,
+                request,
+                query,
+                preferred_directory,
+                result_limit,
+                retain_kinds_apart,
+                is_current,
+                use_auxiliary,
+            ) else {
+                recycle_name_search_buffer(name_matches);
+                return None;
+            };
+            Some(found)
+        }
+        _ => None,
+    };
 
     // Full paths live in the cold snapshot section. Materialize them only after the
     // hot name scan has reduced millions of rows to a small, ranked candidate set.
@@ -1642,6 +1728,13 @@ fn search_name_only_with_data(
         let Some(entry) = snapshot.base_entry(candidate.row_index) else {
             continue;
         };
+        if preferred_matches.is_some()
+            && preferred_dir
+                .as_deref()
+                .is_some_and(|dir| entry_is_in_preferred_directory(entry.path, dir))
+        {
+            continue;
+        }
         if entry.identity.is_some_and(|identity| {
             snapshot.overlay.deleted.contains(&identity.file_reference)
                 || snapshot
@@ -1663,6 +1756,9 @@ fn search_name_only_with_data(
         }
     }
     recycle_name_search_buffer(name_matches);
+    if let Some(preferred_matches) = preferred_matches {
+        matches.extend(preferred_matches);
+    }
 
     for snapshot in snapshots {
         if !index_settings_volume_enabled(settings, &snapshot.mount_point) {
@@ -1740,6 +1836,236 @@ fn search_name_only_with_data(
     Some(items)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_preferred_directory_candidates<'a>(
+    snapshots: &'a [MftSnapshot],
+    settings: &IndexSettings,
+    request: &IndexSearchRequest,
+    query: &FileQuery,
+    preferred_directory: &str,
+    result_limit: usize,
+    retain_kinds_apart: bool,
+    is_current: &(impl Fn() -> bool + Sync),
+    use_auxiliary: bool,
+) -> Option<Vec<SearchCandidate<'a>>> {
+    let mut preferred_matches = Vec::with_capacity(result_limit.saturating_mul(
+        if retain_kinds_apart { 4 } else { 2 },
+    ));
+    for snapshot in snapshots {
+        if !is_current() {
+            return None;
+        }
+        if !index_settings_volume_enabled(settings, &snapshot.mount_point)
+            || !snapshot_matches_preferred_directory(&snapshot.mount_point, preferred_directory)
+        {
+            continue;
+        }
+        let parent_refs =
+            resolve_preferred_directory_references(snapshot, preferred_directory, use_auxiliary, is_current)?;
+        if !parent_refs.is_empty() {
+            let mut visited_rows = HashSet::new();
+            for parent_ref in parent_refs {
+                for row_index in snapshot.base_child_rows(parent_ref) {
+                    if !is_current() {
+                        return None;
+                    }
+                    if !visited_rows.insert(row_index) {
+                        continue;
+                    }
+                    let Some(name_mask) = snapshot.base_name_mask(row_index) else {
+                        continue;
+                    };
+                    if !query.name_mask_may_match(name_mask) {
+                        continue;
+                    }
+                    let Some(name) = snapshot.base_name(row_index) else {
+                        continue;
+                    };
+                    let Some(score) = query.score_name(name) else {
+                        continue;
+                    };
+                    let Some(entry) = snapshot.base_entry(row_index) else {
+                        continue;
+                    };
+                    if !entry_is_in_preferred_directory(entry.path, preferred_directory) {
+                        continue;
+                    }
+                    if entry.identity.is_some_and(|identity| {
+                        snapshot.overlay.deleted.contains(&identity.file_reference)
+                            || snapshot
+                                .overlay
+                                .replacements
+                                .contains_key(&identity.file_reference)
+                    }) {
+                        continue;
+                    }
+                    if let Some(item) = match_search_candidate_with_score(
+                        entry, settings, request, query, None, score,
+                    ) {
+                        preferred_matches.push(item);
+                        prune_search_candidates(
+                            &mut preferred_matches,
+                            result_limit,
+                            retain_kinds_apart,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        // Only fall back to scanning this single matching volume for synthetic Owned test snapshots
+        // constructed without MftIdentity records. Mapped production volumes always carry identities.
+        if !snapshot.is_owned_without_identities() {
+            continue;
+        }
+        for row_index in 0..snapshot.base_len() {
+            if !is_current() {
+                return None;
+            }
+            let Some(name_mask) = snapshot.base_name_mask(row_index) else {
+                continue;
+            };
+            if !query.name_mask_may_match(name_mask) {
+                continue;
+            }
+            let Some(name) = snapshot.base_name(row_index) else {
+                continue;
+            };
+            let Some(score) = query.score_name(name) else {
+                continue;
+            };
+            let Some(entry) = snapshot.base_entry(row_index) else {
+                continue;
+            };
+            if !entry_is_in_preferred_directory(entry.path, preferred_directory) {
+                continue;
+            }
+            if let Some(item) =
+                match_search_candidate_with_score(entry, settings, request, query, None, score)
+            {
+                preferred_matches.push(item);
+                prune_search_candidates(&mut preferred_matches, result_limit, retain_kinds_apart);
+            }
+        }
+    }
+    if !is_current() {
+        return None;
+    }
+    sort_search_candidates(&mut preferred_matches);
+    truncate_search_candidates(&mut preferred_matches, result_limit, retain_kinds_apart);
+    Some(preferred_matches)
+}
+
+fn snapshot_matches_preferred_directory(mount_point: &str, preferred_directory: &str) -> bool {
+    let Some(mount) = normalized_preferred_directory(Some(mount_point)) else {
+        return false;
+    };
+    preferred_directory == mount
+        || (preferred_directory.len() > mount.len()
+            && preferred_directory.starts_with(mount.as_str())
+            && preferred_directory.as_bytes().get(mount.len()) == Some(&b'\\'))
+}
+
+fn resolve_preferred_directory_references(
+    snapshot: &MftSnapshot,
+    preferred_directory: &str,
+    use_auxiliary: bool,
+    is_current: &(impl Fn() -> bool + Sync),
+) -> Option<Vec<u64>> {
+    let mut refs = Vec::new();
+    let Some(mount) = normalized_preferred_directory(Some(&snapshot.mount_point)) else {
+        return Some(refs);
+    };
+    if preferred_directory == mount {
+        const NTFS_ROOT_DEFAULT_REF: u64 = (5_u64 << 48) | 5;
+        for candidate in [NTFS_ROOT_DEFAULT_REF, 5_u64] {
+            if !snapshot.base_child_rows(candidate).is_empty() {
+                refs.push(candidate);
+            }
+        }
+        return Some(refs);
+    }
+    let Some((_, dir_name)) = preferred_directory.rsplit_once('\\') else {
+        return Some(refs);
+    };
+    for entry in snapshot.overlay.replacements.values() {
+        if !is_current() {
+            return None;
+        }
+        if entry.is_directory
+            && let Some(identity) = entry.identity
+            && normalized_preferred_directory(Some(&entry.path)).as_deref()
+                == Some(preferred_directory)
+            && !refs.contains(&identity.file_reference)
+        {
+            refs.push(identity.file_reference);
+        }
+    }
+    let dir_name_lower = dir_name.to_lowercase();
+    let data = snapshot.search_data.as_deref().filter(|_| use_auxiliary);
+    if let Some(data) = data {
+        for group in &data.groups {
+            if !is_current() {
+                return None;
+            }
+            let Some(rep_name) = snapshot.base_name(group.representative) else {
+                continue;
+            };
+            if !name_equals_case_insensitive(rep_name, &dir_name_lower) {
+                continue;
+            }
+            for &row in &group.rows {
+                if !is_current() {
+                    return None;
+                }
+                let Some(entry) = snapshot.base_entry(row as usize) else {
+                    continue;
+                };
+                if entry.is_directory
+                    && let Some(identity) = entry.identity
+                    && normalized_preferred_directory(Some(entry.path)).as_deref()
+                        == Some(preferred_directory)
+                    && !refs.contains(&identity.file_reference)
+                {
+                    refs.push(identity.file_reference);
+                }
+            }
+        }
+    } else {
+        for row in 0..snapshot.base_len() {
+            if !is_current() {
+                return None;
+            }
+            let Some(name) = snapshot.base_name(row) else {
+                continue;
+            };
+            if !name_equals_case_insensitive(name, &dir_name_lower) {
+                continue;
+            }
+            let Some(entry) = snapshot.base_entry(row) else {
+                continue;
+            };
+            if entry.is_directory
+                && let Some(identity) = entry.identity
+                && normalized_preferred_directory(Some(entry.path)).as_deref()
+                    == Some(preferred_directory)
+                && !refs.contains(&identity.file_reference)
+            {
+                refs.push(identity.file_reference);
+            }
+        }
+    }
+    Some(refs)
+}
+
+fn name_equals_case_insensitive(name: &str, expected_lower: &str) -> bool {
+    if name.is_ascii() && expected_lower.is_ascii() {
+        name.eq_ignore_ascii_case(expected_lower)
+    } else {
+        name.to_lowercase() == expected_lower
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SearchCandidate<'a> {
     entry: MftEntryRef<'a>,
@@ -1782,6 +2108,12 @@ fn match_search_candidate_with_score<'a>(
         || (entry.is_directory && !request.context.include_directories)
         || (!entry.is_directory && !request.context.include_files)
         || directory.is_some_and(|directory| !case_insensitive_starts_with(entry.path, directory))
+        || !query.matches_metadata(
+            entry.name,
+            entry.is_directory,
+            entry.size_bytes,
+            entry.modified_at_unix_ms,
+        )
     {
         return None;
     }
@@ -1794,18 +2126,33 @@ fn match_search_candidate_with_score<'a>(
     })
 }
 
-fn preferred_directory_score(path: &str, preferred_directory: Option<&str>) -> i64 {
-    let Some(preferred_directory) = preferred_directory
-        .map(|directory| directory.trim_end_matches(['\\', '/']))
-        .filter(|directory| !directory.is_empty())
-    else {
-        return 0;
-    };
+fn normalized_preferred_directory(preferred_directory: Option<&str>) -> Option<String> {
+    let trimmed = preferred_directory?.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.replace('/', "\\").to_lowercase())
+}
+
+fn entry_is_in_preferred_directory(path: &str, preferred_directory_lower: &str) -> bool {
     let parent = path
         .trim_end_matches(['\\', '/'])
         .rsplit_once(['\\', '/'])
         .map(|(parent, _)| parent);
-    if parent.is_some_and(|parent| parent.eq_ignore_ascii_case(preferred_directory)) {
+    parent.is_some_and(|parent| {
+        if parent.is_ascii() && preferred_directory_lower.is_ascii() && !parent.contains('/') {
+            parent.eq_ignore_ascii_case(preferred_directory_lower)
+        } else {
+            parent.replace('/', "\\").to_lowercase() == preferred_directory_lower
+        }
+    })
+}
+
+fn preferred_directory_score(path: &str, preferred_directory: Option<&str>) -> i64 {
+    let Some(preferred_directory) = normalized_preferred_directory(preferred_directory) else {
+        return 0;
+    };
+    if entry_is_in_preferred_directory(path, &preferred_directory) {
         PREFERRED_DIRECTORY_SCORE_BONUS
     } else {
         0
@@ -2206,8 +2553,14 @@ fn run_coordinator<W: Write>(
     let initial_build_drives = service.missing_build_drives();
     let mut active_build = (!initial_build_drives.is_empty()).then_some(next_build_generation);
     let mut pending_build = None;
-    let active_search_task = Arc::new(AtomicU64::new(0));
-    let search_executor = SearchExecutor::start(Arc::clone(&active_search_task), events.clone());
+    let active_search_tasks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+    let search_executor = SearchExecutor::start_channels(
+        [
+            Arc::clone(&active_search_tasks[0]),
+            Arc::clone(&active_search_tasks[1]),
+        ],
+        events.clone(),
+    );
     #[cfg(test)]
     {
         search_executor
@@ -2651,7 +3004,18 @@ fn run_coordinator<W: Write>(
                 task_id,
                 response,
             } => {
-                if writer.accepts(lease) && active_search_task.load(Ordering::Acquire) == task_id {
+                let channel = match &response.message {
+                    Message::IndexerEvent(IndexerEvent::SearchBatch(batch)) => {
+                        generation_channel(batch.generation)
+                    }
+                    Message::IndexerEvent(IndexerEvent::SearchFailed(failure)) => {
+                        generation_channel(failure.generation)
+                    }
+                    _ => 0,
+                };
+                if writer.accepts(lease)
+                    && active_search_tasks[channel].load(Ordering::Acquire) == task_id
+                {
                     write_responses(&mut writer, vec![response])?;
                 }
             }
@@ -3074,3 +3438,96 @@ fn write_responses(writer: &mut impl Write, responses: Vec<Envelope>) -> Result<
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod structured_filter_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn indexer_search_enforces_ext_size_and_dm_filters_on_mft_snapshots() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_millis() as i64;
+        let old_ms = now_ms - 10 * 86_400_000;
+        let entries = vec![
+            mft::MftEntry {
+                path: r"D:\Docs\quarterly.pdf".into(),
+                name: "quarterly.pdf".into(),
+                is_directory: false,
+                size_bytes: Some(12_000_000),
+                modified_at_unix_ms: Some(now_ms),
+                identity: None,
+            },
+            mft::MftEntry {
+                path: r"D:\Docs\notes.docx".into(),
+                name: "notes.docx".into(),
+                is_directory: false,
+                size_bytes: Some(400_000),
+                modified_at_unix_ms: Some(old_ms),
+                identity: None,
+            },
+            mft::MftEntry {
+                path: r"D:\Docs\archive.pdf".into(),
+                name: "archive.pdf".into(),
+                is_directory: true,
+                size_bytes: Some(20_000_000),
+                modified_at_unix_ms: Some(now_ms),
+                identity: None,
+            },
+        ];
+        let snapshots = vec![mft::MftSnapshot::from_entries("D:\\", None, None, entries)];
+        let settings = IndexSettings {
+            indexed_volumes: vec!["D:\\".into()],
+            excluded_paths: Vec::new(),
+        };
+
+        let request = |query: &str| IndexSearchRequest {
+            generation: 1,
+            query: query.into(),
+            limit: 16,
+            context: nxtools_protocol::IndexSearchContext {
+                directory: None,
+                preferred_directory: None,
+                include_files: true,
+                include_directories: true,
+                retain_kinds_apart: false,
+                allow_homophone_fallback: false,
+                recent_modified: false,
+            },
+        };
+
+        let pdf_or_docx =
+            search_snapshots_while(&snapshots, &settings, &request("ext:pdf;docx"), || true)
+                .expect("ext search");
+        let mut names: Vec<_> = pdf_or_docx.iter().map(|i| i.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["notes.docx", "quarterly.pdf"]);
+
+        let large = search_snapshots_while(&snapshots, &settings, &request("size:>10mb"), || true)
+            .expect("size> search");
+        assert_eq!(large.len(), 1);
+        assert_eq!(large[0].name, "quarterly.pdf");
+
+        let small = search_snapshots_while(&snapshots, &settings, &request("size:<500kb"), || true)
+            .expect("size< search");
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].name, "notes.docx");
+
+        let today = search_snapshots_while(&snapshots, &settings, &request("dm:today"), || true)
+            .expect("dm:today search");
+        assert!(today.iter().any(|i| i.name == "quarterly.pdf"));
+        assert!(!today.iter().any(|i| i.name == "notes.docx"));
+
+        let fuzzy_combo = search_snapshots_while(
+            &snapshots,
+            &settings,
+            &request("qtly ext:pdf size:1mb..20mb"),
+            || true,
+        )
+        .expect("fuzzy combo search");
+        assert_eq!(fuzzy_combo.len(), 1);
+        assert_eq!(fuzzy_combo[0].name, "quarterly.pdf");
+    }
+}

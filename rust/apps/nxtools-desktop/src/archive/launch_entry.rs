@@ -73,9 +73,201 @@ pub(crate) fn extract_from_window(cx: &mut App) {
         });
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadArchiveDispatch {
+    Open,
+    ExtractToName,
+    TestIntegrity,
+}
+
+impl DownloadArchiveDispatch {
+    pub(crate) const fn diagnostic_name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::ExtractToName => "extract_to_name",
+            Self::TestIntegrity => "test_integrity",
+        }
+    }
+}
+
+pub(crate) fn has_active_jobs(cx: &App) -> bool {
+    cx.try_global::<ArchiveGlobal>().is_some_and(|global| {
+        global
+            .0
+            .read(cx)
+            .jobs
+            .records
+            .values()
+            .any(|record| record.terminal.is_none())
+    })
+}
+
+type DownloadHandoffCompletion = Rc<dyn Fn(Result<(), String>, &mut App)>;
+
+pub(crate) fn dispatch_from_download(
+    action: DownloadArchiveDispatch,
+    path: PathBuf,
+    correlation_id: Uuid,
+    complete: impl Fn(Result<(), String>, &mut App) + 'static,
+    cx: &mut App,
+) -> bool {
+    let Some(owner) = cx.try_global::<ArchiveGlobal>().map(|g| g.0.downgrade()) else {
+        return false;
+    };
+    let complete: DownloadHandoffCompletion = Rc::new(complete);
+    cx.defer(move |cx| {
+        let failed = complete.clone();
+        if owner
+            .update(cx, |app, cx| {
+                app.dispatch_download_archive_action(action, path, correlation_id, complete, cx);
+            })
+            .is_err()
+        {
+            failed(Err("压缩包服务当前不可用".into()), cx);
+        }
+    });
+    true
+}
 impl ArchiveApplication {
     fn settings_open_internal(&self) -> bool {
         self.settings.open_in_nxtools
+    }
+    fn dispatch_download_archive_action(
+        &mut self,
+        action: DownloadArchiveDispatch,
+        path: PathBuf,
+        correlation_id: Uuid,
+        complete: DownloadHandoffCompletion,
+        cx: &mut Context<Self>,
+    ) {
+        let started = Instant::now();
+        tracing::info!(
+            event = "archive.download_handoff.started",
+            %correlation_id,
+            action = action.diagnostic_name(),
+            "download archive handoff accepted"
+        );
+        if action == DownloadArchiveDispatch::Open {
+            let complete_open = complete.clone();
+            self.open_with_completion(
+                path,
+                Rc::new(move |result, cx| {
+                    let mapped = result.map_err(|_| "无法在压缩包查看器中打开该文件".to_owned());
+                    tracing::info!(
+                        event = "archive.download_handoff.finished",
+                        %correlation_id,
+                        action = "open",
+                        accepted = mapped.is_ok(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "download archive handoff finished"
+                    );
+                    complete_open(mapped, cx);
+                }),
+                cx,
+            );
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |_, cx| {
+            let validated = background
+                .spawn(async move {
+                    let normalized = std::fs::canonicalize(&path)
+                        .map_err(|_| "压缩包文件不存在或无法访问".to_owned())?;
+                    let metadata = std::fs::symlink_metadata(&normalized)
+                        .map_err(|_| "无法读取压缩包文件信息".to_owned())?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err("目标路径不是有效的本地压缩包文件".to_owned());
+                    }
+                    let value = normalized.to_string_lossy();
+                    let clean = value
+                        .strip_prefix(r"\\?\")
+                        .map(PathBuf::from)
+                        .unwrap_or(normalized);
+                    Ok::<PathBuf, String>(clean)
+                })
+                .await;
+            let source_path = match validated {
+                Ok(path) => path,
+                Err(message) => {
+                    tracing::warn!(
+                        event = "archive.download_handoff.failed",
+                        %correlation_id,
+                        action = action.diagnostic_name(),
+                        reason = "source_validation",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "download archive handoff rejected during validation"
+                    );
+                    cx.update(|cx| complete(Err(message), cx));
+                    return;
+                }
+            };
+            let result = owner
+                .update(cx, |app, cx| {
+                    let source = source_path.to_string_lossy().into_owned();
+                    let request = match action {
+                        DownloadArchiveDispatch::ExtractToName => ArchiveJobRequest {
+                            kind: ArchiveJobKind::Extract,
+                            destination: source_path
+                                .parent()
+                                .map(|parent| parent.to_string_lossy().into_owned()),
+                            paths: vec![source],
+                            codepage: default_codepage(app.settings.filename_encoding),
+                            limits: Default::default(),
+                            extract: Some(ArchiveJobExtract {
+                                strategy: ArchiveJobStrategy::Name,
+                                single_file_folder: false,
+                                conflict: match app.settings.conflict_policy {
+                                    nxtools_core::archive::ArchiveConflictPolicy::Ask => {
+                                        ArchiveJobConflict::Ask
+                                    }
+                                    nxtools_core::archive::ArchiveConflictPolicy::Overwrite => {
+                                        ArchiveJobConflict::Overwrite
+                                    }
+                                    nxtools_core::archive::ArchiveConflictPolicy::Skip => {
+                                        ArchiveJobConflict::Skip
+                                    }
+                                    nxtools_core::archive::ArchiveConflictPolicy::AutoRename => {
+                                        ArchiveJobConflict::AutoRename
+                                    }
+                                },
+                                copy_motw: app.settings.copy_motw,
+                                selection: None,
+                                reclamation: None,
+                            }),
+                            create: None,
+                            readmission: None,
+                            modify: None,
+                        },
+                        DownloadArchiveDispatch::TestIntegrity => ArchiveJobRequest {
+                            kind: ArchiveJobKind::Test,
+                            paths: vec![source],
+                            destination: None,
+                            codepage: default_codepage(app.settings.filename_encoding),
+                            limits: Default::default(),
+                            extract: None,
+                            create: None,
+                            readmission: None,
+                            modify: None,
+                        },
+                        DownloadArchiveDispatch::Open => unreachable!("handled above"),
+                    };
+                    app.submit_job_with_id(correlation_id, request, FormCompletion::default(), cx)
+                        .map(|_| ())
+                })
+                .unwrap_or_else(|_| Err("压缩包服务当前不可用".into()));
+            tracing::info!(
+                event = "archive.download_handoff.finished",
+                %correlation_id,
+                action = action.diagnostic_name(),
+                accepted = result.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "download archive handoff finished"
+            );
+            cx.update(|cx| complete(result, cx));
+        })
+        .detach();
     }
     pub(super) fn open_with_completion(
         &mut self,

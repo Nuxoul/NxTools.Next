@@ -825,3 +825,64 @@ fn mouse_gestures_scene_window_pick_creates_app_profile_and_syncs_configure(
         )) if cfg.excluded_processes == vec!["blender".to_owned()]
     )));
 }
+
+#[gpui_kit::test]
+fn mouse_gestures_destroys_hud_window_on_disable_and_recreates_lazily_on_reenable(
+    cx: &mut TestAppContext,
+) {
+    let (owner, _endpoint, _dir, _config_path) = fixture(cx, true);
+    let session = Uuid::new_v4();
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session,
+                MouseGesturePhase::Started,
+                "D",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 640, y: 400 }],
+            ))),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let hud_window = owner.read_with(cx, |app, cx| {
+        let window = app.hud.as_ref().expect("hud opened during gesture").window;
+        assert!(cx.windows().contains(&window));
+        window
+    });
+
+    // Disabling mouse gestures destroys the HUD GPUI window and clears `hud` to None.
+    owner.update(cx, |app, cx| app.set_enabled(false, cx));
+    cx.run_until_parked();
+    owner.read_with(cx, |app, cx| {
+        assert!(app.hud.is_none());
+        assert!(!cx.windows().contains(&hud_window));
+    });
+
+    // Re-enabling keeps HUD destroyed until a new gesture actually draws.
+    owner.update(cx, |app, cx| app.set_enabled(true, cx));
+    cx.run_until_parked();
+    assert!(owner.read_with(cx, |app, _| app.hud.is_none()));
+
+    let next_session = Uuid::new_v4();
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                next_session,
+                MouseGesturePhase::Started,
+                "R",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 700, y: 400 }],
+            ))),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    owner.read_with(cx, |app, cx| {
+        let recreated = app.hud.as_ref().expect("hud lazily recreated").window;
+        assert_ne!(recreated, hud_window);
+        assert!(cx.windows().contains(&recreated));
+    });
+}

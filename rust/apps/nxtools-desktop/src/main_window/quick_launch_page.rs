@@ -580,6 +580,34 @@ impl MainWindow {
                 ],
             ),
         ];
+        if self.quick_launch_settings_page != self.quick_launch_settings_page_synced {
+            self.quick_launch_settings_page_synced = self.quick_launch_settings_page;
+            let page_ix = QuickLaunchSettingsPage::ALL
+                .iter()
+                .position(|page| *page == self.quick_launch_settings_page)
+                .unwrap_or(0);
+            self.quick_launch_settings_state.update(cx, |state, cx| {
+                state.set_selected_index(
+                    SelectIndex {
+                        page_ix,
+                        group_ix: None,
+                    },
+                    cx,
+                );
+            });
+        } else {
+            let selected_ix = self
+                .quick_launch_settings_state
+                .read(cx)
+                .selected_index()
+                .page_ix;
+            if let Some(&selected_page) = QuickLaunchSettingsPage::ALL.get(selected_ix)
+                && selected_page != self.quick_launch_settings_page_synced
+            {
+                self.quick_launch_settings_page = selected_page;
+                self.quick_launch_settings_page_synced = selected_page;
+            }
+        }
         div()
             .size_full()
             .flex()
@@ -643,16 +671,10 @@ impl MainWindow {
                     .min_h_0()
                     .child(
                         Settings::new("quick-launch-official-settings")
+                            .state(&self.quick_launch_settings_state)
                             .sidebar_width(px(QUICK_LAUNCH_SETTINGS_NAV_WIDTH))
                             .sidebar_size_range(px(172.0)..px(240.0))
                             .with_group_variant(GroupBoxVariant::Fill)
-                            .default_selected_index(SelectIndex {
-                                page_ix: QuickLaunchSettingsPage::ALL
-                                    .iter()
-                                    .position(|page| *page == self.quick_launch_settings_page)
-                                    .unwrap_or(0),
-                                group_ix: None,
-                            })
                             .pages(pages),
                     ),
             )

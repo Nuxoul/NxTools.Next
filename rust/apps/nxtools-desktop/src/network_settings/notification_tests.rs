@@ -127,11 +127,16 @@ fn notification_duration_global_input_cancel_range_save_reopen_and_failure(
         });
         view.update_in(&mut surface, |view, window, cx| view.save(window, cx));
         surface.run_until_parked();
-        assert!(view.read_with(&surface, |view, _| {
-            view.error
-                .as_ref()
-                .is_some_and(|error| error.contains("1–60"))
-        }));
+        assert!(view.read_with(&surface, |view, _| view.error.is_none() && !view.saving));
+        assert!(
+            application.read_with(&surface, |app, cx| {
+                app.notifications.read(cx).items().iter().any(|notice| {
+                    notice.level == crate::notifications::NotificationLevel::Error
+                        && notice.message.contains("1–60")
+                })
+            }),
+            "invalid duration {invalid:?} must emit a 1–60 validation notification"
+        );
         assert_eq!(std::fs::read(&path).expect("invalid no write"), before);
     }
     input.update_in(&mut surface, |input, window, cx| {

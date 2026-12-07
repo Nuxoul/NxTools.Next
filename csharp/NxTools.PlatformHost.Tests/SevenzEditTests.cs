@@ -70,8 +70,8 @@ internal static class SevenzEditTests
         Reject(Edit("replace_content", [1], paths: [@"C:\owned\editable.7z", @"C:\owned\input", @"C:\owned\extra"]));
         Reject(Edit("delete", [1], paths: [@"C:\owned\editable.7z", @"C:\owned\extra"]));
         Reject(Edit("delete", [1], format: "TarBz2"));
-        Parse(Edit("add", paths: Enumerable.Range(0, 32).Select(i => @"C:\owned\input" + i).ToArray()));
-        Reject(Edit("add", paths: Enumerable.Range(0, 33).Select(i => @"C:\owned\input" + i).ToArray()));
+        Parse(Edit("add", paths: Enumerable.Range(0, ArchiveJobWire.MaxSourcePaths + 1).Select(i => @"C:\owned\input" + i).ToArray()));
+        Reject(Edit("add", paths: Enumerable.Range(0, ArchiveJobWire.MaxSourcePaths + 2).Select(i => @"C:\owned\input" + i).ToArray()));
         var command = Wire(Start(Edit("replace_content", [1], paths: [@"C:\owned\editable.7z", @"C:\owned\input"])));
         var node = JsonSerializer.SerializeToNode(command, JsonDefaults.Options)!;
         node["payload"]!["data"]!["request"]!["modify"]!["target_path"] = @"C:\unauthorized";
@@ -103,7 +103,7 @@ internal static class SevenzEditTests
         Refuse(admitted with { SourcePaths = null });
         Refuse(admitted with { SourcePaths = [@"C:\owned\a", @"C:\owned\b"] });
         Refuse(admitted with { JobModify = admitted.JobModify! with { Action = "delete" } });
-        Refuse(admitted with { JobModify = admitted.JobModify! with { Action = "add", Ordinals = [] }, SourcePaths = Enumerable.Range(0, 32).Select(i => @"C:\owned\input" + i).ToArray() });
+        Refuse(admitted with { JobModify = admitted.JobModify! with { Action = "add", Ordinals = [] }, SourcePaths = Enumerable.Range(0, ArchiveJobWire.MaxSourcePaths + 1).Select(i => @"C:\owned\input" + i).ToArray() });
         var capabilities = new[] { "source_lease_v1", "budget_reservations_v1", "partial_read_v1", "source_tree_v1", "sevenz_modify_v1" };
         Check(ArchiveWorkerRunner.SupportsCapabilities("modify_7z", JsonSerializer.SerializeToElement(capabilities)), "7z capabilities");
         foreach (var required in capabilities)

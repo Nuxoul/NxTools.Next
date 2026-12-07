@@ -165,6 +165,8 @@ pub(crate) fn parse_dash_manifest(
     let period_base = resolve_node_base(&mpd_base, period)?;
     let period_template = template_at(period, None)?;
     let mut tracks = Vec::new();
+    let mut skipped_unsupported_video = false;
+    let mut skipped_unsupported_audio = false;
     let mut representation_count = 0_usize;
     let mut expanded_url_bytes = 0_usize;
     let mut identities = HashSet::new();
@@ -200,7 +202,11 @@ pub(crate) fn parse_dash_manifest(
                 DashTrackKind::Audio => "audio/mp4",
             };
             if !mime_type.eq_ignore_ascii_case(supported_mime) {
-                return Err(DashError::Unsupported("media_container"));
+                match kind {
+                    DashTrackKind::Video => skipped_unsupported_video = true,
+                    DashTrackKind::Audio => skipped_unsupported_audio = true,
+                }
+                continue;
             }
             let representation_id = bounded_text(
                 representation
@@ -266,13 +272,16 @@ pub(crate) fn parse_dash_manifest(
         }
     }
 
-    if !tracks
+    let has_video = tracks
         .iter()
-        .any(|track| track.kind == DashTrackKind::Video)
-        && !tracks
-            .iter()
-            .any(|track| track.kind == DashTrackKind::Audio)
-    {
+        .any(|track| track.kind == DashTrackKind::Video);
+    let has_audio = tracks
+        .iter()
+        .any(|track| track.kind == DashTrackKind::Audio);
+    if (skipped_unsupported_video && !has_video) || (skipped_unsupported_audio && !has_audio) {
+        return Err(DashError::Unsupported("media_container"));
+    }
+    if !has_video && !has_audio {
         return Err(DashError::Invalid(
             "MPD has no playable audio or video Representation",
         ));
@@ -325,7 +334,9 @@ fn template_at(
     let Some(node) = templates.first().copied() else {
         return Ok(inherited.cloned());
     };
-    if node.attribute("presentationTimeOffset").is_some() || node.attribute("eptDelta").is_some() {
+    if parse_u64_attribute(node, "presentationTimeOffset")?.is_some_and(|offset| offset != 0)
+        || parse_i64_attribute(node, "eptDelta")?.is_some_and(|delta| delta != 0)
+    {
         return Err(DashError::Unsupported("segment_timeline_offset"));
     }
     let mut template = inherited.cloned().unwrap_or_default();
@@ -672,6 +683,16 @@ fn parse_u64_attribute(node: Node<'_, '_>, name: &str) -> Result<Option<u64>, Da
         .transpose()
 }
 
+fn parse_i64_attribute(node: Node<'_, '_>, name: &str) -> Result<Option<i64>, DashError> {
+    node.attribute(name)
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .map_err(|_| DashError::Invalid("DASH numeric attribute is invalid"))
+        })
+        .transpose()
+}
+
 fn parse_u32_attribute(node: Node<'_, '_>, name: &str) -> Result<Option<u32>, DashError> {
     parse_u64_attribute(node, name)?
         .map(|value| {
@@ -752,11 +773,34 @@ mod tests {
         assert!(parsed.tracks[0].segments[0].url.ends_with("/0.m4s"));
         assert!(parsed.tracks[0].segments[1].url.ends_with("/2.m4s"));
 
+        let zero_offset = br#"<MPD type="static" mediaPresentationDuration="PT4S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><SegmentTemplate timescale="1" media="$Time$.m4s" duration="2" presentationTimeOffset="0" eptDelta="0"/><Representation id="v"/></AdaptationSet></Period></MPD>"#;
+        let parsed_zero = parse_dash_manifest(&base, zero_offset)
+            .expect("zero presentationTimeOffset and eptDelta should parse");
+        assert_eq!(parsed_zero.tracks.len(), 1);
+        assert!(parsed_zero.tracks[0].segments[0].url.ends_with("/0.m4s"));
+
         let offset = br#"<MPD type="static" mediaPresentationDuration="PT4S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><SegmentTemplate timescale="1" media="$Time$.m4s" duration="2" presentationTimeOffset="1"/><Representation id="v"/></AdaptationSet></Period></MPD>"#;
         assert_eq!(
             parse_dash_manifest(&base, offset),
             Err(DashError::Unsupported("segment_timeline_offset"))
         );
+
+        let nonzero_ept = br#"<MPD type="static" mediaPresentationDuration="PT4S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><SegmentTemplate timescale="1" media="$Time$.m4s" duration="2" eptDelta="-1"/><Representation id="v"/></AdaptationSet></Period></MPD>"#;
+        assert_eq!(
+            parse_dash_manifest(&base, nonzero_ept),
+            Err(DashError::Unsupported("segment_timeline_offset"))
+        );
+    }
+
+    #[test]
+    fn mixed_webm_and_mp4_representations_skip_webm_and_select_mp4_tracks() {
+        let base = url::Url::parse("https://media.example.test/manifest.mpd").expect("base URL");
+        let mixed = br#"<MPD type="static" mediaPresentationDuration="PT2S"><Period><AdaptationSet contentType="video"><SegmentTemplate timescale="1" media="$RepresentationID$-$Number$.m4s" duration="1"/><Representation id="v-webm" mimeType="video/webm" bandwidth="1500"/><Representation id="v-mp4" mimeType="video/mp4" bandwidth="2000" width="1280" height="720"/></AdaptationSet><AdaptationSet contentType="audio"><SegmentTemplate timescale="1" media="$RepresentationID$-$Number$.m4s" duration="1"/><Representation id="a-webm" mimeType="audio/webm" bandwidth="128"/><Representation id="a-mp4" mimeType="audio/mp4" bandwidth="192"/></AdaptationSet></Period></MPD>"#;
+        let parsed = parse_dash_manifest(&base, mixed)
+            .expect("MPD with both WebM and MP4 tracks should keep MP4 tracks");
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].representation_id, "v-mp4");
+        assert_eq!(parsed.tracks[1].representation_id, "a-mp4");
     }
 
     #[test]
@@ -789,6 +833,16 @@ mod tests {
         let webm = br#"<MPD type="static" mediaPresentationDuration="PT1S"><Period><AdaptationSet contentType="video" mimeType="video/webm"><SegmentTemplate media="$Number$.webm" duration="1"/><Representation id="v"/></AdaptationSet></Period></MPD>"#;
         assert_eq!(
             parse_dash_manifest(&base, webm),
+            Err(DashError::Unsupported("media_container"))
+        );
+        let mp4_video_webm_audio = br#"<MPD type="static" mediaPresentationDuration="PT1S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><SegmentTemplate media="v/$Number$.m4s" duration="1"/><Representation id="v1"/></AdaptationSet><AdaptationSet contentType="audio" mimeType="audio/webm"><SegmentTemplate media="a/$Number$.webm" duration="1"/><Representation id="a1"/></AdaptationSet></Period></MPD>"#;
+        assert_eq!(
+            parse_dash_manifest(&base, mp4_video_webm_audio),
+            Err(DashError::Unsupported("media_container"))
+        );
+        let webm_video_mp4_audio = br#"<MPD type="static" mediaPresentationDuration="PT1S"><Period><AdaptationSet contentType="video" mimeType="video/webm"><SegmentTemplate media="v/$Number$.webm" duration="1"/><Representation id="v1"/></AdaptationSet><AdaptationSet contentType="audio" mimeType="audio/mp4"><SegmentTemplate media="a/$Number$.m4s" duration="1"/><Representation id="a1"/></AdaptationSet></Period></MPD>"#;
+        assert_eq!(
+            parse_dash_manifest(&base, webm_video_mp4_audio),
             Err(DashError::Unsupported("media_container"))
         );
     }

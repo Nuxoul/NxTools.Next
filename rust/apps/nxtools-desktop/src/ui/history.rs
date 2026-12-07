@@ -28,7 +28,7 @@ use crate::ui::components::action::focused_action;
 use crate::ui::components::menu::{MenuTone, context_menu_item};
 use crate::ui::components::project_menu::{self, MenuItem};
 use crate::ui::metrics::RADIUS_CONTROL;
-use crate::ui::typography::{LINE_HEIGHT_BODY, TEXT_BODY};
+use crate::ui::typography::{LINE_HEIGHT_BODY, TEXT_BODY, TEXT_META};
 
 pub const IMAGE_PREVIEW_FALLBACK_HEIGHT: f32 = 96.0;
 #[cfg(test)]
@@ -84,7 +84,9 @@ pub struct HistoryRowHandlers {
     pub(crate) extension_feedback:
         Option<gpui_kit::Entity<super::extension_feedback::InlineExtensionFeedback>>,
     pub ocr_available: bool,
+    pub paste_queue_position: Option<usize>,
     pub(crate) suppressed_summon_modifiers: Rc<std::cell::Cell<gpui_kit::Modifiers>>,
+    pub(crate) scroll_hover_recovery: Rc<std::cell::Cell<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +96,9 @@ pub enum ClipboardItemAction {
     TogglePinned,
     ToggleFavorite,
     Delete,
+    TogglePasteQueue,
+    SaveImageAs,
+    QuickAction(nxtools_clipboard::ClipboardQuickAction),
     ToggleCategorySource {
         category_id: String,
         remove: bool,
@@ -207,7 +212,9 @@ fn render_history_row(
         extension_actions,
         extension_feedback,
         ocr_available,
+        paste_queue_position,
         suppressed_summon_modifiers,
+        scroll_hover_recovery,
     } = handlers;
     let text_card_max_height = text_card_max_height.clamp(
         nxtools_core::CLIPBOARD_TEXT_CARD_MIN_HEIGHT,
@@ -229,6 +236,7 @@ fn render_history_row(
     let card_height = row_card_height(&entry, available_image_width) + feedback_height;
     let slot_height = card_height + ROW_GAP;
     let can_edit = entry.kind == ClipboardKind::Text;
+    let can_ocr = entry.kind == ClipboardKind::Image && ocr_available;
     let is_pinned = entry.is_pinned;
     let is_favorite = entry.is_favorite;
     let open_targets = open_targets.unwrap_or_else(|| resolve_open_targets(&entry));
@@ -256,6 +264,7 @@ fn render_history_row(
     let plain_action = Rc::clone(&on_action);
     let without_breaks_action = Rc::clone(&on_action);
     let edit_action = Rc::clone(&on_management);
+    let ocr_action = Rc::clone(&on_management);
     let pin_action = Rc::clone(&on_management);
     let favorite_action = Rc::clone(&on_management);
     let delete_action = Rc::clone(&on_management);
@@ -263,8 +272,16 @@ fn render_history_row(
     let menu_ocr_action = Rc::clone(&on_management);
     let menu_pin_action = Rc::clone(&on_management);
     let menu_favorite_action = Rc::clone(&on_management);
+    let menu_queue_action = Rc::clone(&on_management);
+    let menu_save_image_action = Rc::clone(&on_management);
     let menu_delete_action = Rc::clone(&on_management);
     let menu_category_action = Rc::clone(&on_management);
+    let quick_actions = if entry.kind == ClipboardKind::Text {
+        nxtools_clipboard::detect_text_quick_action_menu_items(&entry.text, text_character_count)
+    } else {
+        Vec::new()
+    };
+    let queued_position = paste_queue_position;
     let without_breaks_disabled = entry.kind != ClipboardKind::Text;
     let group_name = format!("history-row-actions-{}", entry.id);
     let category_items = if let Some(hint) = category_menu.unavailable_hint {
@@ -343,6 +360,18 @@ fn render_history_row(
         .on_click(move |event, window, cx| {
             menu_favorite_action(ClipboardItemAction::ToggleFavorite, event, window, cx)
         }),
+        MenuItem::new(
+            "clipboard-menu-paste-queue",
+            if let Some(pos) = queued_position {
+                format!("移出粘贴队列 (#{pos})")
+            } else {
+                "加入粘贴队列".into()
+            },
+        )
+        .icon(MaterialIcon::ContentPaste)
+        .on_click(move |event, window, cx| {
+            menu_queue_action(ClipboardItemAction::TogglePasteQueue, event, window, cx)
+        }),
         MenuItem::new("clipboard-menu-delete", "删除")
             .icon(MaterialIcon::Delete)
             .tone(MenuTone::Danger)
@@ -360,6 +389,47 @@ fn render_history_row(
                 .on_click(move |event, window, cx| {
                     menu_ocr_action(ClipboardItemAction::RecognizeText, event, window, cx)
                 }),
+        );
+    }
+    if entry.kind == ClipboardKind::Image {
+        let save_idx = if ocr_available { 4 } else { 3 };
+        menu_items.insert(
+            save_idx,
+            MenuItem::new("clipboard-menu-save-image", "图片另存为…")
+                .icon(MaterialIcon::Folder)
+                .on_click(move |event, window, cx| {
+                    menu_save_image_action(ClipboardItemAction::SaveImageAs, event, window, cx)
+                }),
+        );
+    }
+    if !quick_actions.is_empty() {
+        let quick_children = quick_actions
+            .iter()
+            .map(|detected| {
+                let management = Rc::clone(&on_management);
+                let quick_action = detected.action;
+                let label = match detected.preview.as_deref() {
+                    Some(preview) if !preview.is_empty() => format!("{}  ·  {preview}", detected.label),
+                    _ => detected.label.to_owned(),
+                };
+                MenuItem::new(
+                    format!("clipboard-menu-quick-{}", quick_action.id()),
+                    label,
+                )
+                .on_click(move |event, window, cx| {
+                    management(
+                        ClipboardItemAction::QuickAction(quick_action),
+                        event,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        menu_items.push(
+            MenuItem::new("clipboard-menu-quick-actions", "快捷转换")
+                .icon(MaterialIcon::DataObject)
+                .submenu(quick_children),
         );
     }
     if crate::extensions::manual_actions::clipboard_context(&entry).is_some() {
@@ -487,24 +557,32 @@ fn render_history_row(
                         })
                         .py_1()
                         .overflow_hidden()
-                        .on_mouse_enter(move |event, window, cx| {
-                            if event.pressed_button.is_some() || cx.has_active_drag() {
-                                return;
+                        .on_mouse_enter({
+                            let scroll_hover_recovery = Rc::clone(&scroll_hover_recovery);
+                            move |event, window, cx| {
+                                if event.pressed_button.is_some() || cx.has_active_drag() {
+                                    return;
+                                }
+                                scroll_hover_recovery.set(false);
+                                let panel_bounds = window.bounds();
+                                move_preview(
+                                    true,
+                                    move_preview_entry.clone(),
+                                    panel_bounds,
+                                    panel_bounds.origin + event.position,
+                                    window.scale_factor(),
+                                    cx,
+                                );
                             }
-                            let panel_bounds = window.bounds();
-                            move_preview(
-                                true,
-                                move_preview_entry.clone(),
-                                panel_bounds,
-                                panel_bounds.origin + event.position,
-                                window.scale_factor(),
-                                cx,
-                            );
                         })
                         .on_hover(move |hovered, window, cx| {
-                            // GPUI also emits hover entry from paint; only movement admits preview.
+                            // GPUI also emits hover entry from paint; admit paint-time hover entry
+                            // only while recovering hover under a stationary pointer after scrolling.
                             if *hovered {
-                                return;
+                                if !scroll_hover_recovery.get() || cx.has_active_drag() {
+                                    return;
+                                }
+                                scroll_hover_recovery.set(false);
                             }
                             let panel_bounds = window.bounds();
                             let mouse = window.mouse_position();
@@ -558,6 +636,20 @@ fn render_history_row(
                                                 MaterialIcon::Star,
                                                 "已收藏",
                                             ))
+                                        })
+                                        .when_some(queued_position, |row, pos| {
+                                            row.child(
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("clipboard-queue-badge-{index}")
+                                                    })
+                                                    .px_1()
+                                                    .rounded(px(RADIUS_CONTROL))
+                                                    .bg(theme.accent_soft)
+                                                    .text_size(px(TEXT_META))
+                                                    .text_color(theme.accent_text)
+                                                    .child(format!("#{pos}")),
+                                            )
                                         })
                                         .child(
                                             div()
@@ -628,6 +720,17 @@ fn render_history_row(
                                                             "编辑文本",
                                                             ClipboardItemAction::Edit,
                                                             edit_action,
+                                                            false,
+                                                        ))
+                                                    })
+                                                    .when(can_ocr, |actions| {
+                                                        actions.content(management_button(
+                                                            index,
+                                                            item_id,
+                                                            MaterialIcon::ManageSearch,
+                                                            "识别文字",
+                                                            ClipboardItemAction::RecognizeText,
+                                                            ocr_action,
                                                             false,
                                                         ))
                                                     })
@@ -801,6 +904,9 @@ fn management_button(
         ClipboardItemAction::TogglePinned => "pin",
         ClipboardItemAction::ToggleFavorite => "favorite",
         ClipboardItemAction::Delete => "delete",
+        ClipboardItemAction::TogglePasteQueue => "queue",
+        ClipboardItemAction::SaveImageAs => "save-image",
+        ClipboardItemAction::QuickAction(_) => "quick-action",
         ClipboardItemAction::ToggleCategorySource { .. } => "category",
         ClipboardItemAction::RunExtension { .. } => "extension",
     };

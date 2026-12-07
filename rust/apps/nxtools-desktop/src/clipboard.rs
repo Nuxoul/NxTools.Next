@@ -31,7 +31,8 @@ use nxtools_protocol::{
     ClipboardNativeFormat as ProtocolClipboardNativeFormat, ClipboardPanelRequest,
     ConfigureClipboardCommand, ForegroundContext, OpenShellTargetCommand, PasteFilesCommand,
     PasteImageCommand, PasteNativeFormatsCommand, PasteTextCommand,
-    PickClipboardArchivePathCommand, PickClipboardStorageDirectoryCommand, PlatformCommand,
+    PickClipboardArchivePathCommand, PickClipboardImageSavePathCommand,
+    PickClipboardStorageDirectoryCommand, PlatformCommand,
     PlatformEvent, SetClipboardHotKeyRecordingCommand, SetWindowBoundsCommand,
     SetWindowNoActivateCommand, SetWindowPositionCommand, SetWindowShadowCommand,
     SetWindowTopmostCommand, SetWindowVisibilityCommand, ShellOpenAction,
@@ -63,8 +64,10 @@ mod currency_tool;
 pub(crate) mod extension_adapter;
 mod link_detection;
 mod link_placement;
+pub(crate) mod paste_queue;
 mod popup_activation;
 mod popup_material;
+pub(crate) mod quick_actions;
 pub(crate) use capture_pause::CapturePauseSnapshot;
 pub(crate) use currency_tool::CurrencyStatus;
 #[path = "clipboard_preview_presentation.rs"]
@@ -148,6 +151,10 @@ pub struct ClipboardApplication {
     clipboard_configuration_status: String,
     pending_archive_picker: Option<(uuid::Uuid, ClipboardArchiveOperation)>,
     pending_storage_picker: Option<uuid::Uuid>,
+    pending_image_save_picker: Option<(uuid::Uuid, ClipboardItem, Option<WeakEntity<ClipboardPanel>>)>,
+    paste_queue: paste_queue::SequentialPasteQueue,
+    pending_queue_paste: Option<(uuid::Uuid, i64, ClipboardAction)>,
+    pending_quick_action_copy: HashMap<uuid::Uuid, i64>,
     management_operation_active: bool,
     deferred_captures: Vec<ClipboardCapture>,
     capture_suppression: Option<ClipboardCaptureSuppression>,
@@ -163,6 +170,7 @@ pub struct ClipboardApplication {
     pending_extension_copies: HashMap<uuid::Uuid, extension_adapter::PendingExtensionCopy>,
     ocr: crate::clipboard_ocr::ClipboardOcrState,
     ocr_overlay: OcrOverlaySession,
+    _ocr_quit_subscription: gpui_kit::Subscription,
     last_pointer_event_sequence: u64,
 }
 
@@ -514,9 +522,24 @@ impl ClipboardApplication {
         config: AppConfig,
         config_path: PathBuf,
         notifications: Entity<NotificationCenter>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
         let ocr = crate::clipboard_ocr::ClipboardOcrState::new(&config_path);
+        let ocr_quit_subscription = cx.on_app_quit(|this, cx| {
+            let waiters = this.ocr.cancel_and_collect_waiters("app_quit");
+            if let Some(flag) = this.ocr.cancel_flag.as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let executor = cx.background_executor().clone();
+            async move {
+                crate::clipboard_ocr::wait_for_workers_shutdown(
+                    waiters,
+                    &executor,
+                    crate::clipboard_ocr::OCR_QUIT_WAIT_TIMEOUT,
+                )
+                .await;
+            }
+        });
         let application = Self {
             history_worker,
             platform,
@@ -539,6 +562,10 @@ impl ClipboardApplication {
             clipboard_configuration_status: "等待 Windows 适配器".into(),
             pending_archive_picker: None,
             pending_storage_picker: None,
+            pending_image_save_picker: None,
+            paste_queue: paste_queue::SequentialPasteQueue::default(),
+            pending_queue_paste: None,
+            pending_quick_action_copy: HashMap::new(),
             management_operation_active: false,
             deferred_captures: Vec::new(),
             capture_suppression: None,
@@ -554,6 +581,7 @@ impl ClipboardApplication {
             pending_extension_copies: HashMap::new(),
             ocr,
             ocr_overlay: OcrOverlaySession::default(),
+            _ocr_quit_subscription: ocr_quit_subscription,
             last_pointer_event_sequence: 0,
         };
         application
@@ -716,6 +744,10 @@ impl ClipboardApplication {
             remove_clipboard_capture_staging(&capture);
         }
         self.capture_suppression = None;
+        self.pending_image_save_picker = None;
+        self.pending_queue_paste = None;
+        self.pending_quick_action_copy.clear();
+        self.paste_queue.clear();
         for window in current
             .into_iter()
             .chain(previous)
@@ -1882,6 +1914,453 @@ impl ClipboardApplication {
         true
     }
 
+    pub(crate) fn paste_queue_snapshot(&self) -> paste_queue::PasteQueueSnapshot {
+        self.paste_queue.snapshot()
+    }
+
+    fn sync_panel_paste_queue(
+        &self,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.paste_queue.snapshot();
+        if let Some(panel) = panel {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.sync_paste_queue_snapshot(snapshot, cx);
+            });
+            return;
+        }
+        if let Some(current) = self.popup.lifecycle.current().cloned() {
+            let _ = current.panel.update(cx, |panel, cx| {
+                panel.sync_paste_queue_snapshot(snapshot, cx);
+            });
+        }
+    }
+
+    pub(crate) fn toggle_paste_queue_item(
+        &mut self,
+        entry: ClipboardItem,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let item_id = entry.id;
+        let queued = self.paste_queue.toggle(entry);
+        info!(
+            event = "clipboard.paste_queue.updated",
+            action = if queued { "enqueue" } else { "remove" },
+            item_id,
+            queue_len = self.paste_queue.len(),
+            "clipboard paste queue membership toggled"
+        );
+        self.sync_panel_paste_queue(panel.clone(), cx);
+        if let Some(panel) = panel {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.set_operation_status_notice(
+                    if queued {
+                        format!("已加入粘贴队列（共 {} 项）", self.paste_queue.len())
+                    } else {
+                        "已移出粘贴队列".into()
+                    },
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn skip_paste_queue_next(
+        &mut self,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let skipped = self.paste_queue.skip_next();
+        info!(
+            event = "clipboard.paste_queue.updated",
+            action = "skip",
+            item_id = skipped.as_ref().map(|item| item.id),
+            queue_len = self.paste_queue.len(),
+            "clipboard paste queue skipped front item"
+        );
+        self.sync_panel_paste_queue(panel.clone(), cx);
+        if let Some(panel) = panel {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.set_operation_status_notice(
+                    if skipped.is_some() {
+                        format!("已跳过当前队列项（剩余 {} 项）", self.paste_queue.len())
+                    } else {
+                        "粘贴队列为空".into()
+                    },
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_paste_queue(
+        &mut self,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let cleared = self.paste_queue.clear();
+        info!(
+            event = "clipboard.paste_queue.updated",
+            action = "clear",
+            cleared_count = cleared,
+            queue_len = 0_usize,
+            "clipboard paste queue cleared"
+        );
+        self.sync_panel_paste_queue(panel.clone(), cx);
+        if let Some(panel) = panel && cleared > 0 {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.set_operation_status_notice(format!("已清空粘贴队列（{cleared} 项）"), cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_from_paste_queue(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        if self.paste_queue.remove_item(item_id) {
+            info!(
+                event = "clipboard.paste_queue.pruned_deleted",
+                item_id,
+                remaining = self.paste_queue.len(),
+                "removed deleted clipboard item from sequential paste queue"
+            );
+            self.sync_panel_paste_queue(None, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn paste_next_in_queue(
+        &mut self,
+        target: ForegroundContext,
+        action: ClipboardAction,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.clipboard.enabled {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_error("剪贴板历史功能已停用".into(), cx);
+                });
+            }
+            return;
+        }
+        if self.pending_queue_paste.is_some() {
+            return;
+        }
+        let Some(entry) = self.paste_queue.peek_next().cloned() else {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_notice("粘贴队列为空".into(), cx);
+                });
+            }
+            return;
+        };
+        if action != ClipboardAction::CopyOnly && target.window_handle == 0 {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_error("原目标窗口已经不可用".into(), cx);
+                });
+            }
+            return;
+        }
+        let command_id = uuid::Uuid::new_v4();
+        let remaining_before = self.paste_queue.len();
+        self.pending_queue_paste = Some((command_id, entry.id, action));
+        info!(
+            event = "clipboard.paste_queue.paste_next.started",
+            correlation_id = %command_id,
+            item_id = entry.id,
+            remaining_before,
+            ?action,
+            "clipboard sequential paste next started"
+        );
+        let worker = self.history_worker.clone();
+        let application = cx.entity().downgrade();
+        let entry_id = entry.id;
+        cx.spawn(async move |_, cx| {
+            let hydrated_result = worker.active_item_async(entry_id).await;
+            let hydrated = match hydrated_result {
+                Ok(item)
+                    if item.kind != ClipboardKind::Image
+                        || (!item.image_path.trim().is_empty()
+                            && Path::new(&item.image_path).is_file()) =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            };
+            let Some(hydrated) = hydrated else {
+                let _ = application.update(cx, |application, cx| {
+                    if application
+                        .pending_queue_paste
+                        .is_none_or(|(id, _, _)| id != command_id)
+                    {
+                        return;
+                    }
+                    application.pending_queue_paste = None;
+                    application.paste_queue.remove_item(entry_id);
+                    let remaining = application.paste_queue.len();
+                    warn!(
+                        event = "clipboard.paste_queue.paste_next.skipped_missing",
+                        correlation_id = %command_id,
+                        item_id = entry_id,
+                        remaining_after = remaining,
+                        "dropped missing or purged clipboard item from sequential paste queue"
+                    );
+                    application.sync_panel_paste_queue(panel.clone(), cx);
+                    if remaining > 0 {
+                        application.paste_next_in_queue(target, action, panel, cx);
+                    } else if let Some(panel) = panel {
+                        let _ = panel.update(cx, |panel, cx| {
+                            panel.set_operation_status_notice(
+                                "队列中的条目已失效，队列已清空".into(),
+                                cx,
+                            );
+                        });
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+            let native_formats = worker
+                .native_formats_async(entry_id)
+                .await
+                .unwrap_or_default();
+            let _ = application.update(cx, |application, cx| {
+                if application
+                    .pending_queue_paste
+                    .is_none_or(|(id, _, _)| id != command_id)
+                {
+                    return;
+                }
+                match application.send_clipboard_action_with_native_formats(
+                    &hydrated,
+                    &target,
+                    action,
+                    native_formats,
+                    command_id,
+                ) {
+                    Ok(_) => {
+                        if let Some(panel) = panel {
+                            let _ = panel.update(cx, |panel, cx| {
+                                panel.set_operation_status_notice("正在顺序粘贴…".into(), cx);
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        application.pending_queue_paste = None;
+                        warn!(
+                            event = "clipboard.paste_queue.paste_next.completed",
+                            correlation_id = %command_id,
+                            item_id = entry_id,
+                            success = false,
+                            reason = %error,
+                            "clipboard sequential paste dispatch failed"
+                        );
+                        if let Some(panel) = panel {
+                            let _ = panel.update(cx, |panel, cx| {
+                                panel.set_operation_status_error(
+                                    format!("顺序粘贴失败：{error}"),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn execute_text_quick_action(
+        &mut self,
+        entry: ClipboardItem,
+        quick_action: nxtools_clipboard::ClipboardQuickAction,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.clipboard.enabled {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_error("剪贴板历史功能已停用".into(), cx);
+                });
+            }
+            return;
+        }
+        if entry.text.len() > nxtools_clipboard::MAX_QUICK_ACTION_TEXT_BYTES {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_error(
+                        "文本超过 2 MB，暂不支持快捷转换".into(),
+                        cx,
+                    );
+                });
+            }
+            return;
+        }
+        if entry.text.len() <= 4_096 {
+            let Some(transformed) =
+                nxtools_clipboard::apply_text_quick_action(&entry.text, quick_action)
+            else {
+                if let Some(panel) = panel {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.set_operation_status_error("当前内容不支持该快捷转换".into(), cx);
+                    });
+                }
+                return;
+            };
+            self.dispatch_text_quick_action_copy(entry.id, quick_action, transformed, panel, cx);
+            return;
+        }
+        if let Some(panel_ref) = panel.as_ref() {
+            let _ = panel_ref.update(cx, |panel, cx| {
+                panel.set_operation_status_notice("正在转换文本…".into(), cx);
+            });
+        }
+        let item_id = entry.id;
+        let text = entry.text;
+        let background = cx.background_executor().clone();
+        let application = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let transformed = background
+                .spawn(async move {
+                    nxtools_clipboard::apply_text_quick_action(&text, quick_action)
+                })
+                .await;
+            let _ = application.update(cx, |application, cx| {
+                let Some(transformed) = transformed else {
+                    if let Some(panel) = panel {
+                        let _ = panel.update(cx, |panel, cx| {
+                            panel.set_operation_status_error(
+                                "当前内容不支持该快捷转换".into(),
+                                cx,
+                            );
+                        });
+                    }
+                    return;
+                };
+                application.dispatch_text_quick_action_copy(
+                    item_id,
+                    quick_action,
+                    transformed,
+                    panel,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_text_quick_action_copy(
+        &mut self,
+        item_id: i64,
+        quick_action: nxtools_clipboard::ClipboardQuickAction,
+        transformed: String,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let command_id = uuid::Uuid::new_v4();
+        self.arm_action_capture_suppression(command_id, ClipboardAction::CopyOnly);
+        self.pending_quick_action_copy.insert(command_id, item_id);
+        match self.platform.send_command_with_id(
+            PlatformCommand::PasteText(PasteTextCommand {
+                text: transformed,
+                paste_after_write: false,
+                target_window_handle: 0,
+                target_focus_window_handle: 0,
+            }),
+            command_id,
+        ) {
+            Ok(_) => {
+                info!(
+                    event = "clipboard.quick_action.accepted",
+                    correlation_id = %command_id,
+                    item_id,
+                    quick_action = quick_action.id(),
+                    "clipboard content quick action accepted"
+                );
+            }
+            Err(error) => {
+                self.pending_quick_action_copy.remove(&command_id);
+                if self
+                    .capture_suppression
+                    .as_ref()
+                    .is_some_and(|s| s.command_id == Some(command_id))
+                {
+                    self.capture_suppression = None;
+                }
+                if let Some(panel) = panel {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.set_operation_status_error(
+                            format!("快捷转换失败：{error}"),
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_save_clipboard_image_as(
+        &mut self,
+        entry: ClipboardItem,
+        source_window_handle: i64,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.kind != ClipboardKind::Image || entry.image_path.trim().is_empty() {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_error("当前条目没有可保存的图片文件".into(), cx);
+                });
+            }
+            return;
+        }
+        if self.pending_image_save_picker.is_some() {
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_operation_status_notice("请完成当前的图片保存对话".into(), cx);
+                });
+            }
+            return;
+        }
+        let suggested = quick_actions::suggested_image_file_name(&entry);
+        let correlation_id = uuid::Uuid::new_v4();
+        match self.platform.send_command_with_id(
+            PlatformCommand::PickClipboardImageSavePath(PickClipboardImageSavePathCommand {
+                source_window_handle,
+                source_process_id: std::process::id(),
+                suggested_file_name: suggested,
+            }),
+            correlation_id,
+        ) {
+            Ok(_) => {
+                info!(
+                    event = "clipboard.image_save_picker.requested",
+                    %correlation_id,
+                    item_id = entry.id,
+                    "clipboard image save dialog requested"
+                );
+                self.pending_image_save_picker = Some((correlation_id, entry, panel));
+            }
+            Err(error) => {
+                if let Some(panel) = panel {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.set_operation_status_error(
+                            format!("无法打开图片保存对话框：{error}"),
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
     pub(crate) fn send_clipboard_action_with_native_formats(
         &mut self,
         entry: &ClipboardItem,
@@ -2246,14 +2725,13 @@ impl ClipboardApplication {
     }
 
     pub(crate) fn suspend_preview_for_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.preview.scroll_suppressed {
-            return;
+        if !self.preview.scroll_suppressed {
+            self.preview.scroll_suppressed = true;
+            self.hide_preview_window();
         }
-        self.preview.scroll_suppressed = true;
         self.preview.scroll_generation = self.preview.scroll_generation.wrapping_add(1);
         self.preview.generation = self.preview.generation.wrapping_add(1);
         let scroll_generation = self.preview.scroll_generation;
-        self.hide_preview_window();
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -2267,6 +2745,79 @@ impl ClipboardApplication {
                 if let Some(candidate) = this.preview.candidate.clone() {
                     this.preview.generation = this.preview.generation.wrapping_add(1);
                     this.schedule_preview_candidate(candidate, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_keyboard_preview(
+        &mut self,
+        item: ClipboardItem,
+        panel_bounds: Bounds<Pixels>,
+        anchor: Point<Pixels>,
+        panel_scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.clipboard.enabled {
+            return;
+        }
+        if crate::ui::components::native_context_menu::any_active(cx) {
+            self.dismiss_preview(cx);
+            return;
+        }
+        let correlation_id = uuid::Uuid::new_v4();
+        if self.preview.visible && self.preview.displayed_item_id == Some(item.id) {
+            info!(
+                event = "clipboard.preview.keyboard_toggled",
+                %correlation_id,
+                item_id = item.id,
+                action = "hide",
+                "toggling clipboard preview off from keyboard"
+            );
+            self.dismiss_preview(cx);
+            return;
+        }
+        info!(
+            event = "clipboard.preview.keyboard_toggled",
+            %correlation_id,
+            item_id = item.id,
+            action = "show",
+            "toggling clipboard preview on from keyboard"
+        );
+        self.preview.scroll_suppressed = false;
+        self.preview.scroll_generation = self.preview.scroll_generation.wrapping_add(1);
+        self.preview.pointer_inside = false;
+        self.preview.hovered_item_id = Some(item.id);
+        self.preview.generation = self.preview.generation.wrapping_add(1);
+        let generation = self.preview.generation;
+        let candidate = PreviewCandidate {
+            item: item.clone(),
+            panel_bounds,
+            pointer_position: anchor,
+            panel_scale_factor,
+        };
+        self.preview.candidate = Some(candidate.clone());
+        self.preview.timing = Some(PreviewTiming {
+            correlation_id,
+            started_at: Instant::now(),
+            native_started_at: None,
+            step_started_at: None,
+        });
+        let worker = self.history_worker.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(hydrated) = worker.active_item_async(candidate.item.id).await else {
+                return;
+            };
+            let candidate = PreviewCandidate {
+                item: hydrated,
+                ..candidate
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.preview.generation == generation
+                    && this.preview.hovered_item_id == Some(candidate.item.id)
+                {
+                    this.show_preview(candidate, cx);
                 }
             });
         })
@@ -2324,10 +2875,17 @@ impl ClipboardApplication {
         (self.preview.generation, self.preview.hovered_item_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn preview_scroll_state_for_test(&self) -> (bool, u64) {
+        (self.preview.scroll_suppressed, self.preview.scroll_generation)
+    }
+
     pub(crate) fn dismiss_preview(&mut self, _cx: &mut Context<Self>) {
         self.preview.hovered_item_id = None;
         self.preview.candidate = None;
         self.preview.pointer_inside = false;
+        self.preview.scroll_suppressed = false;
+        self.preview.scroll_generation = self.preview.scroll_generation.wrapping_add(1);
         self.preview.generation = self.preview.generation.wrapping_add(1);
         self.hide_preview_window();
     }
@@ -2505,6 +3063,7 @@ impl ClipboardApplication {
         };
         let view = preview.view.clone();
         let window = preview.window;
+        let ocr_available = self.ocr.installed();
         let application = cx.entity().downgrade();
         let token = uuid::Uuid::new_v4();
         stage.command_id = token;
@@ -2524,6 +3083,7 @@ impl ClipboardApplication {
                 // Native offscreen bounds already match the replacement frame.
                 if view
                     .update(app, |preview, cx| {
+                        preview.set_ocr_available(ocr_available, cx);
                         if stage.item.kind != ClipboardKind::Text {
                             preview.set_item(stage.item.clone(), stage.layout, window, cx);
                         } else {
@@ -2591,6 +3151,7 @@ impl ClipboardApplication {
             screen.size.height.as_f32(),
             panel_scale_factor,
             self.config.clipboard.image_view_mode,
+            self.ocr.installed(),
         );
         let preview_size = size(px(layout.window_width), px(layout.window_height));
         let bounds = preview_bounds(panel_bounds, preview_size, screen, pointer_position);
@@ -2616,6 +3177,7 @@ impl ClipboardApplication {
         self.preview.visible = false;
         self.preview.displayed_item_id = None;
 
+        let ocr_available = self.ocr.installed();
         let application = cx.entity().downgrade();
         let native_window_slot = Rc::new(RefCell::new(None));
         let opened_native_window_slot = Rc::clone(&native_window_slot);
@@ -2657,8 +3219,10 @@ impl ClipboardApplication {
             move |window, cx| {
                 let preview_window_handle = native_window_handle(window);
                 *opened_native_window_slot.borrow_mut() = preview_window_handle;
-                let preview =
-                    cx.new(|cx| ClipboardPreview::new(item, layout, application, window, cx));
+                let preview = cx.new(|cx| {
+                    ClipboardPreview::new(item, layout, application, window, cx)
+                        .with_ocr_available(ocr_available)
+                });
                 *opened_preview_view_slot.borrow_mut() = Some(preview.downgrade());
                 cx.new(|cx| Root::new(preview, window, cx))
             },
@@ -2931,6 +3495,9 @@ impl ClipboardApplication {
                         cx,
                     );
                 }
+                self.pending_image_save_picker = None;
+                self.pending_queue_paste = None;
+                self.pending_quick_action_copy.clear();
                 self.hotkey_recording_active = false;
                 self.hotkey_recording_desired = false;
                 self.clipboard_configuration_dirty = false;
@@ -2997,6 +3564,9 @@ impl ClipboardApplication {
                         cx,
                     );
                 }
+                self.pending_image_save_picker = None;
+                self.pending_queue_paste = None;
+                self.pending_quick_action_copy.clear();
                 self.hotkey_recording_active = false;
                 cx.notify();
             }
@@ -3067,6 +3637,87 @@ impl ClipboardApplication {
                         self.notify_error(STORAGE_NOTIFICATION_ID, "存储迁移", message, cx);
                     } else if let Some(path) = result.data.filter(|path| !path.is_empty()) {
                         self.start_clipboard_storage_migration(PathBuf::from(path), cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if self
+                    .pending_image_save_picker
+                    .as_ref()
+                    .is_some_and(|(command_id, _, _)| *command_id == correlation_id)
+                {
+                    let (_, entry, panel) = self
+                        .pending_image_save_picker
+                        .take()
+                        .expect("matching image save picker must exist");
+                    if !result.success {
+                        let reason = result
+                            .error
+                            .as_deref()
+                            .unwrap_or("未知 Windows 错误")
+                            .to_owned();
+                        if let Some(panel) = panel {
+                            let _ = panel.update(cx, |panel, cx| {
+                                panel.set_operation_status_error(
+                                    format!("选择图片保存位置失败：{reason}"),
+                                    cx,
+                                );
+                            });
+                        }
+                    } else if let Some(dest) = result.data.filter(|p| !p.trim().is_empty()) {
+                        let source_path = PathBuf::from(&entry.image_path);
+                        let dest_path = PathBuf::from(dest);
+                        let background = cx.background_executor().clone();
+                        let app = cx.entity().downgrade();
+                        let item_id = entry.id;
+                        cx.spawn(async move |_, cx| {
+                            let export = background
+                                .spawn(async move {
+                                    quick_actions::export_clipboard_image_safely(
+                                        &source_path,
+                                        &dest_path,
+                                    )
+                                })
+                                .await;
+                            let _ = app.update(cx, |_, cx| match export {
+                                Ok(saved_path) => {
+                                    info!(
+                                        event = "clipboard.image_save.completed",
+                                        %correlation_id,
+                                        item_id,
+                                        success = true,
+                                        "clipboard image exported"
+                                    );
+                                    if let Some(panel) = panel {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            panel.set_operation_status_notice(
+                                                format!("图片已保存：{}", saved_path.display()),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        event = "clipboard.image_save.completed",
+                                        %correlation_id,
+                                        item_id,
+                                        success = false,
+                                        reason = %error,
+                                        "clipboard image export failed"
+                                    );
+                                    if let Some(panel) = panel {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            panel.set_operation_status_error(
+                                                format!("保存图片失败：{error}"),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
                     }
                     cx.notify();
                     return;
@@ -3349,6 +4000,88 @@ impl ClipboardApplication {
                     return;
                 }
                 self.complete_action_capture_suppression(correlation_id);
+                if let Some(item_id) = self.pending_quick_action_copy.remove(&correlation_id) {
+                    info!(
+                        event = "clipboard.quick_action.completed",
+                        %correlation_id,
+                        item_id,
+                        success = result.success,
+                        native_error_code = ?result.native_error_code,
+                        "clipboard quick action completed"
+                    );
+                    if let Some(current) = self.popup.lifecycle.current().cloned() {
+                        let _ = current.panel.update(cx, |panel, cx| {
+                            if result.success {
+                                panel.set_operation_status_notice("已转换并复制到剪贴板".into(), cx);
+                            } else {
+                                let reason = result.error.unwrap_or_else(|| "未知 Windows 错误".into());
+                                panel.set_operation_status_error(format!("快捷复制失败：{reason}"), cx);
+                            }
+                        });
+                    }
+                    return;
+                }
+                if self
+                    .pending_queue_paste
+                    .is_some_and(|(id, _, _)| id == correlation_id)
+                {
+                    let (_, item_id, _) = self
+                        .pending_queue_paste
+                        .take()
+                        .expect("matching sequential paste must exist");
+                    if result.success {
+                        self.paste_queue.advance_if_front(item_id);
+                        let remaining_after = self.paste_queue.len();
+                        info!(
+                            event = "clipboard.paste_queue.paste_next.completed",
+                            %correlation_id,
+                            item_id,
+                            success = true,
+                            remaining_after,
+                            "clipboard sequential paste next completed"
+                        );
+                        let worker = self.history_worker.clone();
+                        cx.spawn(async move |_, _| {
+                            let _ = worker
+                                .mark_used_async(item_id, nxtools_ipc::unix_time_ms())
+                                .await;
+                        })
+                        .detach();
+                        self.sync_panel_paste_queue(None, cx);
+                        if let Some(current) = self.popup.lifecycle.current().cloned() {
+                            let _ = current.window.update(cx, |_, window, app| {
+                                let _ = current.panel.update(app, |panel, cx| {
+                                    panel.handle_sequential_paste_success(
+                                        correlation_id,
+                                        remaining_after,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            });
+                        }
+                    } else {
+                        warn!(
+                            event = "clipboard.paste_queue.paste_next.completed",
+                            %correlation_id,
+                            item_id,
+                            success = false,
+                            native_error_code = ?result.native_error_code,
+                            remaining_after = self.paste_queue.len(),
+                            "clipboard sequential paste next failed"
+                        );
+                        if let Some(current) = self.popup.lifecycle.current().cloned() {
+                            let reason = result.error.unwrap_or_else(|| "未知 Windows 错误".into());
+                            let _ = current.panel.update(cx, |panel, cx| {
+                                panel.set_operation_status_error(
+                                    format!("顺序粘贴失败：{reason}"),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    return;
+                }
                 let Some(popup) = self.popup.lifecycle.current().cloned() else {
                     return;
                 };
@@ -3510,6 +4243,9 @@ impl ClipboardApplication {
                         });
                     }
                 }
+                if self.pending_image_save_picker.is_some() || self.pending_queue_paste.is_some() {
+                    return;
+                }
                 let Some(popup) = self.popup.lifecycle.current().cloned() else {
                     return;
                 };
@@ -3529,6 +4265,9 @@ impl ClipboardApplication {
             PlatformEvent::GlobalPointerPressed(pointer) => {
                 self.last_pointer_event_sequence =
                     self.last_pointer_event_sequence.max(pointer.event_sequence);
+                if self.pending_image_save_picker.is_some() {
+                    return;
+                }
                 if let Some(overlay) = self.ocr_overlay.current.clone()
                     && !crate::notifications::screen::owns_native_window(
                         pointer.root_window_handle,
@@ -3592,8 +4331,18 @@ impl ClipboardApplication {
             | PlatformEvent::ElevatedDirectoryHelperRequested(_)
             | PlatformEvent::DesktopShortcutsChanged(_)
             | PlatformEvent::MouseGesture(_)
-            | PlatformEvent::BlueLightFilter(_) => {}
+            | PlatformEvent::BlueLightFilter(_)
+            | PlatformEvent::FullscreenStateChanged(_)
+            | PlatformEvent::TrayContextMenuRequested(_) => {}
         }
+    }
+
+    pub(crate) fn summon_panel_from_tray(
+        &mut self,
+        request: ClipboardPanelRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_panel(request, cx);
     }
 
     fn show_panel(&mut self, request: ClipboardPanelRequest, cx: &mut Context<Self>) {
@@ -3675,6 +4424,7 @@ impl ClipboardApplication {
         let modifier_actions = self.config.clipboard.modifier_actions;
         let summon_modifiers = crate::ui::modifiers_from_hotkey(&self.config.clipboard.hotkey);
         let text_card_max_height = self.config.clipboard.text_card_max_height;
+        let paste_queue = self.paste_queue_snapshot();
         let (bounds, display_id) = panel_bounds(&request, panel_size, cx);
         let session_id = uuid::Uuid::new_v4();
         let application = cx.entity().downgrade();
@@ -3729,6 +4479,7 @@ impl ClipboardApplication {
                     .with_capture_pause(capture_pause)
                     .with_ocr_available(ocr_available)
                     .with_summon_modifiers(summon_modifiers)
+                    .with_paste_queue(paste_queue)
                 });
                 *opened_panel_slot.borrow_mut() = Some(panel.downgrade());
                 cx.new(|cx| crate::ui::popup_surface::root(panel, window, cx))
@@ -3933,15 +4684,21 @@ impl ClipboardApplication {
     }
 
     fn sync_panel_ocr_available(&self, cx: &mut Context<Self>) {
+        let available = self.ocr.installed();
         if let Some(panel) = self
             .popup
             .lifecycle
             .current()
             .map(|popup| popup.panel.clone())
         {
-            let available = self.ocr.installed();
             cx.defer(move |cx| {
                 let _ = panel.update(cx, |panel, cx| panel.update_ocr_available(available, cx));
+            });
+        }
+        if let Some(preview_view) = self.preview.window.as_ref().map(|w| w.view.clone()) {
+            cx.defer(move |cx| {
+                let _ = preview_view
+                    .update(cx, |preview, cx| preview.set_ocr_available(available, cx));
             });
         }
     }
@@ -4112,6 +4869,7 @@ impl ClipboardApplication {
 
     pub(crate) fn close_ocr_overlay(&mut self, reason: &'static str, cx: &mut Context<Self>) {
         self.ocr_overlay.generation = self.ocr_overlay.generation.wrapping_add(1).max(1);
+        self.ocr.cancel_active_workers(reason);
         let Some(overlay) = self.ocr_overlay.current.take() else {
             return;
         };
@@ -4199,6 +4957,31 @@ impl ClipboardApplication {
                 self.notify_error("clipboard-ocr-run", "复制识别文字", message, cx);
             }
         }
+    }
+
+    pub(crate) fn request_ocr_from_preview(
+        &mut self,
+        item_id: i64,
+        image_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let operation_id = uuid::Uuid::new_v4();
+        let panel = self
+            .popup
+            .lifecycle
+            .current()
+            .map(|popup| popup.panel.clone())
+            .unwrap_or_else(WeakEntity::new_invalid);
+        let _ = panel.update(cx, |panel, cx| {
+            panel.begin_ocr_status(operation_id, cx);
+        });
+        info!(
+            event = "clipboard.preview.ocr_requested",
+            correlation_id = %operation_id,
+            item_id,
+            "starting OCR from clipboard preview"
+        );
+        self.start_clipboard_image_ocr(item_id, image_path, panel, operation_id, cx);
     }
 
     pub(crate) fn start_clipboard_image_ocr(
@@ -4315,6 +5098,11 @@ impl ClipboardApplication {
 
         let Some(overlay_view) = view_slot.borrow_mut().take() else {
             let _ = opened_window.update(cx, |_, window, _| window.remove_window());
+            cx.defer(move |cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.clear_ocr_status(operation_id, cx);
+                });
+            });
             return;
         };
         let overlay_handle: AnyWindowHandle = opened_window.into();
@@ -4406,90 +5194,138 @@ impl ClipboardApplication {
             return;
         }
 
-        self.ocr.active_workers = self.ocr.active_workers.saturating_add(1);
+        let signal = self.ocr.begin_worker(operation_id, generation);
         let cache_image_path = image_path.clone();
         let rx = crate::clipboard_ocr::spawn_image_ocr_worker(
             self.ocr.pack_dir.clone(),
             image_path,
             operation_id,
+            signal,
         );
         cx.spawn(async move |this, cx| {
-            let result = match rx.recv().await {
-                Ok(result) => result,
-                Err(_) => Err("OCR 工作线程异常中断".to_owned()),
+            let outcome = match rx.recv().await {
+                Ok(outcome) => outcome,
+                Err(_) => crate::clipboard_ocr::OcrWorkerOutcome::Failed(
+                    "OCR 工作线程异常中断".to_owned(),
+                ),
             };
             let _ = this.update(cx, |application, cx| {
-                application.ocr.active_workers = application.ocr.active_workers.saturating_sub(1);
-                if let Ok(recognition) = &result
-                    && !recognition.lines.is_empty()
-                {
-                    application
-                        .ocr
-                        .store_cached_recognition(&cache_image_path, recognition.clone());
-                }
-                let Some(current) = application
-                    .ocr_overlay
-                    .current
-                    .as_ref()
-                    .filter(|current| current.generation == generation)
-                    .cloned()
-                else {
-                    info!(
-                        event = "clipboard.ocr.overlay_result_discarded",
-                        correlation_id = %operation_id,
-                        generation,
-                        "discarded OCR result because overlay was already closed or replaced"
-                    );
-                    cx.notify();
-                    return;
-                };
-                match &result {
-                    Ok(recognition) => {
-                        info!(
-                            event = "clipboard.ocr.overlay_ready",
-                            correlation_id = %operation_id,
-                            generation,
-                            item_id,
-                            line_count = recognition.lines.len(),
-                            elapsed_ms = recognition.elapsed_ms,
-                            "clipboard OCR overlay populated with recognized regions"
-                        );
-                    }
-                    Err(error) => {
-                        warn!(
-                            event = "clipboard.ocr.overlay_failed",
-                            correlation_id = %operation_id,
-                            generation,
-                            item_id,
-                            error = %error,
-                            "clipboard OCR overlay recognition failed"
-                        );
-                    }
-                }
-                let panel_notice = match &result {
-                    Ok(recognition) if recognition.lines.is_empty() => {
-                        Ok("图片中未识别到文字".to_owned())
-                    }
-                    Ok(recognition) => Ok(format!("已识别 {} 行文字", recognition.lines.len())),
-                    Err(error) => Err(format!("识别文字失败：{error}")),
-                };
-                let overlay_view = current.view;
-                let overlay_window = current.window;
-                cx.defer(move |cx| {
-                    let _ = overlay_window.update(cx, |_, window, app| {
-                        let _ = overlay_view.update(app, |view, cx| {
-                            view.set_result(result, cx);
-                            view.focus(window, cx);
-                        });
-                    });
-                    let _ = panel.update(cx, |panel, cx| {
-                        panel.finish_ocr_status(operation_id, panel_notice, cx);
-                    });
-                });
-                cx.notify();
+                application.handle_ocr_worker_outcome(
+                    item_id,
+                    operation_id,
+                    generation,
+                    &cache_image_path,
+                    panel,
+                    outcome,
+                    cx,
+                );
             });
         })
         .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ocr_worker_outcome(
+        &mut self,
+        item_id: i64,
+        operation_id: uuid::Uuid,
+        generation: u64,
+        cache_image_path: &Path,
+        panel: WeakEntity<ClipboardPanel>,
+        outcome: crate::clipboard_ocr::OcrWorkerOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.ocr.finish_worker(operation_id);
+        let result = match outcome {
+            crate::clipboard_ocr::OcrWorkerOutcome::Cancelled => {
+                info!(
+                    event = "clipboard.ocr.overlay_result_discarded",
+                    correlation_id = %operation_id,
+                    generation,
+                    reason = "cancelled",
+                    "clipboard OCR worker exited after cancellation"
+                );
+                cx.defer(move |cx| {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.clear_ocr_status(operation_id, cx);
+                    });
+                });
+                cx.notify();
+                return;
+            }
+            crate::clipboard_ocr::OcrWorkerOutcome::Completed(recognition) => {
+                if !recognition.lines.is_empty() {
+                    self.ocr
+                        .store_cached_recognition(cache_image_path, recognition.clone());
+                }
+                Ok(recognition)
+            }
+            crate::clipboard_ocr::OcrWorkerOutcome::Failed(error) => Err(error),
+        };
+        let Some(current) = self
+            .ocr_overlay
+            .current
+            .as_ref()
+            .filter(|current| current.generation == generation)
+            .cloned()
+        else {
+            info!(
+                event = "clipboard.ocr.overlay_result_discarded",
+                correlation_id = %operation_id,
+                generation,
+                reason = "superseded",
+                "discarded OCR result because overlay was already closed or replaced"
+            );
+            cx.defer(move |cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.clear_ocr_status(operation_id, cx);
+                });
+            });
+            cx.notify();
+            return;
+        };
+        match &result {
+            Ok(recognition) => {
+                info!(
+                    event = "clipboard.ocr.overlay_ready",
+                    correlation_id = %operation_id,
+                    generation,
+                    item_id,
+                    line_count = recognition.lines.len(),
+                    elapsed_ms = recognition.elapsed_ms,
+                    "clipboard OCR overlay populated with recognized regions"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    event = "clipboard.ocr.overlay_failed",
+                    correlation_id = %operation_id,
+                    generation,
+                    item_id,
+                    error = %error,
+                    "clipboard OCR overlay recognition failed"
+                );
+            }
+        }
+        let panel_notice = match &result {
+            Ok(recognition) if recognition.lines.is_empty() => Ok("图片中未识别到文字".to_owned()),
+            Ok(recognition) => Ok(format!("已识别 {} 行文字", recognition.lines.len())),
+            Err(error) => Err(format!("识别文字失败：{error}")),
+        };
+        let overlay_view = current.view;
+        let overlay_window = current.window;
+        cx.defer(move |cx| {
+            let _ = overlay_window.update(cx, |_, window, app| {
+                let _ = overlay_view.update(app, |view, cx| {
+                    view.set_result(result, cx);
+                    view.focus(window, cx);
+                });
+            });
+            let _ = panel.update(cx, |panel, cx| {
+                panel.finish_ocr_status(operation_id, panel_notice, cx);
+            });
+        });
+        cx.notify();
     }
 }
 
@@ -5905,6 +6741,494 @@ mod asset_tests {
                 "click outside overlay must auto-close overlay"
             );
         });
+
+        // Case 3: Closing the OCR overlay cancels any active worker token immediately.
+        let (op3, _view3) = open_fixture_overlay(&application, cx, 0x3003);
+        let worker_signal = application.update(cx, |app, _| {
+            let generation = app.ocr_overlay.generation;
+            app.ocr.begin_worker(op3, generation)
+        });
+        assert!(
+            !worker_signal
+                .cancel_flag()
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        application.update(cx, |app, cx| {
+            app.close_ocr_overlay("user_closed", cx);
+            assert!(
+                worker_signal
+                    .cancel_flag()
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+            app.ocr.finish_worker(op3);
+            assert!(!app.ocr.has_active_worker());
+        });
+
+        shutdown.shutdown().expect("flush synthetic worker");
+    }
+
+    #[gpui_kit::test]
+    fn ocr_cancel_and_supersede_clear_persistent_progress_notification_on_pinned_panel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::theme::apply_component_theme);
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image_path = dir.path().join("shot.png");
+        let img = image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 80, 120, 255]));
+        img.save(&image_path).expect("save png");
+        let config_path = dir.path().join("config.json");
+        let cached = AppConfig::default();
+        let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+            dir.path().join("clipboard.db"),
+            dir.path().join("assets"),
+            nxtools_clipboard::ClipboardRetentionPolicy {
+                max_items: 1000,
+                retention_days: 30,
+            },
+            1000,
+        )
+        .expect("spawn synthetic worker");
+        let shutdown = worker.clone();
+        let worker_for_panel = worker.clone();
+        let (platform, endpoint) = nxtools_ipc::platform_bridge(16);
+        endpoint.set_connected_for_contract_test(true);
+
+        let notifications = cx.update(|cx| {
+            let center = cx.new(|_| NotificationCenter::default());
+            crate::notifications::register(&center, cx);
+            center
+        });
+        let application = cx.update(|cx| {
+            let notifications = notifications.clone();
+            cx.new(|cx| {
+                ClipboardApplication::new(
+                    worker,
+                    Rc::new(platform),
+                    cached,
+                    config_path,
+                    notifications,
+                    cx,
+                )
+            })
+        });
+
+        let session_id = uuid::Uuid::new_v4();
+        let panel_slot: Rc<RefCell<Option<Entity<ClipboardPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_slot_inner = Rc::clone(&panel_slot);
+        let app_weak = application.downgrade();
+        let panel_window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(100.0), px(100.0)),
+                        size(px(360.0), px(480.0)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let panel = cx.new(|cx| {
+                        ClipboardPanel::new(
+                            ClipboardHistoryPage {
+                                items: vec![fixture_text()],
+                                total: 1,
+                                has_more: false,
+                            },
+                            Vec::new(),
+                            HashMap::new(),
+                            Vec::new(),
+                            nxtools_core::ClipboardModifierActions::default(),
+                            fixture_target(),
+                            worker_for_panel,
+                            app_weak,
+                            session_id,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .with_ocr_available(true)
+                    });
+                    *panel_slot_inner.borrow_mut() = Some(panel.clone());
+                    cx.new(|cx| crate::ui::popup_surface::root(panel, window, cx))
+                },
+            )
+            .expect("open pinned clipboard panel")
+        });
+        let panel = panel_slot
+            .borrow_mut()
+            .take()
+            .expect("captured clipboard panel");
+        let panel_weak = panel.downgrade();
+
+        // Case 1: Cancelled OCR worker dismisses the persistent Progress notification on the still-open panel.
+        let op_cancel = uuid::Uuid::new_v4();
+        let cancel_note_id = format!("clipboard-operation-{session_id}-{op_cancel}");
+        panel.update(cx, |panel, cx| {
+            panel.begin_ocr_status(op_cancel, cx);
+        });
+        cx.run_until_parked();
+        notifications.read_with(cx, |center, _| {
+            let item = center
+                .items()
+                .iter()
+                .find(|item| item.id.as_ref() == cancel_note_id)
+                .expect("persistent progress notification should be active");
+            assert_eq!(item.level, crate::notifications::NotificationLevel::Progress);
+            assert!(!item.exiting);
+        });
+
+        let _cancel_signal = application.update(cx, |app, _| app.ocr.begin_worker(op_cancel, 1));
+        application.update(cx, |app, cx| {
+            app.handle_ocr_worker_outcome(
+                7,
+                op_cancel,
+                1,
+                &image_path,
+                panel_weak.clone(),
+                crate::clipboard_ocr::OcrWorkerOutcome::Cancelled,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        notifications.read_with(cx, |center, _| {
+            let item = center
+                .items()
+                .iter()
+                .find(|item| item.id.as_ref() == cancel_note_id)
+                .expect("cancelled progress notification tracked until exit finishes");
+            assert!(
+                item.exiting,
+                "cancelled OCR worker must dismiss the persistent progress notification"
+            );
+            assert!(
+                !center
+                    .items()
+                    .iter()
+                    .any(|item| item.level == crate::notifications::NotificationLevel::Error),
+                "cancellation must not push an error toast"
+            );
+        });
+
+        // Case 2: Superseded OCR worker dismisses ONLY its own old Progress toast and preserves the newer op's Progress toast.
+        let op_old = uuid::Uuid::new_v4();
+        let op_new = uuid::Uuid::new_v4();
+        let old_note_id = format!("clipboard-operation-{session_id}-{op_old}");
+        let new_note_id = format!("clipboard-operation-{session_id}-{op_new}");
+        panel.update(cx, |panel, cx| {
+            panel.begin_ocr_status(op_old, cx);
+            panel.begin_ocr_status(op_new, cx);
+        });
+        cx.run_until_parked();
+
+        let _old_signal = application.update(cx, |app, _| {
+            app.ocr_overlay.generation = 2;
+            app.ocr.begin_worker(op_old, 1)
+        });
+        application.update(cx, |app, cx| {
+            app.handle_ocr_worker_outcome(
+                7,
+                op_old,
+                1,
+                &image_path,
+                panel_weak.clone(),
+                crate::clipboard_ocr::OcrWorkerOutcome::Completed(nxtools_ocr::OcrRecognition {
+                    lines: vec![nxtools_ocr::OcrLine {
+                        text: "旧图片结果".to_owned(),
+                        score: 0.99,
+                        quad: [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+                    }],
+                    text: "旧图片结果".to_owned(),
+                    image_width: 32,
+                    image_height: 24,
+                    elapsed_ms: 10,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        notifications.read_with(cx, |center, _| {
+            let old_item = center
+                .items()
+                .iter()
+                .find(|item| item.id.as_ref() == old_note_id)
+                .expect("old progress notification present in exiting state");
+            assert!(
+                old_item.exiting,
+                "superseded OCR worker must dismiss its own stale progress notification"
+            );
+            let new_item = center
+                .items()
+                .iter()
+                .find(|item| item.id.as_ref() == new_note_id)
+                .expect("newer OCR progress notification must remain visible");
+            assert!(
+                !new_item.exiting,
+                "superseded old OCR worker must not dismiss the newer OCR progress notification"
+            );
+        });
+
+        panel_window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close panel fixture");
+        shutdown.shutdown().expect("flush synthetic worker");
+    }
+
+    #[gpui_kit::test]
+    fn m9_sequential_paste_queue_quick_actions_and_image_save_preserve_suppression(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("clipboard.db");
+        let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+            &db_path,
+            temp.path(),
+            ClipboardRetentionPolicy {
+                max_items: 100,
+                retention_days: 7,
+            },
+            1000,
+        )
+        .expect("spawn worker");
+        let shutdown = worker.clone();
+        let (stale_item, item1, item2) = {
+            let mut store = nxtools_clipboard::ClipboardHistory::open(&db_path)
+                .expect("open clipboard history");
+            let source = nxtools_clipboard::CaptureSource {
+                window_handle: 0,
+                process_id: 0,
+                process_name: "App".into(),
+                process_icon_path: String::new(),
+                window_title: String::new(),
+            };
+            let insert = |store: &mut nxtools_clipboard::ClipboardHistory,
+                          text: &str,
+                          at: i64|
+             -> ClipboardItem {
+                match store
+                    .capture(nxtools_clipboard::TextCapture {
+                        text: text.into(),
+                        native_formats: Vec::new(),
+                        source: source.clone(),
+                        captured_at_unix_ms: at,
+                    })
+                    .expect("capture text")
+                {
+                    nxtools_clipboard::CaptureOutcome::Inserted(item)
+                    | nxtools_clipboard::CaptureOutcome::Updated(item) => item,
+                    nxtools_clipboard::CaptureOutcome::IgnoredEmpty => panic!("empty"),
+                }
+            };
+            let stale = insert(&mut store, "deleted-before-paste", 900);
+            store.soft_delete(stale.id, 950).expect("soft delete stale");
+            let item1 = insert(&mut store, r#"{"a":1,"b":2}"#, 1000);
+            let item2 = insert(&mut store, "second-queued", 1001);
+            (stale, item1, item2)
+        };
+        let image_source = temp.path().join("source.png");
+        let image_bytes = b"\x89PNG\r\n\x1a\nm9-image-bytes";
+        std::fs::write(&image_source, image_bytes).expect("write fixture png");
+
+        let (platform, endpoint) = nxtools_ipc::platform_bridge(16);
+        endpoint.set_connected_for_contract_test(true);
+        let platform = Rc::new(platform);
+        let mut config = AppConfig::default();
+        config.clipboard.enabled = true;
+        let application = cx.update(|cx| {
+            let notifications = cx.new(|_| NotificationCenter::default());
+            cx.new(|cx| {
+                ClipboardApplication::new(
+                    worker,
+                    Rc::clone(&platform),
+                    config,
+                    temp.path().join("config.toml"),
+                    notifications,
+                    cx,
+                )
+            })
+        });
+
+        let recv_cmd = |cx: &mut gpui_kit::TestAppContext| {
+            for _ in 0..80 {
+                cx.run_until_parked();
+                if let Ok(env) = endpoint.try_receive_command_for_contract_test() {
+                    return env;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for clipboard platform command");
+        };
+
+        // 1. Sequential Paste Queue: enqueue a soft-deleted item ahead of 2 live items;
+        // paste_next_in_queue must skip the deleted head and paste item1, while preserving
+        // front on failure and advancing on success.
+        let target = ForegroundContext {
+            window_handle: 555,
+            focus_window_handle: 556,
+            process_id: 77,
+            process_name: "notepad.exe".into(),
+            window_title: "Notes".into(),
+        };
+        let item1_id = item1.id;
+        let item2_id = item2.id;
+        application.update(cx, |app, cx| {
+            app.toggle_paste_queue_item(stale_item.clone(), None, cx);
+            app.toggle_paste_queue_item(item1.clone(), None, cx);
+            app.toggle_paste_queue_item(item2.clone(), None, cx);
+            let snap = app.paste_queue_snapshot();
+            assert_eq!(snap.len, 3);
+            assert_eq!(snap.next_item_id, Some(stale_item.id));
+            app.paste_next_in_queue(target.clone(), ClipboardAction::PlainText, None, cx);
+        });
+        let paste_env = recv_cmd(cx);
+        assert_eq!(
+            application.read_with(cx, |app, _| app.paste_queue_snapshot().next_item_id),
+            Some(item1_id),
+            "deleted head must be dropped automatically and advance to item1"
+        );
+        assert!(matches!(
+            paste_env.message,
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::PasteText(ref cmd))
+                if cmd.text == r#"{"a":1,"b":2}"# && cmd.paste_after_write && cmd.target_window_handle == 555
+        ));
+        assert!(
+            application.read_with(cx, |app, _| app.capture_suppression.is_some()),
+            "sequential paste must arm capture_suppression"
+        );
+
+        // Simulate a ClipboardCaptured echo of the pasted item; suppression must consume it
+        // WITHOUT wiping remaining paste_queue entries!
+        application.update(cx, |app, cx| {
+            app.handle_platform_event(
+                PlatformEvent::ClipboardCaptured(ClipboardCapture {
+                    text: Some(r#"{"a":1,"b":2}"#.into()),
+                    image: None,
+                    paths: Vec::new(),
+                    native_formats: Vec::new(),
+                    source_icon_staging_path: None,
+                    source: target.clone(),
+                    captured_at_unix_ms: nxtools_ipc::unix_time_ms(),
+                }),
+                cx,
+            );
+            assert_eq!(
+                app.paste_queue_snapshot().len,
+                2,
+                "ClipboardCaptured echo must not wipe remaining queued items"
+            );
+        });
+
+        // Failure keeps item 101 at front.
+        application.update(cx, |app, cx| {
+            app.handle_platform_notification(
+                PlatformNotification::CommandResult {
+                    correlation_id: paste_env.id,
+                    result: nxtools_protocol::PlatformCommandResult {
+                        success: false,
+                        error: Some("denied".into()),
+                        native_error_code: Some(5),
+                        data: None,
+                    },
+                },
+                cx,
+            );
+            assert_eq!(app.paste_queue_snapshot().len, 2);
+            assert_eq!(app.paste_queue_snapshot().next_item_id, Some(item1_id));
+            app.paste_next_in_queue(target.clone(), ClipboardAction::OriginalPaste, None, cx);
+        });
+        let retry_env = recv_cmd(cx);
+        application.update(cx, |app, cx| {
+            app.handle_platform_notification(
+                PlatformNotification::CommandResult {
+                    correlation_id: retry_env.id,
+                    result: nxtools_protocol::PlatformCommandResult {
+                        success: true,
+                        error: None,
+                        native_error_code: None,
+                        data: None,
+                    },
+                },
+                cx,
+            );
+            let snap = app.paste_queue_snapshot();
+            assert_eq!(snap.len, 1);
+            assert_eq!(snap.next_item_id, Some(item2_id));
+            app.skip_paste_queue_next(None, cx);
+            assert_eq!(app.paste_queue_snapshot().len, 0);
+        });
+
+        // 2. Quick action transform + capture suppression.
+        application.update(cx, |app, cx| {
+            app.execute_text_quick_action(
+                item1.clone(),
+                nxtools_clipboard::ClipboardQuickAction::JsonPretty,
+                None,
+                cx,
+            );
+        });
+        let qa_env = recv_cmd(cx);
+        assert!(matches!(
+            qa_env.message,
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::PasteText(ref cmd))
+                if cmd.text.contains('\n') && !cmd.paste_after_write
+        ));
+        assert!(
+            application.read_with(cx, |app, _| app.capture_suppression.is_some()),
+            "quick action copy must arm capture_suppression"
+        );
+        application.update(cx, |app, cx| {
+            app.handle_platform_notification(
+                PlatformNotification::CommandResult {
+                    correlation_id: qa_env.id,
+                    result: nxtools_protocol::PlatformCommandResult {
+                        success: true,
+                        error: None,
+                        native_error_code: None,
+                        data: None,
+                    },
+                },
+                cx,
+            );
+        });
+
+        // 3. Save image as exports bytes to selected path safely.
+        let mut img_item = item1;
+        img_item.id = 103;
+        img_item.kind = ClipboardKind::Image;
+        img_item.text.clear();
+        img_item.image_path = image_source.to_string_lossy().into_owned();
+        let save_dest = temp.path().join("exported").join("clip-103.png");
+        application.update(cx, |app, cx| {
+            app.request_save_clipboard_image_as(img_item, 999, None, cx);
+        });
+        let pick_env = recv_cmd(cx);
+        assert!(matches!(
+            pick_env.message,
+            nxtools_protocol::Message::PlatformCommand(
+                PlatformCommand::PickClipboardImageSavePath(ref cmd)
+            ) if cmd.source_window_handle == 999
+        ));
+        application.update(cx, |app, cx| {
+            app.handle_platform_notification(
+                PlatformNotification::CommandResult {
+                    correlation_id: pick_env.id,
+                    result: nxtools_protocol::PlatformCommandResult {
+                        success: true,
+                        error: None,
+                        native_error_code: None,
+                        data: Some(save_dest.to_string_lossy().into_owned()),
+                    },
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&save_dest).expect("saved image"), image_bytes);
 
         shutdown.shutdown().expect("flush synthetic worker");
     }

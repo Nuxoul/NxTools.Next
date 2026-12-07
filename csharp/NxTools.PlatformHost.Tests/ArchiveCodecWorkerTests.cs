@@ -149,7 +149,7 @@ internal static class ArchiveCodecWorkerTests
             await Verify("rar5-header-encrypted.rar", "open", null, defaults, ["PasswordRequired"]);
             await Verify("rar5-header-encrypted.rar", "test", "incorrect", defaults, ["WrongPassword", "AuthenticationOrDataError"]);
             await Verify("encrypted.7z", "test", null, defaults, ["PasswordRequired"]);
-            await Verify("encrypted.7z", "test", "incorrect", defaults, ["AuthenticationOrDataError"]);
+            await Verify("encrypted.7z", "test", "incorrect", defaults, ["WrongPassword"]);
             await Verify("rar4.rar", "test", null, new { max_entry_bytes = 1 }, ["ResourceLimit"]);
             await Verify("lzma.7z", "test", null, new { max_output_bytes = 1 }, ["ResourceLimit"]);
             var damaged = Path.Combine(ownedRoot, "damaged.7z");

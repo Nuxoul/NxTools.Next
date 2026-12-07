@@ -187,6 +187,9 @@ impl DownloadApplication {
                 { app.new_download_view = None; }
                 let _ = window.update(cx, |_, window, _| window.remove_window());
                 app.download_material_failed("new_download", reason, cx);
+                if app.pending_new_download_handoff.is_none() {
+                    app.open_next_queued_browser_dialog(cx);
+                }
                 return;
             }
             let native = window.update(cx, |_, window, _| {

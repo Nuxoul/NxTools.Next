@@ -14,7 +14,15 @@
   // makes any later fetch(url) fail. Holding the Blob itself lets us still read the bytes. Bounded so
   // we never pin more than a handful of blobs.
   const objectUrlBlobs = new Map();
+  const pendingDownloadBlobs = new Map();
+  const revokedMediaBlobs = new Map();
+  let revokedMediaBlobBytes = 0;
+  let siteBlocked = document.documentElement?.getAttribute?.("data-nxtools-site-disabled") === "1";
   const MAX_RETAINED_BLOBS = 48;
+  const MAX_PENDING_DOWNLOAD_BLOBS = 8;
+  const MAX_REVOKED_MEDIA_BLOBS = 8;
+  const MAX_REVOKED_MEDIA_BLOB_BYTES = 64 * 1024 * 1024;
+  const PENDING_DOWNLOAD_BLOB_TTL_MS = 30_000;
   const MAX_SENT_ENTRIES = 600;
   const MAX_BLOB_READ_BYTES = 48 * 1024 * 1024;
   const nativeFetch = typeof window.fetch === "function" ? window.fetch : null;
@@ -27,7 +35,16 @@
     "mkv", "mov", "mp2t", "mp3", "mp4", "mp4a", "mp4v", "mpa", "mpd", "mpeg", "mpg", "m3u", "m3u8", "oga",
     "ogg", "ogv", "opus", "png", "smil", "svg", "ts", "wav", "weba", "webm", "wmv", "webp"
   ]);
-  const MAX_TEXT_INSPECT_LENGTH = 2_500_000;
+  const MAX_TEXT_INSPECT_LENGTH = 512 * 1024;
+  const MEDIA_API_URL_PATTERN = /(?:playurl|play_url|playinfo|videoinfo|get_video_info|youtubei\/v\d+\/player|pgc\/player|x\/player\/(?:wbi\/)?playurl|aweme\/v\d+\/web\/(?:tab\/feed|module\/feed|aweme\/(?:detail|post|related)|mix\/aweme)|play_info|video_info|manifest|playlist|master\.json|dash\.json|hls\.json)/i;
+
+  window.addEventListener("nxtools-site-policy", (event) => {
+    siteBlocked = Boolean(event?.detail?.blocked);
+  }, true);
+
+  function isSiteBlocked() {
+    return siteBlocked || document.documentElement?.getAttribute?.("data-nxtools-site-disabled") === "1";
+  }
   const MAX_WALK_DEPTH = 12;
   const MEDIA_URL_REGEX = /(?:(?:https?:)?\/\/|\/)[^\s"'<>`\\]+?\.(?:3g2|3gp|aac|ac3|adts|aif|aiff|alac|ape|asf|avi|cmfa|cmfv|divx|f4a|f4b|f4f|f4m|f4v|flac|flv|gif|hlv|ismv|m2t|m2ts|m4a|m4s|m4v|mkv|mov|mp2t|mp3|mp4|mp4a|mp4v|mpa|mpd|mpeg|mpg|m3u|m3u8|oga|ogg|ogv|opus|smil|ts|wav|weba|webm|wmv|webp)(?:\?[^"'\s<>`]*)?/gi;
   const JSON_MEDIA_KEY_HINT = /(^|[_-])(url|uri|src|source|play|playurl|play_url|backup|baseurl|base_url|dash|hls|m3u8|mpd|video|audio|media|segment|stream|manifest|playlist)([_-]|$)/i;
@@ -305,6 +322,9 @@
   }
 
   function dispatchBlobDownloadRequest(anchor, reason) {
+    if (isSiteBlocked()) {
+      return false;
+    }
     if (!(anchor instanceof HTMLAnchorElement)) {
       return false;
     }
@@ -343,9 +363,10 @@
       capturedAt: Date.now()
     };
 
+    pinPendingDownloadBlob(href);
     window.dispatchEvent(new CustomEvent("nxtools-blob-download-request", { detail }));
-    // The retained Blob is the fallback owner while the bounded capability upload is pending. The
-    // content bridge recreates a pass-through browser download from this same Blob on any failure.
+    // Keep a short-lived bounded pin only for explicitly clicked download Blobs in case the page
+    // immediately revokes its object URL right after anchor.click().
     return true;
   }
 
@@ -597,13 +618,18 @@
     if (type === "text/event-stream" || type === "application/x-ndjson" || type === "application/ndjson") {
       return false;
     }
-    if (type.includes("mpegurl") || type.includes("dash+xml") || type.includes("json") || type.includes("xml") || type.startsWith("text/") || type.includes("javascript")) {
+    const urlText = String(url || "");
+    if (type.includes("mpegurl") || type.includes("dash+xml") || /\.(?:m3u8|m3u|mpd)(?:[?#]|$)/i.test(urlText)) {
       return true;
     }
-    if (/(playurl|play_url|manifest|playlist|m3u8|mpd|dash|hls|api|aweme|video|media)/i.test(String(url || "")) && (!size || size <= MAX_TEXT_INSPECT_LENGTH)) {
-      return true;
+    if (!urlText || urlText.startsWith("blob:")) {
+      return false;
     }
-    return size > 0 && size <= 512 * 1024 && type.includes("octet-stream");
+    if (type.includes("javascript") || type.includes("ecmascript") || type === "text/html" || type === "text/css") {
+      return false;
+    }
+    const isStructuredText = type.includes("json") || type.includes("xml") || type === "text/plain" || !type;
+    return isStructuredText && MEDIA_API_URL_PATTERN.test(urlText);
   }
 
   async function readBoundedResponseText(clone, maxBytes) {
@@ -800,19 +826,6 @@
     };
   }
 
-  JSON.parse = function nxToolsJsonParse() {
-    const parsed = nativeJsonParse.apply(this, arguments);
-    try {
-      inspectObject(parsed, "json-parse", location.href);
-    } catch {
-      // Keep page JSON parsing side-effect free.
-    }
-    return parsed;
-  };
-  JSON.parse.toString = function () {
-    return nativeJsonParse.toString();
-  };
-
   function rememberObjectUrlBlob(objectUrl, blob) {
     if (!objectUrl || !(blob instanceof Blob)) {
       return;
@@ -824,6 +837,70 @@
     while (objectUrlBlobs.size > MAX_RETAINED_BLOBS) {
       const oldest = objectUrlBlobs.keys().next().value;
       objectUrlBlobs.delete(oldest);
+    }
+  }
+
+  function pinPendingDownloadBlob(objectUrl) {
+    const key = String(objectUrl || "");
+    const blob = objectUrlBlobs.get(key) || revokedMediaBlobs.get(key) || pendingDownloadBlobs.get(key)?.blob;
+    if (!blob) {
+      return;
+    }
+    const existing = pendingDownloadBlobs.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      pendingDownloadBlobs.delete(key);
+    }
+    const timer = setTimeout(() => {
+      pendingDownloadBlobs.delete(key);
+    }, PENDING_DOWNLOAD_BLOB_TTL_MS);
+    pendingDownloadBlobs.set(key, { blob, timer });
+    while (pendingDownloadBlobs.size > MAX_PENDING_DOWNLOAD_BLOBS) {
+      const oldestKey = pendingDownloadBlobs.keys().next().value;
+      const oldest = pendingDownloadBlobs.get(oldestKey);
+      if (oldest) clearTimeout(oldest.timer);
+      pendingDownloadBlobs.delete(oldestKey);
+    }
+  }
+
+  function touchPendingDownloadBlob(objectUrl) {
+    const key = String(objectUrl || "");
+    const existing = pendingDownloadBlobs.get(key);
+    if (!existing) {
+      return;
+    }
+    clearTimeout(existing.timer);
+    existing.timer = setTimeout(() => {
+      pendingDownloadBlobs.delete(key);
+    }, PENDING_DOWNLOAD_BLOB_TTL_MS);
+    pendingDownloadBlobs.delete(key);
+    pendingDownloadBlobs.set(key, existing);
+  }
+
+  function isRetainableRevokedMediaBlob(blob, metadata) {
+    if (!(blob instanceof Blob) || blob.size <= 0 || blob.size > MAX_REVOKED_MEDIA_BLOB_BYTES) {
+      return false;
+    }
+    const type = String(blob.type || metadata?.mime || metadata?.sourceMime || "").split(";", 1)[0].trim().toLowerCase();
+    return type.startsWith("video/")
+      || type.startsWith("audio/")
+      || type.includes("mpegurl")
+      || type.includes("dash+xml");
+  }
+
+  function retainRevokedMediaBlob(key, blob) {
+    const existing = revokedMediaBlobs.get(key);
+    if (existing) {
+      revokedMediaBlobBytes -= existing.size;
+      revokedMediaBlobs.delete(key);
+    }
+    revokedMediaBlobs.set(key, blob);
+    revokedMediaBlobBytes += blob.size;
+    while (revokedMediaBlobs.size > MAX_REVOKED_MEDIA_BLOBS || revokedMediaBlobBytes > MAX_REVOKED_MEDIA_BLOB_BYTES) {
+      const oldestKey = revokedMediaBlobs.keys().next().value;
+      const oldest = revokedMediaBlobs.get(oldestKey);
+      revokedMediaBlobs.delete(oldestKey);
+      if (oldest) revokedMediaBlobBytes -= oldest.size;
     }
   }
 
@@ -859,7 +936,8 @@
     if (!key.startsWith("blob:")) {
       return null;
     }
-    let blob = objectUrlBlobs.get(key) || null;
+    touchPendingDownloadBlob(key);
+    let blob = objectUrlBlobs.get(key) || pendingDownloadBlobs.get(key)?.blob || revokedMediaBlobs.get(key) || null;
     if (!blob && nativeFetch) {
       // Not retained (created before the hook, or evicted). Use nativeFetch to bypass hooks
       // and retain the resolved Blob so chunked uploads do not re-fetch it for every chunk.
@@ -1082,7 +1160,14 @@
     if (typeof URL.revokeObjectURL === "function") {
       const nativeRevokeObjectURL = URL.revokeObjectURL;
       URL.revokeObjectURL = function nxToolsRevokeObjectURL(url) {
-        objectUrlMetadata.delete(String(url || ""));
+        const key = String(url || "");
+        const metadata = objectUrlMetadata.get(key);
+        const blob = objectUrlBlobs.get(key);
+        objectUrlMetadata.delete(key);
+        objectUrlBlobs.delete(key);
+        if (isRetainableRevokedMediaBlob(blob, metadata)) {
+          retainRevokedMediaBlob(key, blob);
+        }
         return nativeRevokeObjectURL.apply(this, arguments);
       };
       URL.revokeObjectURL.toString = function () {
@@ -1186,5 +1271,7 @@
   document.addEventListener("yt-navigate-finish", () => {
     setTimeout(() => inspectYoutubePlayerResponse("navigate"), 400);
   }, true);
-  setInterval(() => inspectYoutubePlayerResponse("interval"), 5000);
+  if (/(^|\.)youtube\.com$/i.test(String(location.hostname || ""))) {
+    setInterval(() => inspectYoutubePlayerResponse("interval"), 5000);
+  }
 })();

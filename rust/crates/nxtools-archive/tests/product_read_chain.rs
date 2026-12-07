@@ -219,8 +219,10 @@ async fn product_auto_encoding_reports_actual_candidate_and_uncertain_fallback()
             .success()
     );
     for (file, name, provenance, cp) in [
-        ("auto-gbk.zip", "中文文件资料.txt", "Heuristic", 936),
-        ("ambiguous.zip", "╓╨╬─.txt", "UncertainCp437", 437),
+        ("auto-gbk.zip", Some("中文文件资料.txt"), "Heuristic", 936),
+        ("ambiguous.zip", Some("中文.txt"), "Heuristic", 936),
+        ("ambiguous-long.zip", Some("日本語のファイル.txt"), "Heuristic", 932),
+        ("cp1252.zip", None, "UncertainCp437", 437),
     ] {
         let mut request = fixture.request(ArchiveReadAction::Open);
         request.path = Some(
@@ -242,13 +244,12 @@ async fn product_auto_encoding_reports_actual_candidate_and_uncertain_fallback()
         assert!(terminal.cleanup_complete);
         assert_eq!((terminal.entry_count, terminal.batch_count), (1, 1));
         let entry = &batches[0].entries[0];
+        if let Some(expected_name) = name {
+            assert_eq!(entry.name.as_str(), expected_name);
+        }
         assert_eq!(
-            (
-                entry.name.as_str(),
-                entry.provenance.as_str(),
-                entry.codepage
-            ),
-            (name, provenance, Some(cp))
+            (entry.provenance.as_str(), entry.codepage),
+            (provenance, Some(cp))
         );
         assert_eq!(entry.ordinal, 0);
         assert_eq!(entry.size, Some(29));

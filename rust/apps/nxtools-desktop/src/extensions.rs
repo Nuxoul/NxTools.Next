@@ -1168,7 +1168,8 @@ impl ExtensionApplication {
         handler: nxtools_extensions::Handler,
         cx: &mut Context<Self>,
     ) {
-        self.commit(
+        let package_id_for_notice = package_id.clone();
+        self.commit_with_cleanup(
             "workflow",
             move |path| {
                 AppConfig::save_extension_workflow_handler_checked(
@@ -1180,6 +1181,22 @@ impl ExtensionApplication {
                     description,
                     handler,
                 )
+                .map(|config| {
+                    let is_disabled = config
+                        .extensions
+                        .packages
+                        .iter()
+                        .find(|pkg| pkg.manifest.id == package_id_for_notice)
+                        .is_some_and(|pkg| !pkg.enabled);
+                    (
+                        config,
+                        if is_disabled {
+                            DataCleanup::Retained
+                        } else {
+                            DataCleanup::Unchanged
+                        },
+                    )
+                })
             },
             cx,
         );
@@ -1263,6 +1280,11 @@ impl ExtensionApplication {
                             (true, DataCleanup::Cleared, "remove") => (NotificationLevel::Success, "扩展已移除，此安装的数据已清理"),
                             (true, DataCleanup::Retained, "remove") => (NotificationLevel::Success, "扩展已移除，扩展数据已保留"),
                             (true, _, "remove") => (NotificationLevel::Success, "扩展已移除"),
+                            (true, DataCleanup::Retained, "workflow") => (
+                                NotificationLevel::Success,
+                                "工作流已保存（当前为停用状态，请在扩展详情中启用）",
+                            ),
+                            (true, _, "workflow") => (NotificationLevel::Success, "工作流已保存"),
                             (true, _, _) => (NotificationLevel::Success, "已保存"),
                         };
                         app.notify_operation(operation_key.clone(), level, message, cx);

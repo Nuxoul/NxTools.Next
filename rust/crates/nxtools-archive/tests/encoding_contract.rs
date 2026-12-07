@@ -41,8 +41,17 @@ fn auto_uses_script_evidence_not_decode_success_and_keeps_real_ambiguity_manual(
     let mut request = OpenRequest::new(root.path().join("ambiguous.zip"));
     let auto = engine
         .open(request, &OperationControl::default())
-        .expect("ambiguous Auto");
-    assert_eq!(auto.entries()[0].display_path(), "╓╨╬─.txt");
+        .expect("short GBK Auto");
+    assert_eq!(auto.entries()[0].display_path(), "中文.txt");
+    assert_eq!(
+        auto.entries()[0].name_provenance(),
+        nxtools_archive::NameProvenance::Heuristic(NameEncoding::Gbk)
+    );
+    assert!(
+        auto.entries()[0]
+            .warnings()
+            .contains(&EntryWarning::UncertainEncoding)
+    );
     assert_eq!(auto.entries()[0].raw_name(), b"\xd6\xd0\xce\xc4.txt");
     request = OpenRequest::new(root.path().join("ambiguous.zip"));
     request.encoding = NameEncoding::Gbk;
@@ -50,15 +59,25 @@ fn auto_uses_script_evidence_not_decode_success_and_keeps_real_ambiguity_manual(
         .open(request, &OperationControl::default())
         .expect("manual disambiguation");
     assert_eq!(manual.entries()[0].display_path(), "中文.txt");
-    let competing = engine
+    assert_eq!(
+        manual.entries()[0].name_provenance(),
+        nxtools_archive::NameProvenance::Explicit(NameEncoding::Gbk)
+    );
+    assert!(
+        !manual.entries()[0]
+            .warnings()
+            .contains(&EntryWarning::UncertainEncoding)
+    );
+    let sjis_long = engine
         .open(
             OpenRequest::new(root.path().join("ambiguous-long.zip")),
             &OperationControl::default(),
         )
-        .expect("two plausible scripts");
+        .expect("Shift-JIS with kana no longer collides with GBK extension");
+    assert_eq!(sjis_long.entries()[0].display_path(), "日本語のファイル.txt");
     assert_eq!(
-        competing.entries()[0].name_provenance(),
-        nxtools_archive::NameProvenance::UncertainCp437
+        sjis_long.entries()[0].name_provenance(),
+        nxtools_archive::NameProvenance::Heuristic(NameEncoding::ShiftJis)
     );
 }
 
@@ -242,4 +261,137 @@ fn old_safe_plan_cannot_execute_a_changed_projection_and_reprojection_checks_rev
         engine.reproject(&original, NameEncoding::Gbk, &cancelled),
         Err(ArchiveError::Cancelled)
     ));
+}
+
+#[test]
+fn auto_gbk_recognizes_short_and_punctuated_chinese_filenames_without_shift_jis_veto() {
+    use std::io::Write as _;
+    fn raw_zip(raw_name: &[u8]) -> Vec<u8> {
+        // Minimal single Stored-entry ZIP without UTF-8 EFS flag (bit 11 = 0).
+        let payload = b"ok";
+        let crc = 0x572a_7c8au32; // CRC32(b"ok")
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags (no UTF-8)
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(raw_name);
+        out.extend_from_slice(payload);
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // local offset
+        out.extend_from_slice(raw_name);
+        let cd_size = out.len() as u32 - cd_offset;
+        // EOCD
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = ArchiveEngine::default();
+    let control = OperationControl::default();
+    let cases = [
+        ("说明.pdf", b"\xcb\xb5\xc3\xf7.pdf".as_slice()),
+        ("测试文档.txt", b"\xb2\xe2\xca\xd4\xce\xc4\xb5\xb5.txt".as_slice()),
+        (
+            "【重要】会议纪要.docx",
+            b"\xa1\xbe\xd6\xd8\xd2\xaa\xa1\xbf\xbb\xe1\xd2\xe9\xbc\xcd\xd2\xaa.docx".as_slice(),
+        ),
+        ("新.txt", b"\xd0\xc2.txt".as_slice()),
+        ("一.txt", b"\xd2\xbb.txt".as_slice()),
+        (
+            "报表（终版）—2026.xlsx",
+            b"\xb1\xa8\xb1\xed\xa3\xa8\xd6\xd5\xb0\xe6\xa3\xa9\xa1\xaa2026.xlsx".as_slice(),
+        ),
+    ];
+    for (idx, (expected, raw)) in cases.iter().enumerate() {
+        let zip_path = dir.path().join(format!("gbk-{idx}.zip"));
+        std::fs::File::create(&zip_path)
+            .expect("create zip")
+            .write_all(&raw_zip(raw))
+            .expect("write zip");
+        let snapshot = engine
+            .open(OpenRequest::new(&zip_path), &control)
+            .expect("open gbk zip");
+        assert_eq!(snapshot.entries()[0].display_path(), *expected, "case {idx}");
+        assert_eq!(
+            snapshot.entries()[0].name_provenance(),
+            nxtools_archive::NameProvenance::Heuristic(NameEncoding::Gbk),
+            "case {idx} provenance"
+        );
+        assert!(
+            snapshot.entries()[0]
+                .warnings()
+                .contains(&EntryWarning::UncertainEncoding),
+            "case {idx} keeps UncertainEncoding warning"
+        );
+    }
+
+    // Negative cases: CP437 European names, unflagged short UTF-8 European names, and
+    // all-Kanji Shift-JIS names MUST NEVER be misclassified as Heuristic(Gbk).
+    let negative_cases: &[(&str, &[u8])] = &[
+        // CP437 single high byte + ASCII
+        ("cp437-uber", b"\x81ber.txt"),
+        ("cp437-munchen", b"M\x81nchen.txt"),
+        ("cp437-ao", b"\x84\x94.txt"),
+        ("cp437-cafe-1", b"caf\x82_1.txt"),
+        ("cp437-strasse", b"stra\xe1e.txt"),
+        // Unflagged short UTF-8 European names (whose 2-byte UTF-8 overlaps GB2312)
+        ("utf8-cafe", "café.txt".as_bytes()),
+        ("utf8-uber", "über.txt".as_bytes()),
+        ("utf8-resume", "résumé.txt".as_bytes()),
+        ("utf8-naive", "naïve.txt".as_bytes()),
+        // Shift-JIS all-Kanji names (lead bytes 0x81..=0x9F outside GB2312)
+        ("sjis-nihongo", b"\x93\xfa\x96\x7b\x8c\xea.txt"),
+        ("sjis-tokyo", b"\x93\x8c\x8b\x9e.txt"),
+        ("sjis-setsumeisho", b"\x90\xe0\x96\xbe\x8f\x91.txt"),
+    ];
+    for (label, raw) in negative_cases {
+        let zip_path = dir.path().join(format!("neg-{label}.zip"));
+        std::fs::File::create(&zip_path)
+            .expect("create neg zip")
+            .write_all(&raw_zip(raw))
+            .expect("write neg zip");
+        let snapshot = engine
+            .open(OpenRequest::new(&zip_path), &control)
+            .expect("open neg zip");
+        let provenance = snapshot.entries()[0].name_provenance();
+        assert_ne!(
+            provenance,
+            nxtools_archive::NameProvenance::Heuristic(NameEncoding::Gbk),
+            "{label} must NEVER be misclassified as Heuristic(Gbk), got display={:?}",
+            snapshot.entries()[0].display_path()
+        );
+    }
 }

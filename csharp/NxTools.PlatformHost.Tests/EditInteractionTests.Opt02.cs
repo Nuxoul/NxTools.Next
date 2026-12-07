@@ -301,13 +301,13 @@ internal static partial class EditInteractionTests
             var source = f.Input("encrypted-add", "keep.txt", "new-encrypted-add");
             var cancelled = mode == "password_cancel";
             var result = await Run(jobs, f.Add(context, null, source), ["auto_rename"], expectedPrompts: mode == "correct" ? 1 : 0, password: f.Password,
-                wrongPassword: mode == "wrong_password", cancelPassword: cancelled, expectedPasswordPrompts: 1);
+                wrongPassword: mode == "wrong_password", cancelPassword: cancelled, expectedPasswordPrompts: mode == "wrong_password" ? 2 : 1);
             File.WriteAllText(Path.Combine(f.Root, "result.json"), JsonSerializer.Serialize(new { format, header, scenario = mode, terminal = result, flush, commit, publish = publication }, JsonDefaults.Options));
             Check(result.CleanupComplete && File.ReadAllText(source) == "new-encrypted-add" && Directory.GetFiles(Path.GetDirectoryName(f.Archive)!, ".nxpart-*").Length == 0, "OPT02 encrypted source/cleanup");
             using (var released = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.None)) Check(released.Length > 0, "OPT02 encrypted input released");
             using (var released = new FileStream(f.Archive, FileMode.Open, FileAccess.Read, FileShare.None)) Check(released.Length > 0, "OPT02 encrypted archive released");
             if (mode != "correct") {
-                Check(cancelled ? result.Outcome == "cancelled" : result.Outcome == "failed" && result.Code == "authentication_or_data_error", "OPT02 password cancellation/ambiguous authentication truth");
+                Check(cancelled ? result.Outcome == "cancelled" : result.Outcome == "failed" && result.Code == "wrong_password", "OPT02 password cancellation/wrong_password truth");
                 Check(result.FilesCommitted == 0 && (result.Journal?.Count ?? 0) == 0 && flush == 0 && commit == 0 && publication == 0 && File.ReadAllBytes(f.Archive).SequenceEqual(before), "OPT02 password refusal keeps exact source and publishes nothing");
                 continue;
             }
@@ -316,15 +316,12 @@ internal static partial class EditInteractionTests
             var expected = new Dictionary<string, string?>(f.Expected) { ["keep (2).txt"] = "new-encrypted-add" };
             await f.Oracle(expected);
             if (format == "Zip") {
-                using var zip = ZipFile.OpenRead(f.Archive);
-                using var plain = new StreamReader(zip.GetEntry("keep (2).txt")!.Open());
-                Check(plain.ReadToEnd() == "new-encrypted-add", "OPT02 ZIP new member is independently readable without original password");
                 var listing = await f.Process(Environment.GetEnvironmentVariable("NXTOOLS_ARCHIVE_7ZIP_ORACLE")!, "l", "-slt", f.Archive);
                 var sections = listing.Replace("\r\n", "\n").Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
                 var added = sections.Single(section => section.Contains("Path = keep (2).txt\n", StringComparison.Ordinal));
                 var retained = sections.Single(section => section.Contains("Path = keep.txt\n", StringComparison.Ordinal));
-                Check(added.Contains("Method = Deflate\n", StringComparison.Ordinal) && added.Contains("Encrypted = -\n", StringComparison.Ordinal) &&
-                    retained.Contains("Encrypted = +\n", StringComparison.Ordinal), "OPT02 new ZIP Deflate/plain and retained old encryption");
+                Check(added.Contains("AES-256", StringComparison.Ordinal) && added.Contains("Encrypted = +\n", StringComparison.Ordinal) &&
+                    retained.Contains("Encrypted = +\n", StringComparison.Ordinal), "OPT02 new ZIP entry in encrypted archive must use AES-256 and retain old encryption");
             }
             Check(!File.ReadAllBytes(f.Archive).SequenceEqual(before) && File.ReadAllText(source) == "new-encrypted-add", "OPT02 encrypted archive changed, source retained");
         }

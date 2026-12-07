@@ -456,12 +456,16 @@ function renderSiteToggle(site) {
 
 function renderSettings(settings) {
   elements.interceptDownloads.checked = Boolean(settings.interceptDownloads);
+  elements.contextMenuEnabled.checked = settings.contextMenuEnabled !== false;
+  elements.bypassShortcut.value = settings.bypassShortcut || "alt";
   for (const key of captureRuleKeys) {
     if (!captureRuleDrafts.has(key) && document.activeElement !== elements[key]) elements[key].value = String(settings[key] ?? "");
   }
   elements.openDialog.checked = settings.openDialog !== false;
   elements.captureResources.checked = settings.captureResources !== false;
   elements.mediaOverlayEnabled.checked = settings.mediaOverlayEnabled !== false;
+  elements.mediaOverlayHideInFullscreen.checked = settings.mediaOverlayHideInFullscreen !== false;
+  elements.mediaOverlayScale.value = String([80, 100, 120].includes(Number(settings.mediaOverlayScale)) ? Number(settings.mediaOverlayScale) : 100);
   elements.dropTargetEnabled.checked = settings.dropTargetEnabled !== false;
   elements.dropTargetPosition.value = settings.dropTargetPosition || "right-bottom";
   elements.dropTargetWidth.value = String(settings.dropTargetWidth || 188);
@@ -544,6 +548,7 @@ function renderHandoff(status) {
   const explanations = {
     rule_excluded: "自动接管规则已排除，下载由浏览器继续处理。",
     temporarily_paused: "自动接管已暂停，下载由浏览器继续处理。",
+    bypass_hotkey: "已按住快捷键跳过本次接管，下载由浏览器继续处理。",
     unsupported_request_method: "此下载使用 POST 等非 GET 请求，已保留在浏览器，未重放请求。",
     desktop_unavailable: "桌面未连接，下载仍由浏览器处理。",
     desktop_refused: "桌面拒绝接管，下载仍由浏览器处理。",

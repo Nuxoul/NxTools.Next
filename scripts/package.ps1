@@ -235,6 +235,44 @@ try {
         Where-Object { $_.Name -notin @('tests', 'README.md', '.DS_Store', 'Thumbs.db') } |
         Copy-Item -Destination $packagedExtensionDir -Recurse -Force
     Copy-Item '.\LICENSE-MIT', '.\LICENSE-APACHE', '.\THIRD_PARTY_NOTICES.md' $destination
+    $packagedFontsDir = Join-Path $destination 'fonts'
+    if (Test-Path -LiteralPath $packagedFontsDir) {
+        Remove-Item -LiteralPath $packagedFontsDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $packagedFontsDir | Out-Null
+    Copy-PackageFile '.\rust\apps\nxtools-desktop\assets\fonts\SarasaUiSC-Regular.ttf' (Join-Path $packagedFontsDir 'SarasaUiSC-Regular.ttf')
+    Copy-PackageFile '.\rust\apps\nxtools-desktop\assets\fonts\OFL-Sarasa-Gothic.txt' (Join-Path $packagedFontsDir 'OFL-Sarasa-Gothic.txt')
+    $win11SourceDir = '.\csharp\NxTools.ShellSelectionHelper\Win11Package'
+    $packagedWin11Dir = Join-Path $destination 'win11-shell'
+    if (Test-Path -LiteralPath $packagedWin11Dir) {
+        Remove-Item -LiteralPath $packagedWin11Dir -Recurse -Force
+    }
+    $win11StageDir = Join-Path $packageBuild 'win11-shell-stage'
+    if (Test-Path -LiteralPath $win11StageDir) {
+        Remove-Item -LiteralPath $win11StageDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $win11StageDir 'Assets') | Out-Null
+    Copy-PackageFile (Join-Path $win11SourceDir 'AppxManifest.xml') (Join-Path $win11StageDir 'AppxManifest.xml')
+    Copy-PackageFile (Join-Path $win11SourceDir 'Assets\Square44x44Logo.png') (Join-Path $win11StageDir 'Assets\Square44x44Logo.png')
+    Copy-PackageFile (Join-Path $win11SourceDir 'Assets\Square150x150Logo.png') (Join-Path $win11StageDir 'Assets\Square150x150Logo.png')
+    New-Item -ItemType Directory -Force -Path (Join-Path $packagedWin11Dir 'Assets') | Out-Null
+    Copy-PackageFile (Join-Path $win11StageDir 'AppxManifest.xml') (Join-Path $packagedWin11Dir 'AppxManifest.xml')
+    Copy-PackageFile (Join-Path $win11StageDir 'Assets\Square44x44Logo.png') (Join-Path $packagedWin11Dir 'Assets\Square44x44Logo.png')
+    Copy-PackageFile (Join-Path $win11StageDir 'Assets\Square150x150Logo.png') (Join-Path $packagedWin11Dir 'Assets\Square150x150Logo.png')
+    $makeAppxCandidates = @()
+    $kitsBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    if (Test-Path -LiteralPath $kitsBin) {
+        $makeAppxCandidates += Get-ChildItem -Path $kitsBin -Filter 'makeappx.exe' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\makeappx\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -ExpandProperty FullName
+    }
+    $makeAppxInPath = Get-Command 'makeappx.exe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    if ($makeAppxInPath) { $makeAppxCandidates += $makeAppxInPath }
+    $makeAppx = $makeAppxCandidates | Select-Object -First 1
+    if (-not $makeAppx) { throw 'Windows SDK makeappx.exe is required to package win11-shell\NxTools.ShellSparse.msix.' }
+    & $makeAppx pack /d $win11StageDir /p (Join-Path $packagedWin11Dir 'NxTools.ShellSparse.msix') /nv /o | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
     & python (Join-Path $PSScriptRoot 'package-archive-source.py') `
         --output (Join-Path $root 'artifacts\installer\third_party\archive-worker\archive-worker-source.zip')
     if ($LASTEXITCODE -ne 0) { throw 'Archive source distribution failed; do not sign an incomplete package.' }
@@ -293,7 +331,7 @@ if (-not $SkipInstaller -and $iscc -and $Configuration -eq 'Release') {
     # Pin the executable before running it; its original verifier checks the complete signed set.
     $migrationHostPath = Join-Path $destination 'NxTools.PlatformHost.exe'
     $migrationHostHash = (Get-FileHash -LiteralPath $migrationHostPath -Algorithm SHA256).Hash
-    $migrationBootstrapMinimumSequence = 82 # Bump only when Bootstrap compatibility requires a new maintenance generation.
+    $migrationBootstrapMinimumSequence = 159 # Bump when Bootstrap compatibility requires a new maintenance generation (seq 159: fonts/ + win11-shell/).
     $migrationInput = Join-Path $root 'artifacts\installer\bootstrap-migration-input.iss'
     [IO.Directory]::CreateDirectory((Split-Path -Parent $migrationInput)) | Out-Null
     [IO.File]::WriteAllText($migrationInput, ('#define BootstrapMigrationHostSha256 "' + $migrationHostHash + '"' + "`n" + '#define BootstrapMigrationMinimumSequence "' + $migrationBootstrapMinimumSequence + '"' + "`n"), [Text.UTF8Encoding]::new($true))

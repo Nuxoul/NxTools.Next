@@ -14,11 +14,11 @@ use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RAN
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::{MftEntry, MftEntryRef, MftIdentity, MftOverlay, MftSnapshot};
+use super::{MftEntry, MftEntryRef, MftIdentity, MftOverlay, MftSnapshot, PersistedRecordFields};
 use nxtools_finder::search_char_mask;
 
 const MAGIC: u64 = 0x0058_4449_5446_4D4E; // "NMFTIDX\0"
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER_SIZE: usize = 256;
 const RECORD_SIZE: usize = 56;
 const MOUNT_OFFSET: usize = 128;
@@ -230,6 +230,58 @@ impl MappedSnapshot {
         false
     }
 
+    pub(super) fn row_identity_and_lengths(
+        &self,
+        index: usize,
+    ) -> Option<(Option<MftIdentity>, usize, usize)> {
+        let record = self.record(index)?;
+        let flags = *record.get(48)?;
+        let identity = if flags & FLAG_IDENTITY != 0 {
+            Some(MftIdentity {
+                file_reference: read_u64(record, 0).ok()?,
+                parent_reference: read_u64(record, 8).ok()?,
+            })
+        } else {
+            None
+        };
+        let path_len = read_u32(record, 20).ok()? as usize;
+        let name_len = read_u32(record, 28).ok()? as usize;
+        Some((identity, name_len, path_len))
+    }
+
+    pub(super) fn record_fields(&self, index: usize) -> Option<PersistedRecordFields> {
+        let record = self.record(index)?;
+        let flags = *record.get(48)?;
+        let identity = if flags & FLAG_IDENTITY != 0 {
+            Some(MftIdentity {
+                file_reference: read_u64(record, 0).ok()?,
+                parent_reference: read_u64(record, 8).ok()?,
+            })
+        } else {
+            None
+        };
+        let path_len = read_u32(record, 20).ok()? as usize;
+        let name_len = read_u32(record, 28).ok()? as usize;
+        let size = read_u64(record, 32).ok()?;
+        let modified = read_i64(record, 40).ok()?;
+        Some(PersistedRecordFields {
+            identity,
+            path_len,
+            name_len,
+            size_bytes: (size != NONE_U64).then_some(size),
+            modified_at_unix_ms: (modified != NONE_I64).then_some(modified),
+            is_directory: flags & FLAG_DIRECTORY != 0,
+        })
+    }
+
+    pub(super) fn path_of(&self, index: usize) -> Option<&str> {
+        let record = self.record(index)?;
+        self.path_string(
+            read_u32(record, 16).ok()? as usize,
+            read_u32(record, 20).ok()? as usize,
+        )
+    }
+
     pub(super) fn entry(&self, index: usize) -> Option<MftEntryRef<'_>> {
         let record = self.record(index)?;
         let flags = *record.get(48)?;
@@ -295,6 +347,14 @@ impl MappedSnapshot {
         (lower..upper)
             .filter_map(|offset| self.child_row(offset))
             .filter_map(|row| self.file_reference(row))
+            .collect()
+    }
+
+    pub(super) fn child_rows(&self, parent_reference: u64) -> Vec<usize> {
+        let lower = self.child_partition(parent_reference, false);
+        let upper = self.child_partition(parent_reference, true);
+        (lower..upper)
+            .filter_map(|offset| self.child_row(offset))
             .collect()
     }
 
@@ -530,7 +590,51 @@ pub(crate) fn cleanup_published_snapshot(snapshot: &MftSnapshot) {
     cleanup_obsolete_cache_files(directory, &prefix, path);
 }
 
+#[cfg(all(test, windows))]
+mod disk_io_test_isolation {
+    use std::cell::Cell;
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static DISK_IO_LOCK: RwLock<()> = RwLock::new(());
+
+    thread_local! {
+        static EXCLUSIVE_THREAD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn read_guard() -> Option<RwLockReadGuard<'static, ()>> {
+        if EXCLUSIVE_THREAD.with(Cell::get) {
+            None
+        } else {
+            Some(
+                DISK_IO_LOCK
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        }
+    }
+
+    pub(super) struct WriteGuard {
+        _guard: RwLockWriteGuard<'static, ()>,
+    }
+
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            EXCLUSIVE_THREAD.with(|flag| flag.set(false));
+        }
+    }
+
+    pub(super) fn exclusive_guard() -> WriteGuard {
+        let guard = DISK_IO_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        EXCLUSIVE_THREAD.with(|flag| flag.set(true));
+        WriteGuard { _guard: guard }
+    }
+}
+
 pub(crate) fn persist_system_delta(snapshot: &MftSnapshot) -> Result<()> {
+    #[cfg(all(test, windows))]
+    let _disk_io = disk_io_test_isolation::read_guard();
     let cache_path = snapshot
         .cache_path()
         .context("snapshot has no persisted base for its delta")?;
@@ -766,6 +870,8 @@ fn load_delta(path: &Path, expected_journal_id: Option<u64>) -> Result<Persisted
 
 #[cfg(test)]
 fn persist_delta(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let _disk_io = disk_io_test_isolation::read_guard();
     let parent = path.parent().context("delta path omitted its directory")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("create delta directory {}", parent.display()))?;
@@ -829,11 +935,132 @@ fn persist_delta(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
     atomic_replace(&temporary, path)
 }
 
+#[derive(Clone, Copy)]
+struct PersistedRowRef {
+    file_reference: u64,
+    parent_reference: u64,
+    index: u32,
+    is_overlay: bool,
+}
+
+enum RowSource<'a> {
+    Owned(&'a [MftEntry]),
+    Compacted {
+        base: &'a MftSnapshot,
+        overlay: Vec<&'a MftEntry>,
+    },
+}
+
+impl<'a> RowSource<'a> {
+    fn lengths(&self, row: PersistedRowRef) -> Result<(usize, usize)> {
+        match self {
+            Self::Owned(entries) => {
+                let entry = &entries[row.index as usize];
+                Ok((entry.name.len(), entry.path.len()))
+            }
+            Self::Compacted { base, overlay } => {
+                if row.is_overlay {
+                    let entry = overlay[row.index as usize];
+                    Ok((entry.name.len(), entry.path.len()))
+                } else {
+                    let (_, name_len, path_len) = base
+                        .base_row_meta(row.index as usize)
+                        .context("compacted base row metadata missing")?;
+                    Ok((name_len, path_len))
+                }
+            }
+        }
+    }
+
+    fn name_mask(&self, row: PersistedRowRef) -> Result<u64> {
+        match self {
+            Self::Owned(entries) => Ok(search_char_mask(&entries[row.index as usize].name)),
+            Self::Compacted { base, overlay } => {
+                if row.is_overlay {
+                    Ok(search_char_mask(&overlay[row.index as usize].name))
+                } else if let Some(mask) = base.base_name_mask(row.index as usize) {
+                    Ok(mask)
+                } else {
+                    let name = base
+                        .base_name(row.index as usize)
+                        .context("compacted base row name missing")?;
+                    Ok(search_char_mask(name))
+                }
+            }
+        }
+    }
+
+    fn name_bytes(&self, row: PersistedRowRef) -> Result<&[u8]> {
+        match self {
+            Self::Owned(entries) => Ok(entries[row.index as usize].name.as_bytes()),
+            Self::Compacted { base, overlay } => {
+                if row.is_overlay {
+                    Ok(overlay[row.index as usize].name.as_bytes())
+                } else {
+                    Ok(base
+                        .base_name(row.index as usize)
+                        .context("compacted base row name missing")?
+                        .as_bytes())
+                }
+            }
+        }
+    }
+
+    fn path_str(&self, row: PersistedRowRef) -> Result<&str> {
+        match self {
+            Self::Owned(entries) => Ok(entries[row.index as usize].path.as_str()),
+            Self::Compacted { base, overlay } => {
+                if row.is_overlay {
+                    Ok(overlay[row.index as usize].path.as_str())
+                } else {
+                    base.base_path(row.index as usize)
+                        .context("compacted base row path missing")
+                }
+            }
+        }
+    }
+
+    fn record_fields(&self, row: PersistedRowRef) -> Result<PersistedRecordFields> {
+        match self {
+            Self::Owned(entries) => {
+                let entry = &entries[row.index as usize];
+                Ok(PersistedRecordFields {
+                    identity: entry.identity,
+                    path_len: entry.path.len(),
+                    name_len: entry.name.len(),
+                    size_bytes: entry.size_bytes,
+                    modified_at_unix_ms: entry.modified_at_unix_ms,
+                    is_directory: entry.is_directory,
+                })
+            }
+            Self::Compacted { base, overlay } => {
+                if row.is_overlay {
+                    let entry = overlay[row.index as usize];
+                    Ok(PersistedRecordFields {
+                        identity: entry.identity,
+                        path_len: entry.path.len(),
+                        name_len: entry.name.len(),
+                        size_bytes: entry.size_bytes,
+                        modified_at_unix_ms: entry.modified_at_unix_ms,
+                        is_directory: entry.is_directory,
+                    })
+                } else {
+                    base.base_record_fields(row.index as usize)
+                        .context("compacted base row record missing")
+                }
+            }
+        }
+    }
+}
+
 fn persist_snapshot(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
     ensure!(
         snapshot.overlay.replacements.is_empty() && snapshot.overlay.deleted.is_empty(),
         "only compact base snapshots can be persisted"
     );
+    if let Some(source) = snapshot.compaction_source() {
+        return persist_compacted_snapshot(source, path);
+    }
     let entries = snapshot
         .owned_entries()
         .context("mapped snapshot does not need to be persisted again")?;
@@ -841,54 +1068,172 @@ fn persist_snapshot(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
         entries.len() <= u32::MAX as usize,
         "snapshot row count exceeded format"
     );
-    let mount = snapshot.mount_point.as_bytes();
-    ensure!(mount.len() <= MAX_MOUNT_BYTES, "mount point was too long");
-
-    let mut order = (0..entries.len()).collect::<Vec<_>>();
-    order.sort_unstable_by_key(|index| {
-        entries[*index]
-            .identity
-            .map(|identity| identity.file_reference)
-            .unwrap_or(u64::MAX)
-    });
-    let mut child_order = (0..order.len() as u32).collect::<Vec<_>>();
-    child_order.sort_unstable_by_key(|row| {
-        let entry = &entries[order[*row as usize]];
+    let mut rows = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
         let identity = entry.identity.unwrap_or(MftIdentity {
             file_reference: u64::MAX,
             parent_reference: u64::MAX,
         });
-        (identity.parent_reference, identity.file_reference)
+        rows.push(PersistedRowRef {
+            file_reference: identity.file_reference,
+            parent_reference: identity.parent_reference,
+            index: index as u32,
+            is_overlay: false,
+        });
+    }
+    let row_source = RowSource::Owned(entries);
+    persist_rows_v3(
+        &row_source,
+        rows,
+        &snapshot.mount_point,
+        snapshot.journal_id,
+        snapshot.next_usn,
+        snapshot.visible_len(),
+        path,
+    )
+}
+
+pub(super) fn persist_compacted_snapshot(source: &MftSnapshot, path: &Path) -> Result<()> {
+    ensure!(
+        source.compaction_source().is_none(),
+        "cannot compact an unpublished compaction shell"
+    );
+    let base_len = source.base_len();
+    ensure!(
+        base_len <= u32::MAX as usize,
+        "snapshot row count exceeded format"
+    );
+    let mut overlay = Vec::with_capacity(source.overlay.replacements.len());
+    let mut rows = Vec::with_capacity(base_len.saturating_add(source.overlay.replacements.len()));
+    for index in 0..base_len {
+        let Some((identity, _, _)) = source.base_row_meta(index) else {
+            continue;
+        };
+        if identity.is_some_and(|identity| {
+            source.overlay.deleted.contains(&identity.file_reference)
+                || source
+                    .overlay
+                    .replacements
+                    .contains_key(&identity.file_reference)
+        }) {
+            continue;
+        }
+        let key = identity.unwrap_or(MftIdentity {
+            file_reference: u64::MAX,
+            parent_reference: u64::MAX,
+        });
+        rows.push(PersistedRowRef {
+            file_reference: key.file_reference,
+            parent_reference: key.parent_reference,
+            index: index as u32,
+            is_overlay: false,
+        });
+    }
+    for (reference, entry) in &source.overlay.replacements {
+        if source.overlay.deleted.contains(reference) {
+            continue;
+        }
+        let overlay_index =
+            u32::try_from(overlay.len()).context("overlay row count exceeded format")?;
+        overlay.push(entry.as_ref());
+        let key = entry.identity.unwrap_or(MftIdentity {
+            file_reference: u64::MAX,
+            parent_reference: u64::MAX,
+        });
+        rows.push(PersistedRowRef {
+            file_reference: key.file_reference,
+            parent_reference: key.parent_reference,
+            index: overlay_index,
+            is_overlay: true,
+        });
+    }
+    ensure!(
+        rows.len() <= u32::MAX as usize,
+        "snapshot row count exceeded format"
+    );
+    let row_source = RowSource::Compacted {
+        base: source,
+        overlay,
+    };
+    let visible_count = rows.len();
+    persist_rows_v3(
+        &row_source,
+        rows,
+        &source.mount_point,
+        source.journal_id,
+        source.next_usn,
+        visible_count,
+        path,
+    )
+}
+
+fn persist_rows_v3(
+    source: &RowSource<'_>,
+    mut rows: Vec<PersistedRowRef>,
+    mount_point: &str,
+    journal_id: Option<u64>,
+    next_usn: Option<i64>,
+    visible_count: usize,
+    path: &Path,
+) -> Result<()> {
+    ensure!(
+        rows.len() <= u32::MAX as usize,
+        "snapshot row count exceeded format"
+    );
+    let mount = mount_point.as_bytes();
+    ensure!(mount.len() <= MAX_MOUNT_BYTES, "mount point was too long");
+
+    rows.sort_unstable_by(|left, right| {
+        left.file_reference
+            .cmp(&right.file_reference)
+            .then_with(|| {
+                if left.file_reference == u64::MAX {
+                    source
+                        .path_str(*left)
+                        .unwrap_or_default()
+                        .cmp(source.path_str(*right).unwrap_or_default())
+                } else {
+                    Ordering::Equal
+                }
+            })
+    });
+    let mut child_order = (0..rows.len() as u32).collect::<Vec<_>>();
+    child_order.sort_unstable_by_key(|row| {
+        let entry = rows[*row as usize];
+        (entry.parent_reference, entry.file_reference)
     });
 
     let name_masks_offset = HEADER_SIZE;
-    let name_offsets_offset = name_masks_offset + order.len() * std::mem::size_of::<u64>();
-    let name_strings_offset = name_offsets_offset + (order.len() + 1) * 4;
-    let name_strings_len = order.iter().try_fold(0_u64, |total, index| {
-        total
-            .checked_add(entries[*index].name.len() as u64)
-            .context("snapshot name string table overflow")
-    })?;
+    let name_offsets_offset = name_masks_offset + rows.len() * std::mem::size_of::<u64>();
+    let name_strings_offset = name_offsets_offset + (rows.len() + 1) * 4;
+    let mut name_strings_len = 0_u64;
+    let mut path_strings_len = 0_u64;
+    for row in &rows {
+        let (name_len, path_len) = source.lengths(*row)?;
+        name_strings_len = name_strings_len
+            .checked_add(name_len as u64)
+            .context("snapshot name string table overflow")?;
+        path_strings_len = path_strings_len
+            .checked_add(path_len as u64)
+            .context("snapshot path string table overflow")?;
+    }
     ensure!(
         name_strings_len <= u32::MAX as u64,
         "snapshot name string table exceeded 4 GiB"
     );
-    let records_offset = name_strings_offset + name_strings_len as usize;
-    let child_order_offset = records_offset + order.len() * RECORD_SIZE;
-    let path_strings_offset = child_order_offset + child_order.len() * 4;
-    let path_strings_len = order.iter().try_fold(0_u64, |total, index| {
-        total
-            .checked_add(entries[*index].path.len() as u64)
-            .context("snapshot path string table overflow")
-    })?;
     ensure!(
         path_strings_len <= u32::MAX as u64,
         "snapshot path string table exceeded 4 GiB"
     );
+    let records_offset = name_strings_offset + name_strings_len as usize;
+    let child_order_offset = records_offset + rows.len() * RECORD_SIZE;
+    let path_strings_offset = child_order_offset + child_order.len() * 4;
 
     let parent = path
         .parent()
         .context("snapshot path omitted its directory")?;
+    #[cfg(all(test, windows))]
+    let _disk_io = disk_io_test_isolation::read_guard();
     fs::create_dir_all(parent)
         .with_context(|| format!("create snapshot directory {}", parent.display()))?;
     let nonce = SystemTime::now()
@@ -906,63 +1251,64 @@ fn persist_snapshot(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
     put_u32(&mut header, 12, HEADER_SIZE as u32);
     put_u32(&mut header, 16, RECORD_SIZE as u32);
     put_u32(&mut header, 20, mount.len() as u32);
-    put_u64(&mut header, 24, order.len() as u64);
-    put_u64(&mut header, 32, snapshot.journal_id.unwrap_or(NONE_U64));
-    put_i64(&mut header, 40, snapshot.next_usn.unwrap_or(NONE_I64));
+    put_u64(&mut header, 24, rows.len() as u64);
+    put_u64(&mut header, 32, journal_id.unwrap_or(NONE_U64));
+    put_i64(&mut header, 40, next_usn.unwrap_or(NONE_I64));
     put_u64(&mut header, 48, records_offset as u64);
     put_u64(&mut header, 56, child_order_offset as u64);
     put_u64(&mut header, 64, path_strings_offset as u64);
     put_u64(&mut header, 72, path_strings_len);
-    put_u64(&mut header, 80, snapshot.visible_len() as u64);
+    put_u64(&mut header, 80, visible_count as u64);
     put_u64(&mut header, 88, name_masks_offset as u64);
     put_u64(&mut header, 96, name_strings_offset as u64);
     put_u64(&mut header, 104, name_strings_len);
     header[MOUNT_OFFSET..MOUNT_OFFSET + mount.len()].copy_from_slice(mount);
     writer.write_all(&header)?;
 
-    for index in &order {
-        writer.write_all(&search_char_mask(&entries[*index].name).to_le_bytes())?;
+    for row in &rows {
+        writer.write_all(&source.name_mask(*row)?.to_le_bytes())?;
     }
     let mut hot_name_cursor = 0_u32;
-    for index in &order {
+    for row in &rows {
+        let (name_len, _) = source.lengths(*row)?;
         writer.write_all(&hot_name_cursor.to_le_bytes())?;
         hot_name_cursor = hot_name_cursor
-            .checked_add(entries[*index].name.len() as u32)
+            .checked_add(name_len as u32)
             .context("snapshot hot-name offsets overflowed")?;
     }
     writer.write_all(&hot_name_cursor.to_le_bytes())?;
-    for index in &order {
-        writer.write_all(entries[*index].name.as_bytes())?;
+    for row in &rows {
+        writer.write_all(source.name_bytes(*row)?)?;
     }
 
     let mut path_cursor = 0_u32;
     let mut name_cursor = 0_u32;
-    for index in &order {
-        let entry = &entries[*index];
+    for row in &rows {
+        let fields = source.record_fields(*row)?;
         let mut record = [0_u8; RECORD_SIZE];
         let mut flags = 0_u8;
-        if let Some(identity) = entry.identity {
+        if let Some(identity) = fields.identity {
             flags |= FLAG_IDENTITY;
             put_u64(&mut record, 0, identity.file_reference);
             put_u64(&mut record, 8, identity.parent_reference);
         }
         put_u32(&mut record, 16, path_cursor);
-        put_u32(&mut record, 20, entry.path.len() as u32);
+        put_u32(&mut record, 20, fields.path_len as u32);
         path_cursor = path_cursor
-            .checked_add(entry.path.len() as u32)
+            .checked_add(fields.path_len as u32)
             .context("snapshot path offsets overflowed")?;
         put_u32(&mut record, 24, name_cursor);
-        put_u32(&mut record, 28, entry.name.len() as u32);
+        put_u32(&mut record, 28, fields.name_len as u32);
         name_cursor = name_cursor
-            .checked_add(entry.name.len() as u32)
+            .checked_add(fields.name_len as u32)
             .context("snapshot name offsets overflowed")?;
-        put_u64(&mut record, 32, entry.size_bytes.unwrap_or(NONE_U64));
+        put_u64(&mut record, 32, fields.size_bytes.unwrap_or(NONE_U64));
         put_i64(
             &mut record,
             40,
-            entry.modified_at_unix_ms.unwrap_or(NONE_I64),
+            fields.modified_at_unix_ms.unwrap_or(NONE_I64),
         );
-        if entry.is_directory {
+        if fields.is_directory {
             flags |= FLAG_DIRECTORY;
         }
         record[48] = flags;
@@ -971,8 +1317,8 @@ fn persist_snapshot(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
     for row in child_order {
         writer.write_all(&row.to_le_bytes())?;
     }
-    for index in &order {
-        writer.write_all(entries[*index].path.as_bytes())?;
+    for row in &rows {
+        writer.write_all(source.path_str(*row)?.as_bytes())?;
     }
     writer.flush()?;
     writer.get_ref().sync_all()?;
@@ -1689,20 +2035,23 @@ mod idle_io_tests {
             .expect("initial delta")
             .len();
         assert!(initial_size > 2 * 1024 * 1024);
-        let before = written_bytes();
-        for tick in 1..=3 {
-            snapshot.next_usn = Some(100 + tick);
-            std::sync::Arc::make_mut(
-                snapshot
-                    .overlay
-                    .replacements
-                    .get_mut(&11)
-                    .expect("one changed row"),
-            )
-            .modified_at_unix_ms = Some(tick + 1);
-            persist_system_delta(&snapshot).expect("small incremental commit");
-        }
-        let written = written_bytes() - before;
+        let written = {
+            let _io_isolation = disk_io_test_isolation::exclusive_guard();
+            let before = written_bytes();
+            for tick in 1..=3 {
+                snapshot.next_usn = Some(100 + tick);
+                std::sync::Arc::make_mut(
+                    snapshot
+                        .overlay
+                        .replacements
+                        .get_mut(&11)
+                        .expect("one changed row"),
+                )
+                .modified_at_unix_ms = Some(tick + 1);
+                persist_system_delta(&snapshot).expect("small incremental commit");
+            }
+            written_bytes() - before
+        };
         eprintln!(
             "idle_io: initial_overlay_bytes={initial_size}, three_single_row_commit_bytes={written}"
         );

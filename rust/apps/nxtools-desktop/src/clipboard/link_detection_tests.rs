@@ -435,3 +435,90 @@ fn link_detection_duplicate_delivery_preserves_the_current_request(cx: &mut Test
     assert!(!probe.timed_out.load(Ordering::SeqCst));
     worker.shutdown().expect("stop duplicate fixture worker");
 }
+
+#[gpui_kit::test]
+fn link_detection_reuses_single_worker_thread_across_consecutive_captures(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, owner, worker, endpoint) = fixture(cx);
+    let ui_thread = std::thread::current().id();
+    let (probed, observed) = mpsc::channel();
+    cx.update(|cx| {
+        owner.update(cx, |owner, _| {
+            owner.link_detection.resolver = Some(Arc::new(move |text| {
+                probed
+                    .send((std::thread::current().id(), text.to_owned()))
+                    .expect("report probe thread");
+                Vec::new()
+            }));
+        });
+    });
+
+    for label in ["first", "second", "third"] {
+        cx.update(|cx| {
+            owner.update(cx, |owner, cx| {
+                owner.handle_link_detector_capture(label, cx);
+            });
+        });
+        drain_detection(cx, &owner, &endpoint);
+    }
+
+    let mut thread_ids = Vec::new();
+    let mut inputs = Vec::new();
+    for _ in 0..3 {
+        let (tid, input) = observed
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker observed capture");
+        assert_ne!(tid, ui_thread, "detection must stay off the GPUI thread");
+        thread_ids.push(tid);
+        inputs.push(input);
+    }
+    assert_eq!(inputs, vec!["first", "second", "third"]);
+    assert!(
+        thread_ids.windows(2).all(|pair| pair[0] == pair[1]),
+        "consecutive link detections must reuse the same worker thread: {thread_ids:?}"
+    );
+    worker.shutdown().expect("stop reuse fixture worker");
+}
+
+#[gpui_kit::test]
+fn link_detection_slow_unc_timeout_does_not_starve_subsequent_url_capture(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, owner, worker, endpoint) = fixture(cx);
+    cx.update(|cx| {
+        owner.update(cx, |owner, _| {
+            owner.link_detection.resolver = Some(Arc::new(|text| {
+                crate::tools::link_detector::detect_links_with_unc_probe_budget(
+                    text,
+                    Duration::from_millis(50),
+                    |path| {
+                        if path.starts_with(r"\\offline-unc") {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        None
+                    },
+                )
+            }));
+        });
+    });
+
+    let started = Instant::now();
+    cx.update(|cx| {
+        owner.update(cx, |owner, cx| {
+            owner.handle_link_detector_capture(r"\\offline-unc\share\file.txt", cx);
+            owner.handle_link_detector_capture("https://example.com/after-unc", cx);
+        });
+    });
+    drain_detection(cx, &owner, &endpoint);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "bounded UNC timeout must let subsequent URL complete promptly (took {elapsed:?})"
+    );
+    assert_eq!(
+        visible_targets(cx, &owner),
+        vec!["https://example.com/after-unc"]
+    );
+    worker.shutdown().expect("stop unc fixture worker");
+}

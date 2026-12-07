@@ -37,6 +37,10 @@ impl DownloadDirectoryDraft {
 pub(super) enum DownloadDirectoryOwner {
     Settings(gpui_kit::WeakEntity<DownloadSettingsView>),
     NewTask(gpui_kit::WeakEntity<NewDownloadView>),
+    MoveTask {
+        task_id: DownloadTaskId,
+        application: gpui_kit::WeakEntity<DownloadApplication>,
+    },
 }
 
 #[derive(Clone)]
@@ -59,6 +63,7 @@ impl DownloadDirectoryPickerRequest {
         match self.owner {
             DownloadDirectoryOwner::Settings(_) => DownloadDirectoryTarget::Settings,
             DownloadDirectoryOwner::NewTask(_) => DownloadDirectoryTarget::NewTask,
+            DownloadDirectoryOwner::MoveTask { .. } => DownloadDirectoryTarget::MoveTask,
         }
     }
 
@@ -81,6 +86,14 @@ impl DownloadDirectoryPickerRequest {
                     && !view.handoff_pending
                     && !view.handoff_staged
             }),
+            DownloadDirectoryOwner::MoveTask {
+                task_id,
+                application,
+            } => application.upgrade().is_some_and(|app| {
+                app.read(cx)
+                    .task(*task_id)
+                    .is_some_and(super::task_mutation_ui::can_move_task_directory_snapshot)
+            }),
         }
     }
 
@@ -92,6 +105,7 @@ impl DownloadDirectoryPickerRequest {
             DownloadDirectoryOwner::NewTask(view) => {
                 let _ = view.update(cx, |view, _| view.directory_picker.release(self.command_id));
             }
+            DownloadDirectoryOwner::MoveTask { .. } => {}
         }
     }
 
@@ -140,6 +154,20 @@ impl DownloadDirectoryPickerRequest {
                     true
                 })
                 .unwrap_or(false),
+            DownloadDirectoryOwner::MoveTask {
+                task_id,
+                application,
+            } => {
+                let task_id = *task_id;
+                let application = application.clone();
+                let target_directory = PathBuf::from(path);
+                cx.defer(move |cx| {
+                    let _ = application.update(cx, |application, cx| {
+                        application.move_task_directory(task_id, target_directory, cx);
+                    });
+                });
+                true
+            }
         }
     }
 }

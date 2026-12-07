@@ -144,7 +144,7 @@ test("page changes during a delayed body read return page_changed", async () => 
   assert.equal(result.inspection.reason, "page_changed");
 });
 
-test("disabled capture plus overlay skips mutation subtree enumeration while timers remain", () => {
+test("disabled capture plus overlay skips mutation subtree enumeration and registers zero polling timers", () => {
   const f = loadContent({ storage: { captureResources: false, mediaOverlayEnabled: false } });
   let enumerations = 0;
   const node = new f.Element("div");
@@ -152,5 +152,5 @@ test("disabled capture plus overlay skips mutation subtree enumeration while tim
   node.querySelectorAll = () => { enumerations += 1; return []; };
   f.observers[0].fn([{ type: "childList", addedNodes: [node] }]);
   assert.equal(enumerations, 0);
-  assert.deepEqual(f.intervals.map(timer => timer.ms), [7000, 1000, 1000]);
+  assert.deepEqual(f.intervals, []);
 });
