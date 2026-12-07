@@ -400,6 +400,8 @@ fn build_download_request(
         (None, None) => None,
     };
 
+    let file_name = file_name.or_else(|| Some(fallback_file_name_from_source_url(&source_url)));
+
     let request = DownloadRequest {
         source_url,
         save_directory,
@@ -471,6 +473,43 @@ fn validate_relative_out_path(raw: &str) -> Result<(Vec<String>, String), RpcErr
         .pop()
         .ok_or_else(|| RpcError::invalid_params("out must specify a file name"))?;
     Ok((validated, leaf))
+}
+
+fn fallback_file_name_from_source_url(source_url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(source_url)
+        && let Some(segment) = parsed
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+    {
+        let decoded = percent_decode_utf8(segment);
+        let candidate = decoded.as_deref().unwrap_or(segment).trim();
+        if !candidate.is_empty() && is_valid_windows_file_name(candidate) {
+            return candidate.to_owned();
+        }
+        let raw = segment.trim();
+        if !raw.is_empty() && is_valid_windows_file_name(raw) {
+            return raw.to_owned();
+        }
+    }
+    "download.bin".to_owned()
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn apply_aria2_headers(

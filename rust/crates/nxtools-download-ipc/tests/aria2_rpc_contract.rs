@@ -895,3 +895,87 @@ fn aria2_rpc_websocket_rpc_events_and_clean_port_release() {
     drop(ws);
     engine.shutdown_and_wait().expect("shutdown engine");
 }
+
+#[test]
+fn aria2_rpc_add_uri_without_out_and_paused_enqueues_without_http_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind 404 mock server");
+    let file_port = listener.local_addr().expect("mock addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            hits_server.fetch_add(1, Ordering::SeqCst);
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let default_dir = tempfile::tempdir().expect("default dir");
+    let engine = DownloadEngine::open_in_memory().expect("open engine");
+    let secret = generate_aria2_rpc_secret();
+    let mut handle = Aria2RpcServerHandle::start_ephemeral(
+        engine.clone(),
+        default_dir.path().to_path_buf(),
+        secret.clone(),
+        false,
+    );
+    let rpc_port = handle.listening_port().expect("rpc port");
+
+    let (_, add_resp) = post_jsonrpc(
+        rpc_port,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "paused-no-out",
+            "method": "aria2.addUri",
+            "params": [
+                format!("token:{secret}"),
+                [format!("http://127.0.0.1:{file_port}/releases/bowel-setup-0.4.12-amd64.exe")],
+                { "pause": "true" }
+            ]
+        }),
+    );
+    assert!(
+        add_resp.get("error").is_none(),
+        "paused aria2.addUri without out must enqueue without synchronous HTTP probe, got: {add_resp}"
+    );
+    let gid = add_resp["result"]
+        .as_str()
+        .expect("expected 32-hex gid")
+        .to_owned();
+    assert_eq!(gid.len(), 32);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "paused aria2.addUri must not issue outbound HTTP requests before resume"
+    );
+
+    let (_, status_resp) = post_jsonrpc(
+        rpc_port,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "status-paused",
+            "method": "aria2.tellStatus",
+            "params": [format!("token:{secret}"), gid]
+        }),
+    );
+    assert_eq!(status_resp["result"]["status"], "paused");
+    let path = status_resp["result"]["files"][0]["path"]
+        .as_str()
+        .expect("file path");
+    assert!(
+        path.ends_with("bowel-setup-0.4.12-amd64.exe"),
+        "expected fallback file name from URL, got: {path}"
+    );
+
+    handle.stop();
+    engine.shutdown_and_wait().expect("shutdown engine");
+}
