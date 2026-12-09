@@ -62,8 +62,6 @@ internal sealed class MouseGestureStateMachine(uint desktopProcessId)
 
     public bool IsActive => _state == State.Active;
     public bool IsPending => _state == State.Pending;
-    public MouseGestureTriggerButton ActiveButton => _activeButton;
-    public Guid ActiveSessionId => _state == State.Active ? _sessionId : Guid.Empty;
     public string CurrentPattern => _pattern.ToString();
 
     public MouseGestureEventPayload? Configure(MouseGestureConfigureRequest config)
@@ -100,29 +98,32 @@ internal sealed class MouseGestureStateMachine(uint desktopProcessId)
         }
 
         _suppressNextTriggerUp = false;
+        var orphanedCancel = _state == State.Active
+            ? BuildEvent("cancelled", _lastX, _lastY, reason: "button_down_recovery")
+            : null;
         if (!_config.Enabled || _config.Paused || hasModifierHeld)
         {
             ResetToIdle();
-            return MouseGestureHookDecision.PassThrough;
+            return new MouseGestureHookDecision(Swallow: false, Event: orphanedCancel);
         }
 
         var target = resolveTarget();
         if (_config.Recording && desktopProcessId != 0 && target.ProcessId == desktopProcessId)
         {
             ResetToIdle();
-            return MouseGestureHookDecision.PassThrough;
+            return new MouseGestureHookDecision(Swallow: false, Event: orphanedCancel);
         }
 
         if (!string.IsNullOrEmpty(target.ProcessName) && _config.ExcludedProcesses.Contains(target.ProcessName))
         {
             ResetToIdle();
-            return MouseGestureHookDecision.PassThrough;
+            return new MouseGestureHookDecision(Swallow: false, Event: orphanedCancel);
         }
 
         if (_config.SuppressInFullscreen && target.IsFullscreen)
         {
             ResetToIdle();
-            return MouseGestureHookDecision.PassThrough;
+            return new MouseGestureHookDecision(Swallow: false, Event: orphanedCancel);
         }
 
         _state = State.Pending;
@@ -140,7 +141,7 @@ internal sealed class MouseGestureStateMachine(uint desktopProcessId)
         _pendingPoints.Add(new MouseGesturePointPayload(x, y));
         _pattern.Clear();
         _target = target;
-        return MouseGestureHookDecision.SwallowOnly;
+        return new MouseGestureHookDecision(Swallow: true, Event: orphanedCancel);
     }
 
     public MouseGestureHookDecision OnMouseMove(int x, int y)

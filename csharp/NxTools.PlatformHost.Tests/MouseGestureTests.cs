@@ -797,37 +797,73 @@ internal static class MouseGestureTests
                 $"session.Stop() must auto-hide visible overlay: visible={visibleState}, hides={hideCalls}");
         }
 
-        // 5. Lost trigger button-up (e.g. UAC / elevated window UIPI) auto-cancels on next WM_MOUSEMOVE.
+        // 5. Swallowed WM_RBUTTONDOWN -> WM_MOUSEMOVE -> WM_RBUTTONUP must complete normally without relying on
+        //    GetAsyncKeyState (win32k leaves VK_RBUTTON unset when WH_MOUSE_LL swallows WM_RBUTTONDOWN), and a
+        //    subsequent WM_RBUTTONDOWN after a lost WM_RBUTTONUP emits cancelled(button_down_recovery) cleanly.
         const int wmMouseMove = 0x0200;
         const int wmRButtonDown = 0x0204;
-        var triggerHeld = true;
+        const int wmRButtonUp = 0x0205;
         using var monitor = new MouseGestureHookMonitor(
             desktopProcessId: 999,
             publish: _ => { },
             log: new NullPlatformLog(),
             resolvePointerTarget: (_, _) => Target(),
-            isAnyModifierKeyHeld: () => false,
-            isTriggerButtonHeld: _ => triggerHeld);
+            isAnyModifierKeyHeld: () => false);
         monitor.ConfigureStateMachineForTest(ActiveConfig(thresholdDip: 16, segmentDip: 28, trackTrail: true));
-        var down = monitor.HandleMouseMessage(wmRButtonDown, new MouseGestureHookMonitor.MsLlHookStruct
+
+        // Normal full gesture through MouseGestureHookMonitor while physical VK_RBUTTON is NOT pressed.
+        var down1 = monitor.HandleMouseMessage(wmRButtonDown, new MouseGestureHookMonitor.MsLlHookStruct
         {
             Pt = new MouseGestureHookMonitor.NativePoint { X = 300, Y = 300 }
         });
-        Assert(down.Swallow && monitor.IsGesturePendingOrActiveForTest, "right-down enters Pending");
-        var started = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
+        Assert(down1.Swallow && monitor.IsGesturePendingOrActiveForTest, "right-down enters Pending");
+        var smallMove = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 303, Y = 300 }
+        });
+        Assert(smallMove.Event is null && monitor.IsGesturePendingOrActiveForTest,
+            "first sub-threshold move after swallowed button-down must remain Pending (never false-cancelled by GetAsyncKeyState)");
+        var started1 = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
         {
             Pt = new MouseGestureHookMonitor.NativePoint { X = 340, Y = 300 }
         });
-        Assert(started.Event?.Phase == "started", "enters Active while button is physically held");
-        // Simulate missed WM_RBUTTONUP while moving over an elevated window.
-        triggerHeld = false;
-        var recovered = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
+        Assert(started1.Event?.Phase == "started" && started1.Event.Pattern == "R",
+            "dragging past threshold must start gesture even when GetAsyncKeyState(VK_RBUTTON) is 0");
+        var committed1 = monitor.HandleMouseMessage(wmRButtonUp, new MouseGestureHookMonitor.MsLlHookStruct
         {
-            Pt = new MouseGestureHookMonitor.NativePoint { X = 380, Y = 300 }
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 340, Y = 300 }
         });
-        Assert(recovered.Event?.Phase == "cancelled" && recovered.Event.Reason == "trigger_button_released",
-            "lost button-up must auto-cancel on next mouse move");
-        Assert(!monitor.IsGesturePendingOrActiveForTest, "state machine returns to Idle after lost button-up recovery");
+        Assert(committed1.Swallow && committed1.Event?.Phase == "committed" && committed1.Event.Pattern == "R",
+            "right-up commits normal gesture cleanly");
+        Assert(!monitor.IsGesturePendingOrActiveForTest, "state machine returns to Idle after commit");
+
+        // Lost WM_RBUTTONUP while Active: next WM_RBUTTONDOWN emits cancelled(button_down_recovery) for the orphaned session.
+        var down2 = monitor.HandleMouseMessage(wmRButtonDown, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 400, Y = 400 }
+        });
+        Assert(down2.Swallow && down2.Event is null, "fresh right-down enters Pending cleanly");
+        var started2 = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 440, Y = 400 }
+        });
+        Assert(started2.Event?.Phase == "started", "enters Active before simulated lost button-up");
+        var orphanedSession = started2.Event!.SessionId;
+        var recoveredDown = monitor.HandleMouseMessage(wmRButtonDown, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 450, Y = 450 }
+        });
+        Assert(recoveredDown.Swallow
+               && recoveredDown.Event?.Phase == "cancelled"
+               && recoveredDown.Event.SessionId == orphanedSession
+               && recoveredDown.Event.Reason == "button_down_recovery",
+            "subsequent trigger button-down after lost button-up must cancel orphaned active session");
+        var shortUp = monitor.HandleMouseMessage(wmRButtonUp, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 450, Y = 450 }
+        });
+        Assert(shortUp.ReplayTriggerClick && !monitor.IsGesturePendingOrActiveForTest,
+            "recovered short right-click replays cleanly and returns to Idle");
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
