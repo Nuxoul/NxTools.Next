@@ -35,15 +35,16 @@ extensions and build flags alone cannot enable a product capability.
 
 Default/v1 ceilings remain command256KiB, frame1MiB, batch2entries/512KiB,4096entries/4MiB
 retained serialized metadata and legacy stdout8MiB. Explicit v2 requires per-operation limits:
-<=100000entries/128MiBengine metadata, <=64MiBcumulative transport and <=64MiBcumulative
+<=1000000entries/256MiBengine metadata, <=256MiBcumulative transport and <=256MiBcumulative
 consumer receipt, batch<=256entries AND256KiBserialized bytes, one exact unacknowledged batch.
 Model allocation, cumulative transfer, cumulative retention and sampled memory are distinct.
 ACK never refunds historical receipt quota. Build only one bounded batch over the existing
 immutable snapshot; charge actual serialized entries plus C#Unicode/HTML-sensitive/DEL expansion.
-C#/Rust final serializers enforce byte bounds; no full100k business JSON/second complete Vec.
+C#/Rust final serializers enforce byte bounds; no full-catalog business JSON/second complete Vec.
 2process-wide admitted runs and8IPCevents stay unchanged. Original Run reservations remain
 rooted across pipe replacement until actualcleanup, never reset by a new session. Job remains
-work+metadata+64MiB, <=1GiB/process/aggregate2GiB; original30s product timeout is unchanged.
+work+metadata+64MiB, <=1GiB/process/aggregate2GiB; v1 30s product timeout is unchanged while
+v2 large read uses a 120s worker deadline.
 
 Production v2 first sends a conservative legacy-shaped private schema2/read_contract1 request,
 never v2-only fields to an old strict parser. Actual accepted must include old read/credit/source/

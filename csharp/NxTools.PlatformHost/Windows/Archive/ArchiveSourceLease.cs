@@ -54,7 +54,7 @@ internal sealed class ArchiveSourceLease : IDisposable
     }
     private string? sourceName;
     private ArchiveSourceLease() { }
-    internal static ArchiveSourceLease Open(string path) => OpenCore(path,false);
+    internal static ArchiveSourceLease Open(string path, bool allowSharedRead = false) => OpenCore(path, false, allowSharedRead: allowSharedRead);
     internal static ArchiveSourceLease OpenForEdit(string path, CancellationToken cancellationToken = default) =>
         OpenCore(path, true, cancellationToken: cancellationToken);
     // Inspector-only: same held read-only namespace; ordinary Open still refuses marked files.
@@ -70,7 +70,7 @@ internal sealed class ArchiveSourceLease : IDisposable
         return ArchiveSourceActivity.Acquire(probe.ActivityIdentity, reclaim, operation);
     }
     private static ArchiveSourceLease OpenCore(string path,bool editing, bool register = true, bool allowRecovery = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowSharedRead = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrEmpty(path) || path.Length is < 4 or > 32767 || !char.IsAsciiLetter(path[0]) ||
@@ -85,7 +85,16 @@ internal sealed class ArchiveSourceLease : IDisposable
         {
             lease.handles.Add(OutputNative.Open(null, "\\??\\" + char.ToUpperInvariant(path[0]) + ":\\", directory: true));
             for (var index = 0; index < parts.Length; index++)
-                lease.handles.Add(OutputNative.Open(lease.handles[^1], parts[index], directory: index != parts.Length - 1, readOnly: true));
+            {
+                var isDirectory = index != parts.Length - 1;
+                SafeFileHandle opened;
+                try { opened = OutputNative.Open(lease.handles[^1], parts[index], directory: isDirectory, readOnly: true); }
+                catch (ArchiveOutputException failure) when (allowSharedRead && !editing && failure.NativeCode == 32)
+                {
+                    opened = OutputNative.Open(lease.handles[^1], parts[index], directory: isDirectory, readOnly: true, sharedRead: true);
+                }
+                lease.handles.Add(opened);
+            }
             if (!allowRecovery) ArchiveReclamationNative.RefuseRecoverySource(lease.handles[^1]);
             if (register) lease.activity = ArchiveSourceActivity.Acquire(ArchiveReclamationNative.Identity(lease.handles[^1]), false);
             lease.sourceName = parts[^1];

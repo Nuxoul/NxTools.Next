@@ -9,7 +9,12 @@ internal sealed partial class WindowsPlatformAdapter
     private const long GestureWsExTransparent = 0x0000_0020L;
     private const long GestureWsExToolWindow = 0x0000_0080L;
     private const long GestureWsExAppWindow = 0x0004_0000L;
+    private const long GestureWsExLayered = 0x0008_0000L;
     private const long GestureWsExNoActivate = 0x0800_0000L;
+    private const long GestureOverlayRequiredExStyle =
+        GestureWsExTopmost | GestureWsExLayered | GestureWsExTransparent | GestureWsExToolWindow | GestureWsExNoActivate;
+    private const uint GestureLwaAlpha = 0x0000_0002;
+    private const int GestureSwHide = 0;
     private const uint GestureSwpNoSize = 0x0001;
     private const uint GestureSwpNoMove = 0x0002;
     private const uint GestureSwpNoZOrder = 0x0004;
@@ -53,8 +58,8 @@ internal sealed partial class WindowsPlatformAdapter
         }
 
         var style = GestureGetWindowLongPtrW(hwnd, GestureGwlExStyle).ToInt64();
-        var nextStyle = (style | GestureWsExTopmost | GestureWsExTransparent | GestureWsExToolWindow | GestureWsExNoActivate)
-            & ~GestureWsExAppWindow;
+        var nextStyle = (style | GestureOverlayRequiredExStyle) & ~GestureWsExAppWindow;
+        var addedLayered = (style & GestureWsExLayered) == 0;
         if (nextStyle != style)
         {
             Marshal.SetLastPInvokeError(0);
@@ -65,6 +70,14 @@ internal sealed partial class WindowsPlatformAdapter
                 return new WindowsCommandResult(false, "Failed to style gesture overlay.", NativeErrorCode: err);
             }
         }
+        // WS_EX_TRANSPARENT only passes cross-process pointer hit-testing through on layered windows.
+        if (addedLayered && !GestureSetLayeredWindowAttributes(hwnd, 0, 255, GestureLwaAlpha))
+        {
+            return new WindowsCommandResult(
+                false,
+                "Failed to initialize layered gesture overlay.",
+                NativeErrorCode: Marshal.GetLastPInvokeError());
+        }
 
         var flags = GestureSwpNoActivate | GestureSwpNoOwnerZOrder | GestureSwpFrameChanged
             | (visible ? GestureSwpShowWindow : GestureSwpHideWindow);
@@ -73,6 +86,18 @@ internal sealed partial class WindowsPlatformAdapter
             return new WindowsCommandResult(false, "Failed to position gesture overlay.", NativeErrorCode: Marshal.GetLastPInvokeError());
         }
         return new WindowsCommandResult(true);
+    }
+
+    internal static bool HasClickThroughOverlayStyles(long windowHandle)
+    {
+        var hwnd = new IntPtr(windowHandle);
+        if (hwnd == IntPtr.Zero || !GestureIsWindow(hwnd))
+        {
+            return false;
+        }
+        var style = GestureGetWindowLongPtrW(hwnd, GestureGwlExStyle).ToInt64();
+        return (style & GestureOverlayRequiredExStyle) == GestureOverlayRequiredExStyle
+            && (style & GestureWsExAppWindow) == 0;
     }
 
     internal static WindowsCommandResult HideGestureOverlayWindow(long windowHandle)
@@ -87,6 +112,10 @@ internal sealed partial class WindowsPlatformAdapter
         {
             return new WindowsCommandResult(false, "Failed to hide gesture overlay.", NativeErrorCode: Marshal.GetLastPInvokeError());
         }
+        if (GestureIsWindowVisible(hwnd))
+        {
+            _ = GestureShowWindow(hwnd, GestureSwHide);
+        }
         return new WindowsCommandResult(true);
     }
 
@@ -94,11 +123,23 @@ internal sealed partial class WindowsPlatformAdapter
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GestureIsWindow(IntPtr hWnd);
 
+    [DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GestureIsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", EntryPoint = "ShowWindow")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GestureShowWindow(IntPtr hWnd, int nCmdShow);
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
     private static extern IntPtr GestureGetWindowLongPtrW(IntPtr hWnd, int nIndex);
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
     private static extern IntPtr GestureSetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", EntryPoint = "SetLayeredWindowAttributes", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GestureSetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
 
     [DllImport("user32.dll", EntryPoint = "SetWindowPos", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

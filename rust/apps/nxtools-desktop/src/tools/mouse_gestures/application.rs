@@ -59,7 +59,7 @@ pub(crate) struct MouseGesturesApplication {
     hud: Option<HudSurface>,
     hud_opening: bool,
     hud_generation: u64,
-    pending_hud: Option<(HudContent, HudPlacement)>,
+    pending_hud: Option<(Uuid, HudContent, HudPlacement)>,
     _quit_subscription: Option<Subscription>,
     clipboard: WeakEntity<ClipboardApplication>,
     quick_launch: WeakEntity<QuickLaunchApplication>,
@@ -785,24 +785,26 @@ impl MouseGesturesApplication {
         placement: HudPlacement,
         cx: &mut Context<Self>,
     ) {
+        let Some(session_id) = self.active_session else {
+            return;
+        };
         if !self.settings.enabled || self.paused {
             return;
         }
         if let Some(hud) = self.hud.as_mut() {
             self.pending_hud = None;
             let platform = Rc::clone(&self.platform);
-            hud.show_or_update(content, placement, &platform, cx);
+            hud.show_or_update(Some(session_id), content, placement, &platform, cx);
             return;
         }
-        // Always retain the freshest trail & pattern while the overlay window opens asynchronously.
-        self.pending_hud = Some((content, placement));
+        // Always retain the freshest trail & pattern bound to its owning session while opening.
+        self.pending_hud = Some((session_id, content, placement));
         if self.hud_opening {
             return;
         }
         self.hud_opening = true;
         let generation = self.hud_generation;
         let owner = cx.entity().downgrade();
-        let session = self.active_session;
         cx.defer(move |cx| {
             let opened = HudSurface::open(cx);
             let _ = owner.update(cx, |owner, cx| {
@@ -819,12 +821,18 @@ impl MouseGesturesApplication {
                 };
                 if owner.settings.enabled
                     && !owner.paused
-                    && owner.active_session == session
-                    && owner.active_session.is_some()
-                    && let Some((latest_content, latest_placement)) = owner.pending_hud.take()
+                    && let Some((pending_session, latest_content, latest_placement)) =
+                        owner.pending_hud.take()
+                    && owner.active_session == Some(pending_session)
                 {
                     let platform = Rc::clone(&owner.platform);
-                    surface.show_or_update(latest_content, latest_placement, &platform, cx);
+                    surface.show_or_update(
+                        Some(pending_session),
+                        latest_content,
+                        latest_placement,
+                        &platform,
+                        cx,
+                    );
                     owner.hud = Some(surface);
                 } else {
                     owner.pending_hud = None;

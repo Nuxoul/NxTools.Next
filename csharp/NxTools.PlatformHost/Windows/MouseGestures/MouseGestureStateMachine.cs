@@ -62,6 +62,8 @@ internal sealed class MouseGestureStateMachine(uint desktopProcessId)
 
     public bool IsActive => _state == State.Active;
     public bool IsPending => _state == State.Pending;
+    public MouseGestureTriggerButton ActiveButton => _activeButton;
+    public Guid ActiveSessionId => _state == State.Active ? _sessionId : Guid.Empty;
     public string CurrentPattern => _pattern.ToString();
 
     public MouseGestureEventPayload? Configure(MouseGestureConfigureRequest config)

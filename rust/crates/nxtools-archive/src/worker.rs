@@ -347,8 +347,8 @@ impl WorkerRequest {
                 || self.delete_source.is_some()
                 || self.limits.max_entry_bytes > crate::ResourceLimits::default().max_entry_bytes
                 || self.limits.max_output_bytes > crate::ResourceLimits::default().max_output_bytes
-                || self.limits.max_entries > 100_000
-                || self.limits.max_metadata_bytes > 128 << 20
+                || self.limits.max_entries > 1_000_000
+                || self.limits.max_metadata_bytes > 256 << 20
                 || browser.expected.validate().is_err())
         {
             return Err(io::ErrorKind::InvalidData.into());
@@ -432,9 +432,9 @@ impl WorkerRequest {
             || (self.read_contract == Some(2)) != self.read_transport.is_some()
             || self
                 .read_transport
-                .is_some_and(|transport| !(1..=64 << 20).contains(&transport.max_total_bytes))
+                .is_some_and(|transport| !(1..=256 << 20).contains(&transport.max_total_bytes))
             || self.read_contract == Some(2)
-                && (self.limits.max_entries > 100_000 || self.limits.max_metadata_bytes > 128 << 20)
+                && (self.limits.max_entries > 1_000_000 || self.limits.max_metadata_bytes > 256 << 20)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }

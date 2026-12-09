@@ -32,6 +32,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private const uint WmAppSyncKeyboardHook = 0x8002;
     private const uint GaRoot = 2;
     private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const int SmSwapButton = 23;
     private const int SmXVirtualScreen = 76;
     private const int SmYVirtualScreen = 77;
     private const int SmCxVirtualScreen = 78;
@@ -52,6 +53,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private readonly LowLevelHookProc _keyboardProc;
     private readonly Func<int, int, MouseGesturePointerTarget> _resolvePointerTarget;
     private readonly Func<bool> _isAnyModifierKeyHeld;
+    private readonly Func<MouseGestureTriggerButton, bool> _isTriggerButtonHeld;
     private readonly Func<IntPtr> _installMouseHook;
     private readonly Action<IntPtr> _uninstallMouseHook;
     private readonly TimeSpan _threadWaitBudget;
@@ -131,7 +133,12 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         uint desktopProcessId,
         Action<MouseGestureEventPayload> publish,
         IPlatformLog log)
-        : this(desktopProcessId, publish, log, resolvePointerTarget: null)
+        : this(
+            desktopProcessId,
+            publish,
+            log,
+            resolvePointerTarget: null,
+            isTriggerButtonHeld: IsTriggerButtonPhysicallyHeld)
     {
     }
 
@@ -149,7 +156,8 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         Func<IReadOnlyList<uint>>? queryWarmPids = null,
         TimeSpan? threadWaitBudget = null,
         TimeSpan? contextRefreshInterval = null,
-        TimeSpan? refreshWaitBudget = null)
+        TimeSpan? refreshWaitBudget = null,
+        Func<MouseGestureTriggerButton, bool>? isTriggerButtonHeld = null)
     {
         _stateMachine = new MouseGestureStateMachine(desktopProcessId);
         _publish = publish;
@@ -158,6 +166,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         _keyboardProc = KeyboardHookCallback;
         _resolvePointerTarget = resolvePointerTarget ?? ResolvePointerTarget;
         _isAnyModifierKeyHeld = isAnyModifierKeyHeld ?? IsAnyModifierKeyHeld;
+        _isTriggerButtonHeld = isTriggerButtonHeld ?? (_ => true);
         _installMouseHook = installMouseHook ?? (() => SetWindowsHookExW(WhMouseLl, _mouseProc, _moduleHandle, 0));
         _uninstallMouseHook = uninstallMouseHook ?? (handle => _ = UnhookWindowsHookEx(handle));
         _threadWaitBudget = threadWaitBudget ?? DefaultThreadWaitBudget;
@@ -439,6 +448,12 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         switch (msg)
         {
             case WmMouseMove:
+                if ((_stateMachine.IsPending || _stateMachine.IsActive)
+                    && !_isTriggerButtonHeld(_stateMachine.ActiveButton))
+                {
+                    var recovered = _stateMachine.Cancel("trigger_button_released", triggerButtonStillHeld: false);
+                    return new MouseGestureHookDecision(Swallow: false, Event: recovered);
+                }
                 return _stateMachine.OnMouseMove(hookStruct.Pt.X, hookStruct.Pt.Y);
             case WmLButtonDown:
                 return _stateMachine.OnCancelKeyOrButton("left_button");
@@ -541,6 +556,19 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         || (GetAsyncKeyState(0x12) & 0x8000) != 0 // VK_MENU (Alt)
         || (GetAsyncKeyState(0x5B) & 0x8000) != 0 // VK_LWIN
         || (GetAsyncKeyState(0x5C) & 0x8000) != 0; // VK_RWIN
+
+    private static bool IsTriggerButtonPhysicallyHeld(MouseGestureTriggerButton button)
+    {
+        var vk = button switch
+        {
+            MouseGestureTriggerButton.Right => GetSystemMetrics(SmSwapButton) != 0 ? 0x01 : 0x02,
+            MouseGestureTriggerButton.Middle => 0x04,
+            MouseGestureTriggerButton.X1 => 0x05,
+            MouseGestureTriggerButton.X2 => 0x06,
+            _ => 0x02
+        };
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
 
     private MouseGesturePointerTarget ResolvePointerTarget(int x, int y)
     {

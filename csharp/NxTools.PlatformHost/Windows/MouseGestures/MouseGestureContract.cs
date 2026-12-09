@@ -99,7 +99,7 @@ internal static class MouseGestureContract
     {
         foreach (var property in data.EnumerateObject())
         {
-            if (property.Name is not ("action" or "window_handle" or "x" or "y" or "width" or "height" or "visible"))
+            if (property.Name is not ("action" or "window_handle" or "x" or "y" or "width" or "height" or "visible" or "generation" or "session_id"))
             {
                 throw new InvalidDataException($"Unknown mouse gesture prepare_overlay field '{property.Name}'.");
             }
@@ -111,28 +111,35 @@ internal static class MouseGestureContract
         var width = data.GetProperty("width").GetInt32();
         var height = data.GetProperty("height").GetInt32();
         var visible = data.GetProperty("visible").GetBoolean();
+        var generation = data.TryGetProperty("generation", out var genProp) ? genProp.GetUInt64() : 0UL;
+        Guid? sessionId = null;
+        if (data.TryGetProperty("session_id", out var sessionProp) && sessionProp.ValueKind != JsonValueKind.Null)
+        {
+            sessionId = sessionProp.GetGuid();
+        }
         if (handle == 0 || width <= 0 || height <= 0)
         {
             throw new InvalidDataException("Invalid gesture overlay handle or dimensions.");
         }
-        return new MouseGesturePrepareOverlayRequest(handle, x, y, width, height, visible);
+        return new MouseGesturePrepareOverlayRequest(handle, x, y, width, height, visible, generation, sessionId);
     }
 
     private static MouseGestureHideOverlayRequest ParseHideOverlay(JsonElement data)
     {
         foreach (var property in data.EnumerateObject())
         {
-            if (property.Name is not ("action" or "window_handle"))
+            if (property.Name is not ("action" or "window_handle" or "generation"))
             {
                 throw new InvalidDataException($"Unknown mouse gesture hide_overlay field '{property.Name}'.");
             }
         }
         var handle = data.GetProperty("window_handle").GetInt64();
+        var generation = data.TryGetProperty("generation", out var genProp) ? genProp.GetUInt64() : 0UL;
         if (handle == 0)
         {
             throw new InvalidDataException("Invalid gesture overlay handle.");
         }
-        return new MouseGestureHideOverlayRequest(handle);
+        return new MouseGestureHideOverlayRequest(handle, generation);
     }
 
     private static MouseGestureExecuteRequest ParseExecute(JsonElement data)
@@ -310,9 +317,13 @@ internal sealed record MouseGesturePrepareOverlayRequest(
     int Y,
     int Width,
     int Height,
-    bool Visible);
+    bool Visible,
+    ulong Generation = 0,
+    Guid? SessionId = null);
 
-internal sealed record MouseGestureHideOverlayRequest(long WindowHandle);
+internal sealed record MouseGestureHideOverlayRequest(
+    long WindowHandle,
+    ulong Generation = 0);
 
 internal enum MouseGestureWindowOperationKind
 {

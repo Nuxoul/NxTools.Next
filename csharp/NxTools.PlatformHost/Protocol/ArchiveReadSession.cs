@@ -82,7 +82,8 @@ internal sealed class ArchiveReadSession : IAsyncDisposable
             var limits = state.Limits;
             var accepted = runner.Start(new(command.OperationId, command.Action, command.Path!, (int)command.Codepage,
                 new ArchiveAdmittedLimits(limits.MaxEntries, limits.MaxMetadataBytes, limits.MaxWorkingBytes,
-                    limits.MaxEntryBytes, limits.MaxOutputBytes), ReadContract: (int)command.Version,
+                    limits.MaxEntryBytes, limits.MaxOutputBytes), TimeoutMs: command.Version == 2 ? 120000 : 30000,
+                    ReadContract: (int)command.Version,
                     ReadTransport: command.Version == 2 ? new(limits.MaxTransportBytes, limits.BrowserContext) : null, PasswordInteraction: state.BrowserInteraction));
             return ArchiveReadWire.Result(new(accepted, accepted ? null : state.Failure ?? "io_failure"));
         }

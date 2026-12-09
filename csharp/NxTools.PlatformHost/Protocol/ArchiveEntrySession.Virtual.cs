@@ -86,8 +86,8 @@ internal sealed partial class ArchiveEntrySession
             }
             var command = first.Command with { OperationId = context.Operation };
             runner.Start(new(context.Operation, "extract", command.Path!, (int)command.Codepage,
-                new ArchiveAdmittedLimits(100000, 134217728, 67108864, MaterializeEntryLimit, MaterializeOutputLimit),
-                OutputRoot: demand.OutputRoot, ExtractOptions: new(command.CopyMotw ?? true), ActiveTemporarySource: true,
+                new ArchiveAdmittedLimits(1000000, 268435456, 536870912, MaterializeEntryLimit, MaterializeOutputLimit),
+                TimeoutMs: 120000, OutputRoot: demand.OutputRoot, ExtractOptions: new(command.CopyMotw ?? true), ActiveTemporarySource: true,
                 BrowserEntry: command, DragMaterialization: new(context.Plan.Members, demand)), browserPassword: password);
             lock (gate) if (stopped || context.Cancelled) runner.Cancel(context.Operation);
         } catch (ArchiveOutputException failure) { lock (gate) CompleteVirtualRejected(context, ArchiveReadSession.Map(failure.Stage), failure.NativeCode); }

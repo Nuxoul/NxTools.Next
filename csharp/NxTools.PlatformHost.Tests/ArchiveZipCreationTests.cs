@@ -279,4 +279,137 @@ internal static class ArchiveZipCreationTests
         Require(oracle.ExitCode == 0 && (await stderr).Length == 0 && (await stdout).Contains("verified_entries", StringComparison.Ordinal), "independent streaming ZIP64 exact hash");
         Require(Directory.GetFiles(output.FullName, ".nxpart-*").Length == 0, "large partial leak");
     });
+
+    public static Task InUseSourcesSharedReadFallback()
+    {
+        var owned = Directory.CreateTempSubdirectory("archive-inuse-source-");
+        try
+        {
+            var source = Directory.CreateDirectory(Path.Combine(owned.FullName, "source"));
+            var output = Directory.CreateDirectory(Path.Combine(owned.FullName, "output"));
+            var rwFile = Path.Combine(source.FullName, "open-rw.db");
+            var writeShareReadFile = Path.Combine(source.FullName, "writer-log.txt");
+            var shareAllFile = Path.Combine(source.FullName, "shared-all.dat");
+            var idleFile = Path.Combine(source.FullName, "idle.bin");
+            var rwPayload = Encoding.UTF8.GetBytes("sqlite-or-office-in-use-payload");
+            var logPayload = Encoding.UTF8.GetBytes("initial-log-line\n");
+            var allPayload = Encoding.UTF8.GetBytes("shared-delete-payload");
+            var idlePayload = Encoding.UTF8.GetBytes("idle-strict-payload");
+            File.WriteAllBytes(rwFile, rwPayload);
+            File.WriteAllBytes(writeShareReadFile, logPayload);
+            File.WriteAllBytes(shareAllFile, allPayload);
+            File.WriteAllBytes(idleFile, idlePayload);
+
+            // Hold real Windows write handles matching Bandizip / 7-Zip -ssw in-use scenarios.
+            using var rwHolder = new FileStream(rwFile, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            using var logHolder = new FileStream(writeShareReadFile, FileMode.Open, FileAccess.Write, FileShare.Read);
+            using var allHolder = new FileStream(shareAllFile, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+
+            // ArchiveSourceLease keeps strict refusal for default reads/extracts, while creation allows shared fallback.
+            try
+            {
+                using var strictLease = ArchiveSourceLease.Open(rwFile, allowSharedRead: false);
+                throw new InvalidOperationException("strict ArchiveSourceLease must still refuse writable source");
+            }
+            catch (ArchiveOutputException failure) { Require(failure.NativeCode == 32, "strict lease error 32"); }
+            using (var creationLease = ArchiveSourceLease.Open(rwFile, allowSharedRead: true))
+            {
+                Require(!string.IsNullOrEmpty(creationLease.ActivityIdentity), "creation lease acquires in-use file");
+            }
+
+            var operation = Guid.NewGuid();
+            using var sources = ArchiveCreationSources.Open(new[] { source.FullName }, output.FullName, "inuse.zip", 16, 1048576, 1048576, 1048576);
+            System.Text.Json.JsonElement Call(string action, Guid? token = null, ulong? offset = null, int? length = null) =>
+                System.Text.Json.JsonSerializer.SerializeToElement(sources.Execute(operation,
+                    System.Text.Json.JsonSerializer.SerializeToElement(new { call_id = Guid.NewGuid(), action, token, offset, length })));
+
+            var roots = Call("source_roots");
+            using var rootDoc = System.Text.Json.JsonDocument.Parse(roots.GetProperty("read_data").GetString()!);
+            var rootId = rootDoc.RootElement[0].GetProperty("id").GetGuid();
+            var children = new Dictionary<string, (Guid Id, ulong Size)>(StringComparer.OrdinalIgnoreCase);
+            for (ulong index = 0; ; index++)
+            {
+                var next = Call("source_next", rootId, index);
+                Require(next.GetProperty("success").GetBoolean(), $"source_next[{index}] failed: {next}");
+                var json = next.GetProperty("read_data").GetString()!;
+                if (json == "null") break;
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                children[doc.RootElement.GetProperty("name").GetString()!] = (
+                    doc.RootElement.GetProperty("id").GetGuid(),
+                    doc.RootElement.GetProperty("size").GetUInt64());
+            }
+            Require(children.Count == 4, $"expected all 4 files (3 in-use + 1 idle), got {children.Count}");
+            Require(sources.SharedReadFiles == 3, $"expected 3 shared-read files, got {sources.SharedReadFiles}");
+
+            foreach (var (name, expectedBytes) in new[] { ("open-rw.db", rwPayload), ("shared-all.dat", allPayload) })
+            {
+                var (id, size) = children[name];
+                Require(size == (ulong)expectedBytes.Length, $"{name} size matches");
+                Require(Call("source_open", id).GetProperty("success").GetBoolean(), $"open {name}");
+                var read = Call("source_read", id, 0, expectedBytes.Length);
+                Require(read.GetProperty("success").GetBoolean(), $"read {name}");
+                Require(Convert.FromBase64String(read.GetProperty("read_data").GetString()!).SequenceEqual(expectedBytes), $"{name} exact bytes");
+                Require(Call("source_close", id).GetProperty("success").GetBoolean(), $"close {name}");
+                Require(Call("source_check", id).GetProperty("success").GetBoolean(), $"check {name}");
+            }
+
+            // Actively appended in-use file: appending bytes after open still reads planned prefix cleanly.
+            var (logId, logSize) = children["writer-log.txt"];
+            Require(logSize == (ulong)logPayload.Length, "log planned size");
+            Require(Call("source_open", logId).GetProperty("success").GetBoolean(), "open active log");
+            logHolder.Seek(0, SeekOrigin.End);
+            logHolder.Write("appended-during-compress\n"u8);
+            logHolder.Flush(true);
+            var logRead = Call("source_read", logId, 0, logPayload.Length);
+            Require(logRead.GetProperty("success").GetBoolean(), "read active appended log");
+            Require(Convert.FromBase64String(logRead.GetProperty("read_data").GetString()!).SequenceEqual(logPayload), "planned prefix bytes preserved");
+            Require(Call("source_close", logId).GetProperty("success").GetBoolean(), "close active appended log");
+            Require(Call("source_check", logId).GetProperty("success").GetBoolean(), "check active appended log");
+
+            // Truncating an in-use file below its planned size must still fail cleanly with source_changed.
+            logHolder.SetLength(2);
+            logHolder.Flush(true);
+            var truncatedCheck = Call("source_check", logId);
+            Require(!truncatedCheck.GetProperty("success").GetBoolean()
+                && truncatedCheck.GetProperty("error_code").GetString() == "source_changed",
+                "truncated in-use file must fail with source_changed");
+
+            // Idle (not locked) file retains strict write refusal while active.
+            var (idleId, _) = children["idle.bin"];
+            Require(Call("source_open", idleId).GetProperty("success").GetBoolean(), "open idle file");
+            try
+            {
+                using var writer = new FileStream(idleFile, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                throw new InvalidOperationException("idle file must stay write-protected while read");
+            }
+            catch (IOException) { }
+            Require(Call("source_close", idleId).GetProperty("success").GetBoolean(), "close idle file");
+            return Task.CompletedTask;
+        }
+        finally { owned.Delete(true); }
+    }
+
+    public static Task InUseFileZipCreation() => WithWorker(async owned => {
+        var source = Directory.CreateDirectory(Path.Combine(owned.FullName, "active-app"));
+        var lockedFile = Path.Combine(source.FullName, "state.db");
+        var expected = Encoding.UTF8.GetBytes("active-process-open-for-writing-content-1234567890");
+        File.WriteAllBytes(lockedFile, expected);
+        var output = Directory.CreateDirectory(Path.Combine(owned.FullName, "output"));
+        using var holder = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        var events = new ConcurrentQueue<ArchiveWorkerEvent>();
+        using var runner = ArchiveWorkerRunner.ForPackage(events.Enqueue);
+        Require(runner.Start(new(Guid.NewGuid(), "create_zip", source.FullName, 0, new { max_entries = 100 },
+            OutputRoot: output.FullName, CreateName: "inuse.zip", CompressionLevel: "normal")), "in-use ZIP admission");
+        var terminal = await Finish(runner, events);
+        Require(terminal.Category == "success" && terminal.FilesCommitted == 1 && terminal.CommitState == "Committed" && terminal.CleanupComplete,
+            "in-use ZIP create terminal: " + terminal.Category);
+        using var archive = ZipFile.OpenRead(Path.Combine(output.FullName, "inuse.zip"));
+        var entry = archive.GetEntry("active-app/state.db");
+        Require(entry is not null, "in-use entry present in ZIP");
+        using var stream = entry!.Open();
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms);
+        Require(ms.ToArray().SequenceEqual(expected), "in-use entry exact bytes");
+        Require(Directory.GetFiles(output.FullName, ".nxpart-*").Length == 0, "in-use ZIP partial leak");
+    });
 }

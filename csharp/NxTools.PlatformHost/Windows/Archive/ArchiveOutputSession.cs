@@ -857,7 +857,7 @@ internal static partial class OutputNative
     internal static SafeFileHandle Open(SafeFileHandle? parent, string name, bool directory, bool create = false,
         bool exclusive = false, bool readOnly = false, bool anyKind = false, bool metadataCleanup = false, bool zoneStream = false, bool retireDirectory = false,bool requireWrite=false, Action? createdCheckpoint=null, bool reclamationWrite=false,
         Func<int, IntPtr>? nativeAllocate = null, Action<IntPtr>? nativeFree = null, bool directCreate = false,
-        OpenObservation? observation = null)
+        OpenObservation? observation = null, bool sharedRead = false)
     {
         var bytes = Encoding.Unicode.GetBytes(name);
         if (bytes.Length > ushort.MaxValue - 2) throw new ArchiveOutputException("invalid_component");
@@ -880,7 +880,7 @@ internal static partial class OutputNative
             var access = reclamationWrite ? 0x100183u : zoneStream ? readOnly ? 0x100081u : 0x100183u : directory ? 0x100081u | (create ? 0x102u : 0u) | (requireWrite ? 0x6u : 0u) | (retireDirectory ? 0x10000u : 0u) : readOnly ? 0x100081u : metadataCleanup ? 0x110181u : 0x110183u;
             var createStarted = observation is null ? 0 : Stopwatch.GetTimestamp();
             var status = NtCreateFile(out var handle, access, ref attrs,
-                out _, IntPtr.Zero, 0x80, directCreate ? 7u : reclamationWrite ? 1u : zoneStream ? readOnly && !metadataCleanup ? 1u : 7u : directory ? 3u : readOnly ? 1u : 0u,
+                out _, IntPtr.Zero, 0x80, directCreate ? 7u : reclamationWrite ? 1u : zoneStream ? readOnly && !metadataCleanup ? 1u : 7u : sharedRead && readOnly ? 7u : directory ? 3u : readOnly ? 1u : 0u,
                 exclusive ? 2u : create ? 3u : 1u, options | (directory ? 0x1u : anyKind ? 0u : 0x40u),
                 IntPtr.Zero, 0);
             if (observation is not null) Interlocked.Add(ref observation.CreateTicks, Stopwatch.GetTimestamp() - createStarted);

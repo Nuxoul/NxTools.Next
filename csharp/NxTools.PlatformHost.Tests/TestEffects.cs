@@ -18,6 +18,7 @@ internal static class TestEffects
         "MouseGestureTests.EscapeAndLeftClickCancelSuppressTrailingRightUp",
         "MouseGestureTests.StrictWireAndVirtualKeyMapping",
         "MouseGestureTests.VirtualDesktopReplayMappingAsyncContextCacheAndOnDemandKeyboardHook",
+        "MouseGestureTests.OverlayClickThroughOrderingLostButtonUpAndStopAutoHide",
         // Owned temp directory and injected window validation only; recycle disabled in fixture so Recycle Bin stays untouched.
         "DesktopItemActionTests.RenameAndDeleteRoundtripAndAuth",
         // Hidden self-owned HWNDs, owned pipe/reader and injected topology clock; no hooks/input/product startup.
@@ -422,6 +423,8 @@ internal static class TestEffects
         "ArchiveZipCreationTests.NativeSourceLimitsAndReparse",
         "ArchiveZipCreationTests.DiagnosticsAndOptions",
         "ArchiveZipCreationTests.LargeZip64Streaming",
+        "ArchiveZipCreationTests.InUseSourcesSharedReadFallback",
+        "ArchiveZipCreationTests.InUseFileZipCreation",
         "ArchiveAdmissionTests.SourceElements",
         "ArchiveAdmissionTests.SourceCount",
         "ArchiveAdmissionTests.SourceClear",

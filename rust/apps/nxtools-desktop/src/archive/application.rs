@@ -890,10 +890,11 @@ impl ArchiveApplication {
             path: Some(slot.path.to_string_lossy().into_owned()),
             codepage,
             limits: Some(ArchiveReadLimits {
-                max_entries: 100_000,
-                max_metadata_bytes: 128 << 20,
-                max_retained_bytes: 64 << 20,
-                max_transport_bytes: 64 << 20,
+                max_entries: 1_000_000,
+                max_metadata_bytes: 256 << 20,
+                max_working_bytes: 512 << 20,
+                max_retained_bytes: 256 << 20,
+                max_transport_bytes: 256 << 20,
                 ack_timeout_ms: 10000,
                 browser_context: true,
                 ..Default::default()

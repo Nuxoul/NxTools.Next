@@ -107,8 +107,8 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
             if (pending.Command.Action == "authorize") {
                 var authorize = pending.Command;
                 runner.Start(new(authorize.OperationId, "test", authorize.Path!, (int)authorize.Codepage,
-                    new ArchiveAdmittedLimits(100000, 134217728, 67108864, MaterializeEntryLimit, MaterializeOutputLimit),
-                    PasswordInteraction: true, BrowserAuthorize: authorize.Browser));
+                    new ArchiveAdmittedLimits(1000000, 268435456, 536870912, MaterializeEntryLimit, MaterializeOutputLimit),
+                    TimeoutMs: 120000, PasswordInteraction: true, BrowserAuthorize: authorize.Browser));
                 lock (gate) { if (stopped || pending.Cancelled) runner.Cancel(authorize.OperationId); }
                 return;
             }
@@ -119,7 +119,7 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
             }
             lock (gate) pending.Lease = lease;
             var command = pending.Command;
-            var timeoutMs = pending.Command.Action is "preview" or "preview_text" ? (int)(pending.Command.PreviewOptions?.TimeoutMs ?? 30000) : 30000;
+            var timeoutMs = pending.Command.Action is "preview" or "preview_text" ? (int)(pending.Command.PreviewOptions?.TimeoutMs ?? 30000) : 120000;
             // Keep the private worker's original shape/schema. Pending retains preview purpose/options.
             if (command.Action is "preview" or "preview_text") command = command with { Action = "materialize", PreviewOptions = null };
             byte[]? password = null;
@@ -132,7 +132,7 @@ internal sealed partial class ArchiveEntrySession : IAsyncDisposable
                     }
                 }
                 runner.Start(new(command.OperationId, "extract", command.Path!, (int)command.Codepage,
-                    new ArchiveAdmittedLimits(100000, 134217728, 67108864, Math.Min(pending.OutputLimit,MaterializeEntryLimit), pending.OutputLimit), TimeoutMs: timeoutMs,
+                    new ArchiveAdmittedLimits(1000000, 268435456, 536870912, Math.Min(pending.OutputLimit,MaterializeEntryLimit), pending.OutputLimit), TimeoutMs: timeoutMs,
                     OutputRoot: Path.Combine(lease.Root, "files"), ExtractOptions: new(command.CopyMotw ?? true), ActiveTemporarySource: true,
                     BrowserEntry: command, PasswordInteraction: command.PasswordInteraction), browserPassword: password);
             } finally { if (password is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(password); }

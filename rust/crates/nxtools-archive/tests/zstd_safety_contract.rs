@@ -348,3 +348,36 @@ fn zstd_empty_single_segment_declared_size_and_skippable_only_have_explicit_cont
         assert!(output.partials.is_empty());
     }
 }
+
+#[test]
+fn zstd_many_blocks_exceeding_max_entries_admitted_without_metadata_exhaustion() {
+    let owned = tempfile::tempdir().expect("owned multi-block zstd");
+    // One RFC 8878 Zstd frame containing 200 raw blocks (more blocks than max_entries = 16).
+    let mut bytes = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00]; // FHD=0, Window=1KiB
+    for i in 0..200u32 {
+        let last = u32::from(i == 199);
+        // Block_Type = 0 (Raw_Block), Block_Size = 4
+        let header = (4u32 << 3) | last;
+        bytes.extend_from_slice(&header.to_le_bytes()[..3]);
+        bytes.extend_from_slice(b"abcd");
+    }
+    let path = owned.path().join("many-blocks.zst");
+    std::fs::write(&path, &bytes).expect("write zstd");
+
+    let engine = ArchiveEngine::with_limits(ResourceLimits {
+        max_entries: 16,
+        max_metadata_bytes: 4096,
+        max_entry_bytes: 4096,
+        max_output_bytes: 4096,
+        max_working_bytes: 64 << 20,
+    });
+    let control = OperationControl::default();
+    let snapshot = engine
+        .open(OpenRequest::new(&path), &control)
+        .expect("single-frame multi-block zstd must not fail max_entries");
+    assert_eq!(snapshot.format(), ArchiveFormat::Zstd);
+    let outcome = engine
+        .execute(ArchiveRequest::test(snapshot), &control)
+        .expect("test multi-block zstd");
+    assert_eq!(outcome.bytes_verified(), 800);
+}

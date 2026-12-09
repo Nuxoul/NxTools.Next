@@ -130,6 +130,9 @@ impl SourceSet {
     pub(crate) fn primary(&self) -> &Path {
         &self.paths[0]
     }
+    pub(crate) fn paths(&self) -> &[std::path::PathBuf] {
+        &self.paths
+    }
     pub(crate) fn verify(&self, control: &OperationControl) -> Result<()> {
         if self.paths.len() == 1 && control.source_protected(&self.paths[0]) {
             control.checkpoint()?;

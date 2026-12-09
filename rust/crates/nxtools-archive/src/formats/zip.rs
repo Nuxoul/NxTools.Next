@@ -142,11 +142,14 @@ fn directory_candidate(
     if offset.checked_add(size) != Some(directory_end) || count > size / 46 {
         return Err(ArchiveError::CorruptArchive);
     }
-    // Retained entry/map capacities and names; projection nodes are charged before allocation.
+    // Retained entry/map capacities and variable name/extra bytes (excluding the 46-byte fixed
+    // central header already covered by the per-entry cost); projection nodes are charged later.
+    let variable_bytes = size.saturating_sub(count.saturating_mul(46));
     let estimate = count
         .checked_mul(384)
         .and_then(|fixed| {
-            size.checked_mul(8)
+            variable_bytes
+                .checked_mul(4)
                 .and_then(|variable| fixed.checked_add(variable))
         })
         .and_then(|estimate| estimate.checked_add((eocd.len() as u64 - 22).saturating_mul(4)))

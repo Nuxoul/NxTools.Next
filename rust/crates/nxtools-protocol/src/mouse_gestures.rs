@@ -75,6 +75,10 @@ pub struct MouseGestureOverlayCommand {
     pub width: i32,
     pub height: i32,
     pub visible: bool,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
 }
 
 impl MouseGestureOverlayCommand {
@@ -87,6 +91,8 @@ impl MouseGestureOverlayCommand {
 #[serde(deny_unknown_fields)]
 pub struct MouseGestureHideOverlayCommand {
     pub window_handle: i64,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +232,7 @@ mod tests {
         let decoded = Envelope::decode_line(&line).expect("decode execute");
         assert_eq!(decoded, env);
 
+        let overlay_session = Uuid::new_v4();
         let overlay = MouseGestureOverlayCommand {
             window_handle: 0x9999,
             x: 0,
@@ -233,6 +240,8 @@ mod tests {
             width: 1920,
             height: 1040,
             visible: true,
+            generation: 1,
+            session_id: Some(overlay_session),
         };
         assert!(overlay.is_valid());
         let env = Envelope::new(Message::PlatformCommand(PlatformCommand::MouseGestures(
@@ -243,6 +252,7 @@ mod tests {
 
         let hide = MouseGestureHideOverlayCommand {
             window_handle: 0x9999,
+            generation: 2,
         };
         let env = Envelope::new(Message::PlatformCommand(PlatformCommand::MouseGestures(
             MouseGestureCommand::HideOverlay(hide),

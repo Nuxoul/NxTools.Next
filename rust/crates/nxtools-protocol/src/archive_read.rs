@@ -207,15 +207,15 @@ impl ArchiveReadLimits {
     }
     pub fn validate_for(&self, version: u32) -> Result<(), ArchiveReadError> {
         let large = version == ARCHIVE_READ_LARGE_VERSION;
-        if !(1..=if large { 100_000 } else { 4096 }).contains(&self.max_entries)
-            || !(1..=if large { 128 << 20 } else { 4 << 20 }).contains(&self.max_metadata_bytes)
+        if !(1..=if large { 1_000_000 } else { 4096 }).contains(&self.max_entries)
+            || !(1..=if large { 256 << 20 } else { 4 << 20 }).contains(&self.max_metadata_bytes)
             || !(64 << 20..=512 << 20).contains(&self.max_working_bytes)
             || self.max_entry_bytes == 0
             || self.max_output_bytes == 0
             || !large && self.browser_context
-            || !(1..=if large { 64 << 20 } else { 4 << 20 }).contains(&self.max_retained_bytes)
+            || !(1..=if large { 256 << 20 } else { 4 << 20 }).contains(&self.max_retained_bytes)
             || if large {
-                !(1..=64 << 20).contains(&self.max_transport_bytes)
+                !(1..=256 << 20).contains(&self.max_transport_bytes)
             } else {
                 self.max_transport_bytes != ARCHIVE_READ_TRANSPORT_BYTES
             }
@@ -507,17 +507,18 @@ mod large_tests {
                 .is_none()
         );
         let large = ArchiveReadLimits {
-            max_entries: 100000,
-            max_metadata_bytes: 128 << 20,
-            max_retained_bytes: 64 << 20,
-            max_transport_bytes: 64 << 20,
+            max_entries: 1_000_000,
+            max_metadata_bytes: 256 << 20,
+            max_working_bytes: 512 << 20,
+            max_retained_bytes: 256 << 20,
+            max_transport_bytes: 256 << 20,
             ..defaults
         };
         assert_eq!(large.validate_for(2), Ok(()));
         assert_eq!(large.validate(), Err(ArchiveReadError::InvalidRequest));
         for invalid in [
             ArchiveReadLimits {
-                max_entries: 100001,
+                max_entries: 1_000_001,
                 ..large
             },
             ArchiveReadLimits {
@@ -525,15 +526,15 @@ mod large_tests {
                 ..large
             },
             ArchiveReadLimits {
-                max_transport_bytes: (64 << 20) + 1,
+                max_transport_bytes: (256 << 20) + 1,
                 ..large
             },
             ArchiveReadLimits {
-                max_retained_bytes: (64 << 20) + 1,
+                max_retained_bytes: (256 << 20) + 1,
                 ..large
             },
             ArchiveReadLimits {
-                max_metadata_bytes: (128 << 20) + 1,
+                max_metadata_bytes: (256 << 20) + 1,
                 ..large
             },
         ] {

@@ -277,6 +277,7 @@ pub(crate) struct HudSurface {
     pub hwnd: i64,
     pub visible: bool,
     pub last_bounds: Option<(i32, i32, i32, i32)>,
+    pub overlay_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -339,6 +340,7 @@ impl HudSurface {
                 hwnd,
                 visible: false,
                 last_bounds: None,
+                overlay_generation: 0,
             }),
             (Ok(window), _) => {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -350,6 +352,7 @@ impl HudSurface {
 
     pub(crate) fn show_or_update(
         &mut self,
+        session_id: Option<uuid::Uuid>,
         content: HudContent,
         placement: HudPlacement,
         platform: &PlatformBridge,
@@ -366,6 +369,7 @@ impl HudSurface {
         if self.visible && self.last_bounds == Some(bounds) {
             return;
         }
+        self.overlay_generation = self.overlay_generation.wrapping_add(1).max(1);
         let (x, y, width, height) = bounds;
         let _ = platform.send_command(PlatformCommand::MouseGestures(
             MouseGestureCommand::PrepareOverlay(MouseGestureOverlayCommand {
@@ -375,6 +379,8 @@ impl HudSurface {
                 width,
                 height,
                 visible: true,
+                generation: self.overlay_generation,
+                session_id,
             }),
         ));
         self.visible = true;
@@ -387,18 +393,23 @@ impl HudSurface {
             return;
         }
         self.visible = false;
+        self.overlay_generation = self.overlay_generation.wrapping_add(1).max(1);
         let _ = platform.send_command(PlatformCommand::MouseGestures(
             MouseGestureCommand::HideOverlay(MouseGestureHideOverlayCommand {
                 window_handle: self.hwnd,
+                generation: self.overlay_generation,
             }),
         ));
     }
 
-    pub(crate) fn destroy(self, platform: &PlatformBridge, cx: &mut App) {
+    pub(crate) fn destroy(mut self, platform: &PlatformBridge, cx: &mut App) {
         if self.visible {
+            self.visible = false;
+            self.overlay_generation = self.overlay_generation.wrapping_add(1).max(1);
             let _ = platform.send_command(PlatformCommand::MouseGestures(
                 MouseGestureCommand::HideOverlay(MouseGestureHideOverlayCommand {
                     window_handle: self.hwnd,
+                    generation: self.overlay_generation,
                 }),
             ));
         }

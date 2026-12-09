@@ -58,6 +58,7 @@ internal sealed class ArchiveCreationSources : IDisposable
         internal required long Modified { get; init; }
         internal required long ChangeTime { get; init; }
         internal required ushort[]? DosModified { get; init; }
+        internal bool SharedRead { get; set; }
     }
 
     private sealed class RootState(string path, SourceRecord record, List<SafeFileHandle> handles) : IDisposable
@@ -140,6 +141,7 @@ internal sealed class ArchiveCreationSources : IDisposable
     internal long PayloadReadCalls { get; private set; }
     internal long PayloadReadBytes { get; private set; }
     internal long PayloadConversionInputBytes { get; private set; }
+    internal int SharedReadFiles { get; private set; }
 
     private ArchiveCreationSources(ulong maxEntries, ulong maxMetadata, ulong maxEntryBytes, ulong maxTotalBytes)
     {
@@ -368,13 +370,15 @@ internal sealed class ArchiveCreationSources : IDisposable
 
             Snapshot snapshot;
             bool directory;
-            using (var handle = OpenUnknownRelative(state.Chain.TargetHandle, name, observed: true, out directory))
-                snapshot = CaptureSnapshot(handle, directory, observed: true);
+            bool sharedRead;
+            using (var handle = OpenUnknownRelative(state.Chain.TargetHandle, name, observed: true, out directory, out sharedRead))
+                snapshot = CaptureSnapshot(handle, directory, observed: true, allowConcurrentWrite: sharedRead);
 
             if (!directory)
             {
                 ReserveObservedBytes(snapshot.Size);
                 reservedBytes = snapshot.Size;
+                if (sharedRead) SharedReadFiles++;
             }
 
             var child = new SourceRecord
@@ -392,6 +396,7 @@ internal sealed class ArchiveCreationSources : IDisposable
                 Modified = snapshot.Modified,
                 ChangeTime = snapshot.ChangeTime,
                 DosModified = snapshot.DosModified,
+                SharedRead = sharedRead,
             };
             records.Add(child.Id, child);
             recordReserved = false;
@@ -547,7 +552,12 @@ internal sealed class ArchiveCreationSources : IDisposable
             var lineage = DescendantLineage(record, root.Record);
             if (lineage.Count == 0)
             {
-                var duplicate = OpenRelative(root.Handles[^2], record.Name, record.Directory, observed: true);
+                var duplicate = OpenRelative(root.Handles[^2], record.Name, record.Directory, observed: true, out var duplicateShared);
+                if (duplicateShared && !record.Directory && !record.SharedRead)
+                {
+                    record.SharedRead = true;
+                    SharedReadFiles++;
+                }
                 try { VerifyRecord(record, duplicate); }
                 catch { duplicate.Dispose(); throw; }
                 chain.Nodes.Add(new HeldNode(record, duplicate, owned: true));
@@ -558,7 +568,12 @@ internal sealed class ArchiveCreationSources : IDisposable
             var parent = root.RootHandle;
             foreach (var item in lineage)
             {
-                var handle = OpenRelative(parent, item.Name, item.Directory, observed: true);
+                var handle = OpenRelative(parent, item.Name, item.Directory, observed: true, out var itemShared);
+                if (itemShared && !item.Directory && !item.SharedRead)
+                {
+                    item.SharedRead = true;
+                    SharedReadFiles++;
+                }
                 try { VerifyRecord(item, handle); }
                 catch { handle.Dispose(); throw; }
                 chain.Nodes.Add(new HeldNode(item, handle, owned: true));
@@ -589,13 +604,13 @@ internal sealed class ArchiveCreationSources : IDisposable
         return lineage;
     }
 
-    private static SafeFileHandle OpenUnknownRelative(SafeFileHandle parent, string name, bool observed, out bool directory)
+    private static SafeFileHandle OpenUnknownRelative(SafeFileHandle parent, string name, bool observed, out bool directory, out bool sharedRead)
     {
-        // FILE_DIRECTORY_FILE identifies a regular file with ERROR_DIRECTORY(267). Never
-        // interpret denied/busy/reparse as a reason to retry with weaker protection.
-        try { var handle = OpenRelative(parent, name, directory: true, observed); directory = true; return handle; }
+        // FILE_DIRECTORY_FILE identifies a regular file with ERROR_DIRECTORY(267).
+        // Shared-read fallback happens only inside OpenRelative on ERROR_SHARING_VIOLATION(32).
+        try { var handle = OpenRelative(parent, name, directory: true, observed, out sharedRead); directory = true; return handle; }
         catch (ArchiveOutputException failure) when (failure.NativeCode == 267) {
-            var handle = OpenRelative(parent, name, directory: false, observed); directory = false; return handle;
+            var handle = OpenRelative(parent, name, directory: false, observed, out sharedRead); directory = false; return handle;
         }
     }
 
@@ -606,6 +621,7 @@ internal sealed class ArchiveCreationSources : IDisposable
         ReserveRecord(reservation);
         var recordReserved = true;
         ulong reservedBytes = 0;
+        var rootSharedRead = false;
         var handles = new List<SafeFileHandle>(parts.Length + 1);
         try
         {
@@ -614,17 +630,18 @@ internal sealed class ArchiveCreationSources : IDisposable
             for (var index = 0; index < parts.Length; index++)
             {
                 handles.Add(index == parts.Length - 1
-                    ? OpenUnknownRelative(handles[^1], parts[index], observed: false, out _)
+                    ? OpenUnknownRelative(handles[^1], parts[index], observed: false, out _, out rootSharedRead)
                     : OpenRelative(handles[^1], parts[index], directory: true, observed: false));
             }
 
             var finalDirectory = (ReadBasicInfo(handles[^1], observed: false).FileAttributes &
                 (uint)FileAttributes.Directory) != 0;
-            var snapshot = CaptureSnapshot(handles[^1], finalDirectory, observed: false);
+            var snapshot = CaptureSnapshot(handles[^1], finalDirectory, observed: false, allowConcurrentWrite: rootSharedRead);
             if (!finalDirectory)
             {
                 ReserveObservedBytes(snapshot.Size);
                 reservedBytes = snapshot.Size;
+                if (rootSharedRead) SharedReadFiles++;
             }
 
             var record = new SourceRecord
@@ -642,6 +659,7 @@ internal sealed class ArchiveCreationSources : IDisposable
                 Modified = snapshot.Modified,
                 ChangeTime = snapshot.ChangeTime,
                 DosModified = snapshot.DosModified,
+                SharedRead = rootSharedRead,
             };
             var rootIdentity = new FileIdentity(snapshot.Volume, snapshot.IdLow, snapshot.IdHigh);
             var chainIdentities = new FileIdentity[handles.Count - 1];
@@ -687,7 +705,7 @@ internal sealed class ArchiveCreationSources : IDisposable
         RevalidateRoots();
         if (roots.Any(root => root.Record.Directory)) return [];
         return roots.Select(root => new ArchiveRecycleSource(root.Record.Id, () => {
-            CheckOpen(); VerifyRecord(root.Record, root.RootHandle);
+            CheckOpen(); VerifyRecord(root.Record, root.RootHandle, requireStrict: true);
         })).ToArray();
     }
 
@@ -754,7 +772,7 @@ internal sealed class ArchiveCreationSources : IDisposable
         }
     }
 
-    private Snapshot CaptureSnapshot(SafeFileHandle handle, bool directory, bool observed)
+    private Snapshot CaptureSnapshot(SafeFileHandle handle, bool directory, bool observed, bool allowConcurrentWrite = false)
     {
         try
         {
@@ -764,8 +782,9 @@ internal sealed class ArchiveCreationSources : IDisposable
             var identity = OutputNative.Identity(handle);
             var after = ReadBasicInfo(handle, observed);
             ValidateBasicKind(after, directory, observed);
-            if (before.LastWriteTime != after.LastWriteTime || before.ChangeTime != after.ChangeTime ||
-                before.FileAttributes != after.FileAttributes || identity.Modified != after.LastWriteTime || identity.Size < 0)
+            if (identity.Size < 0 || (!allowConcurrentWrite && (before.LastWriteTime != after.LastWriteTime ||
+                before.ChangeTime != after.ChangeTime || before.FileAttributes != after.FileAttributes ||
+                identity.Modified != after.LastWriteTime)))
                 throw new ArchiveOutputException("source_changed");
             return new Snapshot(identity.Volume, identity.IdLow, identity.IdHigh, (ulong)identity.Size,
                 identity.Modified, after.ChangeTime, DosTime(identity.Modified));
@@ -776,11 +795,21 @@ internal sealed class ArchiveCreationSources : IDisposable
         }
     }
 
-    private void VerifyRecord(SourceRecord record, SafeFileHandle handle)
+    private void VerifyRecord(SourceRecord record, SafeFileHandle handle, bool requireStrict = false)
     {
-        var current = CaptureSnapshot(handle, record.Directory, observed: true);
-        if (record.Volume != current.Volume || record.IdLow != current.IdLow || record.IdHigh != current.IdHigh ||
-            record.Size != current.Size || record.Modified != current.Modified || record.ChangeTime != current.ChangeTime)
+        var allowConcurrentWrite = record.SharedRead && !requireStrict;
+        var current = CaptureSnapshot(handle, record.Directory, observed: true, allowConcurrentWrite);
+        if (record.Volume != current.Volume || record.IdLow != current.IdLow || record.IdHigh != current.IdHigh)
+            throw new ArchiveOutputException("source_changed");
+        if (allowConcurrentWrite)
+        {
+            // An already-open writer may append or update timestamps; reject truncation so the
+            // planned archive byte count remains readable from the same non-reparse file object.
+            if (!record.Directory && current.Size < record.Size)
+                throw new ArchiveOutputException("source_changed");
+            return;
+        }
+        if (record.Size != current.Size || record.Modified != current.Modified || record.ChangeTime != current.ChangeTime)
             throw new ArchiveOutputException("source_changed");
     }
 
@@ -810,9 +839,28 @@ internal sealed class ArchiveCreationSources : IDisposable
             throw new ArchiveOutputException(observed ? "source_changed" : "source_unavailable");
     }
 
-    private static SafeFileHandle OpenRelative(SafeFileHandle? parent, string name, bool directory, bool observed)
+    private static SafeFileHandle OpenRelative(SafeFileHandle? parent, string name, bool directory, bool observed) =>
+        OpenRelative(parent, name, directory, observed, out _);
+
+    private static SafeFileHandle OpenRelative(SafeFileHandle? parent, string name, bool directory, bool observed, out bool usedSharedRead)
     {
+        usedSharedRead = false;
         try { return OutputNative.Open(parent, name, directory, readOnly: true); }
+        catch (ArchiveOutputException failure) when (failure.NativeCode == 32)
+        {
+            // When another process already holds a write/delete handle, retry with
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE (Bandizip / 7-Zip -ssw).
+            try
+            {
+                var handle = OutputNative.Open(parent, name, directory, readOnly: true, sharedRead: true);
+                usedSharedRead = true;
+                return handle;
+            }
+            catch (ArchiveOutputException retryFailure)
+            {
+                throw MapNativeFailure(retryFailure, observed);
+            }
+        }
         catch (ArchiveOutputException failure) { throw MapNativeFailure(failure, observed); }
     }
 

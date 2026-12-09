@@ -375,29 +375,11 @@ fn sevenz_member_packed(
         .try_fold(0u64, |sum, size| sum.checked_add(*size))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_sevenz<W: Write + Send>(
-    request: &WorkerRequest,
-    control: &OperationControl,
-    output: &mut W,
-    replies: ReplyPort,
-    metadata: &crate::worker_metadata::MetadataCredit,
-    interaction: &crate::interaction::InteractionPort,
-    drag: Option<&crate::worker_drag::DragPort>,
-) -> Result<(u64, u64)> {
-    let lifecycle = control.source_delete_begin();
-    let set = volumes::SourceSet::open_sevenz(request, control)?;
-    let path = set.primary();
-    let before = (set.digest(), set.length());
-    source_checkpoint(
-        request,
-        control,
-        output,
-        replies.clone(),
-        "source_validated",
-    )?;
-    let limits: ResourceLimits = request.limits.into();
-    let mut source = set.sevenz_input(control)?;
+fn open_sevenz_header<R: Read + Seek>(
+    source: &mut R,
+    total_len: u64,
+    limits: &ResourceLimits,
+) -> Result<()> {
     let mut header = [0u8; 32];
     source
         .read_exact(&mut header)
@@ -410,29 +392,30 @@ fn run_sevenz<W: Write + Send>(
         || next_offset
             .checked_add(next_size)
             .and_then(|value| value.checked_add(32))
-            .is_none_or(|value| value > before.1)
+            .is_none_or(|value| value > total_len)
     {
         return Err(ArchiveError::CorruptArchive);
     }
     if next_size > limits.max_metadata_bytes {
         return Err(ArchiveError::ResourceLimit);
     }
-    sevenz_budget::encoded_header(&mut source, &header, &limits)?;
+    sevenz_budget::encoded_header(source, &header, limits)?;
     source.rewind()?;
-    let password = request
-        .password
-        .as_deref()
-        .map(sevenz_rust2::Password::from)
-        .unwrap_or_default();
-    let mut reader = sevenz_rust2::ArchiveReader::new(source, password).map_err(sevenz_error)?;
-    source_checkpoint(request, control, output, replies.clone(), "codec_opened")?;
-    reader.set_thread_count(1);
-    let archive = reader.archive();
-    if request.operation == "open" && drag.is_none() {
+    Ok(())
+}
+
+fn build_sevenz_catalog(
+    archive: &sevenz_rust2::Archive,
+    request: &WorkerRequest,
+    limits: &ResourceLimits,
+    control: &OperationControl,
+    open_only: bool,
+) -> Result<(std::sync::Arc<[ArchiveEntry]>, Vec<u64>, u64)> {
+    if open_only {
         sevenz_budget::validate_blocks(archive)?;
     } else {
         // Admit payload workspace before normalization or retained-reader handoff.
-        sevenz_budget::blocks(archive, &limits)?;
+        sevenz_budget::blocks(archive, limits)?;
     }
     if archive.files.len() as u64 > limits.max_entries {
         return Err(ArchiveError::ResourceLimit);
@@ -518,10 +501,96 @@ fn run_sevenz<W: Write + Send>(
         };
         entries.push(item);
     }
-    let mut skipped = 0;
-    validate_metadata(&mut entries, &limits, control)?;
-    let entries: std::sync::Arc<[ArchiveEntry]> = entries.into();
+    validate_metadata(&mut entries, limits, control)?;
     control.record_work(|work| work.catalog_loads += 1);
+    Ok((entries.into(), block_members, retained))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sevenz<W: Write + Send>(
+    request: &WorkerRequest,
+    control: &OperationControl,
+    output: &mut W,
+    replies: ReplyPort,
+    metadata: &crate::worker_metadata::MetadataCredit,
+    interaction: &crate::interaction::InteractionPort,
+    drag: Option<&crate::worker_drag::DragPort>,
+) -> Result<(u64, u64)> {
+    let lifecycle = control.source_delete_begin();
+    let set = volumes::SourceSet::open_sevenz(request, control)?;
+    let path = set.primary();
+    let before = (set.digest(), set.length());
+    source_checkpoint(
+        request,
+        control,
+        output,
+        replies.clone(),
+        "source_validated",
+    )?;
+    let limits: ResourceLimits = request.limits.into();
+    if request.operation == "open" && drag.is_none() && set.paths().len() > 1 {
+        let mut source = volumes::ConcatVolumeReader::open(set.paths())?;
+        if source.len() != before.1 {
+            return Err(ArchiveError::SourceChanged);
+        }
+        open_sevenz_header(&mut source, before.1, &limits)?;
+        let password = request
+            .password
+            .as_deref()
+            .map(sevenz_rust2::Password::from)
+            .unwrap_or_default();
+        let archive = sevenz_rust2::Archive::read(&mut source, &password).map_err(sevenz_error)?;
+        source_checkpoint(request, control, output, replies.clone(), "codec_opened")?;
+        let (entries, _, _) = build_sevenz_catalog(&archive, request, &limits, control, true)?;
+        crate::worker_browser::bind_with_edit(
+            request,
+            request.operation_id,
+            "SevenZ",
+            "",
+            before.0,
+            before.1,
+            std::fs::metadata(path)?.modified()?,
+            output,
+            control,
+            replies.clone(),
+            Some(nxtools_protocol::archive_browser::SevenzEditEligibility {
+                refusal: Some(crate::ArchiveModificationRefusal::Volumes),
+            }),
+            None,
+        )?;
+        crate::worker_metadata::emit_entries(
+            request,
+            &entries,
+            request.operation_id,
+            "SevenZ",
+            output,
+            control,
+            metadata,
+        )?;
+        let result = (entries.len() as u64, 0);
+        set.verify(control)?;
+        record_extraction(request, &entries, result.0, 0, control, &lifecycle);
+        return Ok(result);
+    }
+    let mut source = set.sevenz_input(control)?;
+    open_sevenz_header(&mut source, before.1, &limits)?;
+    let password = request
+        .password
+        .as_deref()
+        .map(sevenz_rust2::Password::from)
+        .unwrap_or_default();
+    let mut reader = sevenz_rust2::ArchiveReader::new(source, password).map_err(sevenz_error)?;
+    source_checkpoint(request, control, output, replies.clone(), "codec_opened")?;
+    reader.set_thread_count(1);
+    let archive = reader.archive();
+    let (entries, block_members, retained) = build_sevenz_catalog(
+        archive,
+        request,
+        &limits,
+        control,
+        request.operation == "open" && drag.is_none(),
+    )?;
+    let mut skipped = 0;
     let edit_refusal = if request.operation == "open" {
         let strict = (|| {
             let password = request

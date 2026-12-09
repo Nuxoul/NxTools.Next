@@ -33,6 +33,20 @@ internal static class ArchiveProductReadTests
             catch (Exception failure) when (failure is InvalidDataException or JsonException) { }
         }
         Check(ArchiveReadWire.Parse(Command("ack", sequence: 0)).Sequence == 0, "ack zero");
+        var v2 = ArchiveReadWire.Parse(Command(version: 2, limits: new() {
+            MaxEntries = 1_000_000, MaxMetadataBytes = 268435456, MaxWorkingBytes = 536870912,
+            MaxRetainedBytes = 268435456, MaxTransportBytes = 268435456, AckTimeoutMs = 10000, BrowserContext = true
+        }));
+        Check(v2.Version == 2 && v2.Limits?.MaxEntries == 1_000_000 && v2.Limits.MaxMetadataBytes == 268435456 && v2.Limits.MaxTransportBytes == 268435456, "v2 large ceilings");
+        foreach (var badLimits in new ArchiveReadLimits[] {
+            new() { MaxEntries = 1_000_001, MaxMetadataBytes = 268435456, MaxRetainedBytes = 268435456, MaxTransportBytes = 268435456 },
+            new() { MaxEntries = 1_000_000, MaxMetadataBytes = 268435457, MaxRetainedBytes = 268435456, MaxTransportBytes = 268435456 },
+            new() { MaxEntries = 1_000_000, MaxMetadataBytes = 268435456, MaxRetainedBytes = 268435457, MaxTransportBytes = 268435456 },
+            new() { MaxEntries = 1_000_000, MaxMetadataBytes = 268435456, MaxRetainedBytes = 268435456, MaxTransportBytes = 268435457 },
+        }) {
+            try { ArchiveReadWire.Parse(Command(version: 2, limits: badLimits)); throw new InvalidOperationException("over-ceiling v2 accepted"); }
+            catch (InvalidDataException) { }
+        }
         var receipt = ArchiveReadWire.Result(new(true, null));
         Check(receipt.Success && JsonDocument.Parse(receipt.Data!).RootElement.GetProperty("accepted").GetBoolean(), "independent receipt");
         return Task.CompletedTask;

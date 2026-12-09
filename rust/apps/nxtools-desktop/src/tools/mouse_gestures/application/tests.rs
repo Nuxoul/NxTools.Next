@@ -282,7 +282,11 @@ fn mouse_gestures_overlay_shows_live_trail_updates_and_hides_before_single_commi
         &env.message,
         Message::PlatformCommand(PlatformCommand::MouseGestures(
             MouseGestureCommand::PrepareOverlay(cmd)
-        )) if cmd.visible && cmd.width == 1920 && cmd.height == 1040
+        )) if cmd.visible
+            && cmd.width == 1920
+            && cmd.height == 1040
+            && cmd.generation == 1
+            && cmd.session_id == Some(session)
     )));
     assert!(!commands.iter().any(|env| matches!(
         &env.message,
@@ -341,8 +345,8 @@ fn mouse_gestures_overlay_shows_live_trail_updates_and_hides_before_single_commi
     assert!(matches!(
         &commands[0].message,
         Message::PlatformCommand(PlatformCommand::MouseGestures(
-            MouseGestureCommand::HideOverlay(_)
-        ))
+            MouseGestureCommand::HideOverlay(cmd)
+        )) if cmd.generation == 2
     ));
     assert_eq!(commands[1].correlation_id, Some(session));
     assert!(matches!(
@@ -422,9 +426,54 @@ fn mouse_gestures_overlay_shows_live_trail_updates_and_hides_before_single_commi
     assert!(matches!(
         &commands[0].message,
         Message::PlatformCommand(PlatformCommand::MouseGestures(
-            MouseGestureCommand::HideOverlay(_)
-        ))
+            MouseGestureCommand::HideOverlay(cmd)
+        )) if cmd.generation == 4
     ));
+}
+
+#[gpui_kit::test]
+fn mouse_gestures_fast_commit_before_hud_open_never_shows_overlay(cx: &mut TestAppContext) {
+    let (owner, endpoint, _dir, _config_path) = fixture(cx, true);
+    let session = Uuid::new_v4();
+    // Started schedules deferred HudSurface::open; Committed arrives BEFORE the deferred open runs.
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session,
+                MouseGesturePhase::Started,
+                "R",
+                4242,
+                "msedge.exe",
+                vec![
+                    MouseGesturePoint { x: 400, y: 400 },
+                    MouseGesturePoint { x: 440, y: 400 },
+                ],
+            ))),
+            cx,
+        );
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session,
+                MouseGesturePhase::Committed,
+                "R",
+                4242,
+                "msedge.exe",
+                Vec::new(),
+            ))),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let commands = drain_commands(&endpoint);
+    assert!(
+        !commands.iter().any(|env| matches!(
+            &env.message,
+            Message::PlatformCommand(PlatformCommand::MouseGestures(
+                MouseGestureCommand::PrepareOverlay(_)
+            ))
+        )),
+        "overlay must never be shown when gesture ended before deferred HudSurface::open finished"
+    );
 }
 
 #[gpui_kit::test]

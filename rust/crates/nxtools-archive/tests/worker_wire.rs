@@ -423,11 +423,11 @@ fn read_v2_requires_exact_transport_contract_and_never_grants_write_authority() 
     );
     request.version = 2;
     request.read_contract = Some(2);
-    request.limits.max_entries = 100000;
-    request.limits.max_metadata_bytes = 128 << 20;
+    request.limits.max_entries = 1_000_000;
+    request.limits.max_metadata_bytes = 256 << 20;
     assert!(request.validate().is_err());
     request.read_transport = Some(nxtools_archive::worker::ReadTransport {
-        max_total_bytes: 64 << 20,
+        max_total_bytes: 256 << 20,
         browser_context: false,
     });
     assert!(request.validate().is_ok());
@@ -452,7 +452,17 @@ fn read_v2_requires_exact_transport_contract_and_never_grants_write_authority() 
         .read_transport
         .as_mut()
         .expect("transport")
-        .max_total_bytes = (64 << 20) + 1;
+        .max_total_bytes = (256 << 20) + 1;
+    assert!(request.validate().is_err());
+    request
+        .read_transport
+        .as_mut()
+        .expect("transport")
+        .max_total_bytes = 256 << 20;
+    request.limits.max_entries = 1_000_001;
+    assert!(request.validate().is_err());
+    request.limits.max_entries = 1_000_000;
+    request.limits.max_metadata_bytes = (256 << 20) + 1;
     assert!(request.validate().is_err());
 }
 

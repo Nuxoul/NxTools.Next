@@ -655,6 +655,185 @@ internal static class MouseGestureTests
             "expired dead PID is evicted cleanly");
     }
 
+    public static async Task OverlayClickThroughOrderingLostButtonUpAndStopAutoHide()
+    {
+        // 1. Real native HWND gets WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        // and genuinely hides on HideGestureOverlayWindow.
+        var nativeCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                using var form = new System.Windows.Forms.Form
+                {
+                    FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                    ShowInTaskbar = false,
+                    StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    Bounds = new System.Drawing.Rectangle(-32000, -32000, 16, 16),
+                };
+                var hwnd = form.Handle.ToInt64();
+                var prepared = WindowsPlatformAdapter.PrepareGestureOverlayWindow(hwnd, -32000, -32000, 64, 64, visible: true);
+                Assert(prepared.Success, $"PrepareGestureOverlayWindow failed: {prepared.Error} ({prepared.NativeErrorCode})");
+                Assert(WindowsPlatformAdapter.HasClickThroughOverlayStyles(hwnd),
+                    "gesture overlay must carry WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE without WS_EX_APPWINDOW");
+                var hidden = WindowsPlatformAdapter.HideGestureOverlayWindow(hwnd);
+                Assert(hidden.Success, $"HideGestureOverlayWindow failed: {hidden.Error} ({hidden.NativeErrorCode})");
+                Assert(!NativeOverlayIsWindowVisible(new IntPtr(hwnd)), "hidden gesture overlay must not remain visible");
+                nativeCheck.SetResult();
+            }
+            catch (Exception error)
+            {
+                nativeCheck.SetException(error);
+            }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        await nativeCheck.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 2. Out-of-order HideOverlay(gen=2) arriving before stale PrepareOverlay(gen=1) must NEVER show overlay.
+        var visibleState = false;
+        var prepareCalls = 0;
+        var hideCalls = 0;
+        await using (var session = new MouseGestureSession(
+            desktopProcessId: 999,
+            publishEnvelope: _ => true,
+            log: new NullPlatformLog(),
+            prepareOverlay: (_, _, _, _, _, visible) =>
+            {
+                Interlocked.Increment(ref prepareCalls);
+                visibleState = visible;
+                return new WindowsCommandResult(true);
+            },
+            hideOverlay: _ =>
+            {
+                Interlocked.Increment(ref hideCalls);
+                visibleState = false;
+                return new WindowsCommandResult(true);
+            }))
+        {
+            var hideGen2 = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new { Action = "hide_overlay", WindowHandle = 0x5555L, Generation = 2UL }
+            });
+            var stalePrepareGen1 = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new { Action = "prepare_overlay", WindowHandle = 0x5555L, X = 0, Y = 0, Width = 2560, Height = 1400, Visible = true, Generation = 1UL }
+            });
+            Assert((await session.DispatchAsync(hideGen2, CancellationToken.None)).Success, "hide gen 2 succeeds");
+            Assert((await session.DispatchAsync(stalePrepareGen1, CancellationToken.None)).Success, "stale prepare gen 1 acked without showing");
+            Assert(!visibleState && prepareCalls == 0 && hideCalls == 1,
+                $"stale PrepareOverlay(gen=1) must be dropped after HideOverlay(gen=2): visible={visibleState}, prepares={prepareCalls}, hides={hideCalls}");
+
+            // 3. Delayed PrepareOverlay for a session that already Committed must be dropped even with newer generation.
+            var endedSession = Guid.NewGuid();
+            session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                Phase: "committed",
+                SessionId: endedSession,
+                Pattern: "R",
+                TargetWindowHandle: 0x1001,
+                TargetFocusWindowHandle: 0x1001,
+                TargetProcessId: 1234,
+                TargetProcessName: "chrome",
+                CursorX: 400,
+                CursorY: 400,
+                CursorMonitorDpi: 96,
+                CursorMonitor: null));
+            var lateEndedPrepare = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new
+                {
+                    Action = "prepare_overlay",
+                    WindowHandle = 0x5555L,
+                    X = 0,
+                    Y = 0,
+                    Width = 2560,
+                    Height = 1400,
+                    Visible = true,
+                    Generation = 3UL,
+                    SessionId = endedSession
+                }
+            });
+            Assert((await session.DispatchAsync(lateEndedPrepare, CancellationToken.None)).Success, "ended-session prepare acked");
+            Assert(!visibleState && prepareCalls == 0,
+                "delayed PrepareOverlay for already-committed session must never show overlay");
+
+            // 4. Valid active session shows overlay, then session.Stop() (disconnect) auto-hides it even without HideOverlay.
+            var liveSession = Guid.NewGuid();
+            session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                Phase: "started",
+                SessionId: liveSession,
+                Pattern: "D",
+                TargetWindowHandle: 0x1001,
+                TargetFocusWindowHandle: 0x1001,
+                TargetProcessId: 1234,
+                TargetProcessName: "chrome",
+                CursorX: 400,
+                CursorY: 400,
+                CursorMonitorDpi: 96,
+                CursorMonitor: null));
+            var livePrepare = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new
+                {
+                    Action = "prepare_overlay",
+                    WindowHandle = 0x5555L,
+                    X = 0,
+                    Y = 0,
+                    Width = 2560,
+                    Height = 1400,
+                    Visible = true,
+                    Generation = 4UL,
+                    SessionId = liveSession
+                }
+            });
+            Assert((await session.DispatchAsync(livePrepare, CancellationToken.None)).Success, "live prepare succeeds");
+            Assert(visibleState && prepareCalls == 1, "live active session shows overlay");
+            session.Stop();
+            Assert(!visibleState && hideCalls == 2,
+                $"session.Stop() must auto-hide visible overlay: visible={visibleState}, hides={hideCalls}");
+        }
+
+        // 5. Lost trigger button-up (e.g. UAC / elevated window UIPI) auto-cancels on next WM_MOUSEMOVE.
+        const int wmMouseMove = 0x0200;
+        const int wmRButtonDown = 0x0204;
+        var triggerHeld = true;
+        using var monitor = new MouseGestureHookMonitor(
+            desktopProcessId: 999,
+            publish: _ => { },
+            log: new NullPlatformLog(),
+            resolvePointerTarget: (_, _) => Target(),
+            isAnyModifierKeyHeld: () => false,
+            isTriggerButtonHeld: _ => triggerHeld);
+        monitor.ConfigureStateMachineForTest(ActiveConfig(thresholdDip: 16, segmentDip: 28, trackTrail: true));
+        var down = monitor.HandleMouseMessage(wmRButtonDown, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 300, Y = 300 }
+        });
+        Assert(down.Swallow && monitor.IsGesturePendingOrActiveForTest, "right-down enters Pending");
+        var started = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 340, Y = 300 }
+        });
+        Assert(started.Event?.Phase == "started", "enters Active while button is physically held");
+        // Simulate missed WM_RBUTTONUP while moving over an elevated window.
+        triggerHeld = false;
+        var recovered = monitor.HandleMouseMessage(wmMouseMove, new MouseGestureHookMonitor.MsLlHookStruct
+        {
+            Pt = new MouseGestureHookMonitor.NativePoint { X = 380, Y = 300 }
+        });
+        Assert(recovered.Event?.Phase == "cancelled" && recovered.Event.Reason == "trigger_button_released",
+            "lost button-up must auto-cancel on next mouse move");
+        Assert(!monitor.IsGesturePendingOrActiveForTest, "state machine returns to Idle after lost button-up recovery");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool NativeOverlayIsWindowVisible(IntPtr hWnd);
+
     private static void Assert(bool condition, string message)
     {
         if (!condition)

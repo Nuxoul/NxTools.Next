@@ -87,7 +87,7 @@ pub(crate) fn encoded_header(
     let size = u64::from_le_bytes(header[20..28].try_into().expect("fixed header"));
     // The caller has already bounded this extent and size. Only metadata is buffered.
     if size
-        .checked_mul(16)
+        .checked_mul(8)
         .is_none_or(|cost| cost > limits.max_metadata_bytes)
     {
         return Err(ArchiveError::ResourceLimit);
@@ -135,7 +135,7 @@ pub(crate) fn encoded_header(
     for block in &archive.blocks {
         if block
             .get_unpack_size()
-            .checked_mul(16)
+            .checked_mul(8)
             .is_none_or(|cost| cost > limits.max_metadata_bytes)
         {
             return Err(ArchiveError::ResourceLimit);

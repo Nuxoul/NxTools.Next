@@ -141,13 +141,19 @@ fn scan(
             return Err(ArchiveError::ResourceLimit);
         }
         let mut raw_expanded = 0u64;
+        // Stream blocks are scanned in O(1) memory without retaining per-block metadata; bound
+        // block count against decoded output rather than archive entry count so >1 GiB streams open.
+        let max_blocks = limits
+            .max_output_bytes
+            .div_ceil(1024)
+            .max(limits.max_entries)
+            .max(65_536);
         loop {
             control.checkpoint()?;
             blocks += 1;
-            if blocks > limits.max_entries {
+            if blocks > max_blocks {
                 return Err(ArchiveError::ResourceLimit);
             }
-            charge(&mut metadata, 32, limits)?;
             let header = integer(file, 3)?;
             let kind = (header >> 1) & 3;
             let size = header >> 3;

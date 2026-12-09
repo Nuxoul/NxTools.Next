@@ -18,7 +18,7 @@ internal sealed partial class ArchiveVolumeSources : IDisposable
     internal ArchiveSourceLease Primary => leases[0];
     internal ArchiveSourceLease Requested { get; }
 
-    private ArchiveVolumeSources(string first, ulong maxMetadata, ulong maxEncoded, bool sevenzOutputPreflight, bool rarOutputPreflight, bool tarStreamOutputPreflight, bool zipOutputPreflight, bool alzegOutputPreflight)
+    private ArchiveVolumeSources(string first, ulong maxMetadata, ulong maxEncoded, bool sevenzOutputPreflight, bool rarOutputPreflight, bool tarStreamOutputPreflight, bool zipOutputPreflight, bool alzegOutputPreflight, bool allowSharedRead)
     {
         try
         {
@@ -39,7 +39,7 @@ internal sealed partial class ArchiveVolumeSources : IDisposable
             var rarWidth=rarPart?Path.GetFileName(first)[(Path.GetFileName(first).LastIndexOf(".part",StringComparison.OrdinalIgnoreCase)+5)..^4].Length:1;
             if (rarPart) first = ResolveSibling(rarStem + ".part" + 1.ToString("D"+rarWidth) + ".rar");
             if (continuous) first = ResolveSibling(first);
-            maxEncoded = Add(first, maxEncoded, sevenzOutputPreflight, rarOutputPreflight, tarStreamOutputPreflight ? maxMetadata : 0, zipOutputPreflight ? maxMetadata : 0, alzegOutputPreflight, deferEncoded: zipOutputPreflight);
+            maxEncoded = Add(first, maxEncoded, sevenzOutputPreflight, rarOutputPreflight, tarStreamOutputPreflight ? maxMetadata : 0, zipOutputPreflight ? maxMetadata : 0, alzegOutputPreflight, deferEncoded: zipOutputPreflight, allowSharedRead: allowSharedRead);
             var alzeg = AcquireAlzeg(maxMetadata, maxEncoded);
             var sfx = !alzeg && AcquireSfx(maxMetadata, maxEncoded, zipOutputPreflight);
             var framed = alzeg || sfx;
@@ -124,7 +124,7 @@ internal sealed partial class ArchiveVolumeSources : IDisposable
         }
         catch { Dispose(); throw; }
     }
-    internal static ArchiveVolumeSources Open(string path, ulong maxMetadata, ulong maxEncoded, bool sevenzOutputPreflight = false, bool rarOutputPreflight = false, bool tarStreamOutputPreflight = false, bool zipOutputPreflight = false, bool alzegOutputPreflight = false) => new(path, maxMetadata, maxEncoded, sevenzOutputPreflight, rarOutputPreflight, tarStreamOutputPreflight, zipOutputPreflight, alzegOutputPreflight);
+    internal static ArchiveVolumeSources Open(string path, ulong maxMetadata, ulong maxEncoded, bool sevenzOutputPreflight = false, bool rarOutputPreflight = false, bool tarStreamOutputPreflight = false, bool zipOutputPreflight = false, bool alzegOutputPreflight = false, bool allowSharedRead = false) => new(path, maxMetadata, maxEncoded, sevenzOutputPreflight, rarOutputPreflight, tarStreamOutputPreflight, zipOutputPreflight, alzegOutputPreflight, allowSharedRead);
     internal string Identity() { Verify(); return admissionIdentity!; }
     private string IdentityNow()
     {
@@ -147,11 +147,11 @@ internal sealed partial class ArchiveVolumeSources : IDisposable
     internal ReadOnlyMemory<byte>? CaptureZoneIdentifier(Func<bool, uint, uint>? flagsProbe = null) => Primary.CaptureZoneIdentifier(flagsProbe);
     public void Dispose() { foreach (var lease in leases) lease.Dispose(); leases.Clear(); paths.Clear(); }
 
-    private ulong Add(string path, ulong maxEncoded, bool sevenzOutputPreflight = false, bool rarOutputPreflight = false, ulong tarStreamMetadata = 0, ulong zipMetadata = 0, bool alzegOutputPreflight = false, bool deferEncoded = false)
+    private ulong Add(string path, ulong maxEncoded, bool sevenzOutputPreflight = false, bool rarOutputPreflight = false, ulong tarStreamMetadata = 0, ulong zipMetadata = 0, bool alzegOutputPreflight = false, bool deferEncoded = false, bool allowSharedRead = false)
     {
         if (paths.Count >= MaxVolumes || paths.Any(value => string.Equals(value, path, StringComparison.OrdinalIgnoreCase)))
             throw new ArchiveOutputException("resource_limit");
-        var lease = ArchiveSourceLease.Open(path);
+        var lease = ArchiveSourceLease.Open(path, allowSharedRead);
         leases.Add(lease); paths.Add(path);
         if (sevenzOutputPreflight && paths.Count == 1) {
             // Inspect only after the original namespace/object lease is held. This is encoded

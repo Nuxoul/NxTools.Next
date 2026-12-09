@@ -701,6 +701,14 @@ fn run<W: Write + Send>(
             if std::fs::metadata(path)?.modified()? != revision.2 {
                 return Err(ArchiveError::SourceChanged);
             }
+        } else if control.source_protected(path) {
+            let metadata = std::fs::metadata(path)?;
+            if !metadata.is_file()
+                || metadata.len() != revision.1
+                || metadata.modified()? != revision.2
+            {
+                return Err(ArchiveError::SourceChanged);
+            }
         } else if source_revision(path, control)? != revision {
             return Err(ArchiveError::SourceChanged);
         }

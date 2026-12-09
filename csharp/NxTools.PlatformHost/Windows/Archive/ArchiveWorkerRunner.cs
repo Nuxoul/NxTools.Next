@@ -157,7 +157,7 @@ internal sealed partial class ArchiveWorkerRunner : IDisposable
         if (request.PasswordInteraction && (request.ReadContract is not null && !(request.ReadContract == 2 && request.Operation == "open" && request.ReadTransport?.BrowserContext == true) || request.Operation is not ("open" or "test" or "extract") && !IsModification(request.Operation) || argument == "--archive-worker-fixture")) reason = "invalid_request";
         if (request.ReadContract is not null && (request.ReadContract is not (1 or 2) || request.Operation is not ("open" or "test") || readHelper is null || request.Password is not null) ||
             (request.ReadContract == 2) != (request.ReadTransport is not null) ||
-            request.ReadTransport is { MaxTotalBytes: 0 or > 67108864 }) reason = "invalid_request";
+            request.ReadTransport is { MaxTotalBytes: 0 or > 268435456 }) reason = "invalid_request";
         if (request.OperationId == Guid.Empty || request.Operation is not ("open" or "test" or "extract") && !IsModification(request.Operation) && !IsCreation(request.Operation) ||
             string.IsNullOrWhiteSpace(request.Path) || request.Path.Length > 32767 || request.Codepage < 0 ||
             (request.TimeoutMs == 0 ? !request.JobExecution : request.TimeoutMs < 200 || request.TimeoutMs > (request.Operation == "create_zip" ? 600000 : 120000)))
@@ -883,7 +883,8 @@ internal sealed partial class ArchiveWorkerRunner : IDisposable
                                         rarOutputPreflight:run.Request.Operation=="extract" && run.Request.OutputReadmission is not null,
                                         tarStreamOutputPreflight:run.Request.Operation=="extract" && run.Request.OutputReadmission is not null,
                                         zipOutputPreflight:run.Request.Operation=="extract" && (run.Request.OutputReadmission is not null || run.Request.JobExtract?.Selection is not null),
-                                        alzegOutputPreflight:run.Request.Operation=="extract" && (run.Request.OutputReadmission is not null || run.Request.JobExtract?.Selection is not null));
+                                        alzegOutputPreflight:run.Request.Operation=="extract" && (run.Request.OutputReadmission is not null || run.Request.JobExtract?.Selection is not null),
+                                        allowSharedRead:IsCreation(run.Request.Operation));
                                     run.Source=run.VolumeSources.Primary;run.Resources.Add(run.VolumeSources);
                                 }
                                 if (run.SourceReservation is { } reservation && (run.VolumeSources?.Requested ?? run.Source).ActivityIdentity != reservation.Identity) throw new ArchiveOutputException("source_changed");
@@ -1150,6 +1151,7 @@ internal sealed partial class ArchiveWorkerRunner : IDisposable
             fields["partial_read_bytes"] = outputs.Sum(item => item.CreationOutput.ReadObservation.PartialReadBytes);
             fields["source_payload_read_calls"] = run.CreationSources?.PayloadReadCalls ?? 0;
             fields["source_payload_read_bytes"] = run.CreationSources?.PayloadReadBytes ?? 0;
+            fields["source_shared_read_files"] = run.CreationSources?.SharedReadFiles ?? 0;
             fields["output_payload_write_calls"] = outputs.Sum(item => item.PayloadWriteCalls);
             fields["output_payload_write_bytes"] = outputs.Aggregate(0ul, (sum, item) => sum + item.PayloadWriteBytes);
             fields["output_write_ack_frames"] = Interlocked.Read(ref run.OutputWriteAckFrames);

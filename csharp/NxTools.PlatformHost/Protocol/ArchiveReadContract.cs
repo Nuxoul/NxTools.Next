@@ -16,11 +16,11 @@ internal sealed record ArchiveReadLimits
     public ulong MaxTransportBytes { get; init; } = 8388608;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool BrowserContext { get; init; }
-    internal bool ValidFor(uint version) => MaxEntries > 0 && MaxEntries <= (version == 2 ? 100000ul : 4096ul) &&
-        MaxMetadataBytes > 0 && MaxMetadataBytes <= (version == 2 ? 134217728ul : 4194304ul) &&
+    internal bool ValidFor(uint version) => MaxEntries > 0 && MaxEntries <= (version == 2 ? 1000000ul : 4096ul) &&
+        MaxMetadataBytes > 0 && MaxMetadataBytes <= (version == 2 ? 268435456ul : 4194304ul) &&
         MaxWorkingBytes is >= 67108864 and <= 536870912 && MaxEntryBytes > 0 && MaxOutputBytes > 0 &&
-        MaxRetainedBytes > 0 && MaxRetainedBytes <= (version == 2 ? 67108864ul : 4194304ul) &&
-        (version == 2 ? MaxTransportBytes is > 0 and <= 67108864 : MaxTransportBytes == 8388608 && !BrowserContext) && AckTimeoutMs is >= 200 and <= 10000;
+        MaxRetainedBytes > 0 && MaxRetainedBytes <= (version == 2 ? 268435456ul : 4194304ul) &&
+        (version == 2 ? MaxTransportBytes is > 0 and <= 268435456 : MaxTransportBytes == 8388608 && !BrowserContext) && AckTimeoutMs is >= 200 and <= 10000;
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
