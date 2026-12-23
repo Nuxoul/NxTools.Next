@@ -13,6 +13,7 @@ using NxTools.PlatformHost.Windows;
 using NxTools.PlatformHost.Windows.DesktopManagement;
 using NxTools.PlatformHost.Windows.MouseGestures;
 using NxTools.PlatformHost.Windows.BlueLightFilter;
+using NxTools.PlatformHost.Windows.SelectionDot;
 
 namespace NxTools.PlatformHost.Protocol;
 
@@ -33,6 +34,7 @@ internal sealed class PlatformPipeClient(
     private DesktopTabMoveCoordinator? desktopTabMoves;
     private MouseGestureSession? mouseGestureSession;
     private BlueLightFilterSession? blueLightFilterSession;
+    private SelectionDotSession? selectionDotSession;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -244,6 +246,11 @@ internal sealed class PlatformPipeClient(
         await using var blueLightFilter = new BlueLightFilterSession(
             envelope => !session.IsCancellationRequested && outgoing.Writer.TryWrite(envelope),
             log);
+        await using var selectionDot = new SelectionDotSession(
+            desktopProcessId,
+            platformAdapter,
+            envelope => !session.IsCancellationRequested && outgoing.Writer.TryWrite(envelope),
+            log);
         await using var archiveVirtualDrag = new NxTools.PlatformHost.Windows.Archive.ArchiveVirtualDragSession(archiveEntry,log);
         // One original drag session callback, no queue/extractor manager. Running snapshots are
         // expendable; terminal delivery uses a bounded forwarder, never blocks the OLE apartment.
@@ -292,6 +299,7 @@ internal sealed class PlatformPipeClient(
         desktopTabMoves = tabMoves;
         mouseGestureSession = mouseGestures;
         blueLightFilterSession = blueLightFilter;
+        selectionDotSession = selectionDot;
         var readTask = ReadLoopAsync(
             reader,
             outgoing.Writer,
@@ -306,6 +314,7 @@ internal sealed class PlatformPipeClient(
         tabMoves.Stop();
         mouseGestures.Stop();
         blueLightFilter.Stop();
+        selectionDot.Stop();
         await session.CancelAsync();
         platformAdapter.BindDesktopInputPeer(0);
         archiveRead.Stop();
@@ -339,6 +348,7 @@ internal sealed class PlatformPipeClient(
             desktopTabMoves = null;
             mouseGestureSession = null;
             blueLightFilterSession = null;
+            selectionDotSession = null;
             platformAdapter.BindMaterialPeer(0);
         }
     }
@@ -421,6 +431,17 @@ internal sealed class PlatformPipeClient(
                     await commandDispatcher.DispatchAsync(BlueLightFilterContract.Command, async token =>
                     {
                         var response = await blueLight.DispatchAsync(envelope, token);
+                        if (!token.IsCancellationRequested)
+                            await outgoing.WriteAsync(CreateCommandResultEnvelope(envelope, response), token);
+                    }, cancellationToken);
+                    continue;
+                }
+
+                if (commandName == SelectionDotContract.Command && selectionDotSession is { } selectionDot)
+                {
+                    await commandDispatcher.DispatchAsync(SelectionDotContract.Command, async token =>
+                    {
+                        var response = await selectionDot.DispatchAsync(envelope, token);
                         if (!token.IsCancellationRequested)
                             await outgoing.WriteAsync(CreateCommandResultEnvelope(envelope, response), token);
                     }, cancellationToken);
@@ -532,7 +553,7 @@ internal sealed class PlatformPipeClient(
                 }
                 if (commandName is "pick_extension_setting_path" or "pick_directory" or "pick_program" or
                     "pick_extension_manifest" or "pick_extension_runtime" or "pick_clipboard_archive_path" or
-                    "pick_clipboard_image_save_path" or
+                    "pick_clipboard_image_save_path" or "pick_download_links_export_path" or "pick_download_links_import_path" or
                     "pick_clipboard_storage_directory" or "pick_browser_extension_export_path" or "pick_markdown_document" or
                     "pick_markdown_export")
                 {
@@ -588,6 +609,18 @@ internal sealed class PlatformPipeClient(
                             new WindowsCommandResult(false, "Invalid native context menu payload or source identity.")), cancellationToken);
                         continue;
                     }
+                }
+                if (commandName == "resolve_system_proxy_for_url")
+                {
+                    _ = Task.Run(
+                        () => ExecuteCommandAsync(
+                            envelope,
+                            commandName,
+                            outgoing,
+                            cancellationToken,
+                            desktopProcessId),
+                        cancellationToken);
+                    continue;
                 }
                 if (commandName is "query_switchable_windows" or "switch_to_window" or "pick_clipboard_image_save_path")
                 {
@@ -660,6 +693,8 @@ internal sealed class PlatformPipeClient(
             "pick_extension_runtime" => PlatformCommandParser.ParsePickExtensionRuntime(envelope).SourceProcessId,
             "pick_clipboard_archive_path" => PlatformCommandParser.ParsePickClipboardArchivePath(envelope).SourceProcessId,
             "pick_clipboard_image_save_path" => PlatformCommandParser.ParsePickClipboardImageSavePath(envelope).SourceProcessId,
+            "pick_download_links_export_path" => PlatformCommandParser.ParsePickDownloadLinksExportPath(envelope).SourceProcessId,
+            "pick_download_links_import_path" => PlatformCommandParser.ParsePickDownloadLinksImportPath(envelope).SourceProcessId,
             "pick_clipboard_storage_directory" => PlatformCommandParser.ParsePickClipboardStorageDirectory(envelope).SourceProcessId,
             "pick_browser_extension_export_path" => PlatformCommandParser.ParsePickBrowserExtensionExportPath(envelope).SourceProcessId,
             _ => throw new InvalidDataException("Not a picker command.")
@@ -1211,6 +1246,10 @@ internal sealed class PlatformPipeClient(
                 PlatformCommandParser.ParseMarkdownAssociation(envelope), diagnosticCorrelationId, cancellationToken),
             "play_system_notification_sound" => platformAdapter.PlaySystemNotificationSound(),
             "read_system_proxy" => SystemProxySnapshotReader.Read(diagnosticCorrelationId, log),
+            "resolve_system_proxy_for_url" => SystemProxySnapshotReader.ResolveForUrl(
+                PlatformCommandParser.ParseResolveSystemProxyForUrl(envelope),
+                diagnosticCorrelationId,
+                log),
             "shutdown_system" => platformAdapter.ShutdownSystem(
                 PlatformCommandParser.ParseShutdownSystem(envelope)),
             "suspend_system" => platformAdapter.SuspendSystem(
@@ -1249,6 +1288,14 @@ internal sealed class PlatformPipeClient(
                 cancellationToken),
             "pick_clipboard_image_save_path" => platformAdapter.PickClipboardImageSavePath(
                 PlatformCommandParser.ParsePickClipboardImageSavePath(envelope),
+                diagnosticCorrelationId,
+                cancellationToken),
+            "pick_download_links_export_path" => platformAdapter.PickDownloadLinksExportPath(
+                PlatformCommandParser.ParsePickDownloadLinksExportPath(envelope),
+                diagnosticCorrelationId,
+                cancellationToken),
+            "pick_download_links_import_path" => platformAdapter.PickDownloadLinksImportPath(
+                PlatformCommandParser.ParsePickDownloadLinksImportPath(envelope),
                 diagnosticCorrelationId,
                 cancellationToken),
             "pick_clipboard_storage_directory" => platformAdapter.PickClipboardStorageDirectory(

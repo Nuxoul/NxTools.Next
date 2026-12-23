@@ -20,6 +20,9 @@ internal static class Program
     {
         var tests = new (string Name, Func<Task> Run)[]
         {
+            ("selection dot fixture strict wire and native action validation", SelectionDotTests.StrictWireAndNativeActionValidation),
+            ("selection dot fixture two-tier capture anchor priority and terminal exclusion", SelectionDotTests.TwoTierCaptureAnchorPriorityAndTerminalExclusion),
+            ("selection dot fixture trigger state machine dismiss and session lifecycle", SelectionDotTests.TriggerStateMachineDismissAndSessionLifecycle),
             ("blue light filter fixture strict wire and color temperature math", BlueLightFilterTests.StrictWireAndColorTemperatureMath),
             ("blue light filter fixture smooth transition and backend fallback with restore", BlueLightFilterTests.SmoothTransitionAndBackendFallbackWithRestore),
             ("blue light filter fixture fullscreen auto pause suppresses and restores", BlueLightFilterTests.FullscreenAutoPauseSuppressesAndRestoresCleanly),
@@ -32,6 +35,7 @@ internal static class Program
             ("mouse gesture fixture strict wire and virtual key mapping", MouseGestureTests.StrictWireAndVirtualKeyMapping),
             ("mouse gesture fixture virtual desktop replay cache and on-demand keyboard hook", MouseGestureTests.VirtualDesktopReplayMappingAsyncContextCacheAndOnDemandKeyboardHook),
             ("mouse gesture fixture overlay click-through ordering lost button-up and stop auto-hide", MouseGestureTests.OverlayClickThroughOrderingLostButtonUpAndStopAutoHide),
+            ("mouse gesture fixture hook lifecycle non-blocking during stalled overlay and popup style", MouseGestureTests.HookLifecycleNeverBlocksDuringStalledOverlayAndNormalizesPopupStyle),
             ("desktop management drawer fixture strict client wire", DesktopDrawerPrerequisiteTests.StrictClientWire),
             ("desktop management drawer fixture owned client readback and peer", DesktopDrawerPrerequisiteTests.OwnedClientReadbackAndPeer),
             ("desktop management drawer fixture bottom desktop z-order without topmost", DesktopDrawerPrerequisiteTests.AppliesBottomDesktopZOrderWithoutTopmost),
@@ -889,6 +893,18 @@ internal static class Program
                 TestEffect.Fixture, "Reviewed: GUID-owned scratch, synthetic run metadata and own-process identity/exclusive file leases; no clipboard, user processes, registry or service"),
             new TestCase("clipboard staging fixture recovery bounds and retry", ClipboardStagingTests.RecoveryBoundsAndRetry,
                 TestEffect.Fixture, "Reviewed: GUID-owned one-byte files, finite sweep budgets and owned file lock; no clipboard, user files/processes, registry or service"),
+            new TestCase("clipboard capture reliability fixture disk image avoids duplicate copy", ClipboardCaptureReliabilityTests.DiskImagePromotionAvoidsDuplicateCopyAndRewrite,
+                TestEffect.Fixture, "Reviewed: owned disk PNG in GUID scratch with injected save/fallback/rewrite observers; no live clipboard, HWND, hooks or user files"),
+            new TestCase("clipboard capture reliability fixture sequence suppression never swallows user copy", ClipboardCaptureReliabilityTests.SuppressionNeverSwallowsLaterUserCopySequence,
+                TestEffect.Fixture, "Reviewed: original EventWindow WndProc with injected clipboard sequence/content/rewrite delegates in GUID scratch; no live clipboard, HWND or hooks"),
+            new TestCase("clipboard capture reliability fixture sequence change retries capture", ClipboardCaptureReliabilityTests.SequenceChangedMidReadSchedulesBoundedRetry,
+                TestEffect.Fixture, "Reviewed: original EventWindow WndProc/retry timer with injected sequence transition in GUID scratch; no live clipboard, HWND or hooks"),
+            new TestCase("clipboard capture reliability fixture no_content skip records safe metadata", ClipboardCaptureReliabilityTests.NoContentSkipRecordsSafeDiagnosticMetadata,
+                TestEffect.Fixture, "Reviewed: original EventWindow capture skip diagnostics with synthetic format metadata; no live clipboard or payload data"),
+            new TestCase("clipboard capture reliability fixture atomic snapshot decodes text and files", ClipboardCaptureReliabilityTests.AtomicNativeSnapshotDecodesTextAndFilesWithoutSecondaryReads,
+                TestEffect.Fixture, "Reviewed: NativeClipboardFormats.CaptureCore atomic snapshot with EventWindow; no live clipboard, HWND or hooks"),
+            new TestCase("clipboard capture reliability fixture Win32 write payloads are canonical and safe", ClipboardCaptureReliabilityTests.Win32WriteImageTextAndFilesAreCanonicalAndSafe,
+                TestEffect.Fixture, "Reviewed: NativeClipboardFormats Win32 image/text/file write cores with injected writers and GUID scratch; no live clipboard"),
             new TestCase("archive OPT07 actual worker batch password reuse retirement", Opt07NativeWorkflowTests.ActualBatchPasswordReuseAndRetirement,
                 TestEffect.Fixture,"Reviewed: GUID-owned PI_SCRATCH_DIR AES ZIP copies, current worker copy and five original Test/Extract Runs; actual protected memory/password input/output/native cleanup and exclusive reopen, byte-for-byte source retention; no GUI/OS picker/Shell/clipboard/recycle/registry/service/user archives"),
             new TestCase("archive OPT07 batch password initial prompt reuse", Opt07BatchPasswordTests.InitialPromptReuse,
@@ -1335,7 +1351,11 @@ internal static class Program
             new TestCase("paste shortcut pairs ctrl and v down atomically when modifiers clear", PasteModifierReleaseTests.SendPasteShortcutPairsCtrlAndVDownAtomicallyWhenModifiersClear,
                 TestEffect.Fixture, "Reviewed: pure synthetic SendInput batch recorder verifying atomic Ctrl+V pairing; no live SendInput or OS state mutation"),
             new TestCase("paste coordinator releases held modifiers before activating target", PasteModifierReleaseTests.CoordinatorReleasesHeldModifiersBeforeActivatingTarget,
-                TestEffect.Fixture, "Reviewed: pure fake IWindowsPasteOperations order verification; no live Win32 calls")
+                TestEffect.Fixture, "Reviewed: pure fake IWindowsPasteOperations order verification; no live Win32 calls"),
+            new TestCase("system proxy PAC and WinHTTP proxy list parsing fixture", SystemProxySnapshotTests.PacAndWinHttpProxyListParsing,
+                TestEffect.Fixture, "Reviewed: pure PAC/WinHTTP proxy list parser with synthetic strings; no Registry, WinHTTP, network, or credentials"),
+            new TestCase("system proxy resolve_for_url validation and WinHTTP fallback fixture", SystemProxySnapshotTests.ResolveForUrlWireValidationAndWinHttpFallback,
+                TestEffect.Fixture, "Reviewed: strict resolve_system_proxy_for_url parser and ResolveForUrlWithBackend with injected fake IE config/WinHTTP outcomes and in-memory log; no Registry, WinHTTP, or network")
         }).ToArray();
     }
 
@@ -6921,7 +6941,9 @@ internal static class Program
             var promoted = result ?? throw new InvalidOperationException("image path was not promoted");
             Assert(promoted.RemainingPaths.Length == 0);
             Assert(promoted.Image.Width == 9 && promoted.Image.Height == 7);
-            Assert(File.Exists(promoted.Image.StagingPath));
+            Assert(string.IsNullOrEmpty(promoted.Image.StagingPath));
+            Assert(string.Equals(promoted.Image.SourcePath, Path.GetFullPath(source), StringComparison.OrdinalIgnoreCase));
+            Assert(!Directory.Exists(staging) || !Directory.EnumerateFiles(staging).Any());
 
             var notImage = Path.Combine(root, "notes.txt");
             File.WriteAllText(notImage, "not an image");

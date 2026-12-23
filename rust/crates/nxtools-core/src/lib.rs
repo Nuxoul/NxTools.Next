@@ -36,6 +36,20 @@ pub use mouse_gestures::{
     normalize_excluded_process, normalize_gesture_pattern, normalize_hex_color,
     normalize_shortcut_key, resample_normalize_stroke, validate_gesture_pattern,
 };
+pub mod selection_dot;
+pub use selection_dot::{
+    DEFAULT_AUTO_HIDE_SECONDS as SELECTION_DOT_DEFAULT_AUTO_HIDE_SECONDS,
+    MAX_AUTO_HIDE_SECONDS as SELECTION_DOT_MAX_AUTO_HIDE_SECONDS,
+    MAX_SEARCH_ENGINES as SELECTION_DOT_MAX_SEARCH_ENGINES,
+    MIN_AUTO_HIDE_SECONDS as SELECTION_DOT_MIN_AUTO_HIDE_SECONDS, SearchEngineEntry,
+    SelectionDotActionItem, SelectionDotActionKind, SelectionDotBrowserMode,
+    SelectionDotButtonStyle, SelectionDotDirection, SelectionDotSettings, SmartRecognitionToggles,
+    default_persistent_actions as default_selection_dot_actions,
+    default_search_engines as default_selection_dot_search_engines,
+    percent_encode_query as selection_dot_percent_encode_query,
+    validate_custom_browser_path as validate_selection_dot_browser_path,
+    validate_search_url_template as validate_selection_dot_search_url_template,
+};
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
@@ -255,6 +269,8 @@ pub struct AppConfig {
     pub mouse_gestures: MouseGesturesSettings,
     #[serde(default)]
     pub blue_light_filter: BlueLightFilterSettings,
+    #[serde(default)]
+    pub selection_dot: SelectionDotSettings,
     #[serde(default = "legacy_process_blacklist")]
     pub process_blacklist: ProcessBlacklistSettings,
     #[serde(default)]
@@ -283,6 +299,7 @@ impl Default for AppConfig {
             desktop_management: DesktopManagementSettings::default(),
             mouse_gestures: MouseGesturesSettings::default(),
             blue_light_filter: BlueLightFilterSettings::default(),
+            selection_dot: SelectionDotSettings::default(),
             process_blacklist: ProcessBlacklistSettings::default(),
             download: DownloadSettings::default(),
             archive: ArchiveSettings::default(),
@@ -636,6 +653,21 @@ pub enum NetworkProxyMode {
     ManualSocks5,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkRouteOverride {
+    #[default]
+    FollowGlobal,
+    Direct,
+    System,
+}
+
+impl NetworkRouteOverride {
+    pub const fn is_follow_global(&self) -> bool {
+        matches!(self, Self::FollowGlobal)
+    }
+}
+
 impl NetworkProxyMode {
     pub const fn is_manual(self) -> bool {
         matches!(self, Self::ManualHttp | Self::ManualSocks5)
@@ -786,8 +818,10 @@ fn valid_proxy_host(host: &str) -> bool {
     valid_dns_hostname(host)
 }
 
-pub const DEFAULT_DOWNLOAD_USER_AGENT: &str =
+pub const LEGACY_DOWNLOAD_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko";
+
+pub const DEFAULT_DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub fn default_download_request_headers() -> String {
     format!("User-Agent: {DEFAULT_DOWNLOAD_USER_AGENT}")
@@ -795,7 +829,9 @@ pub fn default_download_request_headers() -> String {
 
 pub fn effective_download_request_headers(value: &str) -> std::borrow::Cow<'_, str> {
     let value = value.trim();
-    if value.is_empty() {
+    if value.is_empty()
+        || value.eq_ignore_ascii_case(&format!("User-Agent: {LEGACY_DOWNLOAD_USER_AGENT}"))
+    {
         std::borrow::Cow::Owned(default_download_request_headers())
     } else {
         std::borrow::Cow::Borrowed(value)
@@ -1537,6 +1573,9 @@ pub struct ClipboardSettings {
     pub max_items: usize,
     #[serde(default = "default_clipboard_retention_days")]
     pub retention_days: u32,
+    /// Active payload budget in MiB. Zero keeps count/age retention only.
+    #[serde(default)]
+    pub capacity_mib: u32,
     #[serde(default = "default_clipboard_excluded_processes")]
     pub excluded_processes: Vec<String>,
     #[serde(default = "default_clipboard_max_text_bytes")]
@@ -1568,6 +1607,7 @@ impl Default for ClipboardSettings {
             hotkey: ClipboardHotKey::default(),
             max_items: default_clipboard_max_items(),
             retention_days: default_clipboard_retention_days(),
+            capacity_mib: 0,
             excluded_processes: default_clipboard_excluded_processes(),
             max_text_bytes: default_clipboard_max_text_bytes(),
             max_image_bytes: default_clipboard_max_image_bytes(),
@@ -1898,6 +1938,10 @@ impl AppConfig {
             .blue_light_filter
             .validate()
             .map_err(anyhow::Error::msg)?;
+        config
+            .selection_dot
+            .validate()
+            .map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 
@@ -1929,6 +1973,7 @@ impl AppConfig {
         self.desktop_management.normalize();
         self.mouse_gestures.normalize();
         self.blue_light_filter.normalize();
+        self.selection_dot.normalize();
         self.markdown_reader.font_size = self.markdown_reader.font_size.clamp(
             MarkdownReaderSettings::MIN_FONT_SIZE,
             MarkdownReaderSettings::MAX_FONT_SIZE,
@@ -1984,6 +2029,7 @@ impl AppConfig {
         self.blue_light_filter
             .validate()
             .map_err(anyhow::Error::msg)?;
+        self.selection_dot.validate().map_err(anyhow::Error::msg)?;
         let json = serde_json::to_string_pretty(self)?;
         let file_name = path
             .file_name()
@@ -2105,6 +2151,16 @@ impl AppConfig {
         settings.normalize();
         settings.validate().map_err(anyhow::Error::msg)?;
         Self::update_section(path, |config| config.blue_light_filter = settings)
+    }
+
+    /// Validates and commits only the selection dot section under the original config lock.
+    pub fn update_selection_dot_settings(
+        path: &Path,
+        mut settings: SelectionDotSettings,
+    ) -> Result<Self> {
+        settings.normalize();
+        settings.validate().map_err(anyhow::Error::msg)?;
+        Self::update_section(path, |config| config.selection_dot = settings)
     }
 
     /// Commits only the floating assistant section against the latest on-disk config.
@@ -3510,6 +3566,7 @@ mod tests {
         assert_eq!(settings.hotkey.display, "Alt+C");
         assert_eq!(settings.max_items, 1000);
         assert_eq!(settings.retention_days, 30);
+        assert_eq!(settings.capacity_mib, 0);
         assert_eq!(
             settings.excluded_processes,
             ["KeePass.exe", "1Password.exe", "Bitwarden.exe"]
@@ -3538,6 +3595,16 @@ mod tests {
         assert_eq!(restored.max_text_bytes, settings.max_text_bytes);
         assert_eq!(restored.max_image_bytes, settings.max_image_bytes);
         assert_eq!(restored.max_image_pixels, settings.max_image_pixels);
+        assert_eq!(restored.capacity_mib, 0);
+        let mut capped = restored;
+        capped.capacity_mib = 2048;
+        let json = serde_json::to_vec(&capped).expect("serialize quota");
+        assert_eq!(
+            serde_json::from_slice::<ClipboardSettings>(&json)
+                .expect("reload quota")
+                .capacity_mib,
+            2048
+        );
     }
 
     #[test]

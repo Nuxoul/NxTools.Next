@@ -19,6 +19,7 @@ pub mod main_window;
 pub mod mouse_gestures;
 pub mod process_window_pick;
 pub mod raw_numbered_join;
+pub mod selection_dot;
 pub mod system_proxy;
 pub mod window_material;
 use serde::{Deserialize, Serialize};
@@ -142,6 +143,7 @@ pub enum PlatformEvent {
     DesktopShortcutsChanged(desktop_management::DesktopShortcutsChanged),
     MouseGesture(mouse_gestures::MouseGestureEvent),
     BlueLightFilter(blue_light_filter::BlueLightFilterEvent),
+    SelectionDot(selection_dot::SelectionDotEvent),
     ProcessWindowPickChanged(process_window_pick::ProcessWindowPickChanged),
     TrayActionRequested(TrayActionRequest),
     TrayContextMenuRequested(TrayContextMenuRequest),
@@ -271,6 +273,8 @@ pub struct ClipboardImageData {
     pub staging_path: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 /// One cursor-monitor observation; work-area coordinates are absolute device pixels.
@@ -542,6 +546,7 @@ pub enum PlatformCommand {
     MoveDesktopTab(desktop_management::tab_move::DesktopTabMoveCommand),
     MouseGestures(mouse_gestures::MouseGestureCommand),
     BlueLightFilter(blue_light_filter::BlueLightFilterCommand),
+    SelectionDot(selection_dot::SelectionDotCommand),
     ArchiveRead(archive_read::ArchiveReadCommand),
     ArchiveEntry(archive_browser::ArchiveEntryCommand),
     ArchiveVirtualDrag(Box<archive_virtual_drag::ArchiveVirtualDragCommand>),
@@ -607,6 +612,7 @@ pub enum PlatformCommand {
     OpenShellTarget(OpenShellTargetCommand),
     PlaySystemNotificationSound,
     ReadSystemProxy,
+    ResolveSystemProxyForUrl(system_proxy::ResolveSystemProxyForUrlCommand),
     OpenDefaultAppsSettings(OpenDefaultAppsSettingsCommand),
     ShutdownSystem(ShutdownSystemCommand),
     SuspendSystem(SuspendSystemCommand),
@@ -621,6 +627,8 @@ pub enum PlatformCommand {
     ExtractShellIcon(ExtractShellIconCommand),
     PickClipboardArchivePath(PickClipboardArchivePathCommand),
     PickClipboardImageSavePath(PickClipboardImageSavePathCommand),
+    PickDownloadLinksExportPath(PickDownloadLinksExportPathCommand),
+    PickDownloadLinksImportPath(PickDownloadLinksImportPathCommand),
     PickArchivePath(PickArchivePathCommand),
     PickClipboardStorageDirectory(PickClipboardStorageDirectoryCommand),
     PickDirectory(PickDirectoryCommand),
@@ -802,6 +810,21 @@ pub struct PickDirectoryCommand {
     pub source_process_id: u32,
     pub current_directory: String,
     pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickDownloadLinksExportPathCommand {
+    pub source_window_handle: i64,
+    pub source_process_id: u32,
+    pub suggested_file_name: String,
+    pub current_directory: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickDownloadLinksImportPathCommand {
+    pub source_window_handle: i64,
+    pub source_process_id: u32,
+    pub current_directory: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1476,7 +1499,10 @@ mod tests {
     fn window_switcher_commands_and_entries_round_trip() {
         let query = serde_json::to_value(PlatformCommand::QuerySwitchableWindows)
             .expect("encode query_switchable_windows");
-        assert_eq!(query, serde_json::json!({"command": "query_switchable_windows"}));
+        assert_eq!(
+            query,
+            serde_json::json!({"command": "query_switchable_windows"})
+        );
         assert_eq!(
             serde_json::from_value::<PlatformCommand>(query).expect("decode query"),
             PlatformCommand::QuerySwitchableWindows
@@ -1493,8 +1519,8 @@ mod tests {
             switch_cmd
         );
 
-        let partial_switch: SwitchToWindowCommand =
-            serde_json::from_str(r#"{"window_handle":99}"#).expect("serde default restore_minimized");
+        let partial_switch: SwitchToWindowCommand = serde_json::from_str(r#"{"window_handle":99}"#)
+            .expect("serde default restore_minimized");
         assert!(!partial_switch.restore_minimized);
 
         let list: SwitchableWindowList =
@@ -1504,11 +1530,12 @@ mod tests {
         assert_eq!(list.items[0].title, "");
         assert!(!list.items[0].is_minimized);
 
-        let pick_img = PlatformCommand::PickClipboardImageSavePath(PickClipboardImageSavePathCommand {
-            source_window_handle: 77,
-            source_process_id: 88,
-            suggested_file_name: "clip.png".into(),
-        });
+        let pick_img =
+            PlatformCommand::PickClipboardImageSavePath(PickClipboardImageSavePathCommand {
+                source_window_handle: 77,
+                source_process_id: 88,
+                suggested_file_name: "clip.png".into(),
+            });
         let encoded_pick = serde_json::to_value(&pick_img).expect("encode pick image save path");
         assert_eq!(encoded_pick["command"], "pick_clipboard_image_save_path");
         assert_eq!(
@@ -1696,12 +1723,27 @@ mod tests {
                     staging_path: "C:/temp/image.png".into(),
                     width: 640,
                     height: 480,
+                    source_path: None,
                 }),
                 paths: vec!["C:/one.txt".into(), "C:/two.txt".into()],
                 native_formats: Vec::new(),
                 source_icon_staging_path: Some("C:/temp/source.png".into()),
                 source: fixture_context(),
                 captured_at_unix_ms: 10,
+            })),
+            Message::PlatformEvent(PlatformEvent::ClipboardCaptured(ClipboardCapture {
+                text: None,
+                image: Some(ClipboardImageData {
+                    staging_path: String::new(),
+                    width: 1920,
+                    height: 1080,
+                    source_path: Some("D:/Pictures/disk-image.png".into()),
+                }),
+                paths: Vec::new(),
+                native_formats: Vec::new(),
+                source_icon_staging_path: None,
+                source: fixture_context(),
+                captured_at_unix_ms: 11,
             })),
             Message::PlatformCommand(PlatformCommand::PasteFiles(PasteFilesCommand {
                 paths: vec!["C:/one.txt".into()],
@@ -2003,10 +2045,9 @@ mod tests {
             command
         );
 
-        let legacy: ConfigureDesktopShellCommand = serde_json::from_str(
-            r#"{"start_on_login_silently":false,"tray_icon_visible":true}"#,
-        )
-        .expect("legacy shell command without download_menu_state must decode");
+        let legacy: ConfigureDesktopShellCommand =
+            serde_json::from_str(r#"{"start_on_login_silently":false,"tray_icon_visible":true}"#)
+                .expect("legacy shell command without download_menu_state must decode");
         assert_eq!(legacy.download_menu_state, None);
         assert!(!legacy.use_custom_context_menu);
 
@@ -3166,6 +3207,71 @@ mod b5_completion_tests {
                 reason: "normal".into(),
                 process_id: 0,
             })
+        );
+    }
+
+    #[test]
+    fn resolve_system_proxy_for_url_command_envelope_roundtrip() {
+        let command = PlatformCommand::ResolveSystemProxyForUrl(
+            system_proxy::ResolveSystemProxyForUrlCommand {
+                target_url: "https://downloads.example.com/app.zip".into(),
+            },
+        );
+        let envelope = Envelope::new(Message::PlatformCommand(command));
+        let encoded = envelope
+            .encode_line()
+            .expect("encode resolve_system_proxy_for_url");
+        let wire: serde_json::Value = serde_json::from_str(&encoded).expect("decode JSON");
+        assert_eq!(wire["payload"]["command"], "resolve_system_proxy_for_url");
+        assert_eq!(
+            wire["payload"]["data"]["target_url"],
+            "https://downloads.example.com/app.zip"
+        );
+        assert_eq!(
+            Envelope::decode_line(&encoded).expect("decode resolve_system_proxy_for_url"),
+            envelope
+        );
+    }
+
+    #[test]
+    fn download_links_picker_commands_envelope_roundtrip() {
+        let export = Envelope::new(Message::PlatformCommand(
+            PlatformCommand::PickDownloadLinksExportPath(PickDownloadLinksExportPathCommand {
+                source_window_handle: 101,
+                source_process_id: 2020,
+                suggested_file_name: "downloads.txt".into(),
+                current_directory: "D:\\Downloads".into(),
+            }),
+        ));
+        let encoded_export = export.encode_line().expect("encode links export picker");
+        let export_wire: serde_json::Value =
+            serde_json::from_str(&encoded_export).expect("decode export json");
+        assert_eq!(
+            export_wire["payload"]["command"],
+            "pick_download_links_export_path"
+        );
+        assert_eq!(
+            Envelope::decode_line(&encoded_export).expect("roundtrip links export picker"),
+            export
+        );
+
+        let import = Envelope::new(Message::PlatformCommand(
+            PlatformCommand::PickDownloadLinksImportPath(PickDownloadLinksImportPathCommand {
+                source_window_handle: 101,
+                source_process_id: 2020,
+                current_directory: "D:\\Downloads".into(),
+            }),
+        ));
+        let encoded_import = import.encode_line().expect("encode links import picker");
+        let import_wire: serde_json::Value =
+            serde_json::from_str(&encoded_import).expect("decode import json");
+        assert_eq!(
+            import_wire["payload"]["command"],
+            "pick_download_links_import_path"
+        );
+        assert_eq!(
+            Envelope::decode_line(&encoded_import).expect("roundtrip links import picker"),
+            import
         );
     }
 }

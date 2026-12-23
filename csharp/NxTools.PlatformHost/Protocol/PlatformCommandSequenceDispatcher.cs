@@ -17,6 +17,7 @@ internal sealed class PlatformCommandSequenceDispatcher
         NxTools.PlatformHost.Windows.DesktopManagement.DesktopTabMoveContract.Command,
         NxTools.PlatformHost.Windows.MouseGestures.MouseGestureContract.Command,
         NxTools.PlatformHost.Windows.BlueLightFilter.BlueLightFilterContract.Command,
+        NxTools.PlatformHost.Windows.SelectionDot.SelectionDotContract.Command,
         "read_clipboard_file_drop",
         "read_clipboard_text",
         "read_selected_text",

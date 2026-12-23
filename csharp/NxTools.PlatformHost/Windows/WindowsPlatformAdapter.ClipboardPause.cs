@@ -17,6 +17,7 @@ internal sealed partial class WindowsPlatformAdapter
         private readonly object _clipboardPauseSync = new();
         private readonly LinkedList<ClipboardPauseRequest> _clipboardPauseRequests = new();
         private readonly ClipboardCaptureOperations _clipboardCapture;
+        private int _internalClipboardProbeDepth;
         private bool _clipboardCaptureStopped;
         private bool _clipboardCaptureCleaned;
         private bool _clipboardRetryArmed;
@@ -46,7 +47,7 @@ internal sealed partial class WindowsPlatformAdapter
             () => { _ = NativeMethods.KillTimer(Handle, (UIntPtr)RetryTimerId); },
             () =>
             {
-                if (NativeMethods.SetTimer(Handle, (UIntPtr)RetryTimerId, 40, IntPtr.Zero) == UIntPtr.Zero)
+                if (NativeMethods.SetTimer(Handle, (UIntPtr)RetryTimerId, 50, IntPtr.Zero) == UIntPtr.Zero)
                     throw new Win32Exception(Marshal.GetLastWin32Error());
             })
         {
@@ -269,14 +270,45 @@ internal sealed partial class WindowsPlatformAdapter
             _clipboardCapture.StopRetry();
         }
 
+        internal void BeginInternalClipboardProbeSuppression()
+        {
+            Interlocked.Increment(ref _internalClipboardProbeDepth);
+        }
+
+        internal void EndInternalClipboardProbeSuppression(uint? postProbeSequence)
+        {
+            if (postProbeSequence is uint seq && seq != 0)
+            {
+                _suppressedClipboardSequence = seq;
+            }
+            var remaining = Interlocked.Decrement(ref _internalClipboardProbeDepth);
+            if (remaining < 0)
+            {
+                Interlocked.Exchange(ref _internalClipboardProbeDepth, 0);
+            }
+        }
+
         private void HandleClipboardUpdate()
         {
-            if (_suppressNextClipboardUpdate)
+            if (Volatile.Read(ref _clipboardCaptureStopped) ||
+                Volatile.Read(ref _internalClipboardProbeDepth) > 0 ||
+                !_clipboardPause.MayRead) return;
+            if (_suppressedClipboardSequence is uint suppressed)
             {
-                _suppressNextClipboardUpdate = false;
-                return;
+                try
+                {
+                    if (_clipboardCapture.Sequence() == suppressed)
+                    {
+                        return;
+                    }
+                    _suppressedClipboardSequence = null;
+                }
+                catch (Exception error)
+                {
+                    WriteClipboardCaptureFailure("clipboard.capture_failed", error);
+                    return;
+                }
             }
-            if (Volatile.Read(ref _clipboardCaptureStopped) || !_clipboardPause.MayRead) return;
             try { ClearPendingClipboardRead(); }
             catch (Exception error)
             {
@@ -288,7 +320,10 @@ internal sealed partial class WindowsPlatformAdapter
 
         private void HandleClipboardRetry()
         {
-            if (Volatile.Read(ref _clipboardCaptureStopped) || !_clipboardPause.MayRead || !_clipboardRetryArmed) return;
+            if (Volatile.Read(ref _clipboardCaptureStopped) ||
+                Volatile.Read(ref _internalClipboardProbeDepth) > 0 ||
+                !_clipboardPause.MayRead ||
+                !_clipboardRetryArmed) return;
             _clipboardRetryArmed = false;
             try { _clipboardCapture.StopRetry(); }
             catch (Exception error)
@@ -305,7 +340,9 @@ internal sealed partial class WindowsPlatformAdapter
         private void TryPublishClipboardContent()
         {
             // BEFORE sequence/native formats/Contains/Get/source sampling, including retries.
-            if (Volatile.Read(ref _clipboardCaptureStopped) || !_clipboardPause.MayRead) return;
+            if (Volatile.Read(ref _clipboardCaptureStopped) ||
+                Volatile.Read(ref _internalClipboardProbeDepth) > 0 ||
+                !_clipboardPause.MayRead) return;
             var retry = false;
             try
             {
@@ -342,7 +379,15 @@ internal sealed partial class WindowsPlatformAdapter
                     catch { /* Diagnostics cannot change exclusion. */ }
                     return;
                 }
+                _clipboardSequenceChangedDuringRead = false;
                 _clipboardCapture.Read(source, sequence);
+                if (_clipboardSequenceChangedDuringRead && ++_clipboardReadAttempts < MaxClipboardReadAttempts)
+                {
+                    _pendingClipboardSource = null;
+                    _pendingClipboardOwnerProcessName = null;
+                    _clipboardCapture.StartRetry();
+                    retry = _clipboardRetryArmed = true;
+                }
             }
             catch (ExternalException) when (++_clipboardReadAttempts < MaxClipboardReadAttempts)
             {

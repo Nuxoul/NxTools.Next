@@ -256,6 +256,13 @@ private static extern bool GetClientRect(
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetForegroundWindow(IntPtr window);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AllowSetForegroundWindow(uint processId);
+
+        internal static bool AllowProcessSetForeground(uint processId) =>
+            processId != 0 && AllowSetForegroundWindow(processId);
+
         [DllImport("user32.dll")]
         private static extern IntPtr GetFocus();
 
@@ -840,7 +847,7 @@ private static extern bool GetClientRect(
             IntPtr,
             PendingCenteredResize> PendingCenteredResizes = new();
 
-        private static bool TryGetClientScreenRectangle(
+        internal static bool TryGetClientScreenRectangle(
             IntPtr window,
             out NativeWindowRectangle bounds)
         {
@@ -1197,6 +1204,19 @@ private static extern bool GetClientRect(
         {
             var position = GetCursorPos(out var point) ? point : default;
             var monitor = MonitorFromPoint(position, MonitorDefaultToNearest);
+            var (dpi, snapshot) = QueryMonitorMetrics(monitor);
+            return new CursorLocation(position, GetDisplayIndex(monitor), dpi, snapshot);
+        }
+
+        internal static CursorMonitorSnapshot? GetMonitorAtPoint(int x, int y)
+        {
+            // Direct MonitorFromPoint lookup without EnumDisplayMonitors so WH_MOUSE_LL stays lightweight.
+            var monitor = MonitorFromPoint(new Point { X = x, Y = y }, MonitorDefaultToNearest);
+            return QueryMonitorMetrics(monitor).Snapshot;
+        }
+
+        private static (uint Dpi, CursorMonitorSnapshot? Snapshot) QueryMonitorMetrics(IntPtr monitor)
+        {
             var dpi = DefaultDpi;
             if (monitor != IntPtr.Zero &&
                 GetDpiForMonitor(monitor, MonitorDpiTypeEffective, out var dpiX, out _) == 0 &&
@@ -1212,7 +1232,7 @@ private static extern bool GetClientRect(
                 snapshot = new CursorMonitorSnapshot(unchecked((ulong)monitor.ToInt64()),
                     info.Work.Left, info.Work.Top, (uint)info.Work.Width, (uint)info.Work.Height, dpi);
             }
-            return new CursorLocation(position, GetDisplayIndex(monitor), dpi, snapshot);
+            return (dpi, snapshot);
         }
 
         internal static bool IsPointerButtonDown(int virtualKey) =>

@@ -65,6 +65,8 @@ internal static class NativeUiaCom
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int HandleCacheOut(nint self, nint hwnd, nint cache, out nint result);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    internal delegate int PointCacheOut(nint self, NativeUiaPoint point, nint cache, out nint result);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int ScopeConditionOut(nint self, int scope, nint condition, out nint result);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate int IntOut(nint self, out int result);
@@ -104,8 +106,33 @@ internal static class NativeUiaCom
     [DllImport("oleaut32.dll", ExactSpelling = true)]
     internal static extern int SafeArrayGetElement(nint array, ref int index, out int element);
     [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayGetElemsize(nint array);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayAccessData(nint array, out nint data);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
+    internal static extern int SafeArrayUnaccessData(nint array);
+    [DllImport("oleaut32.dll", ExactSpelling = true)]
     internal static extern int SafeArrayDestroy(nint array);
 }
+
+[StructLayout(LayoutKind.Sequential)]
+internal readonly struct NativeUiaPoint(int x, int y)
+{
+    internal readonly int X = x;
+    internal readonly int Y = y;
+}
+
+internal readonly record struct NativeUiaRect(double Left, double Top, double Width, double Height)
+{
+    internal bool IsValid =>
+        !double.IsNaN(Left) && !double.IsInfinity(Left) &&
+        !double.IsNaN(Top) && !double.IsInfinity(Top) &&
+        !double.IsNaN(Width) && !double.IsInfinity(Width) &&
+        !double.IsNaN(Height) && !double.IsInfinity(Height) &&
+        Width > 0 && Height > 0;
+}
+
+internal readonly record struct NativeUiaSelectionResult(string Text, NativeUiaRect? LastRect);
 
 // 24-byte x64 VARIANT: vt at offset 0; the BSTR union arm at offset 8.
 [StructLayout(LayoutKind.Explicit, Size = 24)]
@@ -171,6 +198,16 @@ internal sealed class NativeUiAutomation : IDisposable
         var hr = NativeUiaCom.Method<NativeUiaCom.HandleCacheOut>(client, 10)(
             client, new nint(hwnd), cache.Handle, out var element);
         return new NativeUiaElement(NativeUiaCom.Required(hr, element));
+    }
+
+    internal NativeUiaElement? ElementFromPoint(int x, int y)
+    {
+        var client = Client;
+        using var cache = CreateIdentityCache();
+        var hr = NativeUiaCom.Method<NativeUiaCom.PointCacheOut>(client, 11)(
+            client, new NativeUiaPoint(x, y), cache.Handle, out var element);
+        var owned = NativeUiaCom.Optional(hr, element);
+        return owned is nint pointer ? new NativeUiaElement(pointer) : null;
     }
 
     internal NativeUiaElement? FocusedElement()
@@ -549,14 +586,20 @@ internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReferen
 {
     private const int MaximumRanges = 64;
 
-    internal string? ReadSelection(int maximumLength, Action checkpoint)
+    internal string? ReadSelection(int maximumLength, Action checkpoint) =>
+        ReadSelectionWithBounds(maximumLength, checkpoint, includeBounds: false)?.Text;
+
+    internal NativeUiaSelectionResult? ReadSelectionWithBounds(
+        int maximumLength,
+        Action checkpoint,
+        bool includeBounds = true)
     {
         var pointer = Handle;
         NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(pointer, 8)(pointer, out var supported));
         if (supported == 0) return null; // SupportedTextSelection_None
         checkpoint();
         var hr = NativeUiaCom.Method<NativeUiaCom.NoArgOut>(pointer, 5)(pointer, out var array); // GetSelection
-        if (hr >= 0 && array == 0) return string.Empty; // No selection or caret.
+        if (hr >= 0 && array == 0) return new NativeUiaSelectionResult(string.Empty, null); // No selection or caret.
         array = NativeUiaCom.Required(hr, array);
         try
         {
@@ -564,6 +607,7 @@ internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReferen
             NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(array, 3)(array, out var count)); // get_Length
             if (count is < 0 or > MaximumRanges) throw new InvalidDataException();
             var text = new StringBuilder();
+            NativeUiaRect? lastRect = null;
             for (var index = 0; index < count; index++)
             {
                 checkpoint();
@@ -575,20 +619,84 @@ internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReferen
                     var remaining = maximumLength - text.Length;
                     // Request one code unit beyond the budget to detect a provider-truncated result.
                     hr = NativeUiaCom.Method<NativeUiaCom.IntInPtrOut>(range, 12)(range, remaining + 1, out var bstr); // GetText
+                    var rangeHasText = false;
                     try
                     {
                         NativeUiaCom.Check(hr);
-                        if (bstr == 0) continue;
-                        if (NativeUiaCom.SysStringLen(bstr) > (uint)remaining) throw new InvalidDataException();
-                        text.Append(Marshal.PtrToStringBSTR(bstr));
+                        if (bstr != 0)
+                        {
+                            var length = NativeUiaCom.SysStringLen(bstr);
+                            if (length > (uint)remaining) throw new InvalidDataException();
+                            if (length > 0)
+                            {
+                                text.Append(Marshal.PtrToStringBSTR(bstr));
+                                rangeHasText = true;
+                            }
+                        }
                     }
                     finally { if (bstr != 0) NativeUiaCom.SysFreeString(bstr); }
+
+                    if (includeBounds && rangeHasText)
+                    {
+                        checkpoint();
+                        if (TryReadLastBoundingRect(range) is { } rect)
+                        {
+                            lastRect = rect;
+                        }
+                    }
                 }
                 finally { Marshal.Release(range); }
             }
-            return text.ToString();
+            return new NativeUiaSelectionResult(text.ToString(), lastRect);
         }
         finally { Marshal.Release(array); }
+    }
+
+    private static NativeUiaRect? TryReadLastBoundingRect(nint range)
+    {
+        var hr = NativeUiaCom.Method<NativeUiaCom.NoArgOut>(range, 10)(range, out var safeArray); // GetBoundingRectangles
+        if (hr < 0 || safeArray == 0)
+        {
+            if (safeArray != 0) _ = NativeUiaCom.SafeArrayDestroy(safeArray);
+            return null;
+        }
+        try
+        {
+            if (NativeUiaCom.SafeArrayGetElemsize(safeArray) != sizeof(double)) return null;
+            if (NativeUiaCom.SafeArrayGetLBound(safeArray, 1, out var lBound) < 0 ||
+                NativeUiaCom.SafeArrayGetUBound(safeArray, 1, out var uBound) < 0)
+            {
+                return null;
+            }
+            var total = uBound - lBound + 1;
+            if (total < 4 || (total % 4) != 0 || total > 4096) return null;
+            if (NativeUiaCom.SafeArrayAccessData(safeArray, out var rawData) < 0 || rawData == 0)
+            {
+                return null;
+            }
+            try
+            {
+                var doubles = new double[total];
+                Marshal.Copy(rawData, doubles, 0, total);
+                for (var i = total - 4; i >= 0; i -= 4)
+                {
+                    var rect = new NativeUiaRect(doubles[i], doubles[i + 1], doubles[i + 2], doubles[i + 3]);
+                    if (rect.IsValid)
+                    {
+                        return rect;
+                    }
+                }
+                return null;
+            }
+            finally
+            {
+                _ = NativeUiaCom.SafeArrayUnaccessData(safeArray);
+            }
+        }
+        finally
+        {
+            _ = NativeUiaCom.SafeArrayDestroy(safeArray);
+        }
     }
 }
 

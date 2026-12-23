@@ -28,6 +28,7 @@ internal static class PlatformCapabilities
     public const string DesktopManagement = "desktop_management_v1";
     public const string DesktopEnvironment = "desktop_environment_v1";
     public const string BlueLightFilter = "blue_light_filter_v1";
+    public const string SelectionDot = "selection_dot_v1";
     public const string WindowVisibility = "window_visibility";
     public const string WindowMinimized = "window_minimized";
     public const string WindowPosition = "window_position";
@@ -83,6 +84,7 @@ internal static class PlatformCapabilities
             DesktopManagement,
             DesktopEnvironment,
             BlueLightFilter,
+            SelectionDot,
             WindowVisibility,
             WindowMinimized,
             WindowPosition,

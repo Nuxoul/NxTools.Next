@@ -5,6 +5,10 @@ internal static class TestEffects
 {
     private static readonly HashSet<string> Fixtures = new(StringComparer.Ordinal)
     {
+        // Pure deterministic wire, trigger state machine, injected two-tier capture/actions and session lifecycle; no live hooks, clipboard or registry mutation.
+        "SelectionDotTests.StrictWireAndNativeActionValidation",
+        "SelectionDotTests.TwoTierCaptureAnchorPriorityAndTerminalExclusion",
+        "SelectionDotTests.TriggerStateMachineDismissAndSessionLifecycle",
         // Pure deterministic wire/math/state machine + fake IDisplayColorBackend on self-owned hidden worker; never touches real display.
         "BlueLightFilterTests.StrictWireAndColorTemperatureMath",
         "BlueLightFilterTests.SmoothTransitionAndBackendFallbackWithRestore",
@@ -19,6 +23,7 @@ internal static class TestEffects
         "MouseGestureTests.StrictWireAndVirtualKeyMapping",
         "MouseGestureTests.VirtualDesktopReplayMappingAsyncContextCacheAndOnDemandKeyboardHook",
         "MouseGestureTests.OverlayClickThroughOrderingLostButtonUpAndStopAutoHide",
+        "MouseGestureTests.HookLifecycleNeverBlocksDuringStalledOverlayAndNormalizesPopupStyle",
         // Owned temp directory and injected window validation only; recycle disabled in fixture so Recycle Bin stays untouched.
         "DesktopItemActionTests.RenameAndDeleteRoundtripAndAuth",
         // Hidden self-owned HWNDs, owned pipe/reader and injected topology clock; no hooks/input/product startup.
