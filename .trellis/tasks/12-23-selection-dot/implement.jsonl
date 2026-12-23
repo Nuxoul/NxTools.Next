@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/shared/ui-component-selection.md", "reason": "Mandatory GPUI Kit component-first selection rules before any Desktop UI edits"}
+{"file": "docs/reference-code/gpui-kit-0120.md", "reason": "Current Kit 0.12.0 / default gpui-pre 0.3.15 release API and patch boundaries"}
+{"file": "docs/reference-code/link-detector.md", "reason": "Passive floating panel lifecycle, hover-leave reconciliation, and link detection contracts"}
+{"file": "docs/reference-code/platformhost-uia-memory-repair.md", "reason": "Native COM CUIAutomation8 ownership and leak-free cleanup invariants"}
+{"file": ".trellis/spec/nxtools-core/backend/index.md", "reason": "Core settings schema, normalization, validation, and locked section persistence"}
+{"file": ".trellis/spec/nxtools-protocol/backend/index.md", "reason": "Typed versioned PlatformHost wire contracts"}
+{"file": ".trellis/spec/nxtools-desktop/backend/index.md", "reason": "Desktop entity ownership, deferred cross-entity dispatch, and tool window composition"}
+{"file": ".trellis/spec/platformhost/index.md", "reason": "C# PlatformHost native boundary, hook/STA/MTA ownership, diagnostics, and fixture isolation"}

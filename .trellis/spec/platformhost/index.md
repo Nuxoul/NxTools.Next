@@ -79,3 +79,6 @@ only the original settings draft and explicit Apply own policy changes.
 
 Blue-light display color temperature follows [its native display contract](native-contracts.md#scenario-blue-light-display-color-temperature):
 detached `blue_light_filter` command (`blue_light_filter_v1`), one lazy dedicated STA thread with a hidden top-level window for display/power/unlock broadcasts, Magnification primary with GDI Gamma original-ramp fallback, `QuickLaunchSummonGate` fullscreen avoidance, and guaranteed restore on disable/disconnect/exit.
+
+Selection dot (`滑动小点`) follows [its native capture and passive-surface contract](native-contracts.md#scenario-selection-dot-two-tier-capture-and-passive-toolbar-surface):
+detached `selection_dot` command (`selection_dot_v1`), zero-blocking `WH_MOUSE_LL` + on-demand active-surface `WH_KEYBOARD_LL`, native COM `CUIAutomation8` (`FocusedElement`/`ElementFromPoint`/`GetBoundingRectangles`) primary with terminal-excluded ref-counted clipboard-suppressed `Ctrl+C` fallback, single reused `WS_EX_NOACTIVATE` passive toolbar surface, and `LastKey` + `regedit` registry navigation.

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/shared/verification.md", "reason": "Workspace Rust/C# verification commands and workstation Cargo memory constraints"}
+{"file": ".trellis/spec/shared/ui-component-selection.md", "reason": "Verify official Kit 0.12.0 component usage and parent adaptation checks"}
+{"file": ".trellis/spec/shared/ui-design.md", "reason": "Verify focus, non-activating passive HWND policy, theme, and reduced-motion compliance"}
+{"file": ".trellis/spec/platformhost/index.md", "reason": "Verify TestEffects fixture isolation and native COM/hook/clipboard cleanup guarantees"}
