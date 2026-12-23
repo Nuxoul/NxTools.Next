@@ -1835,6 +1835,7 @@ impl QuickLaunchApplication {
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
             | PlatformEvent::MouseGesture(_)
             | PlatformEvent::BlueLightFilter(_)
+            | PlatformEvent::SelectionDot(_)
             | PlatformEvent::FullscreenStateChanged(_)
             | PlatformEvent::TrayContextMenuRequested(_) => {}
         }
@@ -2946,9 +2947,7 @@ impl QuickLaunchApplication {
             return false;
         }
         cx.spawn(async move |owner, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(3))
-                .await;
+            cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = owner.update(cx, |application, cx| {
                 if application
                     .pending_switchable_windows

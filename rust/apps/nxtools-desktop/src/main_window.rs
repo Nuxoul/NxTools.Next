@@ -102,9 +102,9 @@ use self::clipboard_page::*;
 pub(crate) use self::download_page::projection_tests;
 use self::download_page::*;
 pub(crate) use self::download_page::{download_failure_summary, format_duration};
+pub(crate) use self::quick_launch_page::QuickLaunchSettingsPage;
 #[cfg(test)]
 use self::quick_launch_page::*;
-pub(crate) use self::quick_launch_page::QuickLaunchSettingsPage;
 
 #[cfg(test)]
 const QUICK_FIND_SCROLL_EASING: f32 = 0.42;
@@ -201,12 +201,14 @@ pub(crate) struct MainWindow {
     desktop_tool_focus: FocusHandle,
     mouse_gestures_tool_focus: FocusHandle,
     blue_light_filter_tool_focus: FocusHandle,
+    selection_dot_tool_focus: FocusHandle,
     markdown_reader_tool_focus: FocusHandle,
     recording_hotkey: Option<HotkeyRecordingTarget>,
     clipboard_overview: ClipboardOverview,
     clipboard_overview_generation: u64,
     clipboard_overview_loading: bool,
     clipboard_overview_dirty: bool,
+    capacity_editor: clipboard_page::CapacityEditor,
     _subscriptions: Vec<Subscription>,
     integration_setup_offered: bool,
     integration_setup_window: Option<AnyWindowHandle>,
@@ -653,6 +655,7 @@ impl MainWindow {
             clipboard_overview_generation: 0,
             clipboard_overview_loading: false,
             clipboard_overview_dirty: false,
+            capacity_editor: clipboard_page::CapacityEditor::default(),
             custom_command_run_as_admin: initial_custom_command
                 .as_ref()
                 .is_some_and(|command| command.run_as_admin),
@@ -667,6 +670,7 @@ impl MainWindow {
             desktop_tool_focus: cx.focus_handle().tab_stop(true),
             mouse_gestures_tool_focus: cx.focus_handle().tab_stop(true),
             blue_light_filter_tool_focus: cx.focus_handle().tab_stop(true),
+            selection_dot_tool_focus: cx.focus_handle().tab_stop(true),
             markdown_reader_tool_focus: cx.focus_handle().tab_stop(true),
             recording_hotkey: None,
             _subscriptions: subscriptions,

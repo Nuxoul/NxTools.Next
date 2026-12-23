@@ -29,7 +29,7 @@ pub(crate) struct PlatformEventDispatcher {
     quick_launch: Entity<QuickLaunchApplication>,
     downloads: Entity<DownloadApplication>,
     pending_tray_restore: Option<PendingTrayRestore>,
-    tray_menu_window: Option<gpui_kit::AnyWindowHandle>,
+    tray_menu_session: Option<crate::tray_menu::TrayMenuSession>,
     silent_startup_wait: Option<SilentStartupWait>,
     main_preparation: Option<MainWindowPreparation>,
     main_preparation_failed: bool,
@@ -114,7 +114,7 @@ impl PlatformEventDispatcher {
             quick_launch: targets.quick_launch,
             downloads: targets.downloads,
             pending_tray_restore: None,
-            tray_menu_window: None,
+            tray_menu_session: None,
             silent_startup_wait,
             main_preparation,
             main_preparation_failed: false,
@@ -146,7 +146,15 @@ impl PlatformEventDispatcher {
         crate::tools::desktop_management::handle(notification.clone(), cx);
         crate::tools::mouse_gestures::handle(notification.clone(), cx);
         crate::tools::blue_light_filter::handle(notification.clone(), cx);
+        crate::tools::selection_dot::handle(notification.clone(), cx);
         crate::tools::raw_join::handle(notification.clone(), cx);
+        if crate::tray_menu::handle_platform_notification(
+            &mut self.tray_menu_session,
+            &notification,
+            cx,
+        ) {
+            return;
+        }
         match &notification {
             PlatformNotification::Connected => {
                 if let Some(wait) = self.silent_startup_wait.take() {
@@ -312,7 +320,7 @@ impl PlatformEventDispatcher {
                     clipboard: self.clipboard.clone(),
                     request: *request,
                 };
-                crate::tray_menu::open_tray_context_menu(&mut self.tray_menu_window, targets, cx);
+                crate::tray_menu::open_tray_context_menu(&mut self.tray_menu_session, targets, cx);
             }
             PlatformNotification::Event(_) => {}
         }
@@ -715,7 +723,8 @@ mod tray_tests {
         let (bridge, endpoint) = platform_bridge(16);
         endpoint.set_connected_for_contract_test(true);
         let platform = Rc::new(bridge);
-        let notifications = cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+        let notifications =
+            cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
         let downloads = cx.update(|cx| {
             cx.new(|cx| {
                 crate::downloads::DownloadApplication::new(

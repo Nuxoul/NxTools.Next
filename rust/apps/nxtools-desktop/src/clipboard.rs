@@ -32,10 +32,10 @@ use nxtools_protocol::{
     ConfigureClipboardCommand, ForegroundContext, OpenShellTargetCommand, PasteFilesCommand,
     PasteImageCommand, PasteNativeFormatsCommand, PasteTextCommand,
     PickClipboardArchivePathCommand, PickClipboardImageSavePathCommand,
-    PickClipboardStorageDirectoryCommand, PlatformCommand,
-    PlatformEvent, SetClipboardHotKeyRecordingCommand, SetWindowBoundsCommand,
-    SetWindowNoActivateCommand, SetWindowPositionCommand, SetWindowShadowCommand,
-    SetWindowTopmostCommand, SetWindowVisibilityCommand, ShellOpenAction,
+    PickClipboardStorageDirectoryCommand, PlatformCommand, PlatformEvent,
+    SetClipboardHotKeyRecordingCommand, SetWindowBoundsCommand, SetWindowNoActivateCommand,
+    SetWindowPositionCommand, SetWindowShadowCommand, SetWindowTopmostCommand,
+    SetWindowVisibilityCommand, ShellOpenAction,
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -59,6 +59,8 @@ const CF_DIBV5: u32 = 17;
 const PREVIEW_HOVER_DELAY: Duration = Duration::from_millis(800);
 const PREVIEW_LEAVE_DELAY: Duration = Duration::from_millis(90);
 const PREVIEW_SCROLL_RESUME_DELAY: Duration = Duration::from_millis(260);
+#[path = "clipboard_capacity.rs"]
+mod capacity;
 mod capture_pause;
 mod currency_tool;
 pub(crate) mod extension_adapter;
@@ -68,6 +70,7 @@ pub(crate) mod paste_queue;
 mod popup_activation;
 mod popup_material;
 pub(crate) mod quick_actions;
+pub(crate) mod smart_paste;
 pub(crate) use capture_pause::CapturePauseSnapshot;
 pub(crate) use currency_tool::CurrencyStatus;
 #[path = "clipboard_preview_presentation.rs"]
@@ -151,7 +154,11 @@ pub struct ClipboardApplication {
     clipboard_configuration_status: String,
     pending_archive_picker: Option<(uuid::Uuid, ClipboardArchiveOperation)>,
     pending_storage_picker: Option<uuid::Uuid>,
-    pending_image_save_picker: Option<(uuid::Uuid, ClipboardItem, Option<WeakEntity<ClipboardPanel>>)>,
+    pending_image_save_picker: Option<(
+        uuid::Uuid,
+        ClipboardItem,
+        Option<WeakEntity<ClipboardPanel>>,
+    )>,
     paste_queue: paste_queue::SequentialPasteQueue,
     pending_queue_paste: Option<(uuid::Uuid, i64, ClipboardAction)>,
     pending_quick_action_copy: HashMap<uuid::Uuid, i64>,
@@ -178,6 +185,20 @@ pub struct ClipboardApplication {
 enum ClipboardArchiveOperation {
     Export,
     Import,
+}
+
+fn archive_export_summary(
+    report: nxtools_clipboard::ClipboardArchiveExportReport,
+    file: &str,
+) -> String {
+    let mut summary = format!(
+        "已导出 {} 条记录、{} 个资源 · {file}",
+        report.item_count, report.asset_count
+    );
+    if report.omitted_icons > 0 {
+        summary.push_str(&format!("；{} 条记录缺少来源图标", report.omitted_icons));
+    }
+    summary
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,11 +340,86 @@ const CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS: i64 = 750;
 const CLIPBOARD_ACTION_INFLIGHT_MAX_MS: i64 = 10_000;
 
 #[derive(Debug, Clone)]
+enum SuppressedWritePayload {
+    Text(String),
+    Files(Vec<String>),
+    Image { path: String },
+}
+
+impl SuppressedWritePayload {
+    fn from_command(command: &PlatformCommand, entry: &ClipboardItem) -> Self {
+        match command {
+            PlatformCommand::PasteText(cmd) => Self::Text(cmd.text.clone()),
+            PlatformCommand::PasteFiles(cmd) => Self::Files(cmd.paths.clone()),
+            PlatformCommand::PasteImage(cmd) => Self::Image {
+                path: cmd.image_path.clone(),
+            },
+            PlatformCommand::PasteNativeFormats(cmd) => match entry.kind {
+                ClipboardKind::Text => Self::Text(entry.text.clone()),
+                ClipboardKind::Files => Self::Files(entry.file_paths.clone()),
+                ClipboardKind::Image => Self::Image {
+                    path: cmd
+                        .image_path_fallback
+                        .clone()
+                        .unwrap_or_else(|| entry.image_path.clone()),
+                },
+            },
+            _ => match entry.kind {
+                ClipboardKind::Text => Self::Text(entry.text.clone()),
+                ClipboardKind::Files => Self::Files(entry.file_paths.clone()),
+                ClipboardKind::Image => Self::Image {
+                    path: entry.image_path.clone(),
+                },
+            },
+        }
+    }
+
+    fn matches(&self, capture: &ClipboardCapture) -> bool {
+        match self {
+            Self::Text(expected) => capture.text.as_deref() == Some(expected.as_str()),
+            Self::Files(expected) => {
+                if !capture.paths.is_empty() {
+                    return capture.paths.len() == expected.len()
+                        && capture
+                            .paths
+                            .iter()
+                            .zip(expected)
+                            .all(|(left, right)| left.eq_ignore_ascii_case(right));
+                }
+                expected.len() == 1
+                    && capture
+                        .image
+                        .as_ref()
+                        .and_then(|image| image.source_path.as_deref())
+                        .is_some_and(|source| source.eq_ignore_ascii_case(&expected[0]))
+            }
+            Self::Image { path } => {
+                let Some(image) = capture.image.as_ref() else {
+                    return false;
+                };
+                let source_matches = image
+                    .source_path
+                    .as_deref()
+                    .is_none_or(|source| source.eq_ignore_ascii_case(path));
+                let text_matches = capture
+                    .text
+                    .as_deref()
+                    .is_none_or(|text| text.is_empty() || text.eq_ignore_ascii_case(path));
+                let paths_match = capture.paths.is_empty()
+                    || (capture.paths.len() == 1 && capture.paths[0].eq_ignore_ascii_case(path));
+                source_matches && text_matches && paths_match
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ClipboardCaptureSuppression {
     command_id: Option<uuid::Uuid>,
     since_unix_ms: i64,
     until_unix_ms: i64,
     action: ClipboardAction,
+    expected: SuppressedWritePayload,
 }
 
 #[derive(Debug)]
@@ -504,7 +600,9 @@ fn clipboard_capture_has_content(capture: &ClipboardCapture) -> bool {
 }
 
 fn remove_clipboard_capture_staging(capture: &ClipboardCapture) {
-    if let Some(image) = &capture.image {
+    if let Some(image) = &capture.image
+        && !image.staging_path.is_empty()
+    {
         let _ = std::fs::remove_file(&image.staging_path);
     }
     for format in &capture.native_formats {
@@ -965,20 +1063,24 @@ impl ClipboardApplication {
             ClipboardArchiveOperation::Export => ClipboardArchivePickerMode::Export,
             ClipboardArchiveOperation::Import => ClipboardArchivePickerMode::Import,
         };
+        let correlation_id = uuid::Uuid::new_v4();
+        let command = PlatformCommand::PickClipboardArchivePath(PickClipboardArchivePathCommand {
+            mode,
+            suggested_file_name: "NxTools-clipboard.nxtclip".into(),
+            source_window_handle,
+            source_process_id: std::process::id(),
+        });
+        self.pending_archive_picker = Some((correlation_id, operation));
         match self
             .platform
-            .send_command(PlatformCommand::PickClipboardArchivePath(
-                PickClipboardArchivePathCommand {
-                    mode,
-                    suggested_file_name: "NxTools-clipboard.nxtclip".into(),
-                    source_window_handle,
-                    source_process_id: std::process::id(),
-                },
-            )) {
-            Ok(command_id) => {
-                self.pending_archive_picker = Some((command_id, operation));
+            .send_command_with_id_correlated(command, correlation_id, correlation_id)
+        {
+            Ok(_) => {
+                tracing::info!(event = "clipboard.archive.picker_started", %correlation_id, ?operation)
             }
             Err(error) => {
+                self.pending_archive_picker = None;
+                tracing::warn!(event = "clipboard.archive.picker_rejected", %correlation_id, ?operation);
                 self.notify_error(
                     ARCHIVE_NOTIFICATION_ID,
                     "历史压缩包",
@@ -992,10 +1094,13 @@ impl ClipboardApplication {
     fn start_clipboard_archive_operation(
         &mut self,
         operation: ClipboardArchiveOperation,
+        correlation_id: uuid::Uuid,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
         let history_worker = self.history_worker.clone();
+        let started = Instant::now();
+        tracing::info!(event = "clipboard.archive.started", %correlation_id, ?operation);
         self.management_operation_active = true;
         self.notify_progress(
             ARCHIVE_NOTIFICATION_ID,
@@ -1019,16 +1124,18 @@ impl ClipboardApplication {
                             history_worker
                                 .export_archive(path)
                                 .map(move |report| {
-                                    format!(
-                                        "已导出 {} 条记录、{} 个资源 · {}",
-                                        report.item_count, report.asset_count, file_name
-                                    )
+                                    tracing::info!(event = "clipboard.archive.published", %correlation_id,
+                                        records = report.item_count, assets = report.asset_count,
+                                        omitted_icons = report.omitted_icons);
+                                    archive_export_summary(report, &file_name)
                                 })
                                 .map_err(anyhow::Error::msg)
                         }
                         ClipboardArchiveOperation::Import => history_worker
                             .import_archive(path)
                             .map(|report| {
+                                tracing::info!(event = "clipboard.archive.merged", %correlation_id,
+                                    inserted = report.inserted, updated = report.updated, skipped = report.skipped);
                                 format!(
                                     "导入完成：新增 {}，合并 {}，跳过 {}",
                                     report.inserted, report.updated, report.skipped
@@ -1038,6 +1145,8 @@ impl ClipboardApplication {
                     }
                 })
                 .await;
+            tracing::info!(event = "clipboard.archive.finished", %correlation_id, ?operation,
+                success = result.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(message) => {
@@ -1732,6 +1841,7 @@ impl ClipboardApplication {
         let merged = AppConfig::update_section(&self.config_path, |config| {
             // Only the worker migration transaction owns the storage root.
             clipboard.storage_directory = config.clipboard.storage_directory.clone();
+            clipboard.capacity_mib = config.clipboard.capacity_mib;
             config.clipboard = clipboard;
         })?;
         let latest_size = self.config.clipboard_panel;
@@ -1863,23 +1973,34 @@ impl ClipboardApplication {
     }
 
     #[cfg(test)]
-    fn arm_capture_suppression(&mut self, action: ClipboardAction) {
+    fn arm_capture_suppression(
+        &mut self,
+        action: ClipboardAction,
+        expected: SuppressedWritePayload,
+    ) {
         let since_unix_ms = nxtools_ipc::unix_time_ms();
         self.capture_suppression = Some(ClipboardCaptureSuppression {
             command_id: None,
             since_unix_ms,
             until_unix_ms: since_unix_ms.saturating_add(CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS),
             action,
+            expected,
         });
     }
 
-    fn arm_action_capture_suppression(&mut self, command_id: uuid::Uuid, action: ClipboardAction) {
+    fn arm_action_capture_suppression(
+        &mut self,
+        command_id: uuid::Uuid,
+        action: ClipboardAction,
+        expected: SuppressedWritePayload,
+    ) {
         let since_unix_ms = nxtools_ipc::unix_time_ms();
         self.capture_suppression = Some(ClipboardCaptureSuppression {
             command_id: Some(command_id),
             since_unix_ms,
             until_unix_ms: since_unix_ms.saturating_add(CLIPBOARD_ACTION_INFLIGHT_MAX_MS),
             action,
+            expected,
         });
     }
 
@@ -1888,8 +2009,8 @@ impl ClipboardApplication {
             && suppression.command_id == Some(command_id)
         {
             suppression.command_id = None;
-            suppression.until_unix_ms = nxtools_ipc::unix_time_ms()
-                .saturating_add(CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS);
+            suppression.until_unix_ms =
+                nxtools_ipc::unix_time_ms().saturating_add(CLIPBOARD_ACTION_SUPPRESSION_GRACE_MS);
         }
     }
 
@@ -1903,6 +2024,9 @@ impl ClipboardApplication {
             return false;
         }
         if capture.captured_at_unix_ms < suppression.since_unix_ms {
+            return false;
+        }
+        if !suppression.expected.matches(capture) {
             return false;
         }
         let action = suppression.action;
@@ -2011,7 +2135,9 @@ impl ClipboardApplication {
             "clipboard paste queue cleared"
         );
         self.sync_panel_paste_queue(panel.clone(), cx);
-        if let Some(panel) = panel && cleared > 0 {
+        if let Some(panel) = panel
+            && cleared > 0
+        {
             let _ = panel.update(cx, |panel, cx| {
                 panel.set_operation_status_notice(format!("已清空粘贴队列（{cleared} 项）"), cx);
             });
@@ -2194,10 +2320,7 @@ impl ClipboardApplication {
         if entry.text.len() > nxtools_clipboard::MAX_QUICK_ACTION_TEXT_BYTES {
             if let Some(panel) = panel {
                 let _ = panel.update(cx, |panel, cx| {
-                    panel.set_operation_status_error(
-                        "文本超过 2 MB，暂不支持快捷转换".into(),
-                        cx,
-                    );
+                    panel.set_operation_status_error("文本超过 2 MB，暂不支持快捷转换".into(), cx);
                 });
             }
             return;
@@ -2227,18 +2350,15 @@ impl ClipboardApplication {
         let application = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let transformed = background
-                .spawn(async move {
-                    nxtools_clipboard::apply_text_quick_action(&text, quick_action)
-                })
+                .spawn(
+                    async move { nxtools_clipboard::apply_text_quick_action(&text, quick_action) },
+                )
                 .await;
             let _ = application.update(cx, |application, cx| {
                 let Some(transformed) = transformed else {
                     if let Some(panel) = panel {
                         let _ = panel.update(cx, |panel, cx| {
-                            panel.set_operation_status_error(
-                                "当前内容不支持该快捷转换".into(),
-                                cx,
-                            );
+                            panel.set_operation_status_error("当前内容不支持该快捷转换".into(), cx);
                         });
                     }
                     return;
@@ -2264,7 +2384,11 @@ impl ClipboardApplication {
         cx: &mut Context<Self>,
     ) {
         let command_id = uuid::Uuid::new_v4();
-        self.arm_action_capture_suppression(command_id, ClipboardAction::CopyOnly);
+        self.arm_action_capture_suppression(
+            command_id,
+            ClipboardAction::CopyOnly,
+            SuppressedWritePayload::Text(transformed.clone()),
+        );
         self.pending_quick_action_copy.insert(command_id, item_id);
         match self.platform.send_command_with_id(
             PlatformCommand::PasteText(PasteTextCommand {
@@ -2295,10 +2419,7 @@ impl ClipboardApplication {
                 }
                 if let Some(panel) = panel {
                     let _ = panel.update(cx, |panel, cx| {
-                        panel.set_operation_status_error(
-                            format!("快捷转换失败：{error}"),
-                            cx,
-                        );
+                        panel.set_operation_status_error(format!("快捷转换失败：{error}"), cx);
                     });
                 }
             }
@@ -2374,7 +2495,8 @@ impl ClipboardApplication {
             "clipboard feature is disabled"
         );
         let command = command_for_action(entry, target, action, native_formats)?;
-        self.arm_action_capture_suppression(command_id, action);
+        let expected = SuppressedWritePayload::from_command(&command, entry);
+        self.arm_action_capture_suppression(command_id, action, expected);
         match self.platform.send_command_with_id(command, command_id) {
             Ok(accepted_id) => {
                 info!(
@@ -2877,7 +2999,10 @@ impl ClipboardApplication {
 
     #[cfg(test)]
     pub(crate) fn preview_scroll_state_for_test(&self) -> (bool, u64) {
-        (self.preview.scroll_suppressed, self.preview.scroll_generation)
+        (
+            self.preview.scroll_suppressed,
+            self.preview.scroll_generation,
+        )
     }
 
     pub(crate) fn dismiss_preview(&mut self, _cx: &mut Context<Self>) {
@@ -3289,7 +3414,11 @@ fn command_for_action(
     } else {
         native_formats
     };
-    if native_formats_restore_primary_kind(entry.kind, &native_formats) {
+    if matches!(
+        action,
+        ClipboardAction::OriginalPaste | ClipboardAction::CopyOnly
+    ) && native_formats_restore_primary_kind(entry.kind, &native_formats)
+    {
         return Ok(PlatformCommand::PasteNativeFormats(
             PasteNativeFormatsCommand {
                 formats: native_formats
@@ -3731,13 +3860,22 @@ impl ClipboardApplication {
                         .take()
                         .expect("matching archive picker command must exist");
                     if !result.success {
+                        tracing::warn!(event = "clipboard.archive.picker_failed", %correlation_id,
+                            ?operation, native_error_code = ?result.native_error_code);
                         let message = format!(
                             "文件选择失败：{}",
                             result.error.as_deref().unwrap_or("未知 Windows 错误")
                         );
                         self.notify_error(ARCHIVE_NOTIFICATION_ID, "历史压缩包", message, cx);
                     } else if let Some(path) = result.data.filter(|path| !path.is_empty()) {
-                        self.start_clipboard_archive_operation(operation, PathBuf::from(path), cx);
+                        self.start_clipboard_archive_operation(
+                            operation,
+                            correlation_id,
+                            PathBuf::from(path),
+                            cx,
+                        );
+                    } else {
+                        tracing::info!(event = "clipboard.archive.cancelled", %correlation_id, ?operation);
                     }
                     cx.notify();
                     return;
@@ -4012,10 +4150,15 @@ impl ClipboardApplication {
                     if let Some(current) = self.popup.lifecycle.current().cloned() {
                         let _ = current.panel.update(cx, |panel, cx| {
                             if result.success {
-                                panel.set_operation_status_notice("已转换并复制到剪贴板".into(), cx);
+                                panel
+                                    .set_operation_status_notice("已转换并复制到剪贴板".into(), cx);
                             } else {
-                                let reason = result.error.unwrap_or_else(|| "未知 Windows 错误".into());
-                                panel.set_operation_status_error(format!("快捷复制失败：{reason}"), cx);
+                                let reason =
+                                    result.error.unwrap_or_else(|| "未知 Windows 错误".into());
+                                panel.set_operation_status_error(
+                                    format!("快捷复制失败：{reason}"),
+                                    cx,
+                                );
                             }
                         });
                     }
@@ -4332,6 +4475,7 @@ impl ClipboardApplication {
             | PlatformEvent::DesktopShortcutsChanged(_)
             | PlatformEvent::MouseGesture(_)
             | PlatformEvent::BlueLightFilter(_)
+            | PlatformEvent::SelectionDot(_)
             | PlatformEvent::FullscreenStateChanged(_)
             | PlatformEvent::TrayContextMenuRequested(_) => {}
         }
@@ -4697,8 +4841,8 @@ impl ClipboardApplication {
         }
         if let Some(preview_view) = self.preview.window.as_ref().map(|w| w.view.clone()) {
             cx.defer(move |cx| {
-                let _ = preview_view
-                    .update(cx, |preview, cx| preview.set_ocr_available(available, cx));
+                let _ =
+                    preview_view.update(cx, |preview, cx| preview.set_ocr_available(available, cx));
             });
         }
     }
@@ -5783,6 +5927,35 @@ mod asset_tests {
         }
     }
 
+    #[test]
+    fn archive_export_summary_reports_missing_optional_icons_separately() {
+        let report = nxtools_clipboard::ClipboardArchiveExportReport {
+            item_count: 6,
+            asset_count: 2,
+            omitted_icons: 3,
+        };
+        let summary = archive_export_summary(report, "clipboard.nxtclip");
+        assert!(summary.contains("6 条记录、2 个资源"));
+        assert!(summary.contains("3 条记录缺少来源图标"));
+    }
+
+    #[test]
+    fn smart_paste_files_and_markdown_produce_only_the_selected_text() {
+        let mut source = fixture_text();
+        source.kind = ClipboardKind::Files;
+        source.text.clear();
+        source.file_paths = vec![r"C:\first file".into(), r"D:\second".into()];
+        let choices = smart_paste::choices(&source);
+        assert_eq!(choices[0].text, "C:\\first file\r\nD:\\second");
+        assert_eq!(choices[1].text, "\"C:\\first file\" \"D:\\second\"");
+        assert_eq!(source.kind, ClipboardKind::Files);
+        let mut item = fixture_text();
+        item.text =
+            "# 标题\n\n**正文** [链接](https://example.invalid) `a*b` ![图](file.png)".into();
+        let choices = smart_paste::choices(&item);
+        assert!(choices.iter().any(|c| c.text == "标题\r\n正文 链接 a*b 图"));
+    }
+
     fn unicode_native_format() -> StoredClipboardNativeFormat {
         StoredClipboardNativeFormat {
             format_id: 13,
@@ -5937,9 +6110,14 @@ mod asset_tests {
         };
 
         application.update(cx, |app, _| {
+            let expected = SuppressedWritePayload::Text("C:/clipboard-images/example.png".into());
             // Case 1: Echo arrives after >750ms while command is still in flight.
             let in_flight_id = uuid::Uuid::new_v4();
-            app.arm_action_capture_suppression(in_flight_id, ClipboardAction::PlainText);
+            app.arm_action_capture_suppression(
+                in_flight_id,
+                ClipboardAction::PlainText,
+                expected.clone(),
+            );
             let now = nxtools_ipc::unix_time_ms();
             let suppression = app.capture_suppression.as_mut().expect("armed suppression");
             suppression.since_unix_ms = now.saturating_sub(900);
@@ -5954,7 +6132,11 @@ mod asset_tests {
 
             // Case 2: Slow command completes after 900ms, then echo arrives within post-completion grace.
             let completed_id = uuid::Uuid::new_v4();
-            app.arm_action_capture_suppression(completed_id, ClipboardAction::PlainText);
+            app.arm_action_capture_suppression(
+                completed_id,
+                ClipboardAction::PlainText,
+                expected.clone(),
+            );
             let suppression = app.capture_suppression.as_mut().expect("second suppression");
             suppression.since_unix_ms = now.saturating_sub(900);
             suppression.until_unix_ms = suppression
@@ -5965,13 +6147,19 @@ mod asset_tests {
             let completed = app.capture_suppression.as_ref().expect("grace suppression");
             assert_eq!(completed.command_id, None);
             assert!(completed.until_unix_ms >= now);
+            let mut unrelated_user_copy = make_capture(nxtools_ipc::unix_time_ms());
+            unrelated_user_copy.text = Some("brand new user copy".into());
+            assert!(
+                !app.suppress_action_capture(&unrelated_user_copy),
+                "different user copy within post-completion grace must never be swallowed"
+            );
             assert!(
                 app.suppress_action_capture(&make_capture(nxtools_ipc::unix_time_ms())),
-                "clipboard echo arriving within 750ms after slow command completion must be suppressed"
+                "matching clipboard echo arriving within 750ms after slow command completion must be suppressed"
             );
 
             // Case 3: Capture arriving after post-completion grace expires is NOT suppressed.
-            app.arm_capture_suppression(ClipboardAction::PlainText);
+            app.arm_capture_suppression(ClipboardAction::PlainText, expected);
             let expired = app.capture_suppression.as_mut().expect("expired suppression");
             expired.until_unix_ms = now.saturating_sub(1);
             assert!(
@@ -6877,7 +7065,10 @@ mod asset_tests {
                 .iter()
                 .find(|item| item.id.as_ref() == cancel_note_id)
                 .expect("persistent progress notification should be active");
-            assert_eq!(item.level, crate::notifications::NotificationLevel::Progress);
+            assert_eq!(
+                item.level,
+                crate::notifications::NotificationLevel::Progress
+            );
             assert!(!item.exiting);
         });
 

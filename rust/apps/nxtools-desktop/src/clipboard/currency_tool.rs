@@ -71,6 +71,20 @@ impl ClipboardApplication {
             .as_ref()
             .map_or((0, 0), |rates| (rates.version, rates.fetched_at))
     }
+    pub(crate) fn currency_snapshot_for_tools(
+        &self,
+    ) -> (
+        Option<RateSnapshot>,
+        String,
+        nxtools_core::YenSymbolCurrency,
+    ) {
+        let settings = &self.config.clipboard.currency_conversion;
+        (
+            self.currency.rates.clone(),
+            settings.target.clone(),
+            settings.yen_symbol_currency,
+        )
+    }
     pub(crate) fn currency_status(&self) -> CurrencyStatus {
         let settings = &self.config.clipboard.currency_conversion;
         CurrencyStatus {
@@ -148,7 +162,11 @@ impl ClipboardApplication {
         target: String,
         cx: &mut Context<Self>,
     ) {
-        let yen_symbol_currency = self.config.clipboard.currency_conversion.yen_symbol_currency;
+        let yen_symbol_currency = self
+            .config
+            .clipboard
+            .currency_conversion
+            .yen_symbol_currency;
         self.set_currency_settings_with_yen(enabled, target, yen_symbol_currency, cx);
     }
     pub(crate) fn set_currency_yen_symbol(
@@ -327,7 +345,11 @@ impl ClipboardApplication {
         }
         let correlation_id = uuid::Uuid::new_v4();
         let line_count = trimmed.lines().count();
-        self.arm_action_capture_suppression(correlation_id, ClipboardAction::CopyOnly);
+        self.arm_action_capture_suppression(
+            correlation_id,
+            ClipboardAction::CopyOnly,
+            SuppressedWritePayload::Text(text.clone()),
+        );
         self.currency.suppressed_copy = Some((trimmed.to_owned(), Instant::now()));
         let sent = self
             .platform
@@ -375,7 +397,11 @@ impl ClipboardApplication {
                 self.currency.suppressed_copy = None;
             }
         }
-        let yen_currency = self.config.clipboard.currency_conversion.yen_symbol_currency;
+        let yen_currency = self
+            .config
+            .clipboard
+            .currency_conversion
+            .yen_symbol_currency;
         let Some(amounts) =
             currency::parse_amounts_with_yen(text, self.currency_catalog(), yen_currency)
         else {

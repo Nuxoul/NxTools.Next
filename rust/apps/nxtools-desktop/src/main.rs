@@ -254,6 +254,9 @@ fn run(
     let download_database_path = runtime.download_database_path.clone();
     let ffmpeg_install_directory = runtime.ffmpeg_install_directory.clone();
     let network_policy = runtime.network_policy.clone();
+    network_policy.set_system_pac_resolver(Some(std::sync::Arc::new(
+        crate::network_settings::system_proxy::PlatformPacResolver::from_bridge(&platform_bridge),
+    )));
     let app_config = runtime.config.clone();
     let config_path = runtime.config_path.clone();
     let desktop_paths = AppPaths::discover()?;
@@ -303,6 +306,7 @@ fn run(
             );
             crate::theme::set_ui_font_family(&app_config.system.ui_font_family, cx);
             crate::tools::markdown_reader::install_settings(&app_config, config_path.clone(), cx);
+            crate::tools::markdown_reader::install_image_network(network_policy.clone(), cx);
 
             let notifications = cx.new(|_| NotificationCenter::default());
             crate::notifications::register(&notifications, cx);
@@ -417,6 +421,7 @@ fn run(
             network_settings.update(cx, |owner, _| {
                 owner.bind_clipboard(clipboard.downgrade());
                 owner.bind_quick_launch(quick_launch.downgrade());
+                owner.bind_storage_downloads(download_engine.downgrade());
             });
             let mouse_gestures = cx.new(|_| {
                 crate::tools::mouse_gestures::MouseGesturesApplication::new(
@@ -457,6 +462,19 @@ fn run(
             clipboard.update(cx, |clipboard, _| {
                 clipboard.bind_downloads(downloads.downgrade());
             });
+            let selection_dot = cx.new(|_| {
+                crate::tools::selection_dot::SelectionDotApplication::new(
+                    Rc::clone(&platform_bridge),
+                    app_config.clone(),
+                    config_path.clone(),
+                    clipboard.downgrade(),
+                    downloads.downgrade(),
+                    quick_launch.downgrade(),
+                    notifications.clone(),
+                )
+            });
+            crate::tools::selection_dot::register(selection_dot.clone(), cx);
+            cx.defer(move |cx| selection_dot.update(cx, |owner, cx| owner.start(cx)));
             cx.set_global(ClipboardApplicationGlobal::new(clipboard.clone()));
             if let Some(receiver) = extension_ui_calls {
                 crate::extensions::ui_host::start_ui_host(receiver, cx);

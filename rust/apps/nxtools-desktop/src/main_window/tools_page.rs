@@ -23,6 +23,7 @@ mod currency_settings;
 mod desktop_management_settings;
 pub(super) mod floating_assistant_settings;
 mod mouse_gestures_settings;
+mod selection_dot_settings;
 
 /// Horizontal tool card footprint in the Other Tools grid (2 columns at 920px, 3 at 1060px).
 pub(crate) const TOOL_CARD_WIDTH: f32 = 272.0;
@@ -225,6 +226,7 @@ fn render_tool_card_with_extra_action(
         "tool-desktop-management" => "tool-desktop-management-status-dot",
         "tool-mouse-gestures" => "tool-mouse-gestures-status-dot",
         "tool-blue-light-filter" => "tool-blue-light-filter-status-dot",
+        "tool-selection-dot" => "tool-selection-dot-status-dot",
         _ => "tool-markdown-reader-status-dot",
     };
     let on_open_card = cx.listener(move |_, _, window, cx| {
@@ -482,6 +484,7 @@ pub(crate) fn render_tools(
                             .child(desktop_management_settings::render_card(this, window, cx))
                             .child(mouse_gestures_settings::render_card(this, window, cx))
                             .child(blue_light_filter_settings::render_card(this, window, cx))
+                            .child(selection_dot_settings::render_card(this, window, cx))
                             .child(markdown_reader_card(this, window, cx)),
                     ),
                 ),
@@ -826,10 +829,13 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
     let is_desktop_management = card.id == desktop_management_settings::CARD.id;
     let is_mouse_gestures = card.id == mouse_gestures_settings::CARD.id;
     let is_blue_light_filter = card.id == blue_light_filter_settings::CARD.id;
+    let is_selection_dot = card.id == selection_dot_settings::CARD.id;
     let is_floating_assistant = card.id == floating_assistant_settings::CARD.id;
     let is_markdown_reader = card.id == MARKDOWN_READER_CARD.id;
     let window_size = if is_mouse_gestures {
         size(px(800.0), px(620.0))
+    } else if is_selection_dot {
+        size(px(580.0), px(540.0))
     } else if is_blue_light_filter {
         size(px(520.0), px(540.0))
     } else if is_desktop_management {
@@ -843,6 +849,8 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
     };
     let min_size = if is_mouse_gestures {
         size(px(640.0), px(460.0))
+    } else if is_selection_dot {
+        size(px(480.0), px(420.0))
     } else if is_blue_light_filter {
         size(px(460.0), px(420.0))
     } else if is_desktop_management {
@@ -866,6 +874,7 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
             is_resizable: is_desktop_management
                 || is_mouse_gestures
                 || is_blue_light_filter
+                || is_selection_dot
                 || is_floating_assistant
                 || is_markdown_reader,
             is_minimizable: true,
@@ -896,6 +905,10 @@ fn open_tool_settings_window(this: &mut MainWindow, card: ToolCard, cx: &mut Con
                 let body = cx.new(|cx| {
                     blue_light_filter_settings::BlueLightFilterSettingsBody::new(window, cx)
                 });
+                cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
+            } else if card.id == selection_dot_settings::CARD.id {
+                let body =
+                    cx.new(|cx| selection_dot_settings::SelectionDotSettingsBody::new(window, cx));
                 cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
             } else if card.id == floating_assistant_settings::CARD.id {
                 let body = cx.new(|cx| {

@@ -7,6 +7,8 @@ pub(crate) mod link_panel;
 pub(crate) mod markdown_reader;
 pub(crate) mod mouse_gestures;
 pub(crate) mod raw_join;
+pub(crate) mod selection_dot;
+pub(crate) mod text_intelligence;
 
 #[cfg(test)]
 mod desktop_management_contract_tests;
