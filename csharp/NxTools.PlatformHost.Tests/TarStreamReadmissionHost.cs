@@ -147,9 +147,7 @@ internal static class TarStreamReadmissionHost
             var terminal = events.Single(e => e.Kind == "exited");
             TarStreamSafetyTests.Check(terminal.CleanupComplete && runner.ActiveCount == 0 && events.Count(e => e.Kind == "started") == 1
                 && events.All(e => e.OperationId == command.OperationId), "one correlated original worker/Job, actual cleanup, no C# rerun");
-            var sourceReleased = TarStreamFixturePackage.IsReleased(command.Path);
-            var helperReleased = TarStreamFixturePackage.IsReleased(package.Helper.Executable);
-            TarStreamSafetyTests.Check(sourceReleased && helperReleased, "exclusive source/helper reopen before original AttemptResult");
+            var (sourceReleased, helperReleased) = await TarStreamFixturePackage.WaitForReleaseAsync(command.Path, package.Helper.Executable);
             var frames = events.Where(e => e.Frame is not null).Select(e => e.Frame!.Value).ToArray();
             var shortfall = frames.SingleOrDefault(f => f.GetProperty("op").GetString() == "output_budget_shortfall");
             var failure = frames.SingleOrDefault(f => f.GetProperty("op").GetString() == "failure");

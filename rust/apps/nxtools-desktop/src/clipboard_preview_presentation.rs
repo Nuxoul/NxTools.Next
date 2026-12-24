@@ -645,6 +645,9 @@ impl ClipboardApplication {
             PreviewStagePhase::InitialShow => {
                 self.preview.visible = true;
                 self.preview.displayed_item_id = Some(stage.item.id);
+                if stage.item.kind == ClipboardKind::Text {
+                    self.load_html_preview_for_window(stage.item.id, cx);
+                }
                 self.transfer_preview_material(cx);
                 if let Some(timing) = self.preview.timing.take() {
                     info!(event = "clipboard.preview.first_show_confirmed", correlation_id = %timing.correlation_id,

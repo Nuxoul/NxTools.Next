@@ -184,6 +184,11 @@ internal static class ArchiveTypeIconTests
             var executable = Path.Combine(root, "completed.exe");
             File.Copy(Environment.ProcessPath ?? throw new InvalidOperationException("Fixture executable unavailable."), executable);
             var cache = new IconCache(Path.Combine(root, "icons"));
+            var typeKey = IconCacheKey.Create(".zip", null, 48, 999, "file-type/image-list-v3", "sys:1");
+            Assert(typeKey.TargetPath == ".zip" && typeKey.LastWriteTicks == 0,
+                "Extension type cache keys must not resolve through CWD or retain filesystem timestamps.");
+            string? genericExePath = null;
+            string? realExePath = null;
             foreach (var target in new[] { "nxtools-file-type:.exe", executable })
             {
                 var result = ShellIconExtractor.ExtractOnSta(new ExtractShellIconCommand(target, 48),
@@ -192,7 +197,17 @@ internal static class ArchiveTypeIconTests
                 using var stream = File.OpenRead(result.Data!);
                 using var image = System.Drawing.Image.FromStream(stream, false, true);
                 Assert(image.Width > 0 && image.Height > 0, "Native executable icon must be a readable PNG.");
+                if (target == executable) realExePath = result.Data;
+                else genericExePath = result.Data;
             }
+            var originalBytes = File.ReadAllBytes(realExePath!);
+            File.Delete(executable);
+            var afterDelete = ShellIconExtractor.ExtractOnSta(new ExtractShellIconCommand(executable, 48),
+                value => ShellIconExtractor.Extract(value, CancellationToken.None, cache));
+            Assert(afterDelete.Success && afterDelete.Data is not null,
+                "Deleted executable must still resolve via its preserved extracted icon.");
+            Assert(afterDelete.Data != genericExePath && File.ReadAllBytes(afterDelete.Data!).SequenceEqual(originalBytes),
+                "Deleted executable must return its preserved real icon rather than degrading to generic .exe.");
         }
         finally
         {

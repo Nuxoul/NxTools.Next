@@ -158,24 +158,8 @@ fn source_checkpoint<W: Write + Send>(
 
 fn fingerprint(path: &Path, control: &OperationControl) -> Result<([u8; 32], u64)> {
     let mut file = File::open(path)?;
-    let before = file.metadata()?;
-    let mut observation = control.observe_revision();
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        control.checkpoint()?;
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-        observation.bytes += count as u64;
-    }
-    let after = file.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ArchiveError::SourceChanged);
-    }
-    Ok((digest.finalize().into(), after.len()))
+    let (digest, len, _) = crate::source_digest::compute_file_digest(&mut file, control)?;
+    Ok((digest, len))
 }
 
 fn metadata_entry(
@@ -882,9 +866,7 @@ fn run_sevenz<W: Write + Send>(
                     if metadata.encrypted && count > 0 && metadata.crc32.is_some() {
                         any_encrypted_verified = true;
                     }
-                    if stream_commit
-                        && let (Some(native), Some(token)) = (&mut native, token)
-                    {
+                    if stream_commit && let (Some(native), Some(token)) = (&mut native, token) {
                         control.checkpoint()?;
                         native.set_file_metadata(token, metadata.metadata)?;
                         native.commit_file(token)?;

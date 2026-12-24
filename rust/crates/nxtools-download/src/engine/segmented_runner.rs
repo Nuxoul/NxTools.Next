@@ -12,16 +12,17 @@ pub(crate) fn spawn_download_worker(
     let owner = Arc::clone(&inner);
     owner.spawn_owned_worker(async move {
         let started_at = Instant::now();
-        let certificate_policy = inner
+        let (certificate_policy, route_override) = inner
             .lock_tasks()
             .ok()
             .and_then(|tasks| {
-                tasks
-                    .get(&task_id)
-                    .map(|state| state.task.request().certificate_policy)
+                tasks.get(&task_id).map(|state| {
+                    let req = state.task.request();
+                    (req.certificate_policy, req.route_override)
+                })
             })
             .unwrap_or_default();
-        let http = inner.http_for_operation(certificate_policy);
+        let http = inner.http_for_operation_for_route(certificate_policy, route_override);
         let (proxy_mode, proxy_source) =
             http.as_ref().map_or(("unavailable", "policy"), |client| {
                 (
@@ -91,8 +92,11 @@ pub(crate) fn spawn_download_worker(
                 "download queue could not refill a released slot"
             );
         }
+        engine.schedule_queues_with_space_waiters(&queue_id, correlation_id);
     })
 }
+
+const MAX_ARCHIVE_REPAIR_ATTEMPTS: u8 = 1;
 
 pub(crate) async fn run_task(
     inner: Arc<DownloadEngineInner>,
@@ -102,6 +106,7 @@ pub(crate) async fn run_task(
 ) -> Result<(), DownloadEngineError> {
     // `spawn_download_worker` freezes one route before entering this attempt. Every probe,
     // fragment and retry below shares this client and cannot re-snapshot a settings change.
+    let http = http.with_fresh_operation_session(correlation_id);
     let request = {
         let tasks = inner.lock_tasks()?;
         tasks
@@ -122,149 +127,325 @@ pub(crate) async fn run_task(
                 state.transfer.temporary_path.clone(),
                 state.transfer.final_path.clone(),
                 state.transfer.downloaded_bytes,
+                state.transfer.probe.clone(),
                 state.control.clone(),
             )
         })
     };
-    if let Some((size, source, target, downloaded_bytes, control)) = prepared {
+    if let Some((size, source, target, downloaded_bytes, stored_probe, control)) = prepared {
         let source = source.ok_or(DownloadEngineError::MissingTemporaryPath(task_id))?;
         let target = target.ok_or(DownloadEngineError::MissingTemporaryPath(task_id))?;
         let control = control.ok_or(DownloadEngineError::MissingTransferControl(task_id))?;
-        let observed = tokio::fs::metadata(&source).await?.len();
-        if observed != size {
-            return Err(HttpDownloadError::LengthMismatch {
-                expected_bytes: size,
-                downloaded_bytes: observed,
+        let observed = match tokio::fs::metadata(&source).await {
+            Ok(meta) => Some(meta.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut ready_to_commit = false;
+        match observed {
+            None => {
+                inner.store.clear_transfer_plan(task_id)?;
+                {
+                    let mut tasks = inner.lock_tasks()?;
+                    let state = tasks
+                        .get_mut(&task_id)
+                        .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                    state.transfer.prepared_size_bytes = None;
+                    state.transfer.downloaded_bytes = 0;
+                    inner.persist(state)?;
+                }
+                info!(
+                    event = "download.recovery.prepared_resumed",
+                    %correlation_id,
+                    ?task_id,
+                    reason = "prepared_part_missing",
+                    expected_bytes = size,
+                    "prepared .part artifact missing on retry; restarting transfer"
+                );
             }
-            .into());
+            Some(observed_len) if observed_len < size => {
+                if let Some(plan) = inner.store.load_transfer_plan(task_id)?
+                    && let Some(total_bytes) = plan.total_bytes()
+                {
+                    let mut clamped_segments = Vec::with_capacity(plan.segments().len());
+                    let mut resumed_bytes = 0_u64;
+                    for segment in plan.segments() {
+                        let max_by_file = observed_len
+                            .saturating_sub(segment.start_byte())
+                            .min(segment.len());
+                        let new_downloaded = segment.downloaded_bytes().min(max_by_file);
+                        let new_state = if new_downloaded == segment.len() {
+                            DownloadSegmentState::Completed
+                        } else {
+                            DownloadSegmentState::Waiting
+                        };
+                        resumed_bytes += new_downloaded;
+                        clamped_segments.push(DownloadSegment::new(
+                            segment.index(),
+                            segment.start_byte(),
+                            segment.end_byte(),
+                            new_downloaded,
+                            new_state,
+                        )?);
+                    }
+                    let clamped_plan = TransferPlan::new(
+                        plan.protocol(),
+                        plan.final_url().to_owned(),
+                        plan.total_bytes(),
+                        plan.supports_ranges(),
+                        plan.validator().clone(),
+                        clamped_segments,
+                    )?;
+                    inner.store.save_transfer_plan(task_id, &clamped_plan)?;
+                    let realloc_path = source.clone();
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&realloc_path)?;
+                        file.set_len(total_bytes)?;
+                        file.sync_all()?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|error| DownloadEngineError::Io(std::io::Error::other(error)))??;
+                    {
+                        let mut tasks = inner.lock_tasks()?;
+                        let state = tasks
+                            .get_mut(&task_id)
+                            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                        state.transfer.prepared_size_bytes = None;
+                        state.transfer.downloaded_bytes = resumed_bytes;
+                        inner.persist(state)?;
+                    }
+                    info!(
+                        event = "download.recovery.prepared_resumed",
+                        %correlation_id,
+                        ?task_id,
+                        reason = "prepared_part_truncated_segmented",
+                        observed_bytes = observed_len,
+                        expected_bytes = size,
+                        resumed_bytes,
+                        "truncated segmented .part recovered and re-preallocated for resume"
+                    );
+                } else {
+                    {
+                        let mut tasks = inner.lock_tasks()?;
+                        let state = tasks
+                            .get_mut(&task_id)
+                            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                        state.transfer.prepared_size_bytes = None;
+                        state.transfer.downloaded_bytes = 0;
+                        inner.persist(state)?;
+                    }
+                    info!(
+                        event = "download.recovery.prepared_resumed",
+                        %correlation_id,
+                        ?task_id,
+                        reason = "prepared_part_truncated_single_stream",
+                        observed_bytes = observed_len,
+                        expected_bytes = size,
+                        "truncated single-stream .part reset for fresh download"
+                    );
+                }
+            }
+            Some(observed_len) if observed_len > size => {
+                return Err(HttpDownloadError::LengthMismatch {
+                    expected_bytes: size,
+                    downloaded_bytes: observed_len,
+                }
+                .into());
+            }
+            Some(_) => {
+                ready_to_commit = true;
+            }
         }
-        if let Some(stop) = hls_stop_directive(&control) {
-            if stop == TransferDirective::Cancel {
-                match request.media.as_ref() {
-                    Some(DownloadRequestMedia::Hls(_)) => {
-                        remove_hls_owned_artifacts(
-                            &request,
-                            task_id,
-                            Some(&source),
-                            correlation_id,
-                            "cancelled",
-                            Instant::now(),
-                        )?;
-                        inner.store.clear_hls_transfer_plan(task_id)?;
+        if ready_to_commit {
+            if let Some(stop) = hls_stop_directive(&control) {
+                if stop == TransferDirective::Cancel {
+                    match request.media.as_ref() {
+                        Some(DownloadRequestMedia::Hls(_)) => {
+                            remove_hls_owned_artifacts(
+                                &request,
+                                task_id,
+                                Some(&source),
+                                correlation_id,
+                                "cancelled",
+                                Instant::now(),
+                            )?;
+                            inner.store.clear_hls_transfer_plan(task_id)?;
+                        }
+                        Some(DownloadRequestMedia::Dash(_)) => {
+                            remove_dash_owned_artifacts(
+                                &request,
+                                task_id,
+                                Some(&source),
+                                correlation_id,
+                                "cancelled",
+                                Instant::now(),
+                            )?;
+                            inner.store.clear_dash_transfer_plan(task_id)?;
+                        }
+                        Some(DownloadRequestMedia::PairedTracks(_)) => {
+                            remove_paired_owned_artifacts(
+                                &request,
+                                task_id,
+                                Some(&source),
+                                correlation_id,
+                                "cancelled",
+                                Instant::now(),
+                            )?;
+                        }
+                        Some(DownloadRequestMedia::RemoteZip(_)) | None => {
+                            remove_path_if_exists(&source)?
+                        }
                     }
-                    Some(DownloadRequestMedia::Dash(_)) => {
-                        remove_dash_owned_artifacts(
-                            &request,
-                            task_id,
-                            Some(&source),
-                            correlation_id,
-                            "cancelled",
-                            Instant::now(),
-                        )?;
-                        inner.store.clear_dash_transfer_plan(task_id)?;
-                    }
-                    Some(DownloadRequestMedia::PairedTracks(_)) => {
-                        remove_paired_owned_artifacts(
-                            &request,
-                            task_id,
-                            Some(&source),
-                            correlation_id,
-                            "cancelled",
-                            Instant::now(),
-                        )?;
-                    }
-                    Some(DownloadRequestMedia::RemoteZip(_)) | None => {
-                        remove_path_if_exists(&source)?
+                }
+                let mut tasks = inner.lock_tasks()?;
+                let state = tasks
+                    .get_mut(&task_id)
+                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                state.task.transition_to(
+                    if stop == TransferDirective::Pause {
+                        DownloadStatus::Paused
+                    } else {
+                        DownloadStatus::Cancelled
+                    },
+                    now_unix_ms(),
+                )?;
+                if stop == TransferDirective::Cancel {
+                    state.transfer.prepared_size_bytes = None;
+                }
+                state.control = None;
+                inner.persist(state)?;
+                let task = Box::new(state.task.clone());
+                drop(tasks);
+                inner.emit(DownloadEvent::TaskChanged { task });
+                return Ok(());
+            }
+            let target = {
+                let mut tasks = inner.lock_tasks()?;
+                let state = tasks
+                    .get_mut(&task_id)
+                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                let resolved_target =
+                    super::task_mutation::resolve_commit_final_path(state, target);
+                state.transfer.final_path = Some(resolved_target.clone());
+                state
+                    .task
+                    .transition_to(DownloadStatus::Downloading, now_unix_ms())?;
+                state
+                    .task
+                    .transition_to(DownloadStatus::Finalizing, now_unix_ms())?;
+                inner.persist(state)?;
+                let task = Box::new(state.task.clone());
+                drop(tasks);
+                inner.emit(DownloadEvent::TaskChanged { task });
+                resolved_target
+            };
+            if request.media.is_none() {
+                let file_name_hint = request
+                    .file_name
+                    .as_deref()
+                    .or_else(|| target.file_name().and_then(|name| name.to_str()));
+                if let Some(archive_kind) = detect_archive_kind(&source, file_name_hint).await? {
+                    match verify_prepared_archive(
+                        &inner,
+                        task_id,
+                        correlation_id,
+                        &source,
+                        archive_kind,
+                    )
+                    .await?
+                    {
+                        DownloadArchiveVerifyOutcome::Verified
+                        | DownloadArchiveVerifyOutcome::SkippedEncrypted
+                        | DownloadArchiveVerifyOutcome::SkippedUnsupported => {}
+                        DownloadArchiveVerifyOutcome::Corrupt {
+                            corrupt_span,
+                            message,
+                        } => {
+                            if archive_kind == DownloadArchiveKind::Zip
+                                && let Some((span_start, span_end_inclusive)) = corrupt_span
+                                && let Some(plan) = inner.store.load_transfer_plan(task_id)?
+                                && plan.supports_ranges()
+                                && let Some(stored_probe) = stored_probe
+                                && stored_probe.supports_ranges
+                                && try_trigger_zip_segment_repair(
+                                    &inner,
+                                    task_id,
+                                    correlation_id,
+                                    &plan,
+                                    span_start,
+                                    span_end_inclusive,
+                                    1,
+                                )?
+                            {
+                                return run_segmented_task_with_repair(
+                                    &inner,
+                                    task_id,
+                                    correlation_id,
+                                    &request,
+                                    &stored_probe,
+                                    &control,
+                                    &http,
+                                    source,
+                                    target,
+                                    1,
+                                )
+                                .await;
+                            }
+                            return Err(DownloadEngineError::ArchiveCorrupt(message));
+                        }
                     }
                 }
             }
-            let mut tasks = inner.lock_tasks()?;
-            let state = tasks
-                .get_mut(&task_id)
-                .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
-            state.task.transition_to(
-                if stop == TransferDirective::Pause {
-                    DownloadStatus::Paused
-                } else {
-                    DownloadStatus::Cancelled
-                },
-                now_unix_ms(),
-            )?;
-            if stop == TransferDirective::Cancel {
-                state.transfer.prepared_size_bytes = None;
+            http.commit_prepared(PreparedDownload {
+                temporary_path: source,
+                final_path: target,
+                downloaded_bytes,
+            })
+            .await?;
+            commit_completed_state(&inner, task_id)?;
+            if let Some(media) = request.media.as_ref() {
+                let working_and_clear = match media {
+                    DownloadRequestMedia::Hls(_) => {
+                        Some((hls_working_directory(&request, task_id), Some(true)))
+                    }
+                    DownloadRequestMedia::Dash(_) => {
+                        Some((dash_working_directory(&request, task_id), Some(false)))
+                    }
+                    DownloadRequestMedia::PairedTracks(_) => {
+                        Some((paired_working_directory(&request, task_id), None))
+                    }
+                    DownloadRequestMedia::RemoteZip(_) => None,
+                };
+                if let Some((working, clear)) = working_and_clear {
+                    let removed = match tokio::fs::remove_dir_all(&working).await {
+                        Ok(()) => true,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(error) => {
+                            warn!(event = "download.prepared_cleanup.failed", %correlation_id, ?task_id,
+                            native_error_code = error.raw_os_error(), "prepared media staging cleanup failed");
+                            false
+                        }
+                    };
+                    if removed && let Some(is_hls) = clear {
+                        let plan = if is_hls {
+                            inner.store.clear_hls_transfer_plan(task_id)
+                        } else {
+                            inner.store.clear_dash_transfer_plan(task_id)
+                        };
+                        if let Err(_error) = plan {
+                            warn!(event = "download.prepared_cleanup.failed", %correlation_id, ?task_id,
+                                error_kind = "storage", "prepared media plan cleanup failed");
+                        }
+                    }
+                }
             }
-            state.control = None;
-            inner.persist(state)?;
-            let task = Box::new(state.task.clone());
-            drop(tasks);
-            inner.emit(DownloadEvent::TaskChanged { task });
+            info!(event = "download.prepared_commit.completed", %correlation_id, ?task_id,
+                prepared_bytes = size, "retained prepared artifact published");
             return Ok(());
         }
-        let target = {
-            let mut tasks = inner.lock_tasks()?;
-            let state = tasks
-                .get_mut(&task_id)
-                .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
-            let resolved_target = super::task_mutation::resolve_commit_final_path(state, target);
-            state.transfer.final_path = Some(resolved_target.clone());
-            state
-                .task
-                .transition_to(DownloadStatus::Downloading, now_unix_ms())?;
-            state
-                .task
-                .transition_to(DownloadStatus::Finalizing, now_unix_ms())?;
-            inner.persist(state)?;
-            let task = Box::new(state.task.clone());
-            drop(tasks);
-            inner.emit(DownloadEvent::TaskChanged { task });
-            resolved_target
-        };
-        http.commit_prepared(PreparedDownload {
-            temporary_path: source,
-            final_path: target,
-            downloaded_bytes,
-        })
-        .await?;
-        commit_completed_state(&inner, task_id)?;
-        if let Some(media) = request.media.as_ref() {
-            let working_and_clear = match media {
-                DownloadRequestMedia::Hls(_) => {
-                    Some((hls_working_directory(&request, task_id), Some(true)))
-                }
-                DownloadRequestMedia::Dash(_) => {
-                    Some((dash_working_directory(&request, task_id), Some(false)))
-                }
-                DownloadRequestMedia::PairedTracks(_) => {
-                    Some((paired_working_directory(&request, task_id), None))
-                }
-                DownloadRequestMedia::RemoteZip(_) => None,
-            };
-            if let Some((working, clear)) = working_and_clear {
-                let removed = match tokio::fs::remove_dir_all(&working).await {
-                    Ok(()) => true,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(error) => {
-                        warn!(event = "download.prepared_cleanup.failed", %correlation_id, ?task_id,
-                        native_error_code = error.raw_os_error(), "prepared media staging cleanup failed");
-                        false
-                    }
-                };
-                if removed && let Some(is_hls) = clear {
-                    let plan = if is_hls {
-                        inner.store.clear_hls_transfer_plan(task_id)
-                    } else {
-                        inner.store.clear_dash_transfer_plan(task_id)
-                    };
-                    if let Err(_error) = plan {
-                        warn!(event = "download.prepared_cleanup.failed", %correlation_id, ?task_id,
-                            error_kind = "storage", "prepared media plan cleanup failed");
-                    }
-                }
-            }
-        }
-        info!(event = "download.prepared_commit.completed", %correlation_id, ?task_id,
-            prepared_bytes = size, "retained prepared artifact published");
-        return Ok(());
     }
 
     if let Some(DownloadRequestMedia::Hls(hls)) = request.media.as_ref() {
@@ -545,14 +726,22 @@ pub(crate) async fn run_task(
     if tokio::fs::try_exists(&final_path).await? {
         return Err(HttpDownloadError::DestinationExists(final_path).into());
     }
-    preflight_storage_capacity(
+    let _volume_lease = match preflight_storage_capacity(
         &inner,
         task_id,
         correlation_id,
         &request.save_directory,
+        &temporary_path,
         &probe,
     )
-    .await?;
+    .await?
+    {
+        PreflightCapacityOutcome::Proceed(lease) => lease,
+        PreflightCapacityOutcome::WaitingForSpace { shortfall_bytes } => {
+            defer_task_waiting_for_space(&inner, task_id, probe, shortfall_bytes)?;
+            return Ok(());
+        }
+    };
     let control = {
         let mut tasks = inner.lock_tasks()?;
         let state = tasks
@@ -741,6 +930,32 @@ pub(crate) async fn run_single_stream_task(
                     task: Box::new(state.task.clone()),
                 });
             }
+            if request.media.is_none() {
+                let file_name_hint = request
+                    .file_name
+                    .as_deref()
+                    .or_else(|| ready.final_path.file_name().and_then(|name| name.to_str()));
+                if let Some(archive_kind) =
+                    detect_archive_kind(&ready.temporary_path, file_name_hint).await?
+                {
+                    match verify_prepared_archive(
+                        inner,
+                        task_id,
+                        correlation_id,
+                        &ready.temporary_path,
+                        archive_kind,
+                    )
+                    .await?
+                    {
+                        DownloadArchiveVerifyOutcome::Verified
+                        | DownloadArchiveVerifyOutcome::SkippedEncrypted
+                        | DownloadArchiveVerifyOutcome::SkippedUnsupported => {}
+                        DownloadArchiveVerifyOutcome::Corrupt { message, .. } => {
+                            return Err(DownloadEngineError::ArchiveCorrupt(message));
+                        }
+                    }
+                }
+            }
             http.commit_prepared(ready).await?;
             commit_completed_state(inner, task_id)?;
             info!(
@@ -825,6 +1040,34 @@ pub(crate) async fn run_segmented_task(
     temporary_path: PathBuf,
     final_path: PathBuf,
 ) -> Result<(), DownloadEngineError> {
+    run_segmented_task_with_repair(
+        inner,
+        task_id,
+        correlation_id,
+        request,
+        probe,
+        control,
+        http,
+        temporary_path,
+        final_path,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_segmented_task_with_repair(
+    inner: &Arc<DownloadEngineInner>,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    request: &DownloadRequest,
+    probe: &DownloadProbe,
+    control: &DownloadTransferControl,
+    http: &HttpDownloadClient,
+    temporary_path: PathBuf,
+    final_path: PathBuf,
+    repair_attempts: u8,
+) -> Result<(), DownloadEngineError> {
     let total_bytes = probe
         .total_bytes
         .ok_or(DownloadEngineError::MissingSegmentedLength(task_id))?;
@@ -850,13 +1093,10 @@ pub(crate) async fn run_segmented_task(
                 .iter()
                 .any(|segment| segment.downloaded_bytes() > 0);
             if plan.validator() != &probe.validator {
-                let both_strong_mismatch = plan.validator().if_range().is_some()
-                    && probe.validator.if_range().is_some();
-                if both_strong_mismatch {
-                    return Err(DownloadEngineError::ResourceChanged(task_id));
-                }
-                if has_downloaded_bytes {
-                    verify_resumed_byte_continuity(
+                let both_strong_mismatch =
+                    plan.validator().if_range().is_some() && probe.validator.if_range().is_some();
+                if has_downloaded_bytes && temporary_path.exists() {
+                    let overlap_bytes = verify_resumed_byte_continuity(
                         task_id,
                         http,
                         request,
@@ -865,6 +1105,17 @@ pub(crate) async fn run_segmented_task(
                         &temporary_path,
                     )
                     .await?;
+                    if both_strong_mismatch {
+                        info!(
+                            event = "download.resume.validator_drifted_bytes_matched",
+                            %correlation_id,
+                            ?task_id,
+                            overlap_bytes,
+                            "validator drifted across resume but overlapping bytes matched; continuing"
+                        );
+                    }
+                } else if both_strong_mismatch {
+                    return Err(DownloadEngineError::ResourceChanged(task_id));
                 }
                 plan = TransferPlan::new(
                     plan.protocol(),
@@ -909,6 +1160,9 @@ pub(crate) async fn run_segmented_task(
             let artifact = SegmentedArtifact::open_existing(&temporary_path, total_bytes)
                 .await
                 .map_err(HttpDownloadError::from)?;
+            if artifact.allocation() == ArtifactAllocation::Normal {
+                inner.volume_space.mark_preallocated_full(task_id);
+            }
             (restored, artifact, use_if_range)
         }
         None => {
@@ -917,6 +1171,9 @@ pub(crate) async fn run_segmented_task(
             let artifact = SegmentedArtifact::create(&temporary_path, total_bytes)
                 .await
                 .map_err(HttpDownloadError::from)?;
+            if artifact.allocation() == ArtifactAllocation::Normal {
+                inner.volume_space.mark_preallocated_full(task_id);
+            }
             match artifact.allocation() {
                 ArtifactAllocation::Sparse => info!(
                     event = "download.artifact.sparse_enabled",
@@ -1130,6 +1387,61 @@ pub(crate) async fn run_segmented_task(
         });
         resolved_final
     };
+    if request.media.is_none() {
+        let file_name_hint = request
+            .file_name
+            .as_deref()
+            .or_else(|| commit_final_path.file_name().and_then(|name| name.to_str()));
+        if let Some(archive_kind) = detect_archive_kind(&temporary_path, file_name_hint).await? {
+            match verify_prepared_archive(
+                inner,
+                task_id,
+                correlation_id,
+                &temporary_path,
+                archive_kind,
+            )
+            .await?
+            {
+                DownloadArchiveVerifyOutcome::Verified
+                | DownloadArchiveVerifyOutcome::SkippedEncrypted
+                | DownloadArchiveVerifyOutcome::SkippedUnsupported => {}
+                DownloadArchiveVerifyOutcome::Corrupt {
+                    corrupt_span,
+                    message,
+                } => {
+                    if archive_kind == DownloadArchiveKind::Zip
+                        && probe.supports_ranges
+                        && repair_attempts < MAX_ARCHIVE_REPAIR_ATTEMPTS
+                        && let Some((span_start, span_end_inclusive)) = corrupt_span
+                        && try_trigger_zip_segment_repair(
+                            inner,
+                            task_id,
+                            correlation_id,
+                            &final_plan,
+                            span_start,
+                            span_end_inclusive,
+                            repair_attempts + 1,
+                        )?
+                    {
+                        return Box::pin(run_segmented_task_with_repair(
+                            inner,
+                            task_id,
+                            correlation_id,
+                            request,
+                            probe,
+                            control,
+                            http,
+                            temporary_path,
+                            commit_final_path,
+                            repair_attempts + 1,
+                        ))
+                        .await;
+                    }
+                    return Err(DownloadEngineError::ArchiveCorrupt(message));
+                }
+            }
+        }
+    }
     http.commit_prepared(PreparedDownload {
         temporary_path,
         final_path: commit_final_path,
@@ -1138,6 +1450,190 @@ pub(crate) async fn run_segmented_task(
     .await?;
     commit_completed_state(inner, task_id)?;
     Ok(())
+}
+
+async fn detect_archive_kind(
+    path: &Path,
+    file_name_hint: Option<&str>,
+) -> Result<Option<DownloadArchiveKind>, DownloadEngineError> {
+    let path = path.to_path_buf();
+    let is_zip_ext = file_name_hint
+        .and_then(|name| Path::new(name).extension())
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    tokio::task::spawn_blocking(move || -> std::io::Result<Option<DownloadArchiveKind>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = std::fs::File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        if file_len == 0 {
+            return Ok(None);
+        }
+        let mut head = [0_u8; 30];
+        let head_read = file.read(&mut head)?;
+        let header = &head[..head_read];
+        if header.starts_with(b"7z\xbc\xaf\x27\x1c") {
+            return Ok(Some(DownloadArchiveKind::SevenZ));
+        }
+        if header.starts_with(b"Rar!\x1a\x07\x00") || header.starts_with(b"Rar!\x1a\x07\x01\x00") {
+            return Ok(Some(DownloadArchiveKind::Rar));
+        }
+        if header.starts_with(b"PK\x05\x06") && file_len >= 22 {
+            return Ok(Some(DownloadArchiveKind::Zip));
+        }
+        let starts_local_zip = header.starts_with(b"PK\x03\x04");
+        if starts_local_zip && head_read >= 30 {
+            let method = u16::from_le_bytes([head[8], head[9]]);
+            let name_len = u16::from_le_bytes([head[26], head[27]]);
+            if matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 98 | 99) && name_len > 0 {
+                return Ok(Some(DownloadArchiveKind::Zip));
+            }
+        }
+        if (starts_local_zip || is_zip_ext) && file_len >= 22 {
+            let tail_len = file_len.min(65_558) as usize;
+            let tail_start = file_len - tail_len as u64;
+            file.seek(SeekFrom::Start(tail_start))?;
+            let mut tail = vec![0_u8; tail_len];
+            file.read_exact(&mut tail)?;
+            if tail
+                .windows(4)
+                .enumerate()
+                .any(|(idx, window)| window == b"PK\x05\x06" && idx + 22 <= tail.len())
+            {
+                return Ok(Some(DownloadArchiveKind::Zip));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|error| DownloadEngineError::Io(std::io::Error::other(error)))?
+    .map_err(DownloadEngineError::Io)
+}
+
+async fn verify_prepared_archive(
+    inner: &Arc<DownloadEngineInner>,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    temporary_path: &Path,
+    archive_kind: DownloadArchiveKind,
+) -> Result<DownloadArchiveVerifyOutcome, DownloadEngineError> {
+    {
+        let mut tasks = inner.lock_tasks()?;
+        let state = tasks
+            .get_mut(&task_id)
+            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+        state
+            .task
+            .transition_to(DownloadStatus::Verifying, now_unix_ms())?;
+        inner.persist(state)?;
+        inner.emit(DownloadEvent::TaskChanged {
+            task: Box::new(state.task.clone()),
+        });
+    }
+    publish_finishing_progress(
+        inner,
+        task_id,
+        DownloadFinishingProgress {
+            stage: DownloadFinishingStage::Verifying,
+            completed: 0,
+            total: Some(1),
+        },
+        true,
+    );
+    info!(
+        event = "download.archive.verify_started",
+        %correlation_id,
+        ?task_id,
+        format = archive_kind.as_str(),
+        "archive integrity verification started"
+    );
+    let verify_started = Instant::now();
+    let verifier = inner.archive_verifier()?;
+    let outcome = verifier
+        .verify_archive(temporary_path, archive_kind)
+        .await?;
+    let outcome_label = match &outcome {
+        DownloadArchiveVerifyOutcome::Verified => "verified",
+        DownloadArchiveVerifyOutcome::SkippedEncrypted => "skipped_encrypted",
+        DownloadArchiveVerifyOutcome::SkippedUnsupported => "skipped_unsupported",
+        DownloadArchiveVerifyOutcome::Corrupt { .. } => "corrupt",
+    };
+    info!(
+        event = "download.archive.verify_finished",
+        %correlation_id,
+        ?task_id,
+        format = archive_kind.as_str(),
+        outcome = outcome_label,
+        elapsed_ms = verify_started.elapsed().as_millis() as u64,
+        "archive integrity verification finished"
+    );
+    Ok(outcome)
+}
+
+fn try_trigger_zip_segment_repair(
+    inner: &Arc<DownloadEngineInner>,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    plan: &TransferPlan,
+    span_start: u64,
+    span_end_inclusive: u64,
+    repair_attempt: u8,
+) -> Result<bool, DownloadEngineError> {
+    let mut affected_segment_indices = Vec::new();
+    let mut repaired_segments = Vec::with_capacity(plan.segments().len());
+    let mut repaired_downloaded_bytes = 0_u64;
+    for segment in plan.segments() {
+        if segment.start_byte() <= span_end_inclusive && segment.end_byte() >= span_start {
+            affected_segment_indices.push(segment.index());
+            repaired_segments.push(DownloadSegment::new(
+                segment.index(),
+                segment.start_byte(),
+                segment.end_byte(),
+                0,
+                DownloadSegmentState::Waiting,
+            )?);
+        } else {
+            repaired_downloaded_bytes += segment.downloaded_bytes();
+            repaired_segments.push(segment.clone());
+        }
+    }
+    if affected_segment_indices.is_empty() {
+        return Ok(false);
+    }
+    let repaired_plan = TransferPlan::new(
+        plan.protocol(),
+        plan.final_url().to_owned(),
+        plan.total_bytes(),
+        plan.supports_ranges(),
+        plan.validator().clone(),
+        repaired_segments,
+    )?;
+    inner.store.save_transfer_plan(task_id, &repaired_plan)?;
+    {
+        let mut tasks = inner.lock_tasks()?;
+        let state = tasks
+            .get_mut(&task_id)
+            .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+        state.transfer.prepared_size_bytes = None;
+        state.transfer.downloaded_bytes = repaired_downloaded_bytes;
+        state
+            .task
+            .transition_to(DownloadStatus::Downloading, now_unix_ms())?;
+        inner.persist(state)?;
+        inner.emit(DownloadEvent::TaskChanged {
+            task: Box::new(state.task.clone()),
+        });
+    }
+    warn!(
+        event = "download.archive.repair_triggered",
+        %correlation_id,
+        ?task_id,
+        corrupt_start = span_start,
+        corrupt_end = span_end_inclusive,
+        ?affected_segment_indices,
+        repair_attempt,
+        "corrupt ZIP span mapped to targeted segment repair"
+    );
+    Ok(true)
 }
 
 pub(crate) fn transfer_retry_delay(failed_attempt: u32) -> Duration {
@@ -1181,7 +1677,7 @@ async fn verify_resumed_byte_continuity(
     probe: &DownloadProbe,
     plan: &TransferPlan,
     temporary_path: &Path,
-) -> Result<(), DownloadEngineError> {
+) -> Result<u64, DownloadEngineError> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     const MAX_SAMPLE_BYTES: u64 = 4_096;
     let total_bytes = plan
@@ -1195,7 +1691,7 @@ async fn verify_resumed_byte_continuity(
         .collect::<Vec<_>>();
     written_regions.sort_by_key(|(start, _)| *start);
     if written_regions.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let (first_start, first_len) = written_regions[0];
     let first_end = first_start + first_len.min(MAX_SAMPLE_BYTES) - 1;
@@ -1208,6 +1704,7 @@ async fn verify_resumed_byte_continuity(
     if (tail_start, last_end) != (first_start, first_end) {
         sample_ranges.push((tail_start, last_end));
     }
+    let mut verified_bytes = 0_u64;
     for (start, end) in sample_ranges {
         let len = usize::try_from(end - start + 1)
             .map_err(|_| DownloadEngineError::ResourceChanged(task_id))?;
@@ -1243,6 +1740,7 @@ async fn verify_resumed_byte_continuity(
         if remote_bytes != local_bytes {
             return Err(DownloadEngineError::ResourceChanged(task_id));
         }
+        verified_bytes = verified_bytes.saturating_add(end - start + 1);
     }
-    Ok(())
+    Ok(verified_bytes)
 }

@@ -437,9 +437,7 @@ fn link_detection_duplicate_delivery_preserves_the_current_request(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn link_detection_reuses_single_worker_thread_across_consecutive_captures(
-    cx: &mut TestAppContext,
-) {
+fn link_detection_reuses_single_worker_thread_across_consecutive_captures(cx: &mut TestAppContext) {
     let (_directory, owner, worker, endpoint) = fixture(cx);
     let ui_thread = std::thread::current().id();
     let (probed, observed) = mpsc::channel();
@@ -482,9 +480,7 @@ fn link_detection_reuses_single_worker_thread_across_consecutive_captures(
 }
 
 #[gpui_kit::test]
-fn link_detection_slow_unc_timeout_does_not_starve_subsequent_url_capture(
-    cx: &mut TestAppContext,
-) {
+fn link_detection_slow_unc_timeout_does_not_starve_subsequent_url_capture(cx: &mut TestAppContext) {
     let (_directory, owner, worker, endpoint) = fixture(cx);
     cx.update(|cx| {
         owner.update(cx, |owner, _| {

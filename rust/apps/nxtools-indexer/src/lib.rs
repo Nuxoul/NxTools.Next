@@ -1848,9 +1848,8 @@ fn collect_preferred_directory_candidates<'a>(
     is_current: &(impl Fn() -> bool + Sync),
     use_auxiliary: bool,
 ) -> Option<Vec<SearchCandidate<'a>>> {
-    let mut preferred_matches = Vec::with_capacity(result_limit.saturating_mul(
-        if retain_kinds_apart { 4 } else { 2 },
-    ));
+    let mut preferred_matches =
+        Vec::with_capacity(result_limit.saturating_mul(if retain_kinds_apart { 4 } else { 2 }));
     for snapshot in snapshots {
         if !is_current() {
             return None;
@@ -1860,8 +1859,12 @@ fn collect_preferred_directory_candidates<'a>(
         {
             continue;
         }
-        let parent_refs =
-            resolve_preferred_directory_references(snapshot, preferred_directory, use_auxiliary, is_current)?;
+        let parent_refs = resolve_preferred_directory_references(
+            snapshot,
+            preferred_directory,
+            use_auxiliary,
+            is_current,
+        )?;
         if !parent_refs.is_empty() {
             let mut visited_rows = HashSet::new();
             for parent_ref in parent_refs {

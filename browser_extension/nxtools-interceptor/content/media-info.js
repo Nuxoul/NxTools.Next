@@ -9,7 +9,7 @@
     return;
   }
 
-  const { GOOGLEVIDEO_MIN_REMAINING_MS, GOOGLEVIDEO_MAX_FUTURE_MS, YOUTUBE_ITAG_INFO, INTERESTING_EXTENSIONS, OVERLAY_MEDIA_EXTENSIONS } = content.constants;
+  const { GOOGLEVIDEO_MIN_REMAINING_MS, GOOGLEVIDEO_MAX_FUTURE_MS, YOUTUBE_ITAG_INFO, INTERESTING_EXTENSIONS, OVERLAY_MEDIA_EXTENSIONS, SUBTITLE_EXTENSIONS } = content.constants;
 
   function extensionOf(url) {
     try {
@@ -74,9 +74,7 @@
     if (!isUsableGoogleVideoUrl(text)) {
       return false;
     }
-    if (isOverlayMediaMime(extra.mime)) {
-      return true;
-    }
+    if (isOverlayMediaMime(extra.mime) || extra.elementKind === "audio" || extra.elementKind === "video" || extra.kind === "audio" || extra.kind === "video" || extra.kind === "streaming") return true;
 
     const extension = String(extra.ext || extensionOf(text) || "").replace(/^\./, "").toLowerCase();
     return OVERLAY_MEDIA_EXTENSIONS.has(extension)
@@ -313,12 +311,9 @@
     const itag = params.get("itag") || candidate?.itag || "";
     const itagInfo = youtubeItagInfo(itag);
     const mime = String(candidate?.mime || decodedMimeFromUrl(candidate?.url || "") || "").toLowerCase();
-    const kind = candidate?.kind ||
-      (mime.startsWith("audio/")
-      ? "audio"
-      : mime.startsWith("video/")
-        ? "video"
-        : itagInfo?.kind || "media");
+    const extLower = String(candidate?.extension || candidate?.ext || extensionOf(candidate?.url || "") || "").replace(/^\./, "").toLowerCase();
+    const isSubtitle = candidate?.kind === "subtitle" || candidate?.elementKind === "subtitle" || (SUBTITLE_EXTENSIONS && SUBTITLE_EXTENSIONS.has(extLower)) || mime === "text/vtt" || mime === "text/srt" || mime.includes("subrip") || mime.includes("x-ssa") || mime.includes("x-ass") || mime.includes("ttml");
+    const kind = candidate?.kind || (isSubtitle ? "subtitle" : mime.startsWith("audio/") ? "audio" : mime.startsWith("video/") ? "video" : itagInfo?.kind || "media");
     const resolution = String(candidate?.resolution || "");
     const height = Number(candidate?.height || itagInfo?.height || 0);
     const width = Number(candidate?.width || 0);
@@ -328,6 +323,7 @@
       extension ||
       (mime.includes("webm") ? "WebM" : mime.includes("mp4") ? "MP4" : mime.split("/", 2)[1]?.toUpperCase() || "");
     const size = Number(candidate?.size || params.get("clen") || 0);
+    const duration = Number(candidate?.duration || candidate?.mediaElement?.duration || 0);
     return {
       itag,
       mime,
@@ -337,6 +333,7 @@
       width,
       format,
       size,
+      duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
       progressive: Boolean(itagInfo?.progressive)
     };
   }
@@ -355,7 +352,8 @@
   // Outline glyph for the page media chooser rows (same 24px grid as the popup).
   const MEDIA_KIND_ICON_PATHS = {
     video: ["M4 6.5h11a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 16V8A1.5 1.5 0 0 1 4 6.5z", "M16.5 10.5l5-3v9l-5-3"],
-    audio: ["M9 17.5V6l11-2v11.5", "M9 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M20 15.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z"]
+    audio: ["M9 17.5V6l11-2v11.5", "M9 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M20 15.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z"],
+    subtitle: ["M3.5 5.5h17a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 17V7a1.5 1.5 0 0 1 1.5-1.5z", "M6.5 13h4.5", "M13 13h4.5", "M6.5 15.5h7"]
   };
 
   function mediaKindIcon(kind) {

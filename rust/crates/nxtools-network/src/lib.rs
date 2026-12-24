@@ -1,13 +1,39 @@
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use hyper_util::client::proxy::matcher as system_matcher;
 use nxtools_core::{
-    NetworkProxyMode, NetworkSettings, NetworkSiteProxyAction, NetworkSiteProxyRule,
-    normalize_site_proxy_pattern,
+    NetworkProxyMode, NetworkRouteOverride, NetworkSettings, NetworkSiteProxyAction,
+    NetworkSiteProxyRule, normalize_site_proxy_pattern,
 };
 use reqwest::{Client, ClientBuilder, Url};
 use thiserror::Error;
+
+const PAC_CACHE_TTL: Duration = Duration::from_secs(60);
+const PAC_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemProxyRouteDecision {
+    Direct,
+    Proxy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSystemProxy {
+    pub decision: SystemProxyRouteDecision,
+    pub endpoints: Vec<String>,
+    pub fallback_direct: bool,
+    pub source: String,
+}
+
+pub type SystemPacFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<ResolvedSystemProxy>> + Send + 'a>>;
+
+pub trait SystemPacResolver: Send + Sync {
+    fn resolve_for_url<'a>(&'a self, target_url: &'a str) -> SystemPacFuture<'a>;
+}
 
 /// Product-wide outbound HTTP policy.
 ///
@@ -17,6 +43,7 @@ use thiserror::Error;
 pub struct NetworkPolicy {
     settings: Arc<RwLock<NetworkSettings>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
+    pac_resolver: Arc<RwLock<Option<Arc<dyn SystemPacResolver>>>>,
 }
 
 impl NetworkPolicy {
@@ -25,7 +52,17 @@ impl NetworkPolicy {
         Ok(Self {
             settings: Arc::new(RwLock::new(settings)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pac_resolver: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn set_system_pac_resolver(&self, resolver: Option<Arc<dyn SystemPacResolver>>) {
+        match self.pac_resolver.write() {
+            Ok(mut guard) => *guard = resolver,
+            Err(poisoned) => *poisoned.into_inner() = resolver,
+        }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn update(&self, mut settings: NetworkSettings) -> Result<(), NetworkPolicyError> {
@@ -53,7 +90,19 @@ impl NetworkPolicy {
             .read()
             .map_err(|_| NetworkPolicyError::LockPoisoned)?
             .clone();
-        NetworkOperationSnapshot::from_settings(settings)
+        let pac_resolver = self
+            .pac_resolver
+            .read()
+            .map_err(|_| NetworkPolicyError::LockPoisoned)?
+            .clone();
+        NetworkOperationSnapshot::from_settings_with_pac(settings, pac_resolver)
+    }
+
+    pub fn snapshot_for_route(
+        &self,
+        route_override: NetworkRouteOverride,
+    ) -> Result<NetworkOperationSnapshot, NetworkPolicyError> {
+        Ok(self.snapshot()?.with_route_override(route_override))
     }
 }
 
@@ -88,6 +137,53 @@ pub struct NetworkOperationSnapshot {
     route: NetworkRoute,
     manual_proxy: Option<ManualProxyTarget>,
     site_rules: Arc<Vec<CompiledSiteRule>>,
+    pac_resolver: Option<Arc<dyn SystemPacResolver>>,
+    pac_cache: Arc<RwLock<PacResolutionCache>>,
+}
+
+#[derive(Default)]
+struct PacResolutionCache {
+    entries: HashMap<(String, String, u16), CachedPacEntry>,
+}
+
+#[derive(Clone)]
+struct CachedPacEntry {
+    proxy_url: Option<Url>,
+    inserted_at: Instant,
+}
+
+impl PacResolutionCache {
+    fn get(&self, key: &(String, String, u16)) -> Option<Option<Url>> {
+        let entry = self.entries.get(key)?;
+        if entry.inserted_at.elapsed() < PAC_CACHE_TTL {
+            Some(entry.proxy_url.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: (String, String, u16), proxy_url: Option<Url>) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= PAC_CACHE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, entry| entry.inserted_at.elapsed() < PAC_CACHE_TTL);
+            if self.entries.len() >= PAC_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.inserted_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedPacEntry {
+                proxy_url,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -138,7 +234,10 @@ struct CompiledSiteRule {
 }
 
 impl NetworkOperationSnapshot {
-    fn from_settings(mut settings: NetworkSettings) -> Result<Self, NetworkPolicyError> {
+    fn from_settings_with_pac(
+        mut settings: NetworkSettings,
+        pac_resolver: Option<Arc<dyn SystemPacResolver>>,
+    ) -> Result<Self, NetworkPolicyError> {
         normalize_and_validate(&mut settings)?;
         let manual_proxy = if settings.requires_manual_proxy() {
             match settings.proxy.mode {
@@ -147,9 +246,10 @@ impl NetworkOperationSnapshot {
                 )),
                 NetworkProxyMode::ManualHttp
                 | NetworkProxyMode::Direct
-                | NetworkProxyMode::System => Some(ManualProxyTarget::Http(
-                    manual_http_endpoint(&settings.proxy.host, settings.proxy.port),
-                )),
+                | NetworkProxyMode::System => Some(ManualProxyTarget::Http(manual_http_endpoint(
+                    &settings.proxy.host,
+                    settings.proxy.port,
+                ))),
             }
         } else {
             None
@@ -169,7 +269,29 @@ impl NetworkOperationSnapshot {
             route,
             manual_proxy,
             site_rules: Arc::new(compiled_rules),
+            pac_resolver,
+            pac_cache: Arc::new(RwLock::new(PacResolutionCache::default())),
         })
+    }
+
+    pub fn with_route_override(&self, route_override: NetworkRouteOverride) -> Self {
+        match route_override {
+            NetworkRouteOverride::FollowGlobal => self.clone(),
+            NetworkRouteOverride::Direct => Self {
+                route: NetworkRoute::Direct,
+                manual_proxy: None,
+                site_rules: Arc::new(Vec::new()),
+                pac_resolver: None,
+                pac_cache: Arc::new(RwLock::new(PacResolutionCache::default())),
+            },
+            NetworkRouteOverride::System => Self {
+                route: NetworkRoute::System,
+                manual_proxy: None,
+                site_rules: Arc::new(Vec::new()),
+                pac_resolver: self.pac_resolver.clone(),
+                pac_cache: Arc::clone(&self.pac_cache),
+            },
+        }
     }
 
     pub const fn mode(&self) -> NetworkProxyMode {
@@ -211,18 +333,20 @@ impl NetworkOperationSnapshot {
             return match action {
                 NetworkSiteProxyAction::Direct => ResolvedSiteRoute::Direct,
                 NetworkSiteProxyAction::System => ResolvedSiteRoute::System,
-                NetworkSiteProxyAction::UseProxy => self
-                    .manual_proxy
-                    .as_ref()
-                    .map_or_else(|| self.global_resolved_route(), ManualProxyTarget::to_resolved),
+                NetworkSiteProxyAction::UseProxy => self.manual_proxy.as_ref().map_or_else(
+                    || self.global_resolved_route(),
+                    ManualProxyTarget::to_resolved,
+                ),
             };
         }
         self.global_resolved_route()
     }
 
     pub fn resolve_route_for_url(&self, url: &Url) -> ResolvedSiteRoute {
-        url.host_str()
-            .map_or_else(|| self.global_resolved_route(), |host| self.resolve_route_for_host(host))
+        url.host_str().map_or_else(
+            || self.global_resolved_route(),
+            |host| self.resolve_route_for_host(host),
+        )
     }
 
     pub fn resolve_route_for_url_str(&self, target_url: &str) -> ResolvedSiteRoute {
@@ -245,11 +369,65 @@ impl NetworkOperationSnapshot {
         }
     }
 
+    /// Pre-evaluates the Windows PAC/WPAD system proxy asynchronously for `target_url` and stores
+    /// the bounded result in this snapshot's cache so `reqwest::Proxy::custom` remains synchronous.
+    pub async fn prewarm_system_proxy(&self, target_url: &str) {
+        let Ok(url) = Url::parse(target_url) else {
+            return;
+        };
+        if self.resolve_route_for_url(&url) != ResolvedSiteRoute::System {
+            return;
+        }
+        let Some(resolver) = self.pac_resolver.as_ref() else {
+            return;
+        };
+        let Some(cache_key) = pac_cache_key(&url) else {
+            return;
+        };
+        if self.lookup_pac_cache(&url).is_some() {
+            return;
+        }
+        let Some(resolved) = resolver.resolve_for_url(target_url).await else {
+            return;
+        };
+        let proxy_url = select_pac_proxy_url(&resolved);
+        if let Ok(mut cache) = self.pac_cache.write() {
+            cache.insert(cache_key, proxy_url);
+        }
+    }
+
+    fn lookup_pac_cache(&self, target_url: &Url) -> Option<Option<Url>> {
+        let key = pac_cache_key(target_url)?;
+        self.pac_cache.read().ok().and_then(|cache| cache.get(&key))
+    }
+
+    fn resolve_system_proxy_cached(
+        &self,
+        target_url: &Url,
+        #[cfg(windows)] static_proxy: Option<&WindowsSystemProxy>,
+        #[cfg(not(windows))] static_matcher: Option<&system_matcher::Matcher>,
+    ) -> Option<Url> {
+        if let Some(cached) = self.lookup_pac_cache(target_url) {
+            return cached;
+        }
+        #[cfg(windows)]
+        {
+            static_proxy.and_then(|cfg| cfg.resolve_url(target_url))
+        }
+        #[cfg(not(windows))]
+        {
+            let matcher = static_matcher?;
+            let uri: http::Uri = target_url.as_str().parse().ok()?;
+            let intercepted = matcher.intercept(&uri)?;
+            Url::parse(&intercepted.uri().to_string()).ok()
+        }
+    }
+
     /// Stable identity of the outbound route, used to decide whether a built
     /// client can be reused. Two snapshots with equal keys build equivalent
     /// clients. Credentials are never emitted in plaintext.
     pub fn route_key(&self) -> String {
-        let base = match &self.route {
+        let mut base = match &self.route {
             NetworkRoute::Direct => "direct".to_owned(),
             NetworkRoute::System => "system".to_owned(),
             NetworkRoute::ManualHttp { endpoint } => {
@@ -259,6 +437,9 @@ impl NetworkOperationSnapshot {
                 format!("manual_socks5:{}", sanitize_endpoint_for_key(endpoint))
             }
         };
+        if self.pac_resolver.is_some() && self.uses_system_proxy() {
+            base.push_str("|pac");
+        }
         if self.site_rules.is_empty() {
             return base;
         }
@@ -267,37 +448,84 @@ impl NetworkOperationSnapshot {
     }
 
     pub fn build_client(&self, builder: ClientBuilder) -> Result<Client, NetworkPolicyError> {
-        let builder = if self.site_rules.is_empty() {
-            match &self.route {
-                NetworkRoute::Direct => builder.no_proxy(),
-                NetworkRoute::System => builder,
-                NetworkRoute::ManualHttp { endpoint } | NetworkRoute::ManualSocks5 { endpoint } => {
-                    builder
-                        .no_proxy()
-                        .proxy(reqwest::Proxy::all(endpoint).map_err(NetworkPolicyError::Client)?)
-                }
-            }
-        } else {
-            let router = self.clone();
-            let system_proxy = self
-                .uses_system_proxy()
-                .then(|| Arc::new(system_matcher::Matcher::from_system()));
-            builder
-                .no_proxy()
-                .proxy(reqwest::Proxy::custom(move |target_url| {
-                    match router.resolve_route_for_url(target_url) {
-                        ResolvedSiteRoute::Direct => None,
-                        ResolvedSiteRoute::ManualHttp { endpoint }
-                        | ResolvedSiteRoute::ManualSocks5 { endpoint } => Url::parse(&endpoint).ok(),
-                        ResolvedSiteRoute::System => {
-                            let matcher = system_proxy.as_ref()?;
-                            let uri: http::Uri = target_url.as_str().parse().ok()?;
-                            let intercepted = matcher.intercept(&uri)?;
-                            Url::parse(&intercepted.uri().to_string()).ok()
+        #[cfg(windows)]
+        let system_proxy = self
+            .uses_system_proxy()
+            .then(|| Arc::new(WindowsSystemProxy::from_registry()));
+        #[cfg(not(windows))]
+        let system_proxy = self
+            .uses_system_proxy()
+            .then(|| Arc::new(system_matcher::Matcher::from_system()));
+        self.build_client_with_system_proxy(builder, system_proxy)
+    }
+
+    fn build_client_with_system_proxy(
+        &self,
+        builder: ClientBuilder,
+        #[cfg(windows)] system_proxy: Option<Arc<WindowsSystemProxy>>,
+        #[cfg(not(windows))] system_proxy: Option<Arc<system_matcher::Matcher>>,
+    ) -> Result<Client, NetworkPolicyError> {
+        let builder =
+            if self.site_rules.is_empty() {
+                match &self.route {
+                    NetworkRoute::Direct => builder.no_proxy(),
+                    NetworkRoute::System => {
+                        #[cfg(windows)]
+                        {
+                            let builder = builder.no_proxy();
+                            if self.pac_resolver.is_some()
+                                || system_proxy.as_ref().is_some_and(|cfg| cfg.is_enabled())
+                            {
+                                let snapshot = self.clone();
+                                builder.proxy(reqwest::Proxy::custom(move |target_url| {
+                                    snapshot.resolve_system_proxy_cached(
+                                        target_url,
+                                        system_proxy.as_deref(),
+                                    )
+                                }))
+                            } else {
+                                builder
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            if self.pac_resolver.is_some() {
+                                let snapshot = self.clone();
+                                builder.no_proxy().proxy(reqwest::Proxy::custom(
+                                    move |target_url| {
+                                        snapshot.resolve_system_proxy_cached(
+                                            target_url,
+                                            system_proxy.as_deref(),
+                                        )
+                                    },
+                                ))
+                            } else {
+                                let _ = system_proxy;
+                                builder
+                            }
                         }
                     }
-                }))
-        };
+                    NetworkRoute::ManualHttp { endpoint }
+                    | NetworkRoute::ManualSocks5 { endpoint } => builder
+                        .no_proxy()
+                        .proxy(reqwest::Proxy::all(endpoint).map_err(NetworkPolicyError::Client)?),
+                }
+            } else {
+                let router = self.clone();
+                builder
+                    .no_proxy()
+                    .proxy(reqwest::Proxy::custom(move |target_url| {
+                        match router.resolve_route_for_url(target_url) {
+                            ResolvedSiteRoute::Direct => None,
+                            ResolvedSiteRoute::ManualHttp { endpoint }
+                            | ResolvedSiteRoute::ManualSocks5 { endpoint } => {
+                                Url::parse(&endpoint).ok()
+                            }
+                            ResolvedSiteRoute::System => router
+                                .resolve_system_proxy_cached(target_url, system_proxy.as_deref()),
+                        }
+                    }))
+            };
         builder
             // Multi-segment transfers hammer one host concurrently; keep idle
             // connections alive so segment rebalances reuse TLS sessions
@@ -771,13 +999,32 @@ mod tests {
             .expect("policy");
             let builder = Client::builder()
                 .resolve("example.invalid", address)
-                .proxy(reqwest::Proxy::all(format!("http://{address}")).expect("injected resolver"))
                 .timeout(Duration::from_secs(2));
-            let response = policy
-                .snapshot()
-                .expect("snapshot")
-                .build_client(builder)
-                .expect("client")
+            #[cfg(windows)]
+            let client = {
+                let injected = Arc::new(WindowsSystemProxy::parse(
+                    true,
+                    &format!("http={address};https={address}"),
+                    "<local>;192.168.*",
+                ));
+                policy
+                    .snapshot()
+                    .expect("snapshot")
+                    .build_client_with_system_proxy(builder, Some(injected))
+                    .expect("client")
+            };
+            #[cfg(not(windows))]
+            let client = {
+                let builder = builder.proxy(
+                    reqwest::Proxy::all(format!("http://{address}")).expect("injected resolver"),
+                );
+                policy
+                    .snapshot()
+                    .expect("snapshot")
+                    .build_client(builder)
+                    .expect("client")
+            };
+            let response = client
                 .get(format!(
                     "http://example.invalid:{}/route-check",
                     address.port()
@@ -789,4 +1036,541 @@ mod tests {
             fixture.join().expect("join bounded route fixture");
         }
     }
+
+    #[test]
+    fn route_override_forces_direct_or_system_over_global_and_site_rules() {
+        let policy = NetworkPolicy::new(NetworkSettings {
+            proxy: NetworkProxySettings {
+                mode: NetworkProxyMode::ManualHttp,
+                host: "127.0.0.1".into(),
+                port: 7890,
+            },
+            site_rules: vec![NetworkSiteProxyRule {
+                pattern: "*.github.com".into(),
+                action: NetworkSiteProxyAction::UseProxy,
+                enabled: true,
+            }],
+        })
+        .expect("policy");
+        let base = policy.snapshot().expect("base");
+        assert_eq!(base.mode(), NetworkProxyMode::ManualHttp);
+
+        let direct = policy
+            .snapshot_for_route(NetworkRouteOverride::Direct)
+            .expect("direct");
+        assert_eq!(direct.mode(), NetworkProxyMode::Direct);
+        assert_eq!(direct.route_key(), "direct");
+        assert_eq!(
+            direct.resolve_route_for_url_str("https://objects.github.com/file.zip"),
+            ResolvedSiteRoute::Direct
+        );
+
+        let system = policy
+            .snapshot_for_route(NetworkRouteOverride::System)
+            .expect("system");
+        assert_eq!(system.mode(), NetworkProxyMode::System);
+        assert_eq!(system.route_key(), "system");
+        assert_eq!(
+            system.resolve_route_for_url_str("https://objects.github.com/file.zip"),
+            ResolvedSiteRoute::System
+        );
+    }
+
+    #[test]
+    fn windows_system_proxy_parses_per_protocol_and_bypass_rules() {
+        let cfg = WindowsSystemProxy::parse(
+            true,
+            "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080",
+            "<local>;*.corp.local;10.*;192.168.*",
+        );
+        assert_eq!(
+            cfg.resolve_url(&Url::parse("http://example.com/a").expect("valid fixture URL"))
+                .map(|u| u.to_string()),
+            Some("http://127.0.0.1:7890/".to_owned())
+        );
+        assert_eq!(
+            cfg.resolve_url(&Url::parse("https://github.com/a").expect("valid fixture URL"))
+                .map(|u| u.to_string()),
+            Some("http://127.0.0.1:7891/".to_owned())
+        );
+        assert!(
+            cfg.resolve_url(&Url::parse("http://intranet/a").expect("valid fixture URL"))
+                .is_none()
+        );
+        assert!(
+            cfg.resolve_url(&Url::parse("http://localhost:8080/a").expect("valid fixture URL"))
+                .is_none()
+        );
+        assert!(
+            cfg.resolve_url(&Url::parse("https://git.corp.local/a").expect("valid fixture URL"))
+                .is_none()
+        );
+        assert!(
+            cfg.resolve_url(&Url::parse("http://192.168.1.50/a").expect("valid fixture URL"))
+                .is_none()
+        );
+        assert!(
+            cfg.resolve_url(&Url::parse("http://10.0.0.5/a").expect("valid fixture URL"))
+                .is_none()
+        );
+
+        let socks_only = WindowsSystemProxy::parse(true, "socks=127.0.0.1:10808", "");
+        assert_eq!(
+            socks_only
+                .resolve_url(&Url::parse("https://github.com/a").expect("valid fixture URL"))
+                .map(|u| u.to_string()),
+            Some("socks5h://127.0.0.1:10808".to_owned())
+        );
+
+        let disabled = WindowsSystemProxy::parse(false, "127.0.0.1:7890", "");
+        assert!(!disabled.is_enabled());
+        assert!(
+            disabled
+                .resolve_url(&Url::parse("https://github.com/a").expect("valid fixture URL"))
+                .is_none()
+        );
+
+        let pac_only = WindowsSystemProxy::parse_with_auto_config(
+            false,
+            "",
+            "",
+            Some("http://127.0.0.1:8080/proxy.pac"),
+        );
+        assert!(pac_only.is_enabled());
+        assert_eq!(
+            pac_only.auto_config_url(),
+            Some("http://127.0.0.1:8080/proxy.pac")
+        );
+        assert!(
+            pac_only
+                .resolve_url(&Url::parse("https://github.com/a").expect("valid fixture URL"))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn pac_resolver_prewarm_caches_socks5h_and_direct_and_invalidates_on_generation_bump() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakePacResolver {
+            calls: AtomicUsize,
+            endpoint: String,
+        }
+
+        impl SystemPacResolver for FakePacResolver {
+            fn resolve_for_url<'a>(&'a self, target_url: &'a str) -> SystemPacFuture<'a> {
+                let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let endpoint = self.endpoint.clone();
+                let is_direct = target_url.contains("direct.invalid");
+                Box::pin(async move {
+                    let _ = count;
+                    if is_direct {
+                        Some(ResolvedSystemProxy {
+                            decision: SystemProxyRouteDecision::Direct,
+                            endpoints: Vec::new(),
+                            fallback_direct: false,
+                            source: "wpad".into(),
+                        })
+                    } else {
+                        Some(ResolvedSystemProxy {
+                            decision: SystemProxyRouteDecision::Proxy,
+                            endpoints: vec![endpoint],
+                            fallback_direct: false,
+                            source: "pac_url".into(),
+                        })
+                    }
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind pac proxy fixture");
+        let proxy_addr = listener.local_addr().expect("pac proxy addr");
+        let fixture = std::thread::spawn(move || {
+            let mut stream = accept_bounded(listener);
+            let mut request = [0_u8; 4096];
+            let read = stream.read(&mut request).expect("read pac-routed request");
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(
+                request.starts_with("GET http://pac-target.invalid/file.bin HTTP/1.1"),
+                "PAC proxy must receive absolute target: {request}"
+            );
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npac-hit",
+                )
+                .expect("write pac proxy response");
+        });
+
+        let policy = NetworkPolicy::new(NetworkSettings {
+            proxy: NetworkProxySettings {
+                mode: NetworkProxyMode::System,
+                ..Default::default()
+            },
+            site_rules: Vec::new(),
+        })
+        .expect("system policy");
+        let cloned_policy = policy.clone();
+        let before_gen = cloned_policy.generation();
+        let resolver = Arc::new(FakePacResolver {
+            calls: AtomicUsize::new(0),
+            endpoint: format!("http://{proxy_addr}"),
+        });
+        policy.set_system_pac_resolver(Some(resolver.clone()));
+        assert!(cloned_policy.generation() > before_gen);
+
+        let snapshot = cloned_policy.snapshot().expect("snapshot with pac");
+        assert!(snapshot.route_key().contains("|pac"));
+
+        // Prewarm twice for same (scheme, host, port): second call hits cache.
+        snapshot
+            .prewarm_system_proxy("http://pac-target.invalid/file.bin")
+            .await;
+        snapshot
+            .prewarm_system_proxy("http://pac-target.invalid/other.bin")
+            .await;
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+        // Prewarm direct negative entry: cached as None.
+        snapshot
+            .prewarm_system_proxy("https://direct.invalid/resource")
+            .await;
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            snapshot.lookup_pac_cache(
+                &Url::parse("https://direct.invalid/another").expect("valid fixture URL")
+            ),
+            Some(None)
+        );
+
+        let client = snapshot
+            .build_client_with_system_proxy(
+                Client::builder()
+                    .connect_timeout(Duration::from_secs(2))
+                    .read_timeout(Duration::from_secs(2)),
+                #[cfg(windows)]
+                Some(Arc::new(WindowsSystemProxy::default())),
+                #[cfg(not(windows))]
+                None,
+            )
+            .expect("client with pac");
+        let response = client
+            .get("http://pac-target.invalid/file.bin")
+            .send()
+            .await
+            .expect("pac proxied request");
+        assert_eq!(response.bytes().await.expect("body"), "pac-hit");
+        fixture.join().expect("join pac fixture");
+
+        // Verify socks5:// normalizes to socks5h://.
+        let socks_resolved = ResolvedSystemProxy {
+            decision: SystemProxyRouteDecision::Proxy,
+            endpoints: vec!["socks5://127.0.0.1:1080".into()],
+            fallback_direct: false,
+            source: "pac_url".into(),
+        };
+        assert_eq!(
+            select_pac_proxy_url(&socks_resolved).map(|u| u.to_string()),
+            Some("socks5h://127.0.0.1:1080".to_owned())
+        );
+    }
+}
+
+fn pac_cache_key(url: &Url) -> Option<(String, String, u16)> {
+    let host = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        host,
+        url.port_or_known_default().unwrap_or(0),
+    ))
+}
+
+fn select_pac_proxy_url(resolved: &ResolvedSystemProxy) -> Option<Url> {
+    if resolved.decision == SystemProxyRouteDecision::Direct {
+        return None;
+    }
+    resolved
+        .endpoints
+        .iter()
+        .find_map(|endpoint| parse_pac_endpoint_url(endpoint))
+}
+
+fn parse_pac_endpoint_url(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("socks://") {
+        format!("socks5h://{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    let parsed = Url::parse(&normalized).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.host_str().is_none() {
+        return None;
+    }
+    matches!(
+        parsed.scheme(),
+        "http" | "https" | "socks5h" | "socks4" | "socks4a"
+    )
+    .then_some(parsed)
+}
+
+/// Pure-safe Windows Internet Settings proxy snapshot (`ProxyEnable`, `ProxyServer`,
+/// `ProxyOverride`, `AutoConfigURL`). Reads Windows' own settings directly instead of letting stale
+/// `HTTP_PROXY`/`HTTPS_PROXY` environment variables override system proxy mode, and
+/// supports per-protocol `http=/https=/socks=` entries plus `<local>` and wildcard bypasses.
+#[derive(Clone, Debug, Default)]
+struct WindowsSystemProxy {
+    enabled: bool,
+    auto_config_url: Option<String>,
+    all_proxy: Option<Url>,
+    http_proxy: Option<Url>,
+    https_proxy: Option<Url>,
+    socks_proxy: Option<Url>,
+    bypass_local: bool,
+    bypass_patterns: Vec<String>,
+}
+
+impl WindowsSystemProxy {
+    #[cfg(windows)]
+    fn from_registry() -> Self {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(settings) =
+            hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        else {
+            return Self::default();
+        };
+        let enable: u32 = settings.get_value("ProxyEnable").unwrap_or(0);
+        let auto_config_url: Option<String> = settings
+            .get_value::<String, _>("AutoConfigURL")
+            .ok()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty());
+        let server: String = if enable != 0 {
+            settings.get_value("ProxyServer").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let override_list: String = if enable != 0 {
+            settings.get_value("ProxyOverride").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Self::parse_with_auto_config(
+            enable != 0,
+            &server,
+            &override_list,
+            auto_config_url.as_deref(),
+        )
+    }
+
+    #[cfg(test)]
+    fn parse(enabled: bool, server: &str, override_list: &str) -> Self {
+        Self::parse_with_auto_config(enabled, server, override_list, None)
+    }
+
+    fn parse_with_auto_config(
+        enabled: bool,
+        server: &str,
+        override_list: &str,
+        auto_config_url: Option<&str>,
+    ) -> Self {
+        let mut parsed = Self {
+            auto_config_url: auto_config_url
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned),
+            ..Self::default()
+        };
+        if !enabled {
+            return parsed;
+        }
+        let server = server.trim();
+        if server.is_empty() {
+            return parsed;
+        }
+        parsed.enabled = true;
+        if server.contains('=') {
+            for entry in server.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some((proto, addr)) = entry.split_once('=') else {
+                    continue;
+                };
+                let proto = proto.trim().to_ascii_lowercase();
+                let addr = addr.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                match proto.as_str() {
+                    "http" => parsed.http_proxy = parse_windows_proxy_url(addr, "http"),
+                    "https" => parsed.https_proxy = parse_windows_proxy_url(addr, "http"),
+                    "socks" | "socks5" | "socks5h" => {
+                        parsed.socks_proxy = parse_windows_proxy_url(addr, "socks5h")
+                    }
+                    "socks4" | "socks4a" => {
+                        parsed.socks_proxy = parse_windows_proxy_url(addr, &proto)
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            parsed.all_proxy = parse_windows_proxy_url(server, "http");
+        }
+        if parsed.all_proxy.is_none()
+            && parsed.http_proxy.is_none()
+            && parsed.https_proxy.is_none()
+            && parsed.socks_proxy.is_none()
+        {
+            parsed.enabled = false;
+            return parsed;
+        }
+        for raw in override_list
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw.eq_ignore_ascii_case("<local>") {
+                parsed.bypass_local = true;
+            } else {
+                parsed.bypass_patterns.push(raw.to_ascii_lowercase());
+            }
+        }
+        parsed
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled || self.auto_config_url.is_some()
+    }
+
+    #[cfg(test)]
+    fn auto_config_url(&self) -> Option<&str> {
+        self.auto_config_url.as_deref()
+    }
+
+    fn resolve_url(&self, target: &Url) -> Option<Url> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(host) = target.host_str()
+            && self.is_bypassed(host, target.port_or_known_default())
+        {
+            return None;
+        }
+        let scheme = target.scheme();
+        if scheme.eq_ignore_ascii_case("https") {
+            self.https_proxy
+                .clone()
+                .or_else(|| self.all_proxy.clone())
+                .or_else(|| self.socks_proxy.clone())
+        } else if scheme.eq_ignore_ascii_case("http") {
+            self.http_proxy
+                .clone()
+                .or_else(|| self.all_proxy.clone())
+                .or_else(|| self.socks_proxy.clone())
+        } else {
+            self.all_proxy.clone().or_else(|| self.socks_proxy.clone())
+        }
+    }
+
+    fn is_bypassed(&self, host: &str, port: Option<u16>) -> bool {
+        let host_lc = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if self.bypass_local
+            && (!host_lc.contains('.')
+                || host_lc == "localhost"
+                || host_lc == "127.0.0.1"
+                || host_lc == "::1")
+        {
+            return true;
+        }
+        let host_with_port = port.map(|p| format!("{host_lc}:{p}"));
+        for pattern in &self.bypass_patterns {
+            let pat = pattern
+                .strip_prefix("http://")
+                .or_else(|| pattern.strip_prefix("https://"))
+                .unwrap_or(pattern);
+            if pat.is_empty() {
+                continue;
+            }
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                if host_lc == suffix
+                    || (host_lc.ends_with(suffix)
+                        && host_lc.as_bytes().get(host_lc.len() - suffix.len() - 1) == Some(&b'.'))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(suffix) = pat.strip_prefix('.') {
+                if host_lc == suffix
+                    || (host_lc.ends_with(suffix)
+                        && host_lc.as_bytes().get(host_lc.len() - suffix.len() - 1) == Some(&b'.'))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if pat.contains('*') {
+                if wildcard_match(pat, &host_lc)
+                    || host_with_port
+                        .as_deref()
+                        .is_some_and(|hp| wildcard_match(pat, hp))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if host_lc == pat || host_with_port.as_deref() == Some(pat) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn parse_windows_proxy_url(raw: &str, default_scheme: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Url::parse(trimmed).ok()
+    } else {
+        Url::parse(&format!("{default_scheme}://{trimmed}")).ok()
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }

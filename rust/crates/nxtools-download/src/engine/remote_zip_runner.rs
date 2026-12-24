@@ -9,7 +9,7 @@ use crate::remote_zip::{
     cleanup_prepared_remote_zip_files, commit_prepared_remote_zip_files,
     sanitize_remote_zip_relative_path,
 };
-use crate::{DownloadStorageRequirement, RemoteZipDownloadRequest, RemoteZipError};
+use crate::{RemoteZipDownloadRequest, RemoteZipError};
 
 pub(crate) async fn run_remote_zip_task(
     inner: Arc<DownloadEngineInner>,
@@ -69,24 +69,6 @@ pub(crate) async fn run_remote_zip_task(
         }
     }
 
-    if total_uncompressed_bytes > 0 {
-        let requirement = DownloadStorageRequirement::for_transfer(total_uncompressed_bytes, 0)?;
-        if let Some(available_bytes) = inner
-            .capacity_probe
-            .available_space(&request.save_directory)
-            && let Err(DownloadStorageCapacityError::Insufficient {
-                available_bytes,
-                required_bytes,
-            }) = requirement.ensure_available(available_bytes)
-        {
-            return Err(HttpDownloadError::InsufficientDiskSpace {
-                available_bytes,
-                required_bytes,
-            }
-            .into());
-        }
-    }
-
     let display_final_path = if resolved_targets.len() == 1 {
         resolved_targets[0].clone()
     } else {
@@ -95,6 +77,28 @@ pub(crate) async fn run_remote_zip_task(
 
     let mut effective_probe = probe.clone();
     effective_probe.total_bytes = Some(total_compressed_bytes);
+
+    let _volume_lease = if total_uncompressed_bytes > 0 {
+        match reserve_volume_capacity(
+            &inner,
+            task_id,
+            correlation_id,
+            &request.save_directory,
+            total_uncompressed_bytes,
+            0,
+            false,
+        )
+        .await?
+        {
+            PreflightCapacityOutcome::Proceed(lease) => lease,
+            PreflightCapacityOutcome::WaitingForSpace { shortfall_bytes } => {
+                defer_task_waiting_for_space(&inner, task_id, effective_probe, shortfall_bytes)?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     let control = {
         let mut tasks = inner.lock_tasks()?;

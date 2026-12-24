@@ -162,6 +162,208 @@ fn press(surface: &mut VisualTestContext, key: &'static str) {
 }
 
 #[gpui_kit::test]
+fn smart_paste_preview_cancel_stale_route_and_single_fifo_dispatch(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    let mut surface = VisualTestContext::from_window(f.window, cx);
+    let (session, first, second) = f.panel.read_with(&surface, |panel, _| {
+        let rows = panel.entries.borrow();
+        (panel.session_id, rows[0].clone(), rows[1].clone())
+    });
+    f.application.update(&mut surface, |app, cx| {
+        app.attach_smart_test_panel(f.window, f.panel.downgrade(), session);
+        app.toggle_paste_queue_item(second.clone(), Some(f.panel.downgrade()), cx);
+        app.toggle_paste_queue_item(first.clone(), Some(f.panel.downgrade()), cx);
+    });
+    let open = |surface: &mut VisualTestContext| {
+        f.panel.update_in(surface, |panel, window, cx| {
+            panel.handle_item_action(&first, ClipboardItemAction::SmartPaste, window, cx);
+        });
+    };
+    open(&mut surface);
+    press(&mut surface, "escape");
+    surface.run_until_parked();
+    assert!(
+        f.panel
+            .read_with(&surface, |panel, _| panel.smart_paste.is_none())
+    );
+    f.panel
+        .update(&mut surface, |panel, _| panel.target.window_handle = 0);
+    open(&mut surface);
+    press(&mut surface, "enter");
+    assert!(f.panel.read_with(&surface, |panel, _| {
+        panel.smart_paste_text().is_none() && panel.pending_action.is_none()
+    }));
+    assert!(f.endpoint.try_receive_command_for_contract_test().is_err());
+    press(&mut surface, "escape");
+    f.panel
+        .update(&mut surface, |panel, _| panel.target.window_handle = 42);
+    for stale in ["selection", "target", "none"] {
+        open(&mut surface);
+        for _ in 0..200 {
+            surface.run_until_parked();
+            if f.panel
+                .read_with(&surface, |panel, _| panel.smart_paste_text().is_some())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            f.panel
+                .read_with(&surface, |panel, _| panel.smart_paste_text().is_some())
+        );
+        assert!(f.endpoint.try_receive_command_for_contract_test().is_err());
+        press(&mut surface, "down");
+        if stale != "none" {
+            f.panel.update(&mut surface, |panel, _| {
+                if stale == "selection" {
+                    panel.selected_entry_index = Some(1);
+                } else {
+                    panel.target.focus_window_handle = 99;
+                }
+            });
+            press(&mut surface, "enter");
+            surface.run_until_parked();
+            assert!(f.endpoint.try_receive_command_for_contract_test().is_err());
+            f.panel.update(&mut surface, |panel, _| {
+                panel.target.focus_window_handle = 43
+            });
+            press(&mut surface, "escape");
+        }
+    }
+    let expected = format!(
+        "synthetic record 18 {} TAIL\r\nsynthetic record 19 {} TAIL",
+        "文😀".repeat(1000),
+        "文😀".repeat(1000)
+    );
+    f.panel.read_with(&surface, |panel, _| {
+        assert_eq!(panel.smart_paste_text(), Some(expected.as_str()))
+    });
+    press(&mut surface, "enter");
+    press(&mut surface, "enter");
+    let mut reply = None;
+    for _ in 0..200 {
+        surface.run_until_parked();
+        if let Ok(command) = f.endpoint.try_receive_command_for_contract_test() {
+            reply = Some(command);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let command = reply.expect("one transformed paste");
+    let nxtools_protocol::Message::PlatformCommand(nxtools_protocol::PlatformCommand::PasteText(
+        paste,
+    )) = command.message
+    else {
+        panic!("unexpected clipboard command")
+    };
+    assert_eq!(paste.text, expected);
+    assert!(paste.paste_after_write);
+    assert_eq!(
+        (paste.target_window_handle, paste.target_focus_window_handle),
+        (42, 43)
+    );
+    assert!(f.endpoint.try_receive_command_for_contract_test().is_err());
+    f.panel.update_in(&mut surface, |panel, window, cx| {
+        panel.handle_command_result(
+            command.id,
+            PlatformCommandResult {
+                success: false,
+                error: None,
+                native_error_code: Some(5),
+                data: None,
+            },
+            window,
+            cx,
+        );
+        assert!(panel.pending_action.is_none() && panel.is_open);
+        assert_eq!(panel.paste_queue.next_item_id, Some(second.id));
+        assert_eq!(panel.entries.borrow()[0].text, first.text);
+    });
+}
+
+#[gpui_kit::test]
+fn smart_paste_refactored_layout_separates_header_options_preview_and_footer_and_supports_digits(
+    cx: &mut TestAppContext,
+) {
+    let f = fixture(cx);
+    let mut surface = VisualTestContext::from_window(f.window, cx);
+    surface.simulate_resize(size(px(320.0), px(440.0)));
+    let (session, first, second) = f.panel.read_with(&surface, |panel, _| {
+        let rows = panel.entries.borrow();
+        (panel.session_id, rows[0].clone(), rows[1].clone())
+    });
+    f.application.update(&mut surface, |app, cx| {
+        app.attach_smart_test_panel(f.window, f.panel.downgrade(), session);
+        app.toggle_paste_queue_item(second.clone(), Some(f.panel.downgrade()), cx);
+        app.toggle_paste_queue_item(first.clone(), Some(f.panel.downgrade()), cx);
+    });
+    f.panel.update_in(&mut surface, |panel, window, cx| {
+        panel.handle_item_action(&first, ClipboardItemAction::SmartPaste, window, cx);
+    });
+    for _ in 0..200 {
+        surface.run_until_parked();
+        if f.panel
+            .read_with(&surface, |panel, _| panel.smart_paste_text().is_some())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    surface.refresh().expect("render refactored smart paste");
+    let header = surface
+        .debug_bounds("smart-paste-header")
+        .expect("smart paste header bounds");
+    let options = surface
+        .debug_bounds("smart-paste-options")
+        .expect("smart paste options bounds");
+    let preview = surface
+        .debug_bounds("smart-paste-preview-card")
+        .expect("smart paste preview card bounds");
+    let footer = surface
+        .debug_bounds("smart-paste-footer")
+        .expect("smart paste footer bounds");
+    let cancel = surface
+        .debug_bounds("smart-paste-cancel")
+        .expect("smart paste cancel button");
+    let confirm = surface
+        .debug_bounds("smart-paste-confirm")
+        .expect("smart paste confirm button");
+    assert!(
+        header.bottom() <= options.top(),
+        "header must sit above options: {header:?} vs {options:?}"
+    );
+    assert!(
+        options.bottom() <= preview.top(),
+        "options must sit above preview card: {options:?} vs {preview:?}"
+    );
+    assert!(
+        preview.bottom() <= footer.top(),
+        "preview card must stay strictly above footer without clipping into buttons: {preview:?} vs {footer:?}"
+    );
+    assert!(
+        cancel.bottom() <= px(440.0) && confirm.bottom() <= px(440.0),
+        "footer actions must stay inside 320x440 panel: {cancel:?} {confirm:?}"
+    );
+    assert!(
+        surface.debug_bounds("smart-paste-option-0").is_some()
+            && surface.debug_bounds("smart-paste-option-1").is_some(),
+        "option rows must render inside options container"
+    );
+
+    // Digit key '2' jumps directly to option index 1 (queue merge in this fixture).
+    press(&mut surface, "2");
+    let expected = format!(
+        "synthetic record 18 {} TAIL\r\nsynthetic record 19 {} TAIL",
+        "文😀".repeat(1000),
+        "文😀".repeat(1000)
+    );
+    f.panel.read_with(&surface, |panel, _| {
+        assert_eq!(panel.smart_paste_text(), Some(expected.as_str()));
+    });
+}
+
+#[gpui_kit::test]
 fn efficiency_page_keys_move_selection_without_changing_search_or_pasting(cx: &mut TestAppContext) {
     let f = fixture(cx);
     let mut surface = VisualTestContext::from_window(f.window, cx);

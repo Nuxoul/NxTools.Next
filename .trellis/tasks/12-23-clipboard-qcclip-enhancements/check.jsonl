@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/shared/verification.md", "reason": "Workspace Rust/C# verification commands and workstation Cargo memory constraints"}
+{"file": ".trellis/spec/shared/ui-component-selection.md", "reason": "Verify official GPUI Kit 0.12.0 component usage, variants, and Toolbar parent adaptations"}
+{"file": ".trellis/spec/shared/ui-design.md", "reason": "Verify focus, non-activating passive HWND policy, Default Light/Dark theme, and reduced-motion compliance"}
+{"file": "docs/reference-code/clipboard-qcclip.md", "reason": "Verify do-not-copy boundaries (no vendor forks, no Win+V explorer kill, no unapproved networking)"}
+{"file": ".trellis/spec/platformhost/index.md", "reason": "Verify TestEffects fixture isolation and native COM/clipboard/SendInput cleanup guarantees"}

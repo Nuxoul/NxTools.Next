@@ -19,7 +19,9 @@ internal static class SelectionDotTests
         public uint Sequence { get; set; } = 10;
         public ClipboardSnapshot InitialSnapshot { get; set; } = new(true, "previous clipboard", null, null);
         public string? SyntheticCopiedText { get; set; } = "copied by fallback";
+        public bool ForceClipboardSequenceBump { get; set; }
         public bool SendCtrlCCalled { get; private set; }
+        public int SendCtrlCCount { get; private set; }
         public bool SuppressionEntered { get; private set; }
         public bool SuppressionExited { get; private set; }
         public ClipboardSnapshot? RestoredSnapshot { get; private set; }
@@ -43,7 +45,8 @@ internal static class SelectionDotTests
         public bool SendSyntheticCtrlC()
         {
             SendCtrlCCalled = true;
-            if (SyntheticCopiedText is not null)
+            SendCtrlCCount++;
+            if (SyntheticCopiedText is not null || ForceClipboardSequenceBump)
             {
                 Sequence++;
             }
@@ -77,16 +80,24 @@ internal static class SelectionDotTests
                 Enabled = true,
                 TriggerOnDrag = true,
                 TriggerOnDoubleClick = false,
+                TriggerModifier = "alt",
                 ClipboardFallbackEnabled = true,
                 SuppressInFullscreen = true,
+                ProcessFilterMode = "whitelist",
                 ExcludedProcesses = new[] { @"C:\Windows\Notepad.EXE", "Code" },
+                SummonHotkeyModifiers = new[] { "alt" },
+                SummonHotkeyKey = "Q",
+                SummonHotkeyDisplay = "Alt+Q",
                 DotWindowHandle = 42L,
                 SurfaceActive = true
             }
         });
         if (!SelectionDotContract.TryParseCommand(
                 validConfigure, out var action, out var configure, out _, out _, out _, out _, out var err) ||
-            action != "configure" || configure is null || err is not null)
+            action != "configure" || configure is null || err is not null ||
+            configure.TriggerModifier != "alt" ||
+            configure.ProcessFilterMode != "whitelist" ||
+            configure.SummonHotkeyKey != "Q")
         {
             throw new InvalidOperationException("Expected valid configure payload to parse.");
         }
@@ -266,6 +277,90 @@ internal static class SelectionDotTests
             throw new InvalidOperationException("Disabled clipboard fallback must not send Ctrl+C.");
         }
 
+        // 7. Non-text cursor (e.g. panning image / dragging UI) must NEVER trigger synthetic Ctrl+C
+        var fakeArrow = new FakeClipboardFallback();
+        var capArrow = new SelectionDotTextCapture(
+            (_, _) => new UiaProbeOutcome(UiaProbeStatus.Unsupported),
+            _ => null,
+            fakeArrow,
+            log);
+        var arrowCtx = ctx with { HasTextSelectionCursor = false };
+        var rArrow = capArrow.Capture(arrowCtx, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        if (rArrow.Succeeded || fakeArrow.SendCtrlCCalled || rArrow.Reason != "non_text_cursor")
+        {
+            throw new InvalidOperationException($"Non-text cursor must not trigger Ctrl+C: {rArrow}");
+        }
+
+        // 8. Dedicated image viewer windows (QQ 图片查看器 / WeChat ImagePreviewWnd) must NEVER trigger synthetic Ctrl+C
+        var fakeQqImage = new FakeClipboardFallback();
+        var capQqImage = new SelectionDotTextCapture(
+            (_, _) => new UiaProbeOutcome(UiaProbeStatus.Unsupported),
+            _ => null,
+            fakeQqImage,
+            log);
+        var qqImageCtx = ctx with { ProcessName = "qq", WindowTitle = "图片查看器", HasTextSelectionCursor = true };
+        var rQqImage = capQqImage.Capture(qqImageCtx, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        if (rQqImage.Succeeded || fakeQqImage.SendCtrlCCalled || rQqImage.Reason != "non_text_viewer_window")
+        {
+            throw new InvalidOperationException($"QQ image viewer must never receive synthetic Ctrl+C: {rQqImage}");
+        }
+        if (!SelectionDotTextCapture.IsNonTextViewerWindow("ImagePreviewWnd", string.Empty))
+        {
+            throw new InvalidOperationException("WeChat ImagePreviewWnd must be classified as non-text viewer.");
+        }
+
+        // 9. Non-text UIA control types (Image / Button) skip Ctrl+C, while ListItem (chat bubbles) stays allowed
+        var fakeImgCtrl = new FakeClipboardFallback();
+        var capImgCtrl = new SelectionDotTextCapture(
+            (_, _) => new UiaProbeOutcome(UiaProbeStatus.NonTextControl),
+            _ => null,
+            fakeImgCtrl,
+            log);
+        var rImgCtrl = capImgCtrl.Capture(ctx, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        if (rImgCtrl.Succeeded || fakeImgCtrl.SendCtrlCCalled || rImgCtrl.Reason != "non_text_control" ||
+            !SelectionDotTextCapture.IsNonTextControlType(50006) ||
+            SelectionDotTextCapture.IsNonTextControlType(50007))
+        {
+            throw new InvalidOperationException($"Non-text UIA control rules violated: {rImgCtrl}");
+        }
+
+        // 10. Non-text processes (explorer / photos / QQKit media viewer) skip Ctrl+C fallback
+        var fakeExplorer = new FakeClipboardFallback();
+        var capExplorer = new SelectionDotTextCapture(
+            (_, _) => new UiaProbeOutcome(UiaProbeStatus.Unsupported),
+            _ => null,
+            fakeExplorer,
+            log);
+        var rExplorer = capExplorer.Capture(ctx with { ProcessName = "explorer.exe" }, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        var rQqKit = capExplorer.Capture(ctx with { ProcessName = "QQKit.exe", WindowClass = "Qt51519QWindowIcon", WindowTitle = "QQKit" }, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        if (rExplorer.Succeeded || rQqKit.Succeeded || fakeExplorer.SendCtrlCCalled ||
+            rExplorer.Reason != "non_text_process" || rQqKit.Reason != "non_text_process")
+        {
+            throw new InvalidOperationException($"Explorer/QQKit must not receive synthetic Ctrl+C: explorer={rExplorer}, qqkit={rQqKit}");
+        }
+
+        // 11. Non-text Ctrl+C payload (e.g. image copy) restores even previously empty clipboard and cools down HWND
+        var fakeCooldown = new FakeClipboardFallback
+        {
+            InitialSnapshot = new ClipboardSnapshot(true, null, null, null, WasEmpty: true),
+            SyntheticCopiedText = null,
+            ForceClipboardSequenceBump = true
+        };
+        var capCooldown = new SelectionDotTextCapture(
+            (_, _) => new UiaProbeOutcome(UiaProbeStatus.Unsupported),
+            _ => null,
+            fakeCooldown,
+            log);
+        var unknownViewerCtx = ctx with { TargetWindowHandle = 999, ProcessName = "unknownviewer" };
+        fakeCooldown.ForegroundWindow = 999;
+        var rCd1 = capCooldown.Capture(unknownViewerCtx, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        var rCd2 = capCooldown.Capture(unknownViewerCtx, allowClipboardFallback: true, Guid.NewGuid(), CancellationToken.None);
+        if (rCd1.Reason != "clipboard_non_text" || rCd2.Reason != "non_text_hwnd_cooldown" ||
+            fakeCooldown.SendCtrlCCount != 1 || fakeCooldown.RestoredSnapshot?.WasEmpty != true)
+        {
+            throw new InvalidOperationException($"Expected empty-clipboard restore + per-HWND non-text cooldown: r1={rCd1}, r2={rCd2}, count={fakeCooldown.SendCtrlCCount}, restored={fakeCooldown.RestoredSnapshot}");
+        }
+
         return Task.CompletedTask;
     }
 
@@ -285,11 +380,28 @@ internal static class SelectionDotTests
         if (c2 is null || !c2.Value.IsDoubleClick)
             throw new InvalidOperationException("Double click should trigger double-click selection candidate.");
 
-        // Drag selection beyond threshold triggers drag candidate
-        _ = sm.OnLeftButtonDown(200, 200, 2000, insideDotSurface: false, surfaceActive: false);
-        var c3 = sm.OnLeftButtonUp(240, 202, 2120, insideDotSurface: false, triggerOnDrag: true, triggerOnDoubleClick: true);
-        if (c3 is null || c3.Value.IsDoubleClick)
-            throw new InvalidOperationException("Drag beyond threshold should trigger drag selection candidate.");
+        // Drag selection beyond threshold triggers drag candidate and preserves mid-drag text cursor detection
+        _ = sm.OnLeftButtonDown(200, 200, 2000, insideDotSurface: false, surfaceActive: false, cursor: PointerCursorClass.ArrowOrHand);
+        sm.OnPointerMove(2020, () => PointerCursorClass.IBeam);
+        var c3 = sm.OnLeftButtonUp(240, 202, 2120, insideDotSurface: false, triggerOnDrag: true, triggerOnDoubleClick: true, cursor: PointerCursorClass.ArrowOrHand);
+        if (c3 is null || c3.Value.IsDoubleClick || !c3.Value.HasTextSelectionCursor)
+            throw new InvalidOperationException("Drag beyond threshold should trigger drag selection candidate and retain text cursor observation.");
+
+        // Drag on arrow/hand or custom-themed cursor stays allowed; explicit resize/pan cursor blocks Ctrl+C
+        _ = sm.OnLeftButtonDown(200, 200, 2300, insideDotSurface: false, surfaceActive: false, cursor: PointerCursorClass.ArrowOrHand);
+        sm.OnPointerMove(2320, () => PointerCursorClass.UnknownOrCustom);
+        var cArrow = sm.OnLeftButtonUp(250, 205, 2400, insideDotSurface: false, triggerOnDrag: true, triggerOnDoubleClick: true, cursor: PointerCursorClass.ArrowOrHand);
+        if (cArrow is null || !cArrow.Value.HasTextSelectionCursor)
+            throw new InvalidOperationException("Arrow/Hand/custom-themed text drag must keep HasTextSelectionCursor=true.");
+
+        _ = sm.OnLeftButtonDown(200, 200, 2500, insideDotSurface: false, surfaceActive: false, cursor: PointerCursorClass.ArrowOrHand);
+        sm.OnPointerMove(2520, () => PointerCursorClass.NonSelectableDrag);
+        var c4 = sm.OnLeftButtonUp(260, 240, 2620, insideDotSurface: false, triggerOnDrag: true, triggerOnDoubleClick: true, cursor: PointerCursorClass.NonSelectableDrag);
+        if (c4 is null || c4.Value.HasTextSelectionCursor)
+            throw new InvalidOperationException("Pan/resize drag without I-beam cursor must set HasTextSelectionCursor=false.");
+
+        if (!SelectionDotTriggerStateMachine.IsModifierOnlyKey(0x11) || SelectionDotTriggerStateMachine.IsModifierOnlyKey(0x1B))
+            throw new InvalidOperationException("Modifier-only key filter mismatch.");
 
         // Click inside active dot surface must NOT dismiss; outside click & wheel MUST dismiss
         var (_, insideDismiss) = sm.OnLeftButtonDown(10, 10, 3000, insideDotSurface: true, surfaceActive: true);
@@ -298,12 +410,28 @@ internal static class SelectionDotTests
         if (insideDismiss is not null || outsideDismiss != "outside_pointer" || wheelDismiss != "wheel")
             throw new InvalidOperationException("Surface dismiss rules violated.");
 
-        // Non-client chrome hit-test filter
+        // Non-client chrome hit-test filter & blacklist/whitelist filter & trigger modifier
         if (!SelectionDotHookMonitor.IsNonClientHitTestCode(2 /* HTCAPTION */) ||
             !SelectionDotHookMonitor.IsNonClientHitTestCode(7 /* HTVSCROLL */) ||
             SelectionDotHookMonitor.IsNonClientHitTestCode(1 /* HTCLIENT */))
         {
             throw new InvalidOperationException("Non-client hit-test classification incorrect.");
+        }
+        var filterSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "chrome" };
+        if (SelectionDotHookMonitor.IsProcessAllowedByFilter("chrome", "blacklist", filterSet) ||
+            !SelectionDotHookMonitor.IsProcessAllowedByFilter("edge", "blacklist", filterSet) ||
+            !SelectionDotHookMonitor.IsProcessAllowedByFilter("chrome", "whitelist", filterSet) ||
+            SelectionDotHookMonitor.IsProcessAllowedByFilter("edge", "whitelist", filterSet))
+        {
+            throw new InvalidOperationException("Blacklist/whitelist process filtering violated.");
+        }
+        _ = sm.OnLeftButtonDown(100, 100, 4000, insideDotSurface: false, surfaceActive: false, requiredModifierHeld: false);
+        var modRejected = sm.OnLeftButtonUp(180, 105, 4100, insideDotSurface: false, triggerOnDrag: true, triggerOnDoubleClick: true, requiredModifierHeld: false, hasTriggerModifier: true);
+        _ = sm.OnLeftButtonDown(100, 100, 4200, insideDotSurface: false, surfaceActive: false, requiredModifierHeld: true);
+        var modAccepted = sm.OnLeftButtonUp(180, 105, 4300, insideDotSurface: false, triggerOnDrag: true, triggerOnDoubleClick: true, requiredModifierHeld: true, hasTriggerModifier: true);
+        if (modRejected is not null || modAccepted is null || !modAccepted.Value.WaitForModifierRelease)
+        {
+            throw new InvalidOperationException("Trigger modifier gating violated.");
         }
 
         // Session surface generation monotonicity & stop auto-hide

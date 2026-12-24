@@ -55,6 +55,7 @@ impl ExtensionService {
                 save_directory_explicit: false, file_name: None, headers: vec![nxtools_download::DownloadRequestHeader {
                     name: "User-Agent".into(), value: "NxTools".into(),
                 }], cookie: None, referrer: None, source_page: None, certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: None, speed_limit_bytes_per_second: None, expected_total_bytes: None,
                 scheduled_at_unix_ms: None, adaptive_segment_policy: None, media: None, category_id: None,
                 category_name: None, duplicate_strategy: Default::default(),

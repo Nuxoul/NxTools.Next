@@ -322,17 +322,22 @@ mod tests {
             let target = window.debug_bounds(selector);
             let visible_top = px(96.0);
             let visible_bottom = footer.top() - px(12.0);
+            // GPUI point containment excludes the far edges of a full-width field.
+            let outer = target.is_some_and(|target| {
+                target.size.width > px(0.0)
+                    && target.size.height > px(0.0)
+                    && target.left() >= form.left()
+                    && target.right() <= form.right()
+                    && target.top() >= form.top()
+                    && target.bottom() <= form.bottom()
+            });
             if let Some(target) = target
-                && form.contains(&target.origin)
-                && form.contains(&target.bottom_right())
+                && outer
                 && target.top() >= visible_top
                 && target.bottom() <= visible_bottom
             {
                 return target;
             }
-            let outer = target.is_some_and(|target| {
-                form.contains(&target.origin) && form.contains(&target.bottom_right())
-            });
             let direction = if target
                 .is_some_and(|target| target.top() < if outer { visible_top } else { form.top() })
             {
@@ -493,9 +498,7 @@ mod tests {
             cx.notify();
         });
         window.run_until_parked();
-        let remove = window
-            .debug_bounds("download-category-extension-remove-0")
-            .expect("disabled removal");
+        let remove = reveal_extension_control(&mut window, "download-category-extension-remove-0");
         window.simulate_click(remove.center(), Modifiers::default());
         window.run_until_parked();
         assert_eq!(

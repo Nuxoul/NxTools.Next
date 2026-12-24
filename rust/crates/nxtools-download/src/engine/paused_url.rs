@@ -110,6 +110,7 @@ impl DownloadEngine {
     fn run_blocking_http_with_operation<T, F, Fut>(
         &self,
         certificate_policy: crate::DownloadCertificatePolicy,
+        route_override: nxtools_core::NetworkRouteOverride,
         operation: &DownloadResolutionOperation,
         work: F,
     ) -> Result<T, DownloadEngineError>
@@ -119,7 +120,9 @@ impl DownloadEngine {
         Fut: std::future::Future<Output = Result<T, HttpDownloadError>> + Send + 'static,
     {
         operation.check()?;
-        let (client, _) = self.inner.http_for_operation_traced(certificate_policy)?;
+        let (client, _) = self
+            .inner
+            .http_for_operation_traced_for_route(certificate_policy, route_override)?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let inner = Arc::clone(&self.inner);
         let op = operation.clone();
@@ -226,6 +229,7 @@ impl DownloadEngine {
             let remote_bytes = self
                 .run_blocking_http_with_operation(
                     candidate_request.certificate_policy,
+                    candidate_request.route_override,
                     operation,
                     move |client| async move {
                         client
@@ -284,6 +288,7 @@ impl DownloadEngine {
                 let (video_playlist, _) =
                     self.run_blocking_http_with_operation(
                         candidate_request.certificate_policy,
+                        candidate_request.route_override,
                         operation,
                         move |client| async move {
                             client.load_hls_media_playlist(&req_clone, &url).await
@@ -303,31 +308,32 @@ impl DownloadEngine {
                     None,
                 )));
             }
-            let prior_variant = prior_probe
-                .and_then(|probe| match probe.media.as_ref() {
-                    Some(crate::DownloadMediaProbe::Hls(prior_hls)) => {
-                        let stored_final = stored_video.as_ref().map(|p| p.final_url.as_str());
-                        prior_hls
-                            .variants
-                            .iter()
-                            .find(|v| {
-                                v.playlist_url == hls.playlist_url
-                                    || stored_final.is_some_and(|u| u == v.playlist_url)
-                            })
-                            .or_else(|| {
-                                let target_path = url_path_key(&hls.playlist_url);
-                                target_path.and_then(|key| {
-                                    prior_hls
-                                        .variants
-                                        .iter()
-                                        .find(|v| url_path_key(&v.playlist_url).as_deref() == Some(key.as_str()))
+            let prior_variant = prior_probe.and_then(|probe| match probe.media.as_ref() {
+                Some(crate::DownloadMediaProbe::Hls(prior_hls)) => {
+                    let stored_final = stored_video.as_ref().map(|p| p.final_url.as_str());
+                    prior_hls
+                        .variants
+                        .iter()
+                        .find(|v| {
+                            v.playlist_url == hls.playlist_url
+                                || stored_final.is_some_and(|u| u == v.playlist_url)
+                        })
+                        .or_else(|| {
+                            let target_path = url_path_key(&hls.playlist_url);
+                            target_path.and_then(|key| {
+                                prior_hls.variants.iter().find(|v| {
+                                    url_path_key(&v.playlist_url).as_deref() == Some(key.as_str())
                                 })
                             })
-                    }
-                    _ => None,
-                });
-            let prior_playlist_path = url_path_key(&hls.playlist_url)
-                .or_else(|| stored_video.as_ref().and_then(|p| url_path_key(&p.final_url)));
+                        })
+                }
+                _ => None,
+            });
+            let prior_playlist_path = url_path_key(&hls.playlist_url).or_else(|| {
+                stored_video
+                    .as_ref()
+                    .and_then(|p| url_path_key(&p.final_url))
+            });
             let identity_matches = |variant: &crate::HlsVariantProbe| -> bool {
                 if let Some(prior) = prior_variant {
                     return variant.bandwidth == prior.bandwidth
@@ -343,8 +349,8 @@ impl DownloadEngine {
                 false
             };
             let any_identity_match = hls_probe.variants.iter().any(&identity_matches);
-            let has_identity_anchor = prior_variant.is_some()
-                || (prior_playlist_path.is_some() && any_identity_match);
+            let has_identity_anchor =
+                prior_variant.is_some() || (prior_playlist_path.is_some() && any_identity_match);
             let mut fallback_candidates = Vec::new();
             for variant in &hls_probe.variants {
                 operation.check()?;
@@ -357,6 +363,7 @@ impl DownloadEngine {
                 let variant_url = variant.playlist_url.clone();
                 let Ok((video_playlist, _)) = self.run_blocking_http_with_operation(
                     candidate_request.certificate_policy,
+                    candidate_request.route_override,
                     operation,
                     move |client| async move {
                         client
@@ -382,6 +389,7 @@ impl DownloadEngine {
                         let audio_u = url.clone();
                         let Ok((audio_pl, _)) = self.run_blocking_http_with_operation(
                             candidate_request.certificate_policy,
+                            candidate_request.route_override,
                             operation,
                             move |client| async move {
                                 client.load_hls_media_playlist(&req_clone, &audio_u).await
@@ -464,6 +472,7 @@ impl DownloadEngine {
             let v_url = hls.playlist_url.clone();
             let (video_playlist, obs) = self.run_blocking_http_with_operation(
                 candidate_request.certificate_policy,
+                candidate_request.route_override,
                 operation,
                 move |client| async move { client.load_hls_media_playlist(&req_clone, &v_url).await },
             )?;
@@ -478,6 +487,7 @@ impl DownloadEngine {
                     let a_url = audio_url.to_owned();
                     let (audio_pl, _) = self.run_blocking_http_with_operation(
                         candidate_request.certificate_policy,
+                        candidate_request.route_override,
                         operation,
                         move |client| async move {
                             client.load_hls_media_playlist(&req_clone, &a_url).await
@@ -570,6 +580,7 @@ impl DownloadEngine {
         let manifest_url = dash.manifest_url.clone();
         let (manifest, server_observation) = self.run_blocking_http_with_operation(
             candidate_request.certificate_policy,
+            candidate_request.route_override,
             operation,
             move |client| async move { client.load_dash_manifest(&req_clone, &manifest_url).await },
         )?;
@@ -1044,5 +1055,7 @@ impl DownloadEngine {
 }
 
 fn url_path_key(raw: &str) -> Option<String> {
-    url::Url::parse(raw).ok().map(|parsed| parsed.path().to_owned())
+    url::Url::parse(raw)
+        .ok()
+        .map(|parsed| parsed.path().to_owned())
 }

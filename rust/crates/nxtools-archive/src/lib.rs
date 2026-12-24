@@ -24,6 +24,7 @@ mod sevenz_edit_header;
 #[cfg(feature = "isolated-codecs")]
 mod sevenz_edit_plan;
 pub mod source_deletion;
+pub(crate) mod source_digest;
 mod tar_edit;
 mod tar_edit_outer;
 pub mod worker;
@@ -62,7 +63,8 @@ pub use control::{ArchiveProgress, ArchiveWorkObservation, OperationControl};
 pub use engine::ArchiveEngine;
 pub use error::{ArchiveError, Result};
 pub use model::{
-    ArchiveCapabilities, ArchiveEntry, ArchiveFormat, ArchiveModificationRefusal, ArchiveOperation,
-    ArchiveOutcome, ArchiveRequest, ArchiveSnapshot, EntryId, EntryKind, EntryWarning,
-    NameEncoding, NameProvenance, OpenRequest, ResourceLimits,
+    ArchiveCapabilities, ArchiveCorruptSpan, ArchiveEntry, ArchiveFormat,
+    ArchiveModificationRefusal, ArchiveOperation, ArchiveOutcome, ArchiveRequest, ArchiveSnapshot,
+    ArchiveVerifyResult, EntryId, EntryKind, EntryWarning, NameEncoding, NameProvenance,
+    OpenRequest, ResourceLimits,
 };

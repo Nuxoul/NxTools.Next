@@ -30,8 +30,8 @@ mod space_requests;
 use browser_host::BrowserHost;
 use entry::{Lease, PendingEntry};
 pub(crate) use launch_entry::{
-    DownloadArchiveDispatch, dispatch_from_download, extract_from_window, handle_launch_intent,
-    has_active_jobs, new_from_window, open_internal,
+    DownloadArchiveDispatch, dispatch_from_download, dispatch_silent_test_from_download,
+    extract_from_window, handle_launch_intent, has_active_jobs, new_from_window, open_internal,
 };
 #[cfg(test)]
 #[path = "entry_tests.rs"]
@@ -1262,11 +1262,10 @@ impl ArchiveApplication {
             );
             return;
         }
-        let drop_utf8_bytes = paths
-            .iter()
-            .try_fold(0usize, |total, path| total.checked_add(path.to_str()?.len()));
-        let Some(drop_utf8_bytes) = drop_utf8_bytes.filter(|&bytes| bytes <= max_utf8_bytes)
-        else {
+        let drop_utf8_bytes = paths.iter().try_fold(0usize, |total, path| {
+            total.checked_add(path.to_str()?.len())
+        });
+        let Some(drop_utf8_bytes) = drop_utf8_bytes.filter(|&bytes| bytes <= max_utf8_bytes) else {
             self.incoming_notice(
                 id,
                 "拖入来源路径总长度超出单次限制；未截断文件列表。".into(),
@@ -1306,14 +1305,14 @@ impl ArchiveApplication {
         cx.defer(move |cx| {
             let _ = source.update(cx, |_, window, cx| {
                 use gpui_kit::base::TestSupportExt as _;
-                use gpui_kit::{
-                    InteractiveElement as _, ParentElement, Role, StatefulInteractiveElement as _,
-                };
                 use gpui_kit::component::{
                     Sizable, WindowExt,
                     button::Button,
                     dialog::{DialogAction, DialogClose, DialogFooter},
                     label::Label,
+                };
+                use gpui_kit::{
+                    InteractiveElement as _, ParentElement, Role, StatefulInteractiveElement as _,
                 };
                 let owner_open = owner.clone();
                 let owner_add = owner.clone();

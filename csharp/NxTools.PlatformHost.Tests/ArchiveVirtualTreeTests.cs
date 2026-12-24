@@ -477,7 +477,24 @@ internal static class ArchiveVirtualTreeTests
                 var command=Parse(raw);var content=new ArchiveVirtualContent(entries,command.Items!,limit);
                 try {
                     using var data=new ArchiveVirtualFileDataObject(command.Items!.Select(item=>new ArchiveVirtualFile(item.Name,(long?)item.Size,item.Directory)).ToArray(),index=>content.Open(index,CancellationToken.None));
-                    bool Open(int index){var request=Format(ArchiveVirtualFileDataObject.ContentsFormat,index,TYMED.TYMED_ISTREAM);STGMEDIUM medium=default;try{data.GetData(ref request,out medium);Check(Stat(ref medium)==(index==2?0:700),"native actual size");return true;}catch(ArchiveOutputException failure){Check(failure.Stage is "resource_limit" or "source_changed","bounded original failure: "+mode+" index="+index+" "+failure.Stage);Check(medium.unionmember==IntPtr.Zero,"failed original materialization returns no medium");return false;}finally{if(medium.unionmember!=IntPtr.Zero)ReleaseStgMedium(ref medium);}}
+                    bool Open(int index) {
+                        var request=Format(ArchiveVirtualFileDataObject.ContentsFormat,index,TYMED.TYMED_ISTREAM);
+                        STGMEDIUM medium=default;
+                        try {
+                            data.GetData(ref request,out medium);
+                            Check(Stat(ref medium)==(index==2?0:700),"native actual size");
+                            return true;
+                        } catch(ArchiveOutputException failure) {
+                            var expected=mode switch {
+                                "known_oversize" or "zero_remaining" => "resource_limit",
+                                "estimate_mismatch" or "zero_estimate" when index==0 => "source_changed",
+                                _ => "selected_output_limit"
+                            };
+                            Check(failure.Stage==expected,"bounded original failure: "+mode+" index="+index+" expected="+expected+" actual="+failure.Stage);
+                            Check(medium.unionmember==IntPtr.Zero,"failed original materialization returns no medium");
+                            return false;
+                        } finally { if(medium.unionmember!=IntPtr.Zero)ReleaseStgMedium(ref medium); }
+                    }
                     if(mode=="concurrent") {
                         var results=await Task.WhenAll(Task.Run(()=>Open(0)),Task.Run(()=>Open(1))).WaitAsync(TimeSpan.FromSeconds(40));
                         Check(results.Count(ok=>ok)==1,"simultaneous distinct unknown requests cannot oversubscribe remaining budget");

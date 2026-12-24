@@ -77,6 +77,8 @@ Current0.10.0 `vendor/gpui-component-0100/src/input/number_input.rs:35–125` us
 
 Released Carousel is available, but `carousel/scroll_mask.rs:124–177` captures left dragging and `:201–214` removes vertical wheel delta in horizontal mode. Preserve the drawer's single held-pointer/native OLE owner; use existing DrawerView plus official Pagination and a bounded local on_scroll page transition. `vendor/gpui-pre-0312/src/interactive.rs:522–580,625–639` supplies ScrollEvent/ScrollDelta::pixel_delta; `elements/animation.rs:30–99` supplies finite Animation. Page switching changes content only, retains selection/path identities and never sends native geometry per frame.
 
+`DrawerView::render` defers the visible page's paths to `application/icons.rs#request_drawer_icons`, with at most four Shell icon requests in flight across drawers. `icon_result` frees a slot after background validation and notifies the owner. The deferred `DrawerView::reconcile` then permits another request for missing visible paths; cached, pending and permanently failed paths are skipped. A six-cell page therefore needs two slot completions to issue all six requests.
+
 ## Hidden first-frame preparation
 The drawer retains `create_drawer_surface(show=false,focus=false) -> native passive/topmost policy -> exact client readback -> material readiness -> hidden scene draw -> deferred current-token/viewport qualification -> original visibility command/ACK`. Passive show and collapsed tab geometry remain unchanged; disable, retirement and disconnect invalidate the original preparation token.
 

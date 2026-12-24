@@ -104,7 +104,9 @@ impl<S: Source> BulkTimes<S> {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn last_write(&mut self, reference: u64, latest_usn: i64) -> Result<Option<i64>> {
-        Ok(self.read_metadata(reference, latest_usn)?.modified_at_unix_ms)
+        Ok(self
+            .read_metadata(reference, latest_usn)?
+            .modified_at_unix_ms)
     }
 
     pub(super) fn read_metadata(

@@ -129,6 +129,44 @@ internal static class PlatformEventEnvelopeFactory
                     panel.EventSequence
                 }
             }, panel.CorrelationId),
+            ClipboardQueueHotKeyRequestedEvent queueHotKey => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "clipboard_queue_hot_key_requested",
+                Data = new
+                {
+                    queueHotKey.Action,
+                    queueHotKey.Target,
+                    queueHotKey.CursorMonitor,
+                    queueHotKey.RequestedAtUnixMs,
+                    queueHotKey.CorrelationId
+                }
+            }, queueHotKey.CorrelationId),
+            ClipboardQuickPastePlatformEvent quickPaste => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "clipboard_quick_paste_event",
+                Data = new
+                {
+                    quickPaste.Action,
+                    quickPaste.Target,
+                    quickPaste.CursorX,
+                    quickPaste.CursorY,
+                    quickPaste.CursorMonitorDpi,
+                    quickPaste.CursorMonitor,
+                    quickPaste.RequestedAtUnixMs,
+                    quickPaste.CorrelationId
+                }
+            }, quickPaste.CorrelationId),
+            ClipboardNumberKeyRequestedEvent numberKey => ProtocolEnvelope.Create("platform_event", new
+            {
+                Event = "clipboard_number_key_requested",
+                Data = new
+                {
+                    numberKey.Index,
+                    numberKey.Target,
+                    numberKey.RequestedAtUnixMs,
+                    numberKey.CorrelationId
+                }
+            }, numberKey.CorrelationId),
             QuickLaunchPanelRequestedEvent panel => ProtocolEnvelope.Create("platform_event", new
             {
                 Event = "quick_launch_panel_requested",

@@ -27,10 +27,12 @@ OWNERS = {
     "main_window/extensions_page/workspace.rs": (1, 0),
     "extensions/manual_actions.rs": (1, 0),
     "network_settings/data_directory.rs": (1, 0),
+    "network_settings/storage/presentation.rs": (1, 0),
     "tools/desktop_management/management.rs": (1, 0),
     "tools/raw_join.rs": (1, 0),
     "tools/markdown_reader/history.rs": (1, 0),
     "tools/markdown_reader/edit.rs": (2, 0),
+    "tools/markdown_reader/media/zoom.rs": (1, 0),
     "tools/mouse_gestures/management/dialog.rs": (1, 0),
 }
 CALL = re.compile(r"(?<!self)\.open_(dialog|sheet)\s*\(")
@@ -74,7 +76,7 @@ class OverlaySurfaces(unittest.TestCase):
             actual[relative] = (calls.count('dialog'), calls.count('sheet'))
             self.assertTrue(covered(text), f"{relative}: set the outer Styled background at every closure entry")
         self.assertEqual(actual, OWNERS, "production overlay ownership changed; review the inventory")
-        self.assertEqual(tuple(map(sum, zip(*actual.values()))), (35, 1))
+        self.assertEqual(tuple(map(sum, zip(*actual.values()))), (37, 1))
 
     def test_released_components_refine_actual_outer_background(self):
         for component, path in [

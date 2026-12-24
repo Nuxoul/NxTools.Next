@@ -117,6 +117,7 @@ fn synthetic_tasks(count: usize) -> Vec<DownloadEngineTask> {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: Some(1024),
@@ -139,8 +140,32 @@ fn synthetic_tasks(count: usize) -> Vec<DownloadEngineTask> {
             queue_eligible: false,
             has_final_artifact: false,
             scheduled: false,
+            waiting_for_space_bytes: None,
         })
         .collect()
+}
+
+#[test]
+fn indexed_bulk_selection_preserves_requested_order_and_skips_missing_ids() {
+    let mut tasks = synthetic_tasks(4097);
+    let missing = tasks.pop().expect("task to exclude").task.id();
+    tasks[0].total_bytes = None;
+    let mut selected: Vec<_> = tasks.iter().rev().map(|task| task.task.id()).collect();
+    selected.insert(17, missing);
+    selected.push(tasks[0].task.id());
+    let capabilities = download_context_capabilities(&tasks, &selected);
+    let urls = crate::downloads::collect_task_source_urls(&tasks, &selected);
+    selected.remove(17);
+    assert_eq!(capabilities.resume_targets, selected);
+    assert_eq!(capabilities.cancel_targets, selected);
+    assert_eq!(capabilities.selected_unknown_sizes, 2);
+    assert_eq!(capabilities.selected_known_bytes, 4095 * 1024);
+    assert!(!capabilities.can_move_queue);
+    assert!(capabilities.can_remove);
+    assert_eq!(urls.len(), selected.len());
+    for (url, task) in urls.iter().zip(tasks.iter().rev().chain(&tasks[..1])) {
+        assert_eq!(url, &task.task.request().source_url);
+    }
 }
 
 #[test]

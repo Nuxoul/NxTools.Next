@@ -576,6 +576,11 @@ internal static class Program
             ("clipboard privacy fixture clipboard owner process excludes capture with foreground fallback", ClipboardPrivacyTests.ClipboardOwnerProcessExcludesCaptureEvenWhenForegroundIsAllowed),
             ("clipboard privacy fixture sequence change mid-read discards torn snapshot and cleans staging", ClipboardPrivacyTests.SequenceChangeMidReadDiscardsTornSnapshotAndCleansStaging),
             ("clipboard capture limits clamp sizes without payload data", ClipboardCaptureLimitsClampAndReject),
+            ("clipboard paste key resolves terminals, conflicts and Shift+Insert batch", ClipboardGroup2Tests.PasteKeyResolvesTerminalsConflictsAndSendsShiftInsert),
+            ("clipboard double-tap recognizer enforces side and cancels on intervening keys", ClipboardGroup2Tests.DoubleTapRecognizerRespectsSideAndCancelsOnInterveningKeys),
+            ("clipboard middle-mouse tracker enforces modifier and hold threshold", ClipboardGroup2Tests.MiddleMouseTrackerEnforcesModifierAndHoldThreshold),
+            ("clipboard app rules and quick-paste session track state and serialize", ClipboardGroup2Tests.AppRulesAndQuickPasteSessionTrackStateAndSerialize),
+            ("clipboard image paste three-layer fallback covers fast path, delayed probe and guards", ClipboardGroup2Tests.ImagePasteThreeLayerFallbackCoversFastPathDelayedProbeAndGuards),
             ("quick-launch configuration and panel request preserve Windows context", QuickLaunchContractsRoundTrip),
             ("Quick Launch diagnostics keep published correlations and rate-limit failures", QuickLaunchSummonDiagnosticsKeepPublishedCorrelationAndRateLimitFailures),
             ("Fullscreen summon classifies borderless and ordinary foreground windows", FullscreenSummonClassifiesForegroundWindows),
@@ -7303,7 +7308,25 @@ internal static class Program
             Command = "begin_window_resize",
             Data = new { WindowHandle = 779L }
         });
-        Assert(PlatformCommandParser.ParseBeginWindowResize(resizeEnvelope).WindowHandle == 779L);
+        var defaultResize = PlatformCommandParser.ParseBeginWindowResize(resizeEnvelope);
+        Assert(defaultResize.WindowHandle == 779L && defaultResize.Edge is null);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand(defaultResize.Edge) == 0xF008);
+
+        var leftResizeEnvelope = ProtocolEnvelope.Create("platform_command", new
+        {
+            Command = "begin_window_resize",
+            Data = new { WindowHandle = 779L, Edge = "left" }
+        });
+        var leftResize = PlatformCommandParser.ParseBeginWindowResize(leftResizeEnvelope);
+        Assert(leftResize.Edge == "left");
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("left") == 0xF001);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("right") == 0xF002);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("top") == 0xF003);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("top_left") == 0xF004);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("top_right") == 0xF005);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("bottom") == 0xF006);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("bottom_left") == 0xF007);
+        Assert(WindowsPlatformAdapter.ResizeSystemCommand("bottom_right") == 0xF008);
 
         var moveEnvelope = ProtocolEnvelope.Create("platform_command", new
         {

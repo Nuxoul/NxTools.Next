@@ -42,6 +42,11 @@ internal sealed partial class WindowsPlatformAdapter
         private const int WmSyncOptionalHooks = 0x8020;
         private const int WmSyncPointerMonitor = 0x8021;
         private const int WmSyncDesktopDestroyHook = 0x8022;
+        private const int WmClipboardDoubleTap = 0x8023;
+        private const int WmClipboardQuickPasteHookAction = 0x8024;
+        private const int WmRenderFormat = 0x0305;
+        private const int WmRenderAllFormats = 0x0306;
+        private const int WmDestroyClipboard = 0x0307;
         private const uint EventSystemForeground = 0x0003;
         private const uint EventSystemMoveSizeEnd = 0x000B;
         private const uint EventObjectCreate = 0x8000;
@@ -62,19 +67,26 @@ internal sealed partial class WindowsPlatformAdapter
         private const uint DirectorySourceRecognitionTimerId = 4;
         private const uint DirectoryOpusSourceRefreshTimerId = 6;
         private const uint SystemMotionRetryTimerId = 7;
+        private const uint MiddleMouseTimerId = 8;
+        private const uint MiddleMouseIntervalMs = 20;
         private const uint DirectoryOpusSourceRefreshIntervalMs = 50;
         private const long CenteredResizeRecoveryMaximumWaitMs = 30_000;
         private const int PointerMonitorIntervalMs = 40;
         private const int FileDialogRecognitionIntervalMs = 30;
         private const int FileDialogRecognitionMaxAttempts = 200;
         private const int DirectorySourceRecognitionMaxAttempts = 20;
-        private const int MaxClipboardReadAttempts = 5;
+        private const int MaxClipboardReadAttempts = 8;
         private const int MaxClipboardPublishTail = 64;
         internal const long DefaultClipboardPublicationBytes = 32L * 1024 * 1024;
         private readonly long _clipboardPublicationByteLimit = DefaultClipboardPublicationBytes;
         internal long ClipboardPublicationByteLimit => _clipboardPublicationByteLimit;
         private const int ClipboardHotKeyId = 1;
         private const int QuickLaunchHotKeyId = 2;
+        private const int QueueCollectHotKeyId = 3;
+        private const int QueuePasteNextHotKeyId = 4;
+        private const int QueuePastePreviousHotKeyId = 5;
+        private const int QuickPasteHotKeyId = 6;
+        private const int NumberKeyHotKeyIdBase = 10;
         private const uint ModAlt = 0x0001;
         private const uint ModNoRepeat = 0x4000;
         private const uint VkC = 0x43;
@@ -176,7 +188,8 @@ internal sealed partial class WindowsPlatformAdapter
             get { lock (_clipboardPublicationGate) return (_capturePublishPending, _capturePublishRetainedBytes); }
         }
         private int _clipboardReadAttempts;
-        private bool _suppressNextClipboardUpdate;
+        private uint? _suppressedClipboardSequence;
+        private bool _clipboardSequenceChangedDuringRead;
         private bool _primaryPointerDown;
         private bool _secondaryPointerDown;
         private int _fileDialogStructureRetryPosted;
@@ -188,6 +201,22 @@ internal sealed partial class WindowsPlatformAdapter
         private ulong NextPlatformEventSequence() => ++_platformEventSequence;
         private ClipboardHotKeyRegistration _hotKeyRegistration = null!;
         private ClipboardHotKeyRegistration _quickLaunchHotKeyRegistration = null!;
+        private ClipboardHotKeyRegistration? _queueCollectHotKeyRegistration;
+        private ClipboardHotKeyRegistration? _queuePasteNextHotKeyRegistration;
+        private ClipboardHotKeyRegistration? _queuePastePreviousHotKeyRegistration;
+        private ClipboardHotKeyRegistration? _quickPasteHotKeyRegistration;
+        private readonly ClipboardHotKeyRegistration?[] _numberKeyHotKeyRegistrations = new ClipboardHotKeyRegistration?[10];
+        private ClipboardPasteKeyMode _pasteKeyMode = ClipboardPasteKeyMode.Auto;
+        private ClipboardImagePasteFallbackMode _imagePasteFallbackMode = ClipboardImagePasteFallbackMode.Auto;
+        private DelayedImageClipboardSession? _delayedClipboardRender;
+        private bool _ctrlVHotkeyConflict;
+        private bool _shiftInsertHotkeyConflict;
+        private ClipboardAppRuleSet _clipboardAppRules = ClipboardAppRuleSet.Empty;
+        private readonly ClipboardDoubleTapTracker _clipboardDoubleTap = new();
+        private readonly ClipboardMiddleMouseTracker _clipboardMiddleMouse = new();
+        private bool _middleMouseTimerActive;
+        private readonly ClipboardQuickPasteSessionTracker _quickPasteSession = new();
+        private bool _globalNumberKeysEnabled;
         private readonly ClipboardHotKeyDebouncer _clipboardHotKeyDebouncer = new();
         private readonly QuickLaunchKeyboardGesture _quickLaunchKeyboardGesture = new();
         private readonly IntPtr _quickLaunchGestureWindow;
@@ -306,13 +335,34 @@ internal sealed partial class WindowsPlatformAdapter
             _quickLaunchHotKeyRegistration = new ClipboardHotKeyRegistration(
                 new NativeClipboardHotKeyRegistrar(() => Handle, QuickLaunchHotKeyId),
                 new ClipboardHotKeyBinding(ModAlt, VkSpace, "Alt+Space"));
+            _queueCollectHotKeyRegistration = new ClipboardHotKeyRegistration(
+                new NativeClipboardHotKeyRegistrar(() => Handle, QueueCollectHotKeyId),
+                new ClipboardHotKeyBinding(0x0002 | 0x0004, VkC, "Ctrl+Shift+C"));
+            _queuePasteNextHotKeyRegistration = new ClipboardHotKeyRegistration(
+                new NativeClipboardHotKeyRegistrar(() => Handle, QueuePasteNextHotKeyId),
+                new ClipboardHotKeyBinding(0x0002 | 0x0004, 0x56, "Ctrl+Shift+V"));
+            _queuePastePreviousHotKeyRegistration = new ClipboardHotKeyRegistration(
+                new NativeClipboardHotKeyRegistrar(() => Handle, QueuePastePreviousHotKeyId),
+                new ClipboardHotKeyBinding(0x0002 | 0x0004, 0x42, "Ctrl+Shift+B"));
+            _quickPasteHotKeyRegistration = new ClipboardHotKeyRegistration(
+                new NativeClipboardHotKeyRegistrar(() => Handle, QuickPasteHotKeyId, allowRepeat: true),
+                new ClipboardHotKeyBinding(ModAlt, 0x51, "Alt+Q"));
+            for (var index = 0; index < 10; index++)
+            {
+                var digit = index == 9 ? 0 : index + 1;
+                var vk = (uint)('0' + digit);
+                _numberKeyHotKeyRegistrations[index] = new ClipboardHotKeyRegistration(
+                    new NativeClipboardHotKeyRegistrar(() => Handle, NumberKeyHotKeyIdBase + index),
+                    new ClipboardHotKeyBinding(0x0002, vk, $"Ctrl+{digit}"));
+            }
             _quickLaunchGestureWindow = Handle;
             ResetQuickLaunchGesture();
             _quickLaunchKeyboardMonitor = new LowLevelKeyboardMonitor(
                 OnGlobalKeyDown,
                 OnGlobalKeyUp,
                 healthChanged: health => _events.TryWrite(health),
-                log: _log);
+                log: _log,
+                keyDownSwallow: OnGlobalKeyDownSwallow);
             SyncDesktopDestroyHook();
 
             ProcessForeground(_foregroundContextProvider.Capture());
@@ -797,6 +847,15 @@ internal sealed partial class WindowsPlatformAdapter
                 case WmClipboardUpdate:
                     HandleClipboardUpdate();
                     return;
+                case WmRenderFormat:
+                    _delayedClipboardRender?.HandleRenderFormat((uint)message.WParam.ToInt64());
+                    return;
+                case WmRenderAllFormats:
+                    _delayedClipboardRender?.HandleRenderAllFormats(Handle);
+                    return;
+                case WmDestroyClipboard:
+                    Interlocked.Exchange(ref _delayedClipboardRender, null)?.Dispose();
+                    return;
                 case WmHotKey when message.WParam.ToInt32() == ClipboardHotKeyId:
                     if (_clipboardHotKeyDebouncer.TryAccept(Environment.TickCount64))
                     {
@@ -805,6 +864,33 @@ internal sealed partial class WindowsPlatformAdapter
                     return;
                 case WmHotKey when message.WParam.ToInt32() == QuickLaunchHotKeyId:
                     PublishQuickLaunchPanelRequest(QuickLaunchSummonTrigger.HotKey);
+                    return;
+                case WmHotKey when message.WParam.ToInt32() == QueueCollectHotKeyId:
+                    PublishClipboardQueueHotKeyRequest("collect_selection");
+                    return;
+                case WmHotKey when message.WParam.ToInt32() == QueuePasteNextHotKeyId:
+                    PublishClipboardQueueHotKeyRequest("paste_next");
+                    return;
+                case WmHotKey when message.WParam.ToInt32() == QueuePastePreviousHotKeyId:
+                    PublishClipboardQueueHotKeyRequest("paste_previous");
+                    return;
+                case WmHotKey when message.WParam.ToInt32() == QuickPasteHotKeyId:
+                    HandleQuickPasteTriggerHotKey();
+                    return;
+                case WmHotKey when message.WParam.ToInt32() is >= NumberKeyHotKeyIdBase and < NumberKeyHotKeyIdBase + 10:
+                    PublishClipboardNumberKeyRequest((byte)(message.WParam.ToInt32() - NumberKeyHotKeyIdBase));
+                    return;
+                case WmClipboardDoubleTap:
+                    if (_clipboardPause.IsEnabled && _clipboardHotKeyDebouncer.TryAccept(Environment.TickCount64))
+                    {
+                        PublishPanelRequest();
+                    }
+                    return;
+                case WmClipboardQuickPasteHookAction:
+                    HandleQuickPasteHookAction(message.WParam.ToInt32());
+                    return;
+                case WmTimer when message.WParam.ToInt64() == MiddleMouseTimerId:
+                    SampleMiddleMouseTrigger();
                     return;
                 case WmTimer when message.WParam.ToInt64() == RetryTimerId:
                     HandleClipboardRetry();
@@ -1199,14 +1285,17 @@ internal sealed partial class WindowsPlatformAdapter
 
         internal void ReadClipboardContent(ForegroundContext source, uint sequenceBefore)
         {
+            _clipboardSequenceChangedDuringRead = false;
             // Keep the gate at the actual native read boundary as well as update/retry dispatch.
             if (Volatile.Read(ref _clipboardCaptureStopped) || !_clipboardPause.MayReadSequence(sequenceBefore)) return;
             using var files = new ClipboardCaptureFiles(_log);
             using var buffers = new ClipboardNativeBuffers();
             var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var nativeCapture = _clipboardContent.CaptureFormats is not null
-                ? _clipboardContent.CaptureFormats(Handle, buffers)
-                : ClipboardNativeCaptureResult.Allowed(_clipboardContent.Formats(Handle, buffers));
+            var nativeCapture = _clipboardContent.CaptureFormatsWithLimits is not null
+                ? _clipboardContent.CaptureFormatsWithLimits(Handle, buffers, _captureLimits.MaxTextBytes)
+                : _clipboardContent.CaptureFormats is not null
+                    ? _clipboardContent.CaptureFormats(Handle, buffers)
+                    : ClipboardNativeCaptureResult.Allowed(_clipboardContent.Formats(Handle, buffers));
             if (nativeCapture.IsPrivacyExcluded)
             {
                 try
@@ -1225,7 +1314,9 @@ internal sealed partial class WindowsPlatformAdapter
                 return;
             }
             var nativeFormats = nativeCapture.Formats.ToList();
-            var paths = _clipboardContent.Files();
+            var paths = nativeCapture.HasAtomicSnapshot
+                ? (nativeCapture.AtomicPaths ?? [])
+                : _clipboardContent.Files();
             ClipboardImageData? imageData = null;
             string? pendingImagePath = null;
             ReadOnlyMemory<byte>? capturedPng = null;
@@ -1255,7 +1346,7 @@ internal sealed partial class WindowsPlatformAdapter
                         _clipboardContent.WriteFormat(pendingImagePath, capturedPng.Value);
                         imageData = new(pendingImagePath, checked((uint)pngSize.Width), checked((uint)pngSize.Height));
                     }
-                    else
+                    else if (!nativeCapture.HasAtomicSnapshot || nativeCapture.HasNativeImageFormat)
                     {
                         using var image = _clipboardContent.Image();
                         if (image is not null)
@@ -1269,7 +1360,23 @@ internal sealed partial class WindowsPlatformAdapter
                 }
             }
             catch (ClipboardImageBudgetExceededException budget) { RejectImage(budget); }
-            var text = _clipboardContent.Text();
+            string? text;
+            if (nativeCapture.HasAtomicSnapshot)
+            {
+                if (nativeCapture.AtomicTextOverLimitBytes is ulong overLimitBytes)
+                {
+                    LogCaptureLimitSkip("text", "max_text_bytes", overLimitBytes, _captureLimits.MaxTextBytes);
+                    text = null;
+                }
+                else
+                {
+                    text = nativeCapture.AtomicText;
+                }
+            }
+            else
+            {
+                text = _clipboardContent.Text();
+            }
             if (imageData is null && !imageRejected)
             {
                 try
@@ -1297,6 +1404,7 @@ internal sealed partial class WindowsPlatformAdapter
             var sequenceAfterRead = _clipboardCapture.Sequence();
             if (sequenceAfterRead != sequenceBefore)
             {
+                _clipboardSequenceChangedDuringRead = true;
                 try
                 {
                     _log.Write("info", "clipboard.capture_skipped", null,
@@ -1331,6 +1439,7 @@ internal sealed partial class WindowsPlatformAdapter
                         ["image_compatibility_fallback_added"] = compatibilityFallbackAdded,
                         ["native_format_count"] = nativeFormats.Count,
                         ["has_image"] = imageData is not null,
+                        ["image_disk_referenced"] = !string.IsNullOrEmpty(imageData?.SourcePath),
                         ["image_png_reused"] = capturedPng is not null,
                         ["file_count"] = paths.Length,
                         ["has_text"] = !string.IsNullOrEmpty(text),
@@ -1340,11 +1449,18 @@ internal sealed partial class WindowsPlatformAdapter
             }
             else
             {
+                var formatIds = (nativeCapture.EnumeratedFormatIds ?? nativeFormats.Select(static f => f.FormatId))
+                    .Take(16)
+                    .ToArray();
                 _log.Write("info", "clipboard.capture_skipped", null,
                     new Dictionary<string, object?>
                     {
                         ["reason"] = "no_content",
-                        ["native_format_count"] = nativeFormats.Count
+                        ["sequence_before"] = sequenceBefore,
+                        ["native_format_count"] = nativeFormats.Count,
+                        ["source_process_name"] = source.ProcessName,
+                        ["clipboard_owner_process_name"] = _pendingClipboardOwnerProcessName ?? string.Empty,
+                        ["format_ids"] = formatIds
                     });
             }
         }
@@ -1360,6 +1476,14 @@ internal sealed partial class WindowsPlatformAdapter
                 });
         }
 
+        private void RecordSuppressedClipboardSequence(uint sequenceBefore, uint sequenceAfter)
+        {
+            if (sequenceAfter != 0 && sequenceAfter != sequenceBefore)
+            {
+                _suppressedClipboardSequence = sequenceAfter;
+            }
+        }
+
         private bool TryAddImageCompatibilityFallbacks(
             uint expectedSequence,
             ClipboardImageData? imageData,
@@ -1370,6 +1494,8 @@ internal sealed partial class WindowsPlatformAdapter
         {
             var hasText = !string.IsNullOrEmpty(text);
             if (imageData is null ||
+                !string.IsNullOrEmpty(imageData.SourcePath) ||
+                string.IsNullOrEmpty(imageData.StagingPath) ||
                 (!ClipboardImageCompatibility.RequiresPngFallback(
                      hasImage: true, hasText, fileCount, nativeFormats) &&
                  !ClipboardImageCompatibility.RequiresFileDropFallback(
@@ -1394,17 +1520,19 @@ internal sealed partial class WindowsPlatformAdapter
 
             var pngData = capturedPng ?? buffers.ReadFile(imageData.StagingPath);
             var fallbackPath = _clipboardContent.PersistImageFallback(imageData.StagingPath);
-            _suppressNextClipboardUpdate = true;
-            if (_clipboardContent.RewriteImage(
-                    Handle,
-                    nativeFormats,
-                    pngData,
-                    fallbackPath,
-                    expectedSequence,
-                    buffers,
-                    out var rewrittenFormats,
-                    out var error,
-                    out var hresult))
+            var rewrittenOk = _clipboardContent.RewriteImage(
+                Handle,
+                nativeFormats,
+                pngData,
+                fallbackPath,
+                expectedSequence,
+                buffers,
+                out var rewrittenFormats,
+                out var error,
+                out var hresult);
+            var sequenceAfter = _clipboardCapture.Sequence();
+            RecordSuppressedClipboardSequence(expectedSequence, sequenceAfter);
+            if (rewrittenOk)
             {
                 nativeFormats.Clear();
                 nativeFormats.AddRange(rewrittenFormats);
@@ -1412,7 +1540,7 @@ internal sealed partial class WindowsPlatformAdapter
                     new Dictionary<string, object?>
                     {
                         ["sequence_before"] = expectedSequence,
-                        ["sequence_after"] = _clipboardCapture.Sequence(),
+                        ["sequence_after"] = sequenceAfter,
                         ["png_bytes"] = pngData.Length,
                         ["file_drop_added"] = true,
                         ["source_process_name"] = source.ProcessName
@@ -1420,7 +1548,6 @@ internal sealed partial class WindowsPlatformAdapter
                 return true;
             }
 
-            _suppressNextClipboardUpdate = false;
             var clipboardChanged = string.Equals(
                 error,
                 "clipboard_changed",
@@ -1447,7 +1574,7 @@ internal sealed partial class WindowsPlatformAdapter
             IReadOnlyList<string> paths, IReadOnlyList<CapturedClipboardNativeFormat> formats, ForegroundContext source)
         {
             static long StringBytes(string? value) => (long)(value?.Length ?? 0) * sizeof(char);
-            var bytes = StringBytes(text) + StringBytes(image?.StagingPath) +
+            var bytes = StringBytes(text) + StringBytes(image?.StagingPath) + StringBytes(image?.SourcePath) +
                 StringBytes(source.ProcessName) + StringBytes(source.WindowTitle);
             foreach (var path in paths) bytes += StringBytes(path);
             foreach (var format in formats) bytes += format.Data.Length + StringBytes(format.FormatName);
@@ -1488,7 +1615,7 @@ internal sealed partial class WindowsPlatformAdapter
         {
             using var files = captureFiles?.Detach() ?? new ClipboardCaptureFiles(_log);
             using var buffers = captureBuffers?.Detach() ?? new ClipboardNativeBuffers();
-            if (imageData is not null) files.Own(imageData.StagingPath);
+            if (imageData is { StagingPath.Length: > 0 }) files.Own(imageData.StagingPath);
             var epoch = _clipboardPause.PublicationEpoch;
             if (!MayPublishClipboardCapture(epoch)) return;
             var payloadBytes = ClipboardPublicationPayloadBytes(text, imageData, paths, nativeFormats, source);
@@ -1548,7 +1675,7 @@ internal sealed partial class WindowsPlatformAdapter
                                 if (MayPublishClipboardCapture(epoch) && WindowsPlatformAdapter.TryPublishClipboardCapturedEvent(
                                         _events, captured, _log, _clipboardCaptureDropDiagnosticGate))
                                 {
-                                    if (imageData is not null) owned.Transfer([imageData.StagingPath]);
+                                    if (imageData is { StagingPath.Length: > 0 }) owned.Transfer([imageData.StagingPath]);
                                     if (sourceIconPath is not null) owned.Transfer([sourceIconPath]);
                                     owned.Transfer(stagedFormats.Select(format => format.DataPath));
                                 }
@@ -3151,8 +3278,18 @@ internal sealed partial class WindowsPlatformAdapter
             }
         }
 
+        private bool IsForegroundHotkeysDisabled(out ForegroundContext foreground)
+        {
+            foreground = _foregroundContextProvider.Capture();
+            return _clipboardAppRules.IsHotkeysDisabled(foreground.ProcessName);
+        }
+
         private void PublishPanelRequest()
         {
+            if (IsForegroundHotkeysDisabled(out _))
+            {
+                return;
+            }
             var decision = QuickLaunchSummonGate.DispatchObserved(
                 triggerEnabled: _clipboardPause.IsEnabled,
                 suppressInFullscreen: _clipboardSuppressInFullscreen,
@@ -3184,6 +3321,129 @@ internal sealed partial class WindowsPlatformAdapter
             catch
             {
                 // Logging must never change clipboard capture or panel publication.
+            }
+        }
+
+        private void PublishClipboardQueueHotKeyRequest(string action)
+        {
+            if (!_clipboardPause.IsEnabled || IsForegroundHotkeysDisabled(out var target))
+            {
+                return;
+            }
+            var correlationId = Guid.NewGuid();
+            var cursor = NativeMethods.GetCursorLocation();
+            var requestedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            _events.TryWrite(new ClipboardQueueHotKeyRequestedEvent(
+                action,
+                target,
+                cursor.Monitor,
+                requestedAtUnixMs,
+                correlationId));
+        }
+
+        private void HandleQuickPasteTriggerHotKey()
+        {
+            if (!_clipboardPause.IsEnabled)
+            {
+                return;
+            }
+            if (!_quickPasteSession.IsActive)
+            {
+                if (IsForegroundHotkeysDisabled(out _))
+                {
+                    return;
+                }
+                _ = QuickLaunchSummonGate.DispatchObserved(
+                    triggerEnabled: _clipboardPause.IsEnabled,
+                    suppressInFullscreen: _clipboardSuppressInFullscreen,
+                    trigger: QuickLaunchSummonTrigger.ClipboardHotKey,
+                    queryFullscreenState: QuickLaunchSummonGate.QueryWindowsFullscreenState,
+                    publish: correlationId =>
+                    {
+                        var action = _quickPasteSession.OnTriggerHotKey(vk => NativeMethods.IsKeyDown((ushort)vk));
+                        PublishClipboardQuickPasteEvent(action, correlationId);
+                    });
+                return;
+            }
+            var stepAction = _quickPasteSession.OnTriggerHotKey(vk => NativeMethods.IsKeyDown((ushort)vk));
+            PublishClipboardQuickPasteEvent(stepAction, Guid.NewGuid());
+        }
+
+        private void HandleQuickPasteHookAction(int actionCode)
+        {
+            var action = actionCode switch
+            {
+                1 => "step_next",
+                2 => "step_previous",
+                3 => "switch_tab",
+                4 => "commit",
+                5 => "cancel",
+                _ => null
+            };
+            if (action is not null)
+            {
+                PublishClipboardQuickPasteEvent(action, Guid.NewGuid());
+            }
+        }
+
+        private void PublishClipboardQuickPasteEvent(string action, Guid correlationId)
+        {
+            var target = _foregroundContextProvider.Capture();
+            var cursor = NativeMethods.GetCursorLocation();
+            var requestedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            _events.TryWrite(new ClipboardQuickPastePlatformEvent(
+                action,
+                target,
+                cursor.Position.X,
+                cursor.Position.Y,
+                cursor.Dpi,
+                cursor.Monitor,
+                requestedAtUnixMs,
+                correlationId));
+        }
+
+        private void PublishClipboardNumberKeyRequest(byte index)
+        {
+            if (!_clipboardPause.IsEnabled || !_globalNumberKeysEnabled)
+            {
+                return;
+            }
+            if (IsForegroundHotkeysDisabled(out var target))
+            {
+                return;
+            }
+            _ = QuickLaunchSummonGate.DispatchObserved(
+                triggerEnabled: _clipboardPause.IsEnabled && _globalNumberKeysEnabled,
+                suppressInFullscreen: _clipboardSuppressInFullscreen,
+                trigger: QuickLaunchSummonTrigger.ClipboardHotKey,
+                queryFullscreenState: QuickLaunchSummonGate.QueryWindowsFullscreenState,
+                publish: correlationId =>
+                {
+                    var requestedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    _events.TryWrite(new ClipboardNumberKeyRequestedEvent(
+                        index,
+                        target,
+                        requestedAtUnixMs,
+                        correlationId));
+                });
+        }
+
+        private void SampleMiddleMouseTrigger()
+        {
+            if (!_clipboardMiddleMouse.IsEnabled || !_clipboardPause.IsEnabled)
+            {
+                return;
+            }
+            var middleDown = NativeMethods.IsPointerButtonDown(0x04);
+            var ctrlDown = NativeMethods.IsKeyDown(ActivationModifierReleaser.VkControl);
+            var altDown = NativeMethods.IsKeyDown(ActivationModifierReleaser.VkMenu);
+            var shiftDown = NativeMethods.IsKeyDown(ActivationModifierReleaser.VkShift);
+            var winDown = NativeMethods.IsKeyDown(ActivationModifierReleaser.VkLWin) ||
+                          NativeMethods.IsKeyDown(ActivationModifierReleaser.VkRWin);
+            if (_clipboardMiddleMouse.Sample(middleDown, ctrlDown, altDown, shiftDown, winDown, Environment.TickCount64) &&
+                _clipboardHotKeyDebouncer.TryAccept(Environment.TickCount64))
+            {
+                PublishPanelRequest();
             }
         }
 
@@ -3294,16 +3554,56 @@ internal sealed partial class WindowsPlatformAdapter
             }
         }
 
+        private bool OnGlobalKeyDownSwallow(int virtualKey, uint timestamp)
+        {
+            var qpAction = _quickPasteSession.OnHookKeyDown(virtualKey);
+            if (qpAction is not null)
+            {
+                PostQuickPasteHookAction(qpAction);
+                return true;
+            }
+            return false;
+        }
+
         private void OnGlobalKeyDown(int virtualKey, uint timestamp)
         {
             if (_quickLaunchKeyboardGesture.OnKeyDown(virtualKey, timestamp))
                 PostOrdinaryQuickLaunchGesture();
+            var tick = unchecked((uint)Environment.TickCount);
+            _clipboardDoubleTap.OnKeyDown(virtualKey, tick);
         }
 
         private void OnGlobalKeyUp(int virtualKey)
         {
             if (_quickLaunchKeyboardGesture.OnKeyUp(virtualKey))
                 PostOrdinaryQuickLaunchGesture();
+            var tick = unchecked((uint)Environment.TickCount);
+            if (_clipboardDoubleTap.OnKeyUp(virtualKey, tick))
+            {
+                _ = NativeMethods.PostMessage(_quickLaunchGestureWindow, WmClipboardDoubleTap, IntPtr.Zero, IntPtr.Zero);
+            }
+            var qpAction = _quickPasteSession.OnHookKeyUp(virtualKey, vk => NativeMethods.IsKeyDown((ushort)vk));
+            if (qpAction is not null)
+            {
+                PostQuickPasteHookAction(qpAction);
+            }
+        }
+
+        private void PostQuickPasteHookAction(string action)
+        {
+            var code = action switch
+            {
+                "step_next" => 1,
+                "step_previous" => 2,
+                "switch_tab" => 3,
+                "commit" => 4,
+                "cancel" => 5,
+                _ => 0
+            };
+            if (code != 0)
+            {
+                _ = NativeMethods.PostMessage(_quickLaunchGestureWindow, WmClipboardQuickPasteHookAction, new IntPtr(code), IntPtr.Zero);
+            }
         }
 
         private void PostOrdinaryQuickLaunchGesture() =>
@@ -3333,11 +3633,23 @@ internal sealed partial class WindowsPlatformAdapter
                     request.Completion.TrySetCanceled(request.CancellationToken);
                     continue;
                 }
+                var targetProcessName = request.Command.PasteAfterWrite && request.Command.TargetWindowHandle != 0
+                    ? ForegroundContextProvider.TryCaptureProcessName(new IntPtr(request.Command.TargetWindowHandle))
+                    : string.Empty;
+                var pasteKey = ClipboardPasteKeyResolver.Resolve(
+                    _pasteKeyMode,
+                    targetProcessName,
+                    _ctrlVHotkeyConflict,
+                    _shiftInsertHotkeyConflict);
                 request.Completion.TrySetResult(
                     new WindowsPasteCoordinator(this, _log,
                         _elevatedDirectoryNavigation as IElevatedPasteInput).Execute(
                         request.Command,
-                        request.CorrelationId));
+                        request.CorrelationId,
+                        pasteKey,
+                        _imagePasteFallbackMode,
+                        _clipboardAppRules.ShouldPasteImageAsPath(targetProcessName),
+                        targetProcessName));
             }
         }
 
@@ -3370,6 +3682,8 @@ internal sealed partial class WindowsPlatformAdapter
                 var result = request.Command.Recording
                     ? _hotKeyRegistration.BeginRecording()
                     : _hotKeyRegistration.CancelRecording();
+                _clipboardDoubleTap.SetSuspended(request.Command.Recording);
+                SuspendAuxiliaryClipboardHotKeys(request.Command.Recording);
                 request.Completion.TrySetResult(result);
             }
         }
@@ -3442,7 +3756,10 @@ internal sealed partial class WindowsPlatformAdapter
 
         private WindowsCommandResult ApplyClipboardConfiguration(ConfigureClipboardCommand command)
         {
-            var requestedExclusions = ClipboardCaptureExclusions.Create(command.ExcludedProcesses);
+            var combinedExclusions = ClipboardAppRuleSet.CombineCaptureExclusions(
+                command.ExcludedProcesses,
+                command.AppRules);
+            var requestedExclusions = ClipboardCaptureExclusions.Create(combinedExclusions);
             var requestedLimits = ClipboardCaptureLimits.From(command);
             if (!ClipboardHotKeyBinding.TryCreate(command, out var binding, out var error))
             {
@@ -3451,17 +3768,168 @@ internal sealed partial class WindowsPlatformAdapter
 
             // Privacy exclusions do not depend on whether the requested global hotkey is available.
             _captureExclusions = requestedExclusions;
+            _clipboardAppRules = ClipboardAppRuleSet.Create(command.AppRules);
+            _pasteKeyMode = ClipboardPasteKeyResolver.ParseMode(command.PasteKeyMode);
+            _imagePasteFallbackMode = ClipboardImagePathFallback.ParseMode(command.ImagePasteFallbackMode);
+            _ctrlVHotkeyConflict = command.CtrlVHotkeyConflict;
+            _shiftInsertHotkeyConflict = command.ShiftInsertHotkeyConflict;
 
             var capture = ApplyClipboardCaptureEnabled(command.Enabled);
             var registration = _hotKeyRegistration.Apply(binding, command.Enabled && capture.Success);
             if (!capture.Success) return capture;
-            if (!registration.Success)
-            {
-                return registration;
-            }
             _captureLimits = requestedLimits;
             _clipboardSuppressInFullscreen = command.SuppressInFullscreen;
-            return new WindowsCommandResult(true);
+            var active = command.Enabled && capture.Success;
+            ApplyOptionalQueueHotKey(_queueCollectHotKeyRegistration, command.QueueCollectHotkey, "clipboard-queue-collect", active);
+            ApplyOptionalQueueHotKey(_queuePasteNextHotKeyRegistration, command.QueuePasteNextHotkey, "clipboard-queue-next", active);
+            ApplyOptionalQueueHotKey(_queuePastePreviousHotKeyRegistration, command.QueuePastePreviousHotkey, "clipboard-queue-previous", active);
+            ApplyClipboardDoubleTapConfiguration(command.DoubleTap, active);
+            ApplyClipboardMiddleMouseConfiguration(command.MiddleMouse, active);
+            ApplyClipboardQuickPasteConfiguration(command.QuickPasteHotkey, active);
+            ApplyClipboardGlobalNumberKeys(command.GlobalNumberKeysEnabled, active);
+            return registration.Success ? new WindowsCommandResult(true) : registration;
+        }
+
+        private void SuspendAuxiliaryClipboardHotKeys(bool recording)
+        {
+            if (recording)
+            {
+                _quickPasteSession.Cancel();
+                _ = _quickPasteHotKeyRegistration?.BeginRecording();
+                _ = _queueCollectHotKeyRegistration?.BeginRecording();
+                _ = _queuePasteNextHotKeyRegistration?.BeginRecording();
+                _ = _queuePastePreviousHotKeyRegistration?.BeginRecording();
+                foreach (var reg in _numberKeyHotKeyRegistrations)
+                {
+                    _ = reg?.BeginRecording();
+                }
+            }
+            else
+            {
+                _ = _quickPasteHotKeyRegistration?.CancelRecording();
+                _ = _queueCollectHotKeyRegistration?.CancelRecording();
+                _ = _queuePasteNextHotKeyRegistration?.CancelRecording();
+                _ = _queuePastePreviousHotKeyRegistration?.CancelRecording();
+                foreach (var reg in _numberKeyHotKeyRegistrations)
+                {
+                    _ = reg?.CancelRecording();
+                }
+            }
+        }
+
+        private void ApplyClipboardDoubleTapConfiguration(ClipboardDoubleTapSpec? spec, bool enabled)
+        {
+            _clipboardDoubleTap.Configure(spec, enabled);
+            if (_clipboardDoubleTap.IsEnabled)
+            {
+                _ = _quickLaunchKeyboardMonitor?.TryInstall(Guid.NewGuid());
+            }
+        }
+
+        private void ApplyClipboardMiddleMouseConfiguration(ClipboardMiddleMouseSpec? spec, bool enabled)
+        {
+            _clipboardMiddleMouse.Configure(spec, enabled);
+            if (_clipboardMiddleMouse.IsEnabled && !_middleMouseTimerActive && Handle != IntPtr.Zero)
+            {
+                if (NativeMethods.SetTimer(Handle, (UIntPtr)MiddleMouseTimerId, MiddleMouseIntervalMs, IntPtr.Zero) != UIntPtr.Zero)
+                {
+                    _middleMouseTimerActive = true;
+                }
+            }
+            else if (!_clipboardMiddleMouse.IsEnabled && _middleMouseTimerActive && Handle != IntPtr.Zero)
+            {
+                _ = NativeMethods.KillTimer(Handle, (UIntPtr)MiddleMouseTimerId);
+                _middleMouseTimerActive = false;
+            }
+        }
+
+        private void ApplyClipboardQuickPasteConfiguration(ClipboardQueueHotKeySpec? spec, bool enabled)
+        {
+            if (_quickPasteHotKeyRegistration is null)
+            {
+                return;
+            }
+            if (!enabled || spec is null)
+            {
+                _quickPasteSession.Configure(0);
+                _ = _quickPasteHotKeyRegistration.Apply(_quickPasteHotKeyRegistration.Current, enabled: false);
+                return;
+            }
+            if (!ClipboardHotKeyBinding.TryCreate(spec, "clipboard-quick-paste", out var binding, out var parseError))
+            {
+                _quickPasteSession.Configure(0);
+                _log.Write("warning", "clipboard.quick_paste.hotkey_invalid", Guid.NewGuid(),
+                    new Dictionary<string, object?> { ["reason"] = parseError });
+                _ = _quickPasteHotKeyRegistration.Apply(_quickPasteHotKeyRegistration.Current, enabled: false);
+                return;
+            }
+            var applied = _quickPasteHotKeyRegistration.Apply(binding, enabled: true);
+            if (!applied.Success)
+            {
+                _quickPasteSession.Configure(0);
+                _log.Write("warning", "clipboard.quick_paste.hotkey_conflict", Guid.NewGuid(),
+                    new Dictionary<string, object?>
+                    {
+                        ["native_error_code"] = applied.NativeErrorCode,
+                        ["reason"] = applied.Error
+                    });
+                return;
+            }
+            _quickPasteSession.Configure(binding.Modifiers);
+            _ = _quickLaunchKeyboardMonitor?.TryInstall(Guid.NewGuid());
+        }
+
+        private void ApplyClipboardGlobalNumberKeys(bool globalEnabled, bool clipboardActive)
+        {
+            _globalNumberKeysEnabled = globalEnabled && clipboardActive;
+            for (var index = 0; index < _numberKeyHotKeyRegistrations.Length; index++)
+            {
+                var reg = _numberKeyHotKeyRegistrations[index];
+                if (reg is null) continue;
+                var applied = reg.Apply(reg.Current, enabled: _globalNumberKeysEnabled);
+                if (!applied.Success && _globalNumberKeysEnabled)
+                {
+                    _log.Write("warning", "clipboard.number_key.hotkey_conflict", Guid.NewGuid(),
+                        new Dictionary<string, object?>
+                        {
+                            ["index"] = index + 1,
+                            ["native_error_code"] = applied.NativeErrorCode,
+                            ["reason"] = applied.Error
+                        });
+                }
+            }
+        }
+
+        private void ApplyOptionalQueueHotKey(
+            ClipboardHotKeyRegistration? registration,
+            ClipboardQueueHotKeySpec? spec,
+            string feature,
+            bool enabled)
+        {
+            if (registration is null) return;
+            if (!enabled || spec is null)
+            {
+                _ = registration.Apply(registration.Current, enabled: false);
+                return;
+            }
+            if (!ClipboardHotKeyBinding.TryCreate(spec, feature, out var binding, out var parseError))
+            {
+                _log.Write("warning", "clipboard.queue.hotkey_invalid", Guid.NewGuid(),
+                    new Dictionary<string, object?> { ["feature"] = feature, ["reason"] = parseError });
+                _ = registration.Apply(registration.Current, enabled: false);
+                return;
+            }
+            var applied = registration.Apply(binding, enabled: true);
+            if (!applied.Success)
+            {
+                _log.Write("warning", "clipboard.queue.hotkey_conflict", Guid.NewGuid(),
+                    new Dictionary<string, object?>
+                    {
+                        ["feature"] = feature,
+                        ["native_error_code"] = applied.NativeErrorCode,
+                        ["reason"] = applied.Error
+                    });
+            }
         }
 
         private void WriteClipboardConfigurationDiagnostic(string stage, ClipboardConfigurationRequest request,
@@ -3632,6 +4100,11 @@ internal sealed partial class WindowsPlatformAdapter
                     Exit: () => _events.TryWrite(new TrayActionRequestedEvent(Guid.NewGuid(), "exit")),
                     ContextMenuRequested: () =>
                     {
+                        var desktopProcessId = Volatile.Read(ref _desktopProcessId);
+                        if (desktopProcessId != 0)
+                        {
+                            _ = NativeMethods.AllowProcessSetForeground(desktopProcessId);
+                        }
                         var cursor = NativeMethods.GetCursorLocation();
                         var workLeft = cursor.Monitor?.WorkLeft ?? 0;
                         var workTop = cursor.Monitor?.WorkTop ?? 0;
@@ -3774,62 +4247,77 @@ internal sealed partial class WindowsPlatformAdapter
 
         private ClipboardWriteResult WriteClipboard(ClipboardPastePayload payload)
         {
+            Interlocked.Exchange(ref _delayedClipboardRender, null)?.Dispose();
             var attempts = new List<ClipboardWriteAttempt>();
             for (var attempt = 0; attempt < 5; attempt++)
             {
+                var sequenceBefore = _clipboardCapture.Sequence();
                 try
                 {
-                    _suppressNextClipboardUpdate = true;
+                    bool written;
+                    string? writeError;
+                    int writeHresult;
                     switch (payload)
                     {
                         case TextClipboardPastePayload text:
-                            Clipboard.SetText(text.Text, TextDataFormat.UnicodeText);
+                            written = NativeClipboardFormats.TryWriteUnicodeText(
+                                Handle, text.Text, out writeError, out writeHresult);
                             break;
                         case FilesClipboardPastePayload files:
-                            var paths = new System.Collections.Specialized.StringCollection();
-                            paths.AddRange(files.Paths.Where(static path =>
-                                File.Exists(path) || Directory.Exists(path)).ToArray());
-                            if (paths.Count == 0)
+                            if (!files.Paths.Any(static path =>
+                                    !string.IsNullOrWhiteSpace(path) && (File.Exists(path) || Directory.Exists(path))))
                             {
-                                _suppressNextClipboardUpdate = false;
                                 return new ClipboardWriteResult(false, "No pasted file paths still exist.", attempts);
                             }
-                            Clipboard.SetFileDropList(paths);
+                            written = NativeClipboardFormats.TryWriteFileDrop(
+                                Handle, files.Paths, out writeError, out writeHresult);
                             break;
                         case ImageClipboardPastePayload imagePayload:
-                            if (!File.Exists(imagePayload.ImagePath))
+                            if (string.IsNullOrWhiteSpace(imagePayload.ImagePath) || !File.Exists(imagePayload.ImagePath))
                             {
-                                _suppressNextClipboardUpdate = false;
-                                return new ClipboardWriteResult(false, "The clipboard image file no longer exists.", attempts);
+                                return new ClipboardWriteResult(false, "原图片文件已不存在或已被移动。", attempts);
                             }
-                            using (var imageData = ClipboardImageDataObject.Load(
-                                       imagePayload.ImagePath,
-                                       imagePayload.IncludeFileDropFallback))
-                            {
-                                Clipboard.SetDataObject(imageData.Data, copy: true, retryTimes: 5, retryDelay: 20);
-                            }
+                            written = NativeClipboardFormats.TryWriteImageFile(
+                                Handle,
+                                imagePayload.ImagePath,
+                                imagePayload.IncludeFileDropFallback,
+                                out writeError,
+                                out writeHresult);
                             break;
                         case NativeFormatsClipboardPastePayload native:
-                            if (!NativeClipboardFormats.TryWrite(
-                                    Handle, native.Formats, native.ImagePathFallback,
-                                    out var nativeError, out var nativeHresult))
-                            {
-                                _suppressNextClipboardUpdate = false;
-                                throw new ExternalException(
-                                    nativeError ?? "Could not restore native clipboard formats.",
-                                    nativeHresult);
-                            }
+                            written = NativeClipboardFormats.TryWrite(
+                                Handle, native.Formats, native.ImagePathFallback,
+                                out writeError, out writeHresult);
                             break;
                         default:
-                            _suppressNextClipboardUpdate = false;
                             return new ClipboardWriteResult(false, "Unsupported clipboard paste payload.", attempts);
                     }
-                    attempts.Add(new ClipboardWriteAttempt(attempt + 1, true, 0, null));
-                    return new ClipboardWriteResult(true, null, attempts);
+
+                    RecordSuppressedClipboardSequence(sequenceBefore, _clipboardCapture.Sequence());
+                    if (written)
+                    {
+                        attempts.Add(new ClipboardWriteAttempt(attempt + 1, true, 0, null));
+                        return new ClipboardWriteResult(true, null, attempts);
+                    }
+
+                    attempts.Add(new ClipboardWriteAttempt(
+                        attempt + 1,
+                        false,
+                        writeHresult,
+                        writeError));
+                    // Retry only when the failure came from a native clipboard contention error.
+                    if (writeHresult == 0 || attempt == 4)
+                    {
+                        return new ClipboardWriteResult(
+                            false,
+                            writeError ?? "Could not write the Windows clipboard.",
+                            attempts);
+                    }
+                    Thread.Sleep(20);
                 }
                 catch (ExternalException exception)
                 {
-                    _suppressNextClipboardUpdate = false;
+                    RecordSuppressedClipboardSequence(sequenceBefore, _clipboardCapture.Sequence());
                     attempts.Add(new ClipboardWriteAttempt(
                         attempt + 1,
                         false,
@@ -3846,7 +4334,7 @@ internal sealed partial class WindowsPlatformAdapter
                 }
                 catch (Exception exception)
                 {
-                    _suppressNextClipboardUpdate = false;
+                    RecordSuppressedClipboardSequence(sequenceBefore, _clipboardCapture.Sequence());
                     attempts.Add(new ClipboardWriteAttempt(
                         attempt + 1,
                         false,
@@ -3866,6 +4354,103 @@ internal sealed partial class WindowsPlatformAdapter
 
         ClipboardWriteResult IWindowsPasteOperations.WriteClipboard(ClipboardPastePayload payload) =>
             WriteClipboard(payload);
+
+        ImageTargetProbeContext IWindowsPasteOperations.ProbeImagePasteTarget(
+            long targetWindowHandle,
+            long targetFocusWindowHandle,
+            string targetProcessName) =>
+            ClipboardImagePathFallback.ProbeTargetFocus(
+                targetWindowHandle,
+                targetFocusWindowHandle,
+                targetProcessName,
+                allowUiaProbe: _imagePasteFallbackMode != ClipboardImagePasteFallbackMode.Off);
+
+        ClipboardWriteResult IWindowsPasteOperations.WriteClipboardDelayedProbe(
+            ClipboardPastePayload payload,
+            out IDisposable? probeHandle)
+        {
+            probeHandle = null;
+            Interlocked.Exchange(ref _delayedClipboardRender, null)?.Dispose();
+            var attempts = new List<ClipboardWriteAttempt>();
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                var sequenceBefore = _clipboardCapture.Sequence();
+                try
+                {
+                    bool written;
+                    DelayedImageClipboardSession? session;
+                    string? writeError;
+                    int writeHresult;
+                    switch (payload)
+                    {
+                        case ImageClipboardPastePayload imagePayload:
+                            written = NativeClipboardFormats.TryWriteImageFileDelayed(
+                                Handle,
+                                imagePayload.ImagePath,
+                                imagePayload.IncludeFileDropFallback,
+                                out session,
+                                out writeError,
+                                out writeHresult);
+                            break;
+                        case NativeFormatsClipboardPastePayload nativePayload:
+                            written = NativeClipboardFormats.TryWriteNativeFormatsDelayed(
+                                Handle,
+                                nativePayload.Formats,
+                                nativePayload.ImagePathFallback,
+                                out session,
+                                out writeError,
+                                out writeHresult);
+                            break;
+                        default:
+                            return WriteClipboard(payload);
+                    }
+                    RecordSuppressedClipboardSequence(sequenceBefore, _clipboardCapture.Sequence());
+                    if (written && session is not null)
+                    {
+                        _delayedClipboardRender = session;
+                        probeHandle = session;
+                        attempts.Add(new ClipboardWriteAttempt(attempt + 1, true, 0, null));
+                        return new ClipboardWriteResult(true, null, attempts);
+                    }
+                    attempts.Add(new ClipboardWriteAttempt(attempt + 1, false, writeHresult, writeError));
+                    if (writeHresult == 0 || attempt == 4)
+                    {
+                        return new ClipboardWriteResult(
+                            false,
+                            writeError ?? "Could not register delayed clipboard formats.",
+                            attempts);
+                    }
+                    Thread.Sleep(20);
+                }
+                catch (Exception exception)
+                {
+                    RecordSuppressedClipboardSequence(sequenceBefore, _clipboardCapture.Sequence());
+                    attempts.Add(new ClipboardWriteAttempt(attempt + 1, false, exception.HResult, exception.Message));
+                    return new ClipboardWriteResult(false, exception.Message, attempts);
+                }
+            }
+            return new ClipboardWriteResult(false, "Could not open the Windows clipboard.", attempts);
+        }
+
+        bool IWindowsPasteOperations.WaitForDelayedImageConsumption(IDisposable probeHandle, int timeoutMs) =>
+            probeHandle is DelayedImageClipboardSession session &&
+            session.WaitForImageConsumption(timeoutMs);
+
+        void IWindowsPasteOperations.ClearDelayedImageProbe(IDisposable probeHandle)
+        {
+            if (probeHandle is DelayedImageClipboardSession session)
+            {
+                if (ReferenceEquals(_delayedClipboardRender, session))
+                {
+                    _delayedClipboardRender = null;
+                }
+                session.Dispose();
+            }
+            else
+            {
+                probeHandle.Dispose();
+            }
+        }
 
         bool IWindowsPasteOperations.TryActivateWindow(
             long targetWindowHandle,
@@ -3889,6 +4474,9 @@ internal sealed partial class WindowsPlatformAdapter
         PasteShortcutResult IWindowsPasteOperations.SendPasteShortcut() =>
             NativeMethods.SendPasteShortcut();
 
+        PasteShortcutResult IWindowsPasteOperations.SendPasteShortcut(ClipboardPasteKey pasteKey) =>
+            NativeMethods.SendPasteShortcut(pasteKey);
+
         PostPasteResult IWindowsPasteOperations.PostPaste(long targetWindowHandle) =>
             NativeMethods.PostPaste(new IntPtr(targetWindowHandle));
 
@@ -3896,6 +4484,7 @@ internal sealed partial class WindowsPlatformAdapter
 
         private void Stop()
         {
+            Interlocked.Exchange(ref _delayedClipboardRender, null)?.Dispose();
             StopClipboardCapture();
             StopFileDropReads();
             CancelExplorerDirectoryCapture("stopped", stop: true);
@@ -3925,9 +4514,23 @@ internal sealed partial class WindowsPlatformAdapter
                 (UIntPtr)DirectorySourceRecognitionTimerId);
             _ = NativeMethods.KillTimer(Handle, (UIntPtr)CenteredResizeRecoveryTimerId);
             _ = NativeMethods.KillTimer(Handle, (UIntPtr)DirectoryOpusSourceRefreshTimerId);
+            if (_middleMouseTimerActive)
+            {
+                _ = NativeMethods.KillTimer(Handle, (UIntPtr)MiddleMouseTimerId);
+                _middleMouseTimerActive = false;
+            }
             _ = NativeMethods.RemoveClipboardFormatListener(Handle);
             _hotKeyRegistration.Stop();
             _quickLaunchHotKeyRegistration.Stop();
+            _queueCollectHotKeyRegistration?.Stop();
+            _queuePasteNextHotKeyRegistration?.Stop();
+            _queuePastePreviousHotKeyRegistration?.Stop();
+            _quickPasteHotKeyRegistration?.Stop();
+            _quickPasteSession.Cancel();
+            foreach (var numReg in _numberKeyHotKeyRegistrations)
+            {
+                numReg?.Stop();
+            }
             _quickLaunchTriggerEnabled = false;
             _quickLaunchKeyboardMonitor?.Dispose();
             _quickLaunchKeyboardMonitor = null;
@@ -4000,14 +4603,14 @@ internal sealed partial class WindowsPlatformAdapter
             Application.ExitThread();
         }
 
-        private sealed class NativeClipboardHotKeyRegistrar(Func<IntPtr> windowHandle, int hotKeyId)
+        private sealed class NativeClipboardHotKeyRegistrar(Func<IntPtr> windowHandle, int hotKeyId, bool allowRepeat = false)
             : IClipboardHotKeyRegistrar
         {
             public int LastError => Marshal.GetLastWin32Error();
 
             public bool Register(uint modifiers, uint virtualKey) =>
                 NativeMethods.RegisterHotKey(
-                    windowHandle(), hotKeyId, modifiers | ModNoRepeat, virtualKey);
+                    windowHandle(), hotKeyId, allowRepeat ? modifiers : (modifiers | ModNoRepeat), virtualKey);
 
             public bool Unregister() =>
                 NativeMethods.UnregisterHotKey(windowHandle(), hotKeyId);

@@ -6,6 +6,7 @@ $buildScript = Get-Content -Raw -LiteralPath (Join-Path $root 'scripts\build.ps1
 $packageScript = Get-Content -Raw -LiteralPath (Join-Path $root 'scripts\package.ps1')
 $toolScriptPath = Join-Path $root 'scripts\windows-build-tools.ps1'
 $toolScript = Get-Content -Raw -LiteralPath $toolScriptPath
+$cargoConfigPath = Join-Path $root '.cargo\config.toml'
 $zedSettingsPath = Join-Path $root '.zed\settings.json'
 
 function Assert-Contains(
@@ -80,6 +81,15 @@ foreach ($unsafeCleanerApi in @(
 if ($buildScript -match 'cargo\s+(?:clippy|test)[^\r\n]*--release') {
     throw 'Release packaging must not optimize and link every workspace test target'
 }
+
+if (-not (Test-Path -LiteralPath $cargoConfigPath)) {
+    throw 'the repository must provide .cargo/config.toml to configure rust-lld for Windows MSVC'
+}
+$cargoConfig = Get-Content -Raw -LiteralPath $cargoConfigPath
+Assert-Contains $cargoConfig '(?m)^\[target\.x86_64-pc-windows-msvc\]\s*$' `
+    '.cargo/config.toml must configure the x86_64-pc-windows-msvc target'
+Assert-Contains $cargoConfig '(?m)^linker\s*=\s*"rust-lld"\s*$' `
+    '.cargo/config.toml must enable the bundled rust-lld linker'
 
 if (-not (Test-Path -LiteralPath $zedSettingsPath)) {
     throw 'the repository must keep editor file scanning out of build-output trees'

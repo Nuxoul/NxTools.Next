@@ -86,7 +86,8 @@ internal static class ArchiveCompatibilityTests
                 Action = "preview_text", Path = path, Browser = browse.Context, Ordinal = browse.Entries.Single(entry => entry.Name == "large.bin").Ordinal, CopyMotw = false, PasswordInteraction = true };
             var outer = await entries.Dispatch(Entry(command)).WaitAsync(TimeSpan.FromSeconds(40));
             var result = JsonSerializer.Deserialize<ArchiveEntryResult>(outer.Data!, JsonDefaults.Options)!;
-            Check(!outer.Success && !result.Success && result.Code == "resource_limit" && result.Path is null && result.CleanupComplete, "selected output cap remains enforced");
+            Check(!outer.Success && !result.Success && result.Code == "selected_output_limit" && result.Path is null && result.LeaseId is null &&
+                result.CleanupComplete && !result.Retained && entries.ActiveWorkerCountForFixture == 0, "selected output cap remains enforced: " + result.Code);
             using var released = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         } finally { Directory.Delete(root, true); }
     }

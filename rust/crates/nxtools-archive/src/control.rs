@@ -154,7 +154,7 @@ struct State {
     source_deletion: crate::source_deletion::Evidence,
     cancellation: CancellationObservation,
     work: ArchiveWorkObservation,
-    protected_source: Option<std::path::PathBuf>,
+    protected_sources: Vec<std::path::PathBuf>,
     #[cfg(test)]
     pause_waiters: usize,
 }
@@ -191,7 +191,7 @@ impl OperationControl {
                     cancel_hooks: Vec::new(),
                     source_deletion: Default::default(),
                     work: ArchiveWorkObservation::default(),
-                    protected_source: None,
+                    protected_sources: Vec::new(),
                     cancellation: CancellationObservation {
                         received_us: None,
                         observed_us: None,
@@ -227,18 +227,38 @@ impl OperationControl {
             bytes: 0,
         }
     }
-    /// The native runner holds this ordinary source with read-only sharing for the whole worker
-    /// lifetime, so its content cannot change after the digest taken when it was opened.
+    /// The native runner holds these ordinary sources with read-only sharing for the whole worker
+    /// lifetime, so their content cannot change after the digest taken when they were opened.
     pub(crate) fn protect_source(&self, path: std::path::PathBuf) {
+        if let Ok(mut state) = self.shared.state.lock()
+            && !state
+                .protected_sources
+                .iter()
+                .any(|existing| existing == &path)
+        {
+            state.protected_sources.push(path);
+        }
+    }
+    pub(crate) fn protect_sources(&self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
         if let Ok(mut state) = self.shared.state.lock() {
-            state.protected_source = Some(path);
+            for path in paths {
+                if !state
+                    .protected_sources
+                    .iter()
+                    .any(|existing| existing == &path)
+                {
+                    state.protected_sources.push(path);
+                }
+            }
         }
     }
     pub(crate) fn source_protected(&self, path: &std::path::Path) -> bool {
-        self.shared
-            .state
-            .lock()
-            .is_ok_and(|state| state.protected_source.as_deref() == Some(path))
+        self.shared.state.lock().is_ok_and(|state| {
+            state
+                .protected_sources
+                .iter()
+                .any(|existing| existing == path)
+        })
     }
     /// An actual retry has a fresh identity but retains the logical operation's cancel/lifetime.
     pub(crate) fn attempt(&self) -> Self {

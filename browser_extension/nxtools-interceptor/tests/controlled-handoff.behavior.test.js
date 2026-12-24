@@ -33,7 +33,8 @@ function fixture(options = {}) {
     if (message.type === "commit_browser_handoff") {
       events.push("commit");
       assert.equal(browser.state, "interrupted", "browser cancellation precedes desktop activation");
-      assert.equal(browser.paused, false, "a paused Firefox item is not cancellation evidence");
+      assert.equal(browser.canResume, false, "a resumable paused item is not cancellation evidence");
+      if (options.firefox) assert.equal(browser.paused, false, "a paused Firefox item is not cancellation evidence");
       assert.equal(message.payload.taskId, "held-task");
       if (phase !== "committed") transfers += 1;
       phase = "committed"; return reply();
@@ -53,17 +54,26 @@ function fixture(options = {}) {
     if (options.pauseFails) throw new Error("cannot pause");
     if (!options.falsePause) {
       browser.paused = true;
+      browser.canResume = true;
       if (options.firefox) Object.assign(browser, { state: "interrupted", error: "USER_CANCELED" });
     }
   };
   bg.chrome.api.downloads.resume = async id => {
     record("resume", id);
-    Object.assign(browser, { state: "in_progress", paused: false });
+    if (options.resumeFails || (browser.state === "interrupted" && browser.canResume === false)) {
+      throw new Error("Download cannot be resumed");
+    }
+    Object.assign(browser, { state: "in_progress", paused: false, canResume: false });
     delete browser.error;
   };
   bg.chrome.api.downloads.cancel = async id => { record("cancel", id); if (options.cancelFails) throw new Error("cannot cancel");
     if (options.falseCancel) return;
-    browser.state = "interrupted"; browser.error = "USER_CANCELED"; browser.paused = false;
+    Object.assign(browser, {
+      state: "interrupted",
+      error: "USER_CANCELED",
+      canResume: false,
+      ...(options.firefox || options.clearPausedOnCancel ? { paused: false } : {})
+    });
     if (options.cancelReplyFails) throw new Error("cancel reply unavailable"); };
   let suggestions = 0;
   const fire = () => (bg.chrome.api.downloads.onDeterminingFilename || bg.chrome.api.downloads.onCreated).fire({ ...item }, () => { suggestions += 1; });
@@ -125,12 +135,52 @@ test("duplicate download callbacks keep one controlled handoff", async () => {
   assert.equal(f.transfers(), 1);
 });
 test("worker recreation commits a durably held task whose original browser download is already cancelled", async () => {
-  const f = fixture({ phase: "held", recovery: true, browserState: { state: "interrupted", error: "USER_CANCELED", paused: false } });
+  const f = fixture({ phase: "held", recovery: true, browserState: { state: "interrupted", error: "USER_CANCELED", paused: false, canResume: false } });
   await f.bg.settle();
   assert.equal(f.events.filter(value => value === "commit").length, 1);
   assert.equal(f.transfers(), 1);
   assert.equal(f.events.includes("prepare_browser_handoff"), false);
   assert.equal(f.events.includes("resume"), false);
+});
+test("Chromium cancellation that retains paused=true with canResume=false commits instead of aborting", async () => {
+  const f = fixture({ firefox: false, phase: "held" });
+  await f.bg.settle();
+  f.fire();
+  await finish(f);
+  assert.equal(f.browser.state, "interrupted");
+  assert.equal(f.browser.error, "USER_CANCELED");
+  assert.equal(f.browser.paused, true);
+  assert.equal(f.browser.canResume, false);
+  assert.equal(f.transfers(), 1);
+  assert.equal(f.events.includes("commit"), true);
+  assert.equal(f.events.includes("abort"), false);
+  assert.equal(f.events.includes("resume"), false);
+  assert.equal((f.bg.chrome.storage.session.nxtools_browser_handoffs || []).length, 0);
+});
+test("Chromium cancelling recovery commits an already-cancelled item whose paused flag stayed true", async () => {
+  const f = fixture({
+    firefox: false,
+    phase: "held",
+    recovery: true,
+    recoveryPhase: "cancelling",
+    browserState: { state: "interrupted", error: "USER_CANCELED", paused: true, canResume: false }
+  });
+  await f.bg.settle();
+  assert.equal(f.transfers(), 1);
+  assert.equal(f.events.includes("commit"), true);
+  assert.equal(f.events.includes("abort"), false);
+  assert.equal(f.events.includes("resume"), false);
+  assert.equal((f.bg.chrome.storage.session.nxtools_browser_handoffs || []).length, 0);
+});
+test("abort clears the session journal once desktop ended even if browser resume fails", async () => {
+  const f = fixture({ firefox: false, phase: "aborted", resumeFails: true });
+  await f.bg.settle();
+  f.fire();
+  await f.bg.waitFor(() => f.events.includes("resume"));
+  await f.bg.settle();
+  assert.equal(f.events.includes("abort"), true);
+  assert.equal(f.transfers(), 0);
+  assert.equal((f.bg.chrome.storage.session.nxtools_browser_handoffs || []).length, 0);
 });
 test("cancel verification failure retains Held and recovers without aborting the cancelled original", async () => {
   const f = fixture({ phase: "held", searchFailsAfterCancel: true }); await f.bg.settle(); f.fire();
@@ -145,7 +195,7 @@ test("cancel verification failure retains Held and recovers without aborting the
 });
 test("proven cancellation survives erased browser history on worker recreation", async () => {
   const f = fixture({ phase: "held", recovery: true, missingHistory: true,
-    browserState: { state: "interrupted", error: "USER_CANCELED", paused: false } });
+    browserState: { state: "interrupted", error: "USER_CANCELED", paused: false, canResume: false } });
   await f.bg.settle();
   assert.equal(f.transfers(), 1);
   assert.equal(f.events.includes("abort"), false);
@@ -198,7 +248,7 @@ for (const failure of ["cancelFails", "falseCancel"]) test(`Firefox ${failure} r
 
 test("Firefox recovery retries cancellation instead of committing a still-paused original", async () => {
   const f = fixture({ firefox: true, phase: "held", recovery: true, recoveryPhase: "cancelling", falseCancel: true,
-    browserState: { state: "interrupted", error: "USER_CANCELED", paused: true } });
+    browserState: { state: "interrupted", error: "USER_CANCELED", paused: true, canResume: true } });
   await finish(f);
   assert.equal(f.events.includes("commit"), false);
   assert.equal(f.transfers(), 0);

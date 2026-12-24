@@ -3,9 +3,9 @@ mod plan;
 pub(crate) use plan::{ValidatedRecord, ValidatedZip};
 
 use crate::{
-    ArchiveEntry, ArchiveError, ArchiveOutcome, ArchiveProgress, ArchiveSnapshot, EntryId,
-    EntryKind, EntryWarning, NameEncoding, NameProvenance, OperationControl, ResourceLimits,
-    Result, encoding,
+    ArchiveCorruptSpan, ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveOutcome, ArchiveProgress,
+    ArchiveSnapshot, ArchiveVerifyResult, EntryId, EntryKind, EntryWarning, NameEncoding,
+    NameProvenance, OperationControl, ResourceLimits, Result, encoding,
 };
 use std::{
     collections::HashMap,
@@ -14,12 +14,13 @@ use std::{
 };
 use uuid::Uuid;
 
-struct Directory {
-    offset: u64,
-    size: u64,
-    count: u64,
-    comment: Vec<u8>,
-    retained: u64,
+pub(super) struct Directory {
+    pub(super) offset: u64,
+    pub(super) size: u64,
+    pub(super) count: u64,
+    pub(super) comment: Vec<u8>,
+    pub(super) retained: u64,
+    pub(super) file_len: u64,
 }
 type Listed = (Vec<ArchiveEntry>, String, bool);
 
@@ -40,7 +41,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
             .expect("fixed ZIP64 field"),
     )
 }
-fn read_exact(file: &mut File, bytes: &mut [u8]) -> Result<()> {
+fn read_exact(file: &mut impl Read, bytes: &mut [u8]) -> Result<()> {
     file.read_exact(bytes).map_err(|failure| {
         if failure.kind() == std::io::ErrorKind::UnexpectedEof {
             ArchiveError::CorruptArchive
@@ -71,7 +72,7 @@ fn directory(file: &mut File, limits: &ResourceLimits) -> Result<Directory> {
             continue;
         }
         let eocd_offset = length - tail_size as u64 + position as u64;
-        match directory_candidate(file, limits, &tail[position..], eocd_offset) {
+        match directory_candidate(file, limits, &tail[position..], eocd_offset, length) {
             Ok(directory) => return Ok(directory),
             Err(failure) => last_failure = failure,
         }
@@ -84,6 +85,7 @@ fn directory_candidate(
     limits: &ResourceLimits,
     eocd: &[u8],
     eocd_offset: u64,
+    file_len: u64,
 ) -> Result<Directory> {
     if u16_at(eocd, 4) != 0 || u16_at(eocd, 6) != 0 || u16_at(eocd, 8) != u16_at(eocd, 10) {
         return Err(ArchiveError::MissingVolume);
@@ -164,6 +166,7 @@ fn directory_candidate(
         count,
         comment: eocd[22..].to_vec(),
         retained: estimate,
+        file_len,
     })
 }
 
@@ -181,10 +184,21 @@ pub(crate) fn list_with_directory(
     selected: NameEncoding,
     limits: &ResourceLimits,
     control: &OperationControl,
-    mut captured: Option<&mut Option<crate::zip_container::Directory>>,
+    captured: Option<&mut Option<crate::zip_container::Directory>>,
 ) -> Result<Listed> {
     control.record_work(|work| work.catalog_loads += 1);
     let mut central = directory(file, limits)?;
+    list_from_directory(file, &mut central, selected, limits, control, captured)
+}
+
+fn list_from_directory(
+    file: &mut File,
+    central: &mut Directory,
+    selected: NameEncoding,
+    limits: &ResourceLimits,
+    control: &OperationControl,
+    mut captured: Option<&mut Option<crate::zip_container::Directory>>,
+) -> Result<Listed> {
     let mut records = Vec::new();
     if captured.is_some() {
         central.retained = central
@@ -197,6 +211,9 @@ pub(crate) fn list_with_directory(
         }
     }
     file.seek(SeekFrom::Start(central.offset))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, &mut *file);
+    let mut position = central.offset;
+    let central_end = central.offset + central.size;
     let session = Uuid::new_v4();
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut names: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -204,31 +221,34 @@ pub(crate) fn list_with_directory(
     for ordinal in 0..central.count {
         control.checkpoint()?;
         let mut header = [0u8; 46];
-        read_exact(file, &mut header)?;
+        read_exact(&mut reader, &mut header)?;
         if &header[..4] != b"PK\x01\x02" {
             return Err(ArchiveError::CorruptArchive);
         }
         let name_length = usize::from(u16_at(&header, 28));
         let extra_length = usize::from(u16_at(&header, 30));
         let comment_length = usize::from(u16_at(&header, 32));
-        let end = file
-            .stream_position()?
-            .checked_add((name_length + extra_length + comment_length) as u64)
+        let end = position
+            .checked_add(46)
+            .and_then(|after_header| {
+                after_header.checked_add((name_length + extra_length + comment_length) as u64)
+            })
             .ok_or(ArchiveError::CorruptArchive)?;
-        if end > central.offset + central.size {
+        if end > central_end {
             return Err(ArchiveError::CorruptArchive);
         }
         let mut raw_name = vec![0; name_length];
         let mut extra = vec![0; extra_length];
-        read_exact(file, &mut raw_name)?;
-        read_exact(file, &mut extra)?;
+        read_exact(&mut reader, &mut raw_name)?;
+        read_exact(&mut reader, &mut extra)?;
         let mut raw_comment = Vec::new();
         if captured.is_some() {
             raw_comment.resize(comment_length, 0);
-            read_exact(file, &mut raw_comment)?;
-        } else {
-            file.seek(SeekFrom::Current(comment_length as i64))?;
+            read_exact(&mut reader, &mut raw_comment)?;
+        } else if comment_length > 0 {
+            reader.seek_relative(comment_length as i64)?;
         }
+        position = end;
         let disk = u16_at(&header, 34);
         let (display_path, provenance) = encoding::decode_zip(
             &raw_name,
@@ -353,7 +373,8 @@ pub(crate) fn list_with_directory(
             warnings,
         });
     }
-    if file.stream_position()? != central.offset + central.size {
+    drop(reader);
+    if position != central_end {
         return Err(ArchiveError::CorruptArchive);
     }
     let retained = central.retained;
@@ -473,6 +494,157 @@ pub(crate) fn test(
         let _ = count;
     }
     Ok(outcome)
+}
+
+pub(crate) fn verify(
+    file: &mut File,
+    limits: &ResourceLimits,
+    control: &OperationControl,
+) -> Result<ArchiveVerifyResult> {
+    control.checkpoint()?;
+    control.record_work(|work| work.catalog_loads += 1);
+    let file_len = file.metadata()?.len();
+    let mut central = match directory(file, limits) {
+        Ok(central) => central,
+        Err(error @ ArchiveError::CorruptArchive) => {
+            let span = (file_len > 0).then(|| ArchiveCorruptSpan {
+                format: ArchiveFormat::Zip,
+                start_byte: file_len.saturating_sub(65_536 + 22),
+                end_byte_inclusive: file_len - 1,
+                entry_ordinal: None,
+            });
+            return Ok(ArchiveVerifyResult::Corrupt { span, error });
+        }
+        Err(error) => return Err(error),
+    };
+    let (entries, _, _) = match list_from_directory(
+        file,
+        &mut central,
+        NameEncoding::Auto,
+        limits,
+        control,
+        None,
+    ) {
+        Ok(listed) => listed,
+        Err(error @ ArchiveError::CorruptArchive) => {
+            let central_end = central.offset.saturating_add(central.size);
+            let span = (file_len > 0 && central.offset < file_len).then(|| {
+                let end_byte_inclusive = if central.size > 0 {
+                    central_end.saturating_sub(1).min(file_len - 1)
+                } else {
+                    file_len - 1
+                };
+                ArchiveCorruptSpan {
+                    format: ArchiveFormat::Zip,
+                    start_byte: central.offset,
+                    end_byte_inclusive,
+                    entry_ordinal: None,
+                }
+            });
+            return Ok(ArchiveVerifyResult::Corrupt { span, error });
+        }
+        Err(error) => return Err(error),
+    };
+    let mut total = 0u64;
+    for entry in entries.iter() {
+        control.checkpoint()?;
+        let Some(size) = entry.size else {
+            let span = entry.zip.as_ref().and_then(|location| {
+                (file_len > 0 && location.header_offset < file_len).then(|| ArchiveCorruptSpan {
+                    format: ArchiveFormat::Zip,
+                    start_byte: location.header_offset,
+                    end_byte_inclusive: central
+                        .offset
+                        .saturating_sub(1)
+                        .min(file_len - 1)
+                        .max(location.header_offset),
+                    entry_ordinal: Some(entry.id.ordinal),
+                })
+            });
+            return Ok(ArchiveVerifyResult::Corrupt {
+                span,
+                error: ArchiveError::CorruptArchive,
+            });
+        };
+        if !entry.encrypted {
+            if size > limits.max_entry_bytes {
+                return Err(ArchiveError::ResourceLimit);
+            }
+            total = total.checked_add(size).ok_or(ArchiveError::ResourceLimit)?;
+            if total > limits.max_output_bytes {
+                return Err(ArchiveError::ResourceLimit);
+            }
+        }
+    }
+    let operation_memory = (entries.len() as u64)
+        .checked_mul(128)
+        .and_then(|bytes| bytes.checked_add(256 * 1024))
+        .ok_or(ArchiveError::ResourceLimit)?;
+    if operation_memory > limits.max_working_bytes {
+        return Err(ArchiveError::ResourceLimit);
+    }
+    let mut records =
+        match ValidatedZip::new_from_directory(file, &central, &entries, limits, control, false) {
+            Ok(records) => records,
+            Err(plan::ZipVerifyFailure::Corrupt { span, error }) => {
+                return Ok(ArchiveVerifyResult::Corrupt { span, error });
+            }
+            Err(plan::ZipVerifyFailure::Error(error)) => return Err(error),
+        };
+    let mut outcome = ArchiveOutcome {
+        files_verified: 0,
+        bytes_verified: 0,
+    };
+    let mut any_encrypted = false;
+    for entry in entries.iter() {
+        control.checkpoint()?;
+        if entry.encrypted {
+            any_encrypted = true;
+            continue;
+        }
+        let record_end = records.record(entry.id.ordinal)?.end;
+        let location = entry.zip.as_ref().ok_or(ArchiveError::CorruptArchive)?;
+        let start_byte = location.header_offset;
+        match records.stream(
+            entry.id.ordinal,
+            limits,
+            control,
+            None,
+            &mut outcome.bytes_verified,
+            |_| Ok(()),
+        ) {
+            Ok(_) => {
+                if entry.kind != EntryKind::Directory {
+                    outcome.files_verified += 1;
+                }
+            }
+            Err(
+                error @ (ArchiveError::CorruptArchive | ArchiveError::AuthenticationOrDataError),
+            ) => {
+                let span = (file_len > 0 && start_byte < file_len).then(|| ArchiveCorruptSpan {
+                    format: ArchiveFormat::Zip,
+                    start_byte,
+                    end_byte_inclusive: record_end
+                        .saturating_sub(1)
+                        .min(file_len - 1)
+                        .max(start_byte),
+                    entry_ordinal: Some(entry.id.ordinal),
+                });
+                return Ok(ArchiveVerifyResult::Corrupt { span, error });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if any_encrypted {
+        Ok(ArchiveVerifyResult::SkippedEncrypted)
+    } else {
+        control.finish_progress(ArchiveProgress {
+            bytes: outcome.bytes_verified,
+            files: outcome.files_verified,
+            total_bytes: Some(total),
+        });
+        Ok(ArchiveVerifyResult::Verified(outcome))
+    }
 }
 
 pub(crate) fn preflight_created(

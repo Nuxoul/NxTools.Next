@@ -186,58 +186,51 @@ internal static class RustyFilesFileManagerTests
     internal static async Task RealNamedPipeRoundtripMatchesRustyFilesProtocol()
     {
         var pipeName = $"rustyfiles-nav-test-{Environment.ProcessId}-{Guid.NewGuid():N}";
-        using var serverReady = new ManualResetEventSlim(false);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var utf8NoBom = new UTF8Encoding(false);
 
-        var serverTask = Task.Run(async () =>
+        async Task ServeOnce()
         {
-            for (var i = 0; i < 5; i++)
+            await using var server = new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+            await server.WaitForConnectionAsync(cts.Token);
+            using var reader = new StreamReader(server, utf8NoBom, false, 1024, leaveOpen: true);
+            using var writer = new StreamWriter(server, utf8NoBom, 1024, leaveOpen: true)
             {
-                await using var server = new NamedPipeServerStream(
-                    pipeName,
-                    PipeDirection.InOut,
-                    NamedPipeServerStream.MaxAllowedServerInstances,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
-                if (i == 0)
-                {
-                    serverReady.Set();
-                }
-                await server.WaitForConnectionAsync(cts.Token);
-                using var reader = new StreamReader(server, utf8NoBom, false, 1024, leaveOpen: true);
-                using var writer = new StreamWriter(server, utf8NoBom, 1024, leaveOpen: true)
-                {
-                    NewLine = "\n",
-                    AutoFlush = true
-                };
-                var line = await reader.ReadLineAsync(cts.Token);
-                string reply;
-                if (line == "INSPECT\t42")
-                {
-                    reply = $"OK\tbrowser\t{RustyFilesNavProtocol.Escape(@"D:\测试目录\Sub Folder")}";
-                }
-                else if (line == "INSPECT\t43")
-                {
-                    reply = $"OK\tpicker\t{RustyFilesNavProtocol.Escape(@"C:\Users\Administrator\Documents\Temp")}";
-                }
-                else if (line == $"NAVIGATE\t43\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录")}")
-                {
-                    reply = $"OK\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录")}";
-                }
-                else if (line == $"OPEN_FILE\t43\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录\note.txt")}")
-                {
-                    reply = $"OK\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录\note.txt")}";
-                }
-                else
-                {
-                    reply = "ERR\tno_window";
-                }
-                await writer.WriteLineAsync(reply.AsMemory(), cts.Token);
+                NewLine = "\n",
+                AutoFlush = true
+            };
+            var line = await reader.ReadLineAsync(cts.Token);
+            string reply;
+            if (line == "INSPECT\t42")
+            {
+                reply = $"OK\tbrowser\t{RustyFilesNavProtocol.Escape(@"D:\测试目录\Sub Folder")}";
             }
-        }, cts.Token);
+            else if (line == "INSPECT\t43")
+            {
+                reply = $"OK\tpicker\t{RustyFilesNavProtocol.Escape(@"C:\Users\Administrator\Documents\Temp")}";
+            }
+            else if (line == $"NAVIGATE\t43\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录")}")
+            {
+                reply = $"OK\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录")}";
+            }
+            else if (line == $"OPEN_FILE\t43\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录\note.txt")}")
+            {
+                reply = $"OK\t{RustyFilesNavProtocol.Escape(@"C:\Target\项目 目录\note.txt")}";
+            }
+            else
+            {
+                reply = "ERR\tno_window";
+            }
+            await writer.WriteLineAsync(reply.AsMemory(), cts.Token);
+        }
 
-        Check(serverReady.Wait(TimeSpan.FromSeconds(2)), "Named pipe test server did not start.");
+        // Each request opens a new connection. Keep the name available between replies.
+        var serverTask = Task.WhenAll(Enumerable.Range(0, 5).Select(_ => ServeOnce()));
 
         Check(
             RustyFilesNavClient.TryInspect(

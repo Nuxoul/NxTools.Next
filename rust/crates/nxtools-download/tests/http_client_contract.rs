@@ -24,6 +24,7 @@ fn request(server: &DeterministicHttpServer, path: &str) -> DownloadRequest {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -274,6 +275,7 @@ async fn pause_before_single_stream_preparation_creates_no_files() {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: Some(16),
@@ -320,6 +322,7 @@ async fn cancel_before_single_stream_preparation_creates_no_files() {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: Some(16),
@@ -1091,6 +1094,7 @@ async fn p0_403_browser_header_fallback_recovers_probe_and_range_once() {
             title: "Watch".into(),
         }),
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -1228,4 +1232,107 @@ async fn p1_site_proxy_rules_bypass_global_proxy_for_direct_and_route_matching_h
         Some(nxtools_download::DownloadRouteKind::ManualProxy)
     );
     assert_eq!(gh_probe.total_bytes, Some(16));
+}
+
+#[tokio::test]
+async fn manual_403_without_referrer_and_attachment_html_binary_succeed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _contract = HTTP_CONTRACT_GATE.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind compatibility fixture");
+    let address = listener.local_addr().expect("fixture addr");
+    let body = b"PK\x03\x04binary-zip-bytes";
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        while !raw.ends_with(b"\r\n\r\n") {
+                            let mut byte = [0_u8; 1];
+                            if stream.read_exact(&mut byte).await.is_err() { return; }
+                            raw.push(byte[0]);
+                        }
+                        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                        let head = text.starts_with("head ");
+                        let has_sec_fetch = text.contains("sec-fetch-mode: navigate")
+                            && text.contains("sec-fetch-dest: document")
+                            && text.contains("sec-fetch-user: ?1");
+                        if !has_sec_fetch {
+                            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Disposition: attachment; filename=\"app:v1.zip\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(header.as_bytes()).await.is_ok() && !head {
+                            let _ = stream.write_all(body).await;
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut req = DownloadRequest {
+        source_url: format!("http://{address}/pkg"),
+        save_directory: dir.path().to_path_buf(),
+        save_directory_explicit: false,
+        file_name: None,
+        headers: vec![nxtools_download::DownloadRequestHeader {
+            name: "User-Agent".into(),
+            value: nxtools_core::LEGACY_DOWNLOAD_USER_AGENT.into(),
+        }],
+        cookie: None,
+        referrer: None,
+        source_page: None,
+        certificate_policy: Default::default(),
+        route_override: Default::default(),
+        connection_limit: Some(1),
+        speed_limit_bytes_per_second: None,
+        expected_total_bytes: None,
+        scheduled_at_unix_ms: None,
+        adaptive_segment_policy: None,
+        media: None,
+        category_id: None,
+        category_name: None,
+        duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
+    };
+    let client = HttpDownloadClient::with_stall_timeout(Duration::from_secs(3)).expect("client");
+    let probe = client
+        .probe(&req)
+        .await
+        .expect("manual 403 fallback must succeed");
+    assert_eq!(probe.file_name.as_deref(), Some("app_v1.zip"));
+    req.file_name = probe.file_name.clone();
+    let outcome = client
+        .download(
+            &req,
+            &probe,
+            DownloadTaskId::new(),
+            &DownloadTransferControl::new(),
+            |_| {},
+        )
+        .await
+        .expect("attachment binary with text/html Content-Type must not false-positive");
+    let DownloadTransferOutcome::Completed {
+        final_path,
+        downloaded_bytes,
+    } = outcome
+    else {
+        panic!("expected completed transfer");
+    };
+    assert_eq!(downloaded_bytes, body.len() as u64);
+    assert_eq!(std::fs::read(&final_path).expect("read output"), body);
+    let _ = stop_tx.send(());
+    let _ = server.await;
 }

@@ -127,6 +127,22 @@ internal static class ArchiveAdmissionTests
                 File.Move(final, final + ".old"); File.WriteAllText(final, "new-unconfirmed-target");
                 using var capture = ArchiveOutputSession.Open(output.FullName, Guid.NewGuid()); confirmations[outputName] = capture.CaptureTargetIdentity(outputName);
             });
+            if (operation == "extract") {
+                // Ordinary extraction freezes the approved name, not an identity CAS on its contents.
+                Require(terminal is { Category: "success", FilesCommitted: 1, CommitState: "Committed" } &&
+                    terminal.Journal is [{ Replaced: true, Published: true }] && File.ReadAllText(final) == "approved-source" &&
+                    File.ReadAllText(final + ".old") == "original-target", "approved extraction name lost after target replacement");
+                confirmations.Clear();
+                File.WriteAllText(final, "not-approved");
+                var denied = await Run(new(Guid.NewGuid(), operation, source, 0, new { max_entries = 100 }, OutputRoot: output.FullName,
+                    ConfirmedOverwrites: confirmations), () => {
+                        using var capture = ArchiveOutputSession.Open(output.FullName, Guid.NewGuid());
+                        confirmations[outputName] = capture.CaptureTargetIdentity(outputName);
+                    });
+                Require(denied is { Category: "worker_failure", FilesCommitted: 0, Journal.Count: 0 } &&
+                    File.ReadAllText(final) == "not-approved", "late caller authorization enabled extraction overwrite");
+                continue;
+            }
             Require(terminal.Category == "target_changed" && terminal.FilesCommitted == 0 && terminal.CommitState == "FailedBeforeCommit", "legacy mutable authorization: " + operation + "/" + terminal.Category);
             Require(File.ReadAllText(final) == "new-unconfirmed-target", "legacy target overwritten");
         }

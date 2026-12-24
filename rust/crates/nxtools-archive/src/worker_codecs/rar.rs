@@ -620,7 +620,10 @@ pub(super) fn requires_password(
                     _ => Ok(false),
                 };
             }
-            if matches!(code, native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD) {
+            if matches!(
+                code,
+                native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD
+            ) {
                 return Ok(true);
             }
             if code != 0 {
@@ -640,7 +643,10 @@ pub(super) fn requires_password(
                     _ => Ok(false),
                 };
             }
-            if matches!(skip, native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD) {
+            if matches!(
+                skip,
+                native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD
+            ) {
                 return Ok(true);
             }
             if skip != 0 {

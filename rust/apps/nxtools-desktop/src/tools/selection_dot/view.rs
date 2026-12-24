@@ -4,11 +4,10 @@
 
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -16,7 +15,9 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
     div, px, rgba, transparent_black,
 };
-use nxtools_core::{SearchEngineEntry, SelectionDotActionKind, SelectionDotButtonStyle};
+use nxtools_core::{
+    CustomQuickActionEntry, SearchEngineEntry, SelectionDotActionKind, SelectionDotButtonStyle,
+};
 
 use crate::icons::MaterialIcon;
 use crate::theme::Theme;
@@ -27,7 +28,7 @@ use crate::tools::selection_dot::placement::{
 use crate::tools::text_intelligence::{
     InlineResult, InlineResultKind, SmartTarget, SmartTargetKind, TextIntelligenceResult,
 };
-use crate::ui::metrics::RADIUS_FLOATING;
+use crate::ui::metrics::ICON_GLYPH_SMALL;
 
 const DOT_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(70);
 const TOOLBAR_LEAVE_GRACE_DELAY: Duration = Duration::from_millis(300);
@@ -44,7 +45,23 @@ pub(crate) enum ExpandedSubList {
     None,
     SmartTargets,
     SearchEngines,
+    Translation,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum TranslationPanelState {
+    #[default]
+    Idle,
+    Loading,
+    Ready {
+        translated_text: String,
+        provider_label: &'static str,
+        direction_badge: String,
+    },
+    Error(String),
+}
+
+pub(crate) const MAX_OPEN_ALL_TARGETS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ToolbarSnapshot {
@@ -56,15 +73,24 @@ pub(crate) struct ToolbarSnapshot {
     pub show_download_action: bool,
     pub show_inline_results: bool,
     pub persistent_actions: Vec<SelectionDotActionKind>,
+    pub custom_actions: Vec<CustomQuickActionEntry>,
     pub default_engine: Option<SearchEngineEntry>,
     pub enabled_engines: Vec<SearchEngineEntry>,
     pub dot_auto_hide_seconds: u8,
+    pub dot_size_px: u8,
+    pub translation: TranslationPanelState,
 }
 
 impl ToolbarSnapshot {
     pub(crate) fn primary_smart_target(&self) -> Option<&SmartTarget> {
         self.show_smart_actions
             .then(|| self.intelligence.targets.first())
+            .flatten()
+    }
+
+    pub(crate) fn primary_markdown_path(&self) -> Option<&str> {
+        self.show_smart_actions
+            .then(|| self.intelligence.markdown_paths.first().map(String::as_str))
             .flatten()
     }
 
@@ -88,7 +114,19 @@ impl ToolbarSnapshot {
             && self.enabled_engines.len() > 1
     }
 
-    pub(crate) fn measure_labels(&self) -> (Vec<String>, Vec<String>, bool) {
+    pub(crate) fn has_contextual_section(&self) -> bool {
+        self.primary_smart_target().is_some()
+            || self.primary_markdown_path().is_some()
+            || self.primary_download_url().is_some()
+            || !self.visible_inline_results().is_empty()
+    }
+
+    pub(crate) fn has_section_divider(&self) -> bool {
+        self.has_contextual_section()
+            && (!self.persistent_actions.is_empty() || !self.custom_actions.is_empty())
+    }
+
+    pub(crate) fn measure_labels(&self) -> (Vec<String>, Vec<String>, bool, bool) {
         let mut buttons = Vec::new();
         if let Some(primary) = self.primary_smart_target() {
             if self.intelligence.targets.len() > 1 {
@@ -101,22 +139,34 @@ impl ToolbarSnapshot {
                 buttons.push(primary.action_label.clone());
             }
         }
+        if self.primary_markdown_path().is_some() {
+            buttons.push("Markdown 阅读".into());
+        }
         if self.primary_download_url().is_some() {
             buttons.push("下载".into());
         }
         for action in &self.persistent_actions {
             buttons.push(match action {
                 SelectionDotActionKind::Search => "搜索".into(),
+                SelectionDotActionKind::Translate => "翻译".into(),
                 SelectionDotActionKind::Copy => "复制".into(),
                 SelectionDotActionKind::QuickLaunch => "快找".into(),
             });
+        }
+        for custom in &self.custom_actions {
+            buttons.push(custom.name.clone());
         }
         let pills = self
             .visible_inline_results()
             .iter()
             .map(|r| r.pill_label.clone())
             .collect();
-        (buttons, pills, self.has_multi_engine_switcher())
+        (
+            buttons,
+            pills,
+            self.has_multi_engine_switcher(),
+            self.has_section_divider(),
+        )
     }
 }
 
@@ -169,11 +219,13 @@ impl SelectionDotView {
 
     pub(crate) fn set_expanded(
         &mut self,
+        snapshot: ToolbarSnapshot,
         direction: ExpandDirection,
         sub_list: ExpandedSubList,
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        self.snapshot = Some(snapshot);
         self.stage = SurfaceStage::Expanded;
         self.direction = direction;
         self.sub_list = sub_list;
@@ -332,43 +384,41 @@ impl SelectionDotView {
         });
         let app = self.application.clone();
         let generation = self.snapshot.as_ref().map(|s| s.generation).unwrap_or(0);
+        let outer_size = self
+            .snapshot
+            .as_ref()
+            .map_or(nxtools_core::SELECTION_DOT_DEFAULT_SIZE_PX, |s| {
+                s.dot_size_px
+            }) as f32;
+        let base_dot = (outer_size * 0.30).clamp(5.0, 12.0);
+        let dot_size = if self.dot_hovered {
+            base_dot + 1.5
+        } else {
+            base_dot
+        };
         div()
             .id("selection-dot-trigger")
             .debug_selector(|| "selection-dot-trigger".into())
             .size_full()
-            .bg(transparent_black())
+            .bg(theme.surface)
             .flex()
             .items_center()
             .justify_center()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.on_dot_hover(*hovered, cx);
+                cx.notify();
             }))
             .on_click(move |_, _, cx| {
                 let app = app.clone();
                 cx.defer(move |cx| {
-                    let _ = app.update(cx, |app, cx| app.request_expand(generation, cx));
+                    let _ = app.update(cx, |app, cx| app.handle_dot_click(generation, cx));
                 });
             })
-            .child(
-                div()
-                    .size(px(20.0))
-                    .rounded_full()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(if has_smart {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(px(8.0)).rounded_full().bg(if has_smart {
-                        theme.accent
-                    } else {
-                        theme.text
-                    })),
-            )
+            .child(div().size(px(dot_size)).rounded_full().bg(if has_smart {
+                theme.accent
+            } else {
+                theme.text_secondary
+            }))
             .into_any_element()
     }
 
@@ -384,17 +434,18 @@ impl SelectionDotView {
         let generation = snapshot.generation;
         let app = self.application.clone();
 
-        let mut bar_items = div().flex().items_center().gap_1().min_w_0();
+        let mut bar_items = div().flex().items_center().min_w_0().w_full();
         bar_items = if horizontal {
-            bar_items.flex_row()
+            bar_items.flex_row().justify_center().gap(px(2.0))
+        } else if icon_only {
+            bar_items.flex_col().items_center().gap(px(1.0))
         } else {
-            bar_items.flex_col().items_stretch().w_full()
+            bar_items.flex_col().items_stretch().gap(px(1.0))
         };
 
         // 1. Inline result pills (arithmetic / currency / color / timestamp).
         for (idx, pill) in snapshot.visible_inline_results().iter().enumerate() {
             let copy_value = pill.copy_value.clone();
-            let tooltip_text = pill.tooltip.clone();
             let label = pill.pill_label.clone();
             let app_click = app.clone();
             let swatch = match pill.kind {
@@ -407,9 +458,11 @@ impl SelectionDotView {
             };
             let btn = Button::new(("selection-dot-inline", idx))
                 .debug_selector(move || format!("selection-dot-inline-{idx}"))
-                .small()
+                .xsmall()
+                .compact()
                 .outline()
-                .tooltip(tooltip_text)
+                .rounded(ButtonRounded::Small)
+                .accessibility_label(label.clone())
                 .on_click(move |_, _, cx| {
                     let app_click = app_click.clone();
                     let value = copy_value.clone();
@@ -427,7 +480,7 @@ impl SelectionDotView {
                         .when_some(swatch, |row, color| {
                             row.child(
                                 div()
-                                    .size(px(10.0))
+                                    .size(px(9.0))
                                     .rounded(px(2.0))
                                     .bg(color)
                                     .border_1()
@@ -456,14 +509,6 @@ impl SelectionDotView {
             } else {
                 primary.action_label.clone()
             };
-            let tooltip = if multi {
-                format!(
-                    "识别到 {} 个目标，点击展开选择",
-                    snapshot.intelligence.targets.len()
-                )
-            } else {
-                format!("{}：{}", primary.action_label, primary.display)
-            };
             let app_click = app.clone();
             let target_clone = primary.clone();
             let next_sub = if self.sub_list == ExpandedSubList::SmartTargets {
@@ -475,7 +520,6 @@ impl SelectionDotView {
                 "selection-dot-smart-open",
                 icon,
                 text_label,
-                tooltip,
                 icon_only,
                 horizontal,
                 move |_, _, cx| {
@@ -494,6 +538,28 @@ impl SelectionDotView {
             ));
         }
 
+        // 2b. Direct Markdown Reader button when a local .md/.markdown file is selected.
+        if let Some(md_path) = snapshot.primary_markdown_path() {
+            let path = md_path.to_owned();
+            let app_click = app.clone();
+            bar_items = bar_items.child(toolbar_action_button(
+                "selection-dot-markdown-open",
+                MaterialIcon::TextFields,
+                "Markdown 阅读".into(),
+                icon_only,
+                horizontal,
+                move |_, _, cx| {
+                    let app_click = app_click.clone();
+                    let path = path.clone();
+                    cx.defer(move |cx| {
+                        let _ = app_click.update(cx, |app, cx| {
+                            app.execute_open_markdown(generation, path, cx);
+                        });
+                    });
+                },
+            ));
+        }
+
         // 3. Contextual Download button.
         if let Some(download_url) = snapshot.primary_download_url() {
             let url = download_url.to_owned();
@@ -502,7 +568,6 @@ impl SelectionDotView {
                 "selection-dot-download",
                 MaterialIcon::Download,
                 "下载".into(),
-                "使用下载器打开新建下载".into(),
                 icon_only,
                 horizontal,
                 move |_, _, cx| {
@@ -517,22 +582,34 @@ impl SelectionDotView {
             ));
         }
 
+        if snapshot.has_section_divider() {
+            bar_items = bar_items.child(if horizontal {
+                div()
+                    .w(px(1.0))
+                    .h(px(12.0))
+                    .mx(px(1.0))
+                    .bg(theme.border)
+                    .into_any_element()
+            } else {
+                div()
+                    .h(px(1.0))
+                    .w_full()
+                    .my(px(1.0))
+                    .bg(theme.border)
+                    .into_any_element()
+            });
+        }
+
         // 4. Persistent configurable actions (Search [+ multi-engine switcher], Copy, QuickLaunch).
         for action in &snapshot.persistent_actions {
             match action {
                 SelectionDotActionKind::Search => {
-                    let default_name = snapshot
-                        .default_engine
-                        .as_ref()
-                        .map(|e| e.name.as_str())
-                        .unwrap_or("浏览器");
                     let app_click = app.clone();
                     let engine_id = snapshot.default_engine.as_ref().map(|e| e.id.clone());
-                    bar_items = bar_items.child(toolbar_action_button(
+                    let search_btn = toolbar_action_button(
                         "selection-dot-search",
                         MaterialIcon::Search,
                         "搜索".into(),
-                        format!("使用 {default_name} 搜索"),
                         icon_only,
                         horizontal,
                         move |_, _, cx| {
@@ -544,7 +621,7 @@ impl SelectionDotView {
                                 });
                             });
                         },
-                    ));
+                    );
                     if snapshot.has_multi_engine_switcher() {
                         let app_switch = app.clone();
                         let next_sub = if self.sub_list == ExpandedSubList::SearchEngines {
@@ -560,9 +637,10 @@ impl SelectionDotView {
                         let switch_btn = Button::new("selection-dot-engine-switcher")
                             .debug_selector(|| "selection-dot-engine-switcher".into())
                             .xsmall()
+                            .compact()
                             .ghost()
-                            .icon(Icon::new(chevron).size(px(14.0)))
-                            .tooltip("切换搜索引擎")
+                            .rounded(ButtonRounded::Small)
+                            .icon(Icon::new(chevron).size(px(12.0)))
                             .accessibility_label("切换搜索引擎")
                             .on_click(move |_, _, cx| {
                                 let app_switch = app_switch.clone();
@@ -572,12 +650,51 @@ impl SelectionDotView {
                                     });
                                 });
                             });
-                        bar_items = bar_items.child(if horizontal {
-                            switch_btn.into_any_element()
+                        if horizontal {
+                            bar_items = bar_items.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(search_btn)
+                                    .child(switch_btn.w(px(14.0))),
+                            );
+                        } else if icon_only {
+                            bar_items = bar_items
+                                .child(search_btn)
+                                .child(switch_btn.w(px(20.0)).h(px(14.0)));
                         } else {
-                            switch_btn.w_full().into_any_element()
-                        });
+                            bar_items = bar_items.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .w_full()
+                                    .child(div().flex_1().child(search_btn))
+                                    .child(switch_btn.w(px(16.0))),
+                            );
+                        }
+                    } else {
+                        bar_items = bar_items.child(search_btn);
                     }
+                }
+                SelectionDotActionKind::Translate => {
+                    let app_click = app.clone();
+                    bar_items = bar_items.child(toolbar_action_button(
+                        "selection-dot-translate",
+                        MaterialIcon::Language,
+                        "翻译".into(),
+                        icon_only,
+                        horizontal,
+                        move |_, _, cx| {
+                            let app_click = app_click.clone();
+                            cx.defer(move |cx| {
+                                let _ = app_click.update(cx, |app, cx| {
+                                    app.execute_translate(generation, cx);
+                                });
+                            });
+                        },
+                    ));
                 }
                 SelectionDotActionKind::Copy => {
                     let app_click = app.clone();
@@ -585,7 +702,6 @@ impl SelectionDotView {
                         "selection-dot-copy",
                         MaterialIcon::ContentCopy,
                         "复制".into(),
-                        "复制选中文本".into(),
                         icon_only,
                         horizontal,
                         move |_, _, cx| {
@@ -604,7 +720,6 @@ impl SelectionDotView {
                         "selection-dot-quick-launch",
                         MaterialIcon::ManageSearch,
                         "快找".into(),
-                        "在快找中搜索本地文件与应用".into(),
                         icon_only,
                         horizontal,
                         move |_, _, cx| {
@@ -620,6 +735,38 @@ impl SelectionDotView {
             }
         }
 
+        // 5. User-defined custom quick actions (%s URL template buttons).
+        for (idx, custom) in snapshot.custom_actions.iter().enumerate() {
+            let action_id = custom.id.clone();
+            let label = custom.name.clone();
+            let app_click = app.clone();
+            let mut btn = Button::new(("selection-dot-custom-action", idx))
+                .debug_selector(move || format!("selection-dot-custom-action-{idx}"))
+                .xsmall()
+                .compact()
+                .ghost()
+                .rounded(ButtonRounded::Small)
+                .icon(Icon::new(MaterialIcon::OpenInNew).size(px(ICON_GLYPH_SMALL)))
+                .accessibility_label(label.clone())
+                .on_click(move |_, _, cx| {
+                    let app_click = app_click.clone();
+                    let action_id = action_id.clone();
+                    cx.defer(move |cx| {
+                        let _ = app_click.update(cx, |app, cx| {
+                            app.execute_custom_action(generation, action_id, cx);
+                        });
+                    });
+                });
+            if !icon_only {
+                btn = btn.label(label);
+            }
+            bar_items = bar_items.child(if horizontal || icon_only {
+                btn.into_any_element()
+            } else {
+                btn.w_full().justify_start().into_any_element()
+            });
+        }
+
         let sub_panel = self.render_sub_list(snapshot, theme);
         let _ = window;
 
@@ -628,20 +775,17 @@ impl SelectionDotView {
             .debug_selector(|| "selection-dot-toolbar".into())
             .size_full()
             .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(RADIUS_FLOATING))
-            .p(px(4.0))
+            .p(px(3.0))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(2.0))
             .overflow_hidden()
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 this.on_toolbar_hover(*hovered, window, cx);
             }))
             .child(bar_items)
             .when_some(sub_panel, |root, panel| {
-                root.child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
+                root.child(div().h(px(1.0)).w_full().bg(theme.border))
                     .child(panel)
             })
             .into_any_element()
@@ -676,6 +820,9 @@ impl SelectionDotView {
                     list = list.child(
                         ListItem::new(("selection-dot-engine-item", idx))
                             .h(px(SUB_LIST_ROW_HEIGHT_DIP))
+                            .px(px(5.0))
+                            .py_0()
+                            .rounded(px(3.0))
                             .on_click(move |_, _, cx| {
                                 let app_click = app_click.clone();
                                 let engine_id = engine_id.clone();
@@ -689,11 +836,11 @@ impl SelectionDotView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .px_1()
+                                    .gap_1()
+                                    .min_w_0()
                                     .child(
                                         Icon::new(MaterialIcon::Search)
-                                            .size(px(14.0))
+                                            .size(px(12.0))
                                             .text_color(theme.text_secondary),
                                     )
                                     .child(Label::new(title).text_xs().truncate()),
@@ -711,17 +858,57 @@ impl SelectionDotView {
                     .overflow_y_scrollbar()
                     .flex()
                     .flex_col();
+                if snapshot.intelligence.targets.len() > 1 {
+                    let count = snapshot
+                        .intelligence
+                        .targets
+                        .len()
+                        .min(MAX_OPEN_ALL_TARGETS);
+                    let app_all = app.clone();
+                    list = list.child(
+                        ListItem::new("selection-dot-open-all")
+                            .debug_selector(|| "selection-dot-open-all".into())
+                            .h(px(SUB_LIST_ROW_HEIGHT_DIP))
+                            .px(px(5.0))
+                            .py_0()
+                            .rounded(px(3.0))
+                            .on_click(move |_, _, cx| {
+                                let app_all = app_all.clone();
+                                cx.defer(move |cx| {
+                                    let _ = app_all.update(cx, |app, cx| {
+                                        app.execute_open_all_smart_targets(generation, cx);
+                                    });
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(MaterialIcon::OpenInNew)
+                                            .size(px(12.0))
+                                            .text_color(theme.accent),
+                                    )
+                                    .child(
+                                        Label::new(format!("全部打开 ({count})"))
+                                            .text_xs()
+                                            .text_color(theme.accent),
+                                    ),
+                            ),
+                    );
+                }
                 for (idx, target) in snapshot.intelligence.targets.iter().enumerate() {
                     let target_clone = target.clone();
                     let app_click = app.clone();
                     let icon = smart_target_icon(&target.kind);
-                    let tooltip = target.display.clone();
                     list = list.child(
                         ListItem::new(("selection-dot-target-item", idx))
                             .h(px(SUB_LIST_ROW_HEIGHT_DIP))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip.clone()).build(window, cx)
-                            })
+                            .px(px(5.0))
+                            .py_0()
+                            .rounded(px(3.0))
                             .on_click(move |_, _, cx| {
                                 let app_click = app_click.clone();
                                 let target = target_clone.clone();
@@ -735,12 +922,11 @@ impl SelectionDotView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .px_1()
+                                    .gap_1()
                                     .min_w_0()
                                     .child(
                                         Icon::new(icon)
-                                            .size(px(14.0))
+                                            .size(px(12.0))
                                             .text_color(theme.text_secondary),
                                     )
                                     .child(
@@ -755,6 +941,216 @@ impl SelectionDotView {
                     );
                 }
                 Some(list.into_any_element())
+            }
+            ExpandedSubList::Translation => {
+                let app_close = app.clone();
+                let close_btn = Button::new("selection-dot-translate-close")
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .rounded(ButtonRounded::Small)
+                    .icon(Icon::new(MaterialIcon::Close).size(px(11.0)))
+                    .accessibility_label("收起译文")
+                    .on_click(move |_, _, cx| {
+                        let app_close = app_close.clone();
+                        cx.defer(move |cx| {
+                            let _ = app_close.update(cx, |app, cx| {
+                                app.toggle_sub_list(generation, ExpandedSubList::None, cx);
+                            });
+                        });
+                    });
+
+                let body: AnyElement = match &snapshot.translation {
+                    TranslationPanelState::Idle | TranslationPanelState::Loading => {
+                        let app_web = app.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px(px(4.0))
+                            .py(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(MaterialIcon::ProgressActivity)
+                                            .size(px(12.0))
+                                            .text_color(theme.text_secondary),
+                                    )
+                                    .child(
+                                        Label::new("正在翻译…")
+                                            .text_xs()
+                                            .text_color(theme.text_secondary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("selection-dot-translate-web-loading")
+                                            .xsmall()
+                                            .compact()
+                                            .ghost()
+                                            .label("网页翻译")
+                                            .on_click(move |_, _, cx| {
+                                                let app_web = app_web.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = app_web.update(cx, |app, cx| {
+                                                        app.execute_open_web_translate(
+                                                            generation, cx,
+                                                        );
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                    .child(close_btn),
+                            )
+                            .into_any_element()
+                    }
+                    TranslationPanelState::Ready {
+                        translated_text,
+                        provider_label,
+                        direction_badge,
+                    } => {
+                        let copy_text = translated_text.clone();
+                        let app_copy = app.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(format!("{direction_badge} · {provider_label}"))
+                                            .text_xs()
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("selection-dot-translate-copy")
+                                                    .debug_selector(|| {
+                                                        "selection-dot-translate-copy".into()
+                                                    })
+                                                    .xsmall()
+                                                    .compact()
+                                                    .outline()
+                                                    .rounded(ButtonRounded::Small)
+                                                    .icon(
+                                                        Icon::new(MaterialIcon::ContentCopy)
+                                                            .size(px(11.0)),
+                                                    )
+                                                    .label("复制译文")
+                                                    .on_click(move |_, _, cx| {
+                                                        let app_copy = app_copy.clone();
+                                                        let text = copy_text.clone();
+                                                        cx.defer(move |cx| {
+                                                            let _ =
+                                                                app_copy.update(cx, |app, cx| {
+                                                                    app.execute_copy_inline_result(
+                                                                        generation, text, cx,
+                                                                    );
+                                                                });
+                                                        });
+                                                    }),
+                                            )
+                                            .child(close_btn),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("selection-dot-translate-result")
+                                    .debug_selector(|| "selection-dot-translate-result".into())
+                                    .w_full()
+                                    .max_h(px(114.0))
+                                    .overflow_y_scrollbar()
+                                    .text_xs()
+                                    .text_color(theme.text)
+                                    .child(translated_text.clone()),
+                            )
+                            .into_any_element()
+                    }
+                    TranslationPanelState::Error(msg) => {
+                        let app_retry = app.clone();
+                        let app_web = app.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child(msg.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("selection-dot-translate-retry")
+                                            .xsmall()
+                                            .compact()
+                                            .outline()
+                                            .label("重试")
+                                            .on_click(move |_, _, cx| {
+                                                let app_retry = app_retry.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = app_retry.update(cx, |app, cx| {
+                                                        app.execute_translate(generation, cx);
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("selection-dot-translate-web")
+                                            .xsmall()
+                                            .compact()
+                                            .outline()
+                                            .label("网页翻译")
+                                            .on_click(move |_, _, cx| {
+                                                let app_web = app_web.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = app_web.update(cx, |app, cx| {
+                                                        app.execute_open_web_translate(
+                                                            generation, cx,
+                                                        );
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                    .child(close_btn),
+                            )
+                            .into_any_element()
+                    }
+                };
+
+                Some(
+                    div()
+                        .id("selection-dot-translation-panel")
+                        .debug_selector(|| "selection-dot-translation-panel".into())
+                        .w_full()
+                        .child(body)
+                        .into_any_element(),
+                )
             }
         }
     }
@@ -786,28 +1182,27 @@ impl Render for SelectionDotView {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn toolbar_action_button(
     id: &'static str,
     icon: MaterialIcon,
     label: String,
-    tooltip: String,
     icon_only: bool,
     horizontal: bool,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     let mut btn = Button::new(SharedString::from(id))
         .debug_selector(move || id.into())
-        .small()
+        .xsmall()
+        .compact()
         .ghost()
-        .icon(Icon::new(icon).size(px(15.0)))
+        .rounded(ButtonRounded::Small)
+        .icon(Icon::new(icon).size(px(ICON_GLYPH_SMALL)))
         .accessibility_label(label.clone())
-        .tooltip(tooltip)
         .on_click(on_click);
     if !icon_only {
         btn = btn.label(label);
     }
-    if horizontal {
+    if horizontal || icon_only {
         btn.into_any_element()
     } else {
         btn.w_full().justify_start().into_any_element()

@@ -362,6 +362,7 @@ fn make_request(
         referrer: None,
         source_page: None,
         certificate_policy: DownloadCertificatePolicy::Strict,
+        route_override: Default::default(),
         connection_limit: Some(2),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,

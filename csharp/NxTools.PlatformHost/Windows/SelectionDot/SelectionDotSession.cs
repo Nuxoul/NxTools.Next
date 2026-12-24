@@ -121,12 +121,17 @@ internal sealed class SelectionDotSession : IAsyncDisposable
 
     private WindowsCommandResult HandleConfigure(SelectionDotConfigureRequest request)
     {
-        _monitor.Configure(request);
-        if (!request.Enabled)
+        lock (_surfaceGate)
         {
-            HideVisibleSurfaceIfAny();
+            if (Volatile.Read(ref _stopped) != 0)
+                return new WindowsCommandResult(false, "session_stopped");
+            _monitor.Configure(request);
+            if (!request.Enabled)
+            {
+                HideVisibleSurfaceLocked();
+            }
+            return new WindowsCommandResult(true);
         }
-        return new WindowsCommandResult(true);
     }
 
     private WindowsCommandResult HandlePrepareSurface(SelectionDotSurfaceRequest request)
@@ -167,6 +172,16 @@ internal sealed class SelectionDotSession : IAsyncDisposable
             if (_visibleWindowHandle == request.WindowHandle)
                 _visibleWindowHandle = 0;
             return result;
+        }
+    }
+
+    private void HideVisibleSurfaceLocked()
+    {
+        var hwnd = _visibleWindowHandle;
+        _visibleWindowHandle = 0;
+        if (hwnd != 0)
+        {
+            _ = _hideSurface(hwnd);
         }
     }
 

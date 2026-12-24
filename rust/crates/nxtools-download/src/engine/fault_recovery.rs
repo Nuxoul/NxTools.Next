@@ -161,6 +161,7 @@ fn request(root: &Path, port: u16, name: &str, width: u16) -> DownloadRequest {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(width),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,

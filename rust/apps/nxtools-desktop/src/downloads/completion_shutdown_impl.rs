@@ -67,7 +67,8 @@ impl DownloadApplication {
             queued_feedback = true;
         }
         if let Some(snapshot) = &completion_snapshot {
-            self.completion_actions.settle_completion_members(snapshot);
+            self.completion_actions
+                .settle_completion_members(snapshot, &self.notified_terminal_states);
         }
         self.evaluate_shutdown_snapshot(completion_snapshot.as_ref(), cx);
         if (queued_feedback
@@ -143,7 +144,9 @@ impl DownloadApplication {
                 for directory in batch.directories {
                     let key = directory.to_string_lossy().to_ascii_lowercase();
                     if seen_directories.insert(key) {
-                        if merged.directories.len() < crate::completion_actions::MAX_REVEALED_DIRECTORIES {
+                        if merged.directories.len()
+                            < crate::completion_actions::MAX_REVEALED_DIRECTORIES
+                        {
                             merged.directories.push(directory);
                         } else {
                             merged.suppressed_directory_count += 1;

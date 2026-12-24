@@ -16,6 +16,7 @@ const CONTENT_MESSAGE_TYPES = new Set([
   "content_send_latest_resource",
   "content_get_resource_choices",
   "page_download_media",
+  "page_download_subtitles",
   "drop_target_download"
 ]);
 
@@ -241,6 +242,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return {
         ok: true,
         choices,
+        pageThumbnail: pageThumbnailByTab.get(tabId) || "",
         excludedUrls: excludedLocalResourceUrls(tabId, message.localCandidates)
       };
     })().then(sendResponse, (error) => {
@@ -258,6 +260,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         ok: false,
         message: error instanceof Error ? error.message : "发送当前媒体失败"
+      });
+    });
+    return true;
+  }
+
+  if (message.type === "page_download_subtitles") {
+    void (async () => {
+      await ensurePersistentResourcesLoaded();
+      const tabId = sender.tab?.id || 0;
+      if (tabId <= 0) {
+        return { ok: false, message: "缺少当前标签页上下文" };
+      }
+      const rawIds = Array.isArray(message.resourceIds) ? message.resourceIds.slice(0, 32) : [];
+      const rawUrls = Array.isArray(message.urls) ? message.urls.slice(0, 32) : [];
+      const resolvedIds = [];
+      const seen = new Set();
+      const admitResource = (resource) => {
+        if (!resource || resource.tabId !== tabId || seen.has(resource.id)) return;
+        if (describeResource(resource).kind !== "subtitle") return;
+        seen.add(resource.id);
+        resolvedIds.push(resource.id);
+      };
+      for (const id of rawIds) {
+        admitResource(resourcesById.get(String(id || "")));
+      }
+      for (const rawUrl of rawUrls) {
+        const matched = findResourceByUrl(String(rawUrl || ""), tabId);
+        admitResource(matched);
+      }
+      if (resolvedIds.length === 0) {
+        return { ok: false, message: "当前页面没有可发送的外挂字幕资源" };
+      }
+      return sendResourcesBatch(resolvedIds);
+    })().then(sendResponse, (error) => {
+      sendResponse({
+        ok: false,
+        message: error instanceof Error ? error.message : "发送字幕失败"
       });
     });
     return true;

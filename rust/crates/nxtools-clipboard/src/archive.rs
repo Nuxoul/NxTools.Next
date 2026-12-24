@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -10,20 +10,47 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{
-    CaptureOutcome, CaptureSource, ClipboardHistory, ClipboardHistoryError, ClipboardNativeFormat,
-    FilesCapture, ImageCapture, TextCapture,
+    CaptureOutcome, CaptureSource, ClipboardHistory, ClipboardHistoryError, ClipboardKind,
+    ClipboardNativeFormat, ClipboardPageCursor, HistoryPayload, RestoreMetadata,
 };
 
 const ARCHIVE_VERSION: u32 = 1;
-const MAX_ARCHIVE_ITEMS: usize = 100_000;
-const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_TOTAL_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
+const EXPORT_PAGE_SIZE: usize = 32;
+
+#[derive(Clone, Copy)]
+struct ArchiveLimits {
+    items: usize,
+    manifest_bytes: u64,
+    asset_bytes: u64,
+    total_asset_bytes: u64,
+}
+
+const LIMITS: ArchiveLimits = ArchiveLimits {
+    items: 100_000,
+    manifest_bytes: 32 * 1024 * 1024,
+    asset_bytes: 128 * 1024 * 1024,
+    total_asset_bytes: 1024 * 1024 * 1024,
+};
+
+impl ArchiveLimits {
+    fn charge_asset(self, total: &mut u64, bytes: u64) -> Result<(), ClipboardArchiveError> {
+        if bytes > self.asset_bytes {
+            return Err(ClipboardArchiveError::AssetTooLarge);
+        }
+        *total += bytes;
+        if *total > self.total_asset_bytes {
+            return Err(ClipboardArchiveError::AssetsTooLarge);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardArchiveExportReport {
     pub item_count: usize,
     pub asset_count: usize,
+    /// Records whose referenced source icon was unavailable, not records without an icon.
+    pub omitted_icons: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +73,21 @@ pub enum ClipboardArchiveError {
     Json(#[from] serde_json::Error),
     #[error("unsupported clipboard archive: {0}")]
     Invalid(String),
+    #[error("历史记录超过 100,000 条，请减少记录后重试。")]
+    TooManyItems,
+    #[error("未压缩的历史清单超过 32 MiB，请减少记录或超长文本后重试。")]
+    ManifestTooLarge,
+    #[error("单个资源超过 128 MiB，请检查大图片或原始格式文件后重试。")]
+    AssetTooLarge,
+    #[error("去重后的资源超过 1 GiB，请减少大文件后重试。")]
+    AssetsTooLarge,
+    #[error(
+        "缺少 {images} 条记录的图片原件、{native_formats} 个原始格式文件。请恢复文件后重试，原备份未更改。"
+    )]
+    MissingAssets {
+        images: usize,
+        native_formats: usize,
+    },
     #[error(
         "archive import partially applied ({inserted} inserted, {updated} updated, {skipped} skipped): {reason}"
     )]
@@ -58,9 +100,17 @@ pub enum ClipboardArchiveError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct ArchiveTag {
+    name: String,
+    color: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct ArchiveManifest {
     version: u32,
     items: Vec<ArchiveItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<ArchiveTag>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,9 +123,15 @@ struct ArchiveItem {
     file_paths: Vec<String>,
     source: ArchiveSource,
     captured_at_unix_ms: i64,
+    #[serde(default)]
+    last_used_at_unix_ms: Option<i64>,
     is_favorite: bool,
     is_pinned: bool,
     formats: Vec<ArchiveFormat>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tag_names: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,7 +152,7 @@ struct ArchiveFormat {
     sort_order: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AssetKind {
     Image,
     Icon,
@@ -125,126 +181,269 @@ pub(crate) fn export_archive(
     history: &ClipboardHistory,
     destination: &Path,
 ) -> Result<ClipboardArchiveExportReport, ClipboardArchiveError> {
+    export_with_limits(history, destination, LIMITS)
+}
+
+fn export_with_limits(
+    history: &ClipboardHistory,
+    destination: &Path,
+    limits: ArchiveLimits,
+) -> Result<ClipboardArchiveExportReport, ClipboardArchiveError> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
     let temporary = destination.with_extension(format!("nxtclip-{}.tmp", uuid::Uuid::new_v4()));
-    let result = export_archive_to(history, &temporary);
-    if let Err(error) = result {
+    let output = File::create_new(&temporary)?;
+    let result = export_archive_to(history, output, limits).and_then(|report| {
+        fs::rename(&temporary, destination)?;
+        Ok(report)
+    });
+    if result.is_err() {
         let _ = fs::remove_file(&temporary);
-        return Err(error);
     }
-    if destination.exists() {
-        fs::remove_file(destination)?;
-    }
-    fs::rename(&temporary, destination)?;
     result
+}
+
+// ZIP entries cannot be interleaved. Keep serialized JSON, not the history rows,
+// while streaming assets. Stop even a single heavily escaped string at the limit.
+struct ManifestBuffer {
+    bytes: Vec<u8>,
+    limit: u64,
+}
+
+impl Write for ManifestBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() as u64 + bytes.len() as u64 > self.limit {
+            return Err(std::io::Error::other("manifest limit exceeded"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn export_archive_to(
     history: &ClipboardHistory,
-    destination: &Path,
+    output: File,
+    limits: ArchiveLimits,
 ) -> Result<ClipboardArchiveExportReport, ClipboardArchiveError> {
-    let output = File::create(destination)?;
-    let mut archive = ZipWriter::new(output);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let mut written_entries = HashSet::new();
-    let mut manifest_items = Vec::new();
-
-    for item in history.recent(MAX_ARCHIVE_ITEMS)? {
-        let image_entry = add_asset(
-            &mut archive,
-            &mut written_entries,
-            &item.image_path,
-            AssetKind::Image,
-            options,
-        )?;
-        let icon_entry = add_asset(
-            &mut archive,
-            &mut written_entries,
-            &item.source.process_icon_path,
-            AssetKind::Icon,
-            options,
-        )?;
-        let mut formats = Vec::new();
-        for format in history.native_formats(item.id)? {
-            let Some(data_entry) = add_asset(
-                &mut archive,
-                &mut written_entries,
-                &format.data_path,
-                AssetKind::NativeFormat,
-                options,
-            )?
-            else {
+    let snapshot = history
+        .connection
+        .unchecked_transaction()
+        .map_err(ClipboardHistoryError::from)?;
+    let total = history.counts()?.total;
+    if total > limits.items {
+        return Err(ClipboardArchiveError::TooManyItems);
+    }
+    let mut assets = ExportAssets {
+        archive: ZipWriter::new(output),
+        options: SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        limits,
+        total_bytes: 0,
+        paths: HashMap::new(),
+        entries: HashSet::new(),
+    };
+    let mut manifest = ManifestBuffer {
+        bytes: format!(r#"{{"version":{ARCHIVE_VERSION},"items":["#).into_bytes(),
+        limit: limits.manifest_bytes,
+    };
+    let mut cursor = None;
+    let mut item_count = 0;
+    let mut omitted_icons = 0;
+    let mut missing_images = 0;
+    let mut missing_formats = 0;
+    for _ in (0..total).step_by(EXPORT_PAGE_SIZE) {
+        let items = history.archive_page(cursor, EXPORT_PAGE_SIZE)?;
+        cursor = items.last().map(ClipboardPageCursor::from);
+        let mut grouped = history.native_formats_for_page(&items)?;
+        let item_ids: Vec<i64> = items.iter().map(|i| i.id).collect();
+        let mut item_tags_map = history.item_tags_for_ids(&item_ids)?;
+        let mut item_notes_map = history.item_notes_for_ids(&item_ids)?;
+        for item in items {
+            let image_entry = assets.add(item.image_path, AssetKind::Image)?;
+            if item.kind == ClipboardKind::Image && image_entry.is_none() {
+                missing_images += 1;
+            }
+            let icon_path = item.source.process_icon_path;
+            let has_icon = !icon_path.is_empty();
+            let icon_entry = assets.add(icon_path, AssetKind::Icon)?;
+            if has_icon && icon_entry.is_none() {
+                omitted_icons += 1;
+            }
+            let mut formats = Vec::new();
+            for format in grouped.remove(&item.id).unwrap_or_default() {
+                let Some(data_entry) = assets.add(format.data_path, AssetKind::NativeFormat)?
+                else {
+                    missing_formats += 1;
+                    continue;
+                };
+                formats.push(ArchiveFormat {
+                    format_id: format.format_id,
+                    format_name: format.format_name,
+                    data_entry,
+                    size_bytes: format.size_bytes,
+                    sort_order: format.sort_order,
+                });
+            }
+            if missing_images != 0 || missing_formats != 0 {
                 continue;
+            }
+            let entry = ArchiveItem {
+                kind: item.kind.as_str().into(),
+                text: item.text,
+                image_entry,
+                image_width: item.image_width,
+                image_height: item.image_height,
+                file_paths: item.file_paths,
+                source: ArchiveSource {
+                    window_handle: item.source.window_handle,
+                    process_id: item.source.process_id,
+                    process_name: item.source.process_name,
+                    icon_entry,
+                    window_title: item.source.window_title,
+                },
+                captured_at_unix_ms: item.captured_at_unix_ms,
+                last_used_at_unix_ms: Some(item.last_used_at_unix_ms),
+                is_favorite: item.is_favorite,
+                is_pinned: item.is_pinned,
+                formats,
+                note: item_notes_map.remove(&item.id).unwrap_or_default(),
+                tag_names: item_tags_map
+                    .remove(&item.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|tag| tag.name)
+                    .collect(),
             };
-            formats.push(ArchiveFormat {
-                format_id: format.format_id,
-                format_name: format.format_name,
-                data_entry,
-                size_bytes: format.size_bytes,
-                sort_order: format.sort_order,
-            });
+            if !importable(&entry) {
+                return Err(ClipboardArchiveError::Invalid(
+                    "历史记录缺少可恢复的内容".into(),
+                ));
+            }
+            if item_count != 0 {
+                manifest
+                    .write_all(b",")
+                    .map_err(|_| ClipboardArchiveError::ManifestTooLarge)?;
+            }
+            serde_json::to_writer(&mut manifest, &entry).map_err(|error| {
+                if error.is_io() {
+                    ClipboardArchiveError::ManifestTooLarge
+                } else {
+                    ClipboardArchiveError::Json(error)
+                }
+            })?;
+            item_count += 1;
         }
-        manifest_items.push(ArchiveItem {
-            kind: item.kind.as_str().into(),
-            text: item.text,
-            image_entry,
-            image_width: item.image_width,
-            image_height: item.image_height,
-            file_paths: item.file_paths,
-            source: ArchiveSource {
-                window_handle: item.source.window_handle,
-                process_id: item.source.process_id,
-                process_name: item.source.process_name,
-                icon_entry,
-                window_title: item.source.window_title,
-            },
-            captured_at_unix_ms: item.captured_at_unix_ms,
-            is_favorite: item.is_favorite,
-            is_pinned: item.is_pinned,
-            formats,
+    }
+    let archive_tags: Vec<ArchiveTag> = history
+        .tags()?
+        .into_iter()
+        .map(|tag| ArchiveTag {
+            name: tag.name,
+            color: tag.color,
+        })
+        .collect();
+    snapshot.commit().map_err(ClipboardHistoryError::from)?;
+    if missing_images != 0 || missing_formats != 0 {
+        return Err(ClipboardArchiveError::MissingAssets {
+            images: missing_images,
+            native_formats: missing_formats,
         });
     }
-
-    archive.start_file("manifest.json", options)?;
-    serde_json::to_writer(
-        &mut archive,
-        &ArchiveManifest {
-            version: ARCHIVE_VERSION,
-            items: manifest_items,
-        },
-    )?;
-    let output = archive.finish()?;
+    if item_count != total {
+        return Err(ClipboardArchiveError::Invalid(
+            "历史记录读取不完整，请重试".into(),
+        ));
+    }
+    if archive_tags.is_empty() {
+        manifest
+            .write_all(b"]}")
+            .map_err(|_| ClipboardArchiveError::ManifestTooLarge)?;
+    } else {
+        manifest
+            .write_all(b"],\"tags\":")
+            .map_err(|_| ClipboardArchiveError::ManifestTooLarge)?;
+        serde_json::to_writer(&mut manifest, &archive_tags).map_err(|error| {
+            if error.is_io() {
+                ClipboardArchiveError::ManifestTooLarge
+            } else {
+                ClipboardArchiveError::Json(error)
+            }
+        })?;
+        manifest
+            .write_all(b"}")
+            .map_err(|_| ClipboardArchiveError::ManifestTooLarge)?;
+    }
+    assets.archive.start_file("manifest.json", assets.options)?;
+    assets.archive.write_all(&manifest.bytes)?;
+    let output = assets.archive.finish()?;
     output.sync_all()?;
+    drop(output);
     Ok(ClipboardArchiveExportReport {
-        item_count: history.counts()?.total.min(MAX_ARCHIVE_ITEMS),
-        asset_count: written_entries.len(),
+        item_count,
+        asset_count: assets.entries.len(),
+        omitted_icons,
     })
 }
 
-fn add_asset(
-    archive: &mut ZipWriter<File>,
-    written_entries: &mut HashSet<String>,
-    source: &str,
-    kind: AssetKind,
+struct ExportAssets {
+    archive: ZipWriter<File>,
     options: SimpleFileOptions,
-) -> Result<Option<String>, ClipboardArchiveError> {
-    if source.is_empty() || !Path::new(source).is_file() {
-        return Ok(None);
+    limits: ArchiveLimits,
+    total_bytes: u64,
+    paths: HashMap<(AssetKind, String), Option<String>>,
+    entries: HashSet<String>,
+}
+
+impl ExportAssets {
+    fn add(
+        &mut self,
+        source: String,
+        kind: AssetKind,
+    ) -> Result<Option<String>, ClipboardArchiveError> {
+        if source.is_empty() {
+            return Ok(None);
+        }
+        let key = (kind, source);
+        if let Some(entry) = self.paths.get(&key) {
+            return Ok(entry.clone());
+        }
+        let path = Path::new(&key.1);
+        if !path.is_file() {
+            self.paths.insert(key, None);
+            return Ok(None);
+        }
+        let mut input = File::open(path)?;
+        let size = input.metadata()?.len();
+        if size > self.limits.asset_bytes {
+            return Err(ClipboardArchiveError::AssetTooLarge);
+        }
+        if size == 0 && kind != AssetKind::NativeFormat {
+            self.paths.insert(key, None);
+            return Ok(None);
+        }
+        let digest = file_digest(&mut Read::by_ref(&mut input).take(size + 1))?;
+        let entry = format!(
+            "{}/{}",
+            kind.archive_directory(),
+            archive_file_name(kind, &digest)
+        );
+        if self.entries.insert(entry.clone()) {
+            self.limits.charge_asset(&mut self.total_bytes, size)?;
+            self.archive.start_file(&entry, self.options)?;
+            input.rewind()?;
+            if std::io::copy(&mut input.take(size + 1), &mut self.archive)? != size {
+                return Err(ClipboardArchiveError::Invalid(
+                    "资源大小已变化，请重试".into(),
+                ));
+            }
+        }
+        self.paths.insert(key, Some(entry.clone()));
+        Ok(Some(entry))
     }
-    let digest = file_digest(Path::new(source))?;
-    let entry_name = format!(
-        "{}/{}",
-        kind.archive_directory(),
-        archive_file_name(kind, &digest)
-    );
-    if written_entries.insert(entry_name.clone()) {
-        archive.start_file(&entry_name, options)?;
-        let mut input = File::open(source)?;
-        std::io::copy(&mut input, archive)?;
-    }
-    Ok(Some(entry_name))
 }
 
 fn archive_file_name(kind: AssetKind, digest: &str) -> String {
@@ -276,21 +475,27 @@ pub(crate) fn import_archive(
     archive_path: &Path,
     asset_root: &Path,
 ) -> Result<ClipboardArchiveImportReport, ClipboardArchiveError> {
+    import_with_limits(history, archive_path, asset_root, LIMITS)
+}
+
+fn import_with_limits(
+    history: &mut ClipboardHistory,
+    archive_path: &Path,
+    asset_root: &Path,
+    limits: ArchiveLimits,
+) -> Result<ClipboardArchiveImportReport, ClipboardArchiveError> {
     fs::create_dir_all(asset_root.join("native-formats"))?;
     let input = File::open(archive_path)?;
     let mut archive = ZipArchive::new(input)?;
-    let manifest = read_manifest(&mut archive)?;
+    let manifest = read_manifest(&mut archive, limits)?;
     if manifest.version != ARCHIVE_VERSION {
         return Err(ClipboardArchiveError::Invalid(format!(
             "manifest version {} is not supported",
             manifest.version
         )));
     }
-    if manifest.items.len() > MAX_ARCHIVE_ITEMS {
-        return Err(ClipboardArchiveError::Invalid(format!(
-            "manifest contains too many items: {}",
-            manifest.items.len()
-        )));
+    if manifest.items.len() > limits.items {
+        return Err(ClipboardArchiveError::TooManyItems);
     }
 
     let mut owned = ImportAssets {
@@ -299,7 +504,6 @@ pub(crate) fn import_archive(
     };
     let mut extracted = HashMap::new();
     let mut total_asset_bytes = 0_u64;
-    let mut assets_written = 0;
     // Validate and materialize every asset referenced by an importable row before
     // any row can commit. Malformed/skipped rows never create orphan assets.
     for item in &manifest.items {
@@ -332,7 +536,7 @@ pub(crate) fn import_archive(
                 kind,
                 asset_root,
                 &mut total_asset_bytes,
-                &mut assets_written,
+                limits,
                 &mut owned.new_paths,
             )?;
             extracted.insert(key, path);
@@ -342,7 +546,15 @@ pub(crate) fn import_archive(
     // only resources proven unreferenced may be removed.
 
     let mut report = ClipboardArchiveImportReport::default();
+    let tag_colors: HashMap<String, String> = manifest
+        .tags
+        .iter()
+        .map(|t| (t.name.to_ascii_lowercase(), t.color.clone()))
+        .collect();
     let imported = (|| -> Result<(), ClipboardArchiveError> {
+        for tag in &manifest.tags {
+            let _ = history.ensure_tag_by_name(&tag.name, &tag.color, 0);
+        }
         for item in manifest.items {
             if !importable(&item) {
                 report.skipped += 1;
@@ -377,60 +589,81 @@ pub(crate) fn import_archive(
                 process_icon_path: icon_path,
                 window_title: item.source.window_title,
             };
-            let outcome = match item.kind.as_str() {
-                "text" if !item.text.is_empty() => history.capture(TextCapture {
-                    text: item.text,
-                    native_formats: formats,
-                    source,
-                    captured_at_unix_ms: item.captured_at_unix_ms,
-                })?,
-                "image" if !image_path.is_empty() => history.capture_image(ImageCapture {
-                    image_path,
+            let payload = match item.kind.as_str() {
+                "text" => HistoryPayload::Text(item.text),
+                "image" => HistoryPayload::Image {
+                    path: image_path,
                     width: item.image_width,
                     height: item.image_height,
-                    native_formats: formats,
-                    source,
-                    captured_at_unix_ms: item.captured_at_unix_ms,
-                })?,
-                "files" if !item.file_paths.is_empty() => history.capture_files(FilesCapture {
-                    paths: item.file_paths,
-                    native_formats: formats,
-                    source,
-                    captured_at_unix_ms: item.captured_at_unix_ms,
-                })?,
-                _ => {
-                    report.skipped += 1;
-                    continue;
-                }
+                },
+                "files" => HistoryPayload::Files(item.file_paths),
+                _ => unreachable!("only importable rows reach persistence"),
             };
-            let imported = match &outcome {
-                CaptureOutcome::Inserted(item) => {
+            let outcome = history.persist_payload(
+                payload,
+                formats,
+                source,
+                item.captured_at_unix_ms,
+                Some(RestoreMetadata {
+                    last_used_at_unix_ms: item
+                        .last_used_at_unix_ms
+                        .unwrap_or(item.captured_at_unix_ms),
+                    is_favorite: item.is_favorite,
+                    is_pinned: item.is_pinned,
+                }),
+            )?;
+            let item_note = item.note;
+            let item_tag_names = item.tag_names;
+            let restored_id = match outcome {
+                CaptureOutcome::Inserted(saved) => {
                     report.inserted += 1;
-                    item
+                    Some(saved.id)
                 }
-                CaptureOutcome::Updated(item) => {
+                CaptureOutcome::Updated(saved) => {
                     report.updated += 1;
-                    item
+                    Some(saved.id)
                 }
                 CaptureOutcome::IgnoredEmpty => {
                     report.skipped += 1;
-                    continue;
+                    None
                 }
             };
-            if item.is_favorite {
-                history.set_favorite(imported.id, true)?;
-            }
-            if item.is_pinned {
-                history.set_pinned(imported.id, true)?;
+            if let Some(item_id) = restored_id {
+                if !item_note.trim().is_empty()
+                    && history
+                        .item_note(item_id)
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                {
+                    let _ = history.set_item_note(item_id, &item_note);
+                }
+                if !item_tag_names.is_empty() {
+                    let mut tag_ids = Vec::with_capacity(item_tag_names.len());
+                    for name in &item_tag_names {
+                        let color = tag_colors
+                            .get(&name.to_ascii_lowercase())
+                            .map(String::as_str)
+                            .unwrap_or(crate::DEFAULT_TAG_COLOR);
+                        if let Ok(tag) = history.ensure_tag_by_name(name, color, 0) {
+                            tag_ids.push(tag.id);
+                        }
+                    }
+                    for tag_id in &tag_ids {
+                        let _ = history.batch_add_tag(&[item_id], tag_id, 0);
+                    }
+                }
             }
         }
         Ok(())
     })();
+    let mut assets_written = owned.new_paths.len();
     match history.referenced_asset_paths() {
         Ok(referenced) => {
             owned
                 .new_paths
                 .retain(|path| !referenced.contains(&path.to_string_lossy().into_owned()));
+            assets_written -= owned.new_paths.len();
             // Drop removes only this attempt's unreferenced new resources.
         }
         Err(_) => {
@@ -459,15 +692,21 @@ fn importable(item: &ArchiveItem) -> bool {
     }
 }
 
-fn read_manifest(archive: &mut ZipArchive<File>) -> Result<ArchiveManifest, ClipboardArchiveError> {
-    let mut entry = archive.by_name("manifest.json")?;
-    if entry.size() > MAX_MANIFEST_BYTES {
-        return Err(ClipboardArchiveError::Invalid(
-            "manifest.json exceeds the size limit".into(),
-        ));
+fn read_manifest(
+    archive: &mut ZipArchive<File>,
+    limits: ArchiveLimits,
+) -> Result<ArchiveManifest, ClipboardArchiveError> {
+    let entry = archive.by_name("manifest.json")?;
+    if entry.size() > limits.manifest_bytes {
+        return Err(ClipboardArchiveError::ManifestTooLarge);
     }
     let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut bytes)?;
+    entry
+        .take(limits.manifest_bytes + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limits.manifest_bytes {
+        return Err(ClipboardArchiveError::ManifestTooLarge);
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -477,26 +716,21 @@ fn extract_asset(
     kind: AssetKind,
     asset_root: &Path,
     total_asset_bytes: &mut u64,
-    assets_written: &mut usize,
+    limits: ArchiveLimits,
     new_paths: &mut Vec<PathBuf>,
 ) -> Result<String, ClipboardArchiveError> {
     validate_entry_name(entry_name, kind.archive_directory())?;
     let mut entry = archive.by_name(entry_name)?;
-    if !entry.is_file() || entry.size() > MAX_ASSET_BYTES {
-        return Err(ClipboardArchiveError::Invalid(format!(
-            "asset entry is not a bounded file: {entry_name}"
-        )));
+    if !entry.is_file() {
+        return Err(ClipboardArchiveError::Invalid("asset is not a file".into()));
     }
-    *total_asset_bytes = total_asset_bytes.saturating_add(entry.size());
-    if *total_asset_bytes > MAX_TOTAL_ASSET_BYTES {
-        return Err(ClipboardArchiveError::Invalid(
-            "archive assets exceed the total size limit".into(),
-        ));
-    }
+    let size = entry.size();
+    limits.charge_asset(total_asset_bytes, size)?;
 
     let temporary = asset_root.join(format!(".import-{}.tmp", uuid::Uuid::new_v4()));
+    let mut output = File::create_new(&temporary)?;
     let written = (|| -> Result<PathBuf, ClipboardArchiveError> {
-        let mut output = File::create(&temporary)?;
+        let mut bytes = 0_u64;
         let mut hasher = Sha256::new();
         let mut buffer = [0_u8; 64 * 1024];
         loop {
@@ -504,8 +738,17 @@ fn extract_asset(
             if read == 0 {
                 break;
             }
+            bytes += read as u64;
+            if bytes > size {
+                return Err(ClipboardArchiveError::Invalid(
+                    "asset exceeds declared size".into(),
+                ));
+            }
             output.write_all(&buffer[..read])?;
             hasher.update(&buffer[..read]);
+        }
+        if bytes != size {
+            return Err(ClipboardArchiveError::Invalid("incomplete asset".into()));
         }
         output.sync_all()?;
         drop(output);
@@ -519,7 +762,6 @@ fn extract_asset(
         } else {
             fs::rename(&temporary, &destination)?;
             new_paths.push(destination.clone());
-            *assets_written += 1;
         }
         Ok(destination)
     })();
@@ -551,8 +793,7 @@ fn validate_entry_name(
     Ok(())
 }
 
-fn file_digest(path: &Path) -> Result<String, std::io::Error> {
-    let mut input = File::open(path)?;
+fn file_digest(input: &mut impl Read) -> Result<String, std::io::Error> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -564,3 +805,6 @@ fn file_digest(path: &Path) -> Result<String, std::io::Error> {
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
+
+#[cfg(test)]
+mod tests;

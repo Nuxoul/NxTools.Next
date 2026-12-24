@@ -6,13 +6,24 @@ using NxTools.PlatformHost.Diagnostics;
 
 namespace NxTools.PlatformHost.Windows.SelectionDot;
 
+internal enum PointerCursorClass
+{
+    UnknownOrCustom = 0,
+    IBeam = 1,
+    ArrowOrHand = 2,
+    NonSelectableDrag = 3
+}
+
 internal readonly record struct SelectionGestureCandidate(
     Guid CorrelationId,
     int StartX,
     int StartY,
     int EndX,
     int EndY,
-    bool IsDoubleClick);
+    bool IsDoubleClick,
+    bool HasTextSelectionCursor = true,
+    bool IsKeyboardSummon = false,
+    bool WaitForModifierRelease = false);
 
 /// <summary>
 /// Pure deterministic gesture/dismiss state machine exercised inside both unit
@@ -21,12 +32,17 @@ internal readonly record struct SelectionGestureCandidate(
 internal sealed class SelectionDotTriggerStateMachine
 {
     private const long MaxDragDurationMs = 15_000;
-    private const int DefaultDragThresholdPx = 8;
+    private const int DefaultDragThresholdPx = 6;
+    private const long CursorSampleIntervalMs = 16;
 
     private bool _pointerDown;
     private int _downX;
     private int _downY;
     private long _downTickMs;
+    private bool _sawIBeam;
+    private bool _sawForbiddenCursor;
+    private bool _sawRequiredModifier;
+    private long _lastCursorSampleTickMs;
     private long _lastClickTickMs;
     private int _lastClickX;
     private int _lastClickY;
@@ -34,7 +50,24 @@ internal sealed class SelectionDotTriggerStateMachine
     internal void Reset()
     {
         _pointerDown = false;
+        _sawIBeam = false;
+        _sawForbiddenCursor = false;
+        _sawRequiredModifier = false;
+        _lastCursorSampleTickMs = 0;
         _lastClickTickMs = 0;
+    }
+
+    private void ObserveCursor(PointerCursorClass cursor)
+    {
+        switch (cursor)
+        {
+            case PointerCursorClass.IBeam:
+                _sawIBeam = true;
+                break;
+            case PointerCursorClass.NonSelectableDrag:
+                _sawForbiddenCursor = true;
+                break;
+        }
     }
 
     internal (SelectionGestureCandidate? Candidate, string? DismissReason) OnLeftButtonDown(
@@ -42,18 +75,36 @@ internal sealed class SelectionDotTriggerStateMachine
         int y,
         long tickMs,
         bool insideDotSurface,
-        bool surfaceActive)
+        bool surfaceActive,
+        PointerCursorClass cursor = PointerCursorClass.ArrowOrHand,
+        bool requiredModifierHeld = true)
     {
         if (insideDotSurface)
         {
             _pointerDown = false;
+            _sawIBeam = false;
+            _sawForbiddenCursor = false;
+            _sawRequiredModifier = false;
             return (null, null);
         }
         _pointerDown = true;
         _downX = x;
         _downY = y;
         _downTickMs = tickMs;
+        _sawIBeam = false;
+        _sawForbiddenCursor = false;
+        _sawRequiredModifier = requiredModifierHeld;
+        ObserveCursor(cursor);
+        _lastCursorSampleTickMs = tickMs;
         return (null, surfaceActive ? "outside_pointer" : null);
+    }
+
+    internal void OnPointerMove(long tickMs, Func<PointerCursorClass> sampleCursor)
+    {
+        if (!_pointerDown || _sawIBeam) return;
+        if (tickMs - _lastCursorSampleTickMs < CursorSampleIntervalMs) return;
+        _lastCursorSampleTickMs = tickMs;
+        ObserveCursor(sampleCursor());
     }
 
     internal SelectionGestureCandidate? OnLeftButtonUp(
@@ -65,14 +116,28 @@ internal sealed class SelectionDotTriggerStateMachine
         bool triggerOnDoubleClick,
         int dragThresholdPx = DefaultDragThresholdPx,
         int doubleClickTimeMs = 500,
-        int doubleClickRadiusPx = 6)
+        int doubleClickRadiusPx = 8,
+        PointerCursorClass cursor = PointerCursorClass.ArrowOrHand,
+        bool requiredModifierHeld = true,
+        bool hasTriggerModifier = false)
     {
         if (insideDotSurface || !_pointerDown)
         {
             _pointerDown = false;
+            _sawIBeam = false;
+            _sawForbiddenCursor = false;
+            _sawRequiredModifier = false;
             return null;
         }
         _pointerDown = false;
+        ObserveCursor(cursor);
+        var modifierSatisfied = !hasTriggerModifier || _sawRequiredModifier || requiredModifierHeld;
+        // Allow text selection when I-beam appeared at any point, OR when no explicit
+        // non-selectable resize/pan cursor appeared.
+        var allowTextFallback = _sawIBeam || !_sawForbiddenCursor;
+        _sawIBeam = false;
+        _sawForbiddenCursor = false;
+        _sawRequiredModifier = false;
 
         var dx = x - _downX;
         var dy = y - _downY;
@@ -83,7 +148,17 @@ internal sealed class SelectionDotTriggerStateMachine
         if (triggerOnDrag && distanceSq >= (long)threshold * threshold && duration is >= 0 and <= MaxDragDurationMs)
         {
             _lastClickTickMs = 0;
-            return new SelectionGestureCandidate(Guid.NewGuid(), _downX, _downY, x, y, IsDoubleClick: false);
+            if (!modifierSatisfied) return null;
+            return new SelectionGestureCandidate(
+                Guid.NewGuid(),
+                _downX,
+                _downY,
+                x,
+                y,
+                IsDoubleClick: false,
+                HasTextSelectionCursor: allowTextFallback,
+                IsKeyboardSummon: false,
+                WaitForModifierRelease: hasTriggerModifier);
         }
 
         if (triggerOnDoubleClick && distanceSq < (long)threshold * threshold)
@@ -96,7 +171,17 @@ internal sealed class SelectionDotTriggerStateMachine
             _lastClickY = y;
             if (dt > 0 && dt <= doubleClickTimeMs && cdx <= doubleClickRadiusPx && cdy <= doubleClickRadiusPx)
             {
-                return new SelectionGestureCandidate(Guid.NewGuid(), _downX, _downY, x, y, IsDoubleClick: true);
+                if (!modifierSatisfied) return null;
+                return new SelectionGestureCandidate(
+                    Guid.NewGuid(),
+                    _downX,
+                    _downY,
+                    x,
+                    y,
+                    IsDoubleClick: true,
+                    HasTextSelectionCursor: allowTextFallback,
+                    IsKeyboardSummon: false,
+                    WaitForModifierRelease: hasTriggerModifier);
             }
         }
         else
@@ -106,6 +191,11 @@ internal sealed class SelectionDotTriggerStateMachine
 
         return null;
     }
+
+    internal static bool IsModifierOnlyKey(uint vkCode) =>
+        vkCode is 0x10 or 0x11 or 0x12 // Shift, Ctrl, Alt
+            or 0x5B or 0x5C            // LWin, RWin
+            or >= 0xA0 and <= 0xA5;    // LShift..RMenu
 
     internal string? OnOtherButtonOrWheel(bool insideDotSurface, bool surfaceActive, bool isWheel)
     {
@@ -123,6 +213,7 @@ internal sealed class SelectionDotHookMonitor : IDisposable
 {
     private const int WhKeyboardLl = 13;
     private const int WhMouseLl = 14;
+    private const int WmMouseMove = 0x0200;
     private const int WmLButtonDown = 0x0201;
     private const int WmLButtonUp = 0x0202;
     private const int WmRButtonDown = 0x0204;
@@ -131,7 +222,14 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     private const int WmKeyDown = 0x0100;
     private const int WmSysKeyDown = 0x0104;
     private const uint WmQuit = 0x0012;
+    private const uint WmHotkey = 0x0312;
     private const uint WmAppSyncKeyboard = 0x8010;
+    private const uint WmAppSyncHotkey = 0x8011;
+    private const int SelectionDotHotkeyId = 0x4E58;
+    private const uint ModNoRepeat = 0x4000;
+    private const int VkShift = 0x10;
+    private const int VkControl = 0x11;
+    private const int VkMenu = 0x12;
     private const uint GaRoot = 2;
     private const uint WmNcHitTest = 0x0084;
     private const int HtCaption = 2;
@@ -142,8 +240,35 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     private const int HtLeft = 10;
     private const int HtBottomRight = 17;
     private const int HtClose = 20;
-    private const uint LlmhfInjected = 0x0000_0001;
     private const uint LlkhfInjected = 0x0000_0010;
+    private const int IdcArrow = 32512;
+    private const int IdcIBeam = 32513;
+    private const int IdcWait = 32514;
+    private const int IdcCross = 32515;
+    private const int IdcSizeNwSe = 32642;
+    private const int IdcSizeNeSw = 32643;
+    private const int IdcSizeWe = 32644;
+    private const int IdcSizeNs = 32645;
+    private const int IdcSizeAll = 32646;
+    private const int IdcNo = 32648;
+    private const int IdcHand = 32649;
+    private const int SmCxDoubleClk = 36;
+    private const uint CursorShowing = 0x0000_0001;
+
+    private static readonly IntPtr SystemArrowCursor = LoadCursorW(IntPtr.Zero, new IntPtr(IdcArrow));
+    private static readonly IntPtr SystemIBeamCursor = LoadCursorW(IntPtr.Zero, new IntPtr(IdcIBeam));
+    private static readonly IntPtr SystemHandCursor = LoadCursorW(IntPtr.Zero, new IntPtr(IdcHand));
+    private static readonly HashSet<IntPtr> ForbiddenDragCursors =
+    [
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcWait)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcCross)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcSizeNwSe)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcSizeNeSw)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcSizeWe)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcSizeNs)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcSizeAll)),
+        LoadCursorW(IntPtr.Zero, new IntPtr(IdcNo))
+    ];
 
     private readonly uint _desktopProcessId;
     private readonly uint _selfProcessId = (uint)Environment.ProcessId;
@@ -172,6 +297,7 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     private uint _hookThreadId;
     private IntPtr _mouseHook;
     private IntPtr _keyboardHook;
+    private ClipboardHotKeyBinding? _registeredHotkey;
     private int _disposed;
 
     private delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -217,9 +343,16 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             {
                 StartHookThreadLocked();
             }
-            else if (previous.SurfaceActive != request.SurfaceActive && _hookThreadId != 0)
+            else if (_hookThreadId != 0)
             {
-                _ = PostThreadMessageW(_hookThreadId, WmAppSyncKeyboard, UIntPtr.Zero, IntPtr.Zero);
+                if (previous.SurfaceActive != request.SurfaceActive)
+                {
+                    _ = PostThreadMessageW(_hookThreadId, WmAppSyncKeyboard, UIntPtr.Zero, IntPtr.Zero);
+                }
+                if (!HotkeySpecEquals(previous, request))
+                {
+                    _ = PostThreadMessageW(_hookThreadId, WmAppSyncHotkey, UIntPtr.Zero, IntPtr.Zero);
+                }
             }
         }
     }
@@ -281,6 +414,7 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             return;
         }
         SyncKeyboardHookOnThread(module);
+        SyncSummonHotkeyOnThread();
         started.Set();
         _onHealth(true, null, null);
 
@@ -293,12 +427,23 @@ internal sealed class SelectionDotHookMonitor : IDisposable
                     SyncKeyboardHookOnThread(module);
                     continue;
                 }
+                if (msg.message == WmAppSyncHotkey)
+                {
+                    SyncSummonHotkeyOnThread();
+                    continue;
+                }
+                if (msg.message == WmHotkey && msg.wParam == new UIntPtr(SelectionDotHotkeyId))
+                {
+                    EnqueueKeyboardSummonCandidate();
+                    continue;
+                }
                 _ = TranslateMessage(ref msg);
                 _ = DispatchMessageW(ref msg);
             }
         }
         finally
         {
+            UnregisterSummonHotkeyOnThread();
             if (_keyboardHook != IntPtr.Zero)
             {
                 _ = UnhookWindowsHookEx(_keyboardHook);
@@ -326,6 +471,96 @@ internal sealed class SelectionDotHookMonitor : IDisposable
         }
     }
 
+    private void SyncSummonHotkeyOnThread()
+    {
+        var cfg = _config;
+        ClipboardHotKeyBinding? desired = null;
+        if (cfg.Enabled &&
+            !string.IsNullOrWhiteSpace(cfg.SummonHotkeyKey) &&
+            cfg.SummonHotkeyModifiers is { Length: > 0 } mods &&
+            ClipboardHotKeyBinding.TryCreate(
+                mods,
+                cfg.SummonHotkeyKey,
+                cfg.SummonHotkeyDisplay,
+                "selection-dot",
+                out var parsed,
+                out _))
+        {
+            desired = parsed;
+        }
+
+        if (Equals(_registeredHotkey, desired))
+            return;
+
+        UnregisterSummonHotkeyOnThread();
+        if (desired is null)
+            return;
+
+        if (RegisterHotKey(IntPtr.Zero, SelectionDotHotkeyId, desired.Modifiers | ModNoRepeat, desired.VirtualKey))
+        {
+            _registeredHotkey = desired;
+        }
+        else
+        {
+            var err = Marshal.GetLastWin32Error();
+            _log.Write("warning", "selection_dot.hotkey.register_failed", null, new Dictionary<string, object?>
+            {
+                ["display"] = desired.Display,
+                ["native_error_code"] = err
+            });
+        }
+    }
+
+    private void UnregisterSummonHotkeyOnThread()
+    {
+        if (_registeredHotkey is not null)
+        {
+            _ = UnregisterHotKey(IntPtr.Zero, SelectionDotHotkeyId);
+            _registeredHotkey = null;
+        }
+    }
+
+    private void EnqueueKeyboardSummonCandidate()
+    {
+        var cfg = _config;
+        if (!cfg.Enabled) return;
+        _ = GetCursorPos(out var pt);
+        var candidate = new SelectionGestureCandidate(
+            Guid.NewGuid(),
+            pt.X,
+            pt.Y,
+            pt.X,
+            pt.Y,
+            IsDoubleClick: false,
+            HasTextSelectionCursor: true,
+            IsKeyboardSummon: true,
+            WaitForModifierRelease: true);
+        _captureQueue.Writer.TryWrite(candidate);
+    }
+
+    private static bool HotkeySpecEquals(SelectionDotConfigureRequest a, SelectionDotConfigureRequest b) =>
+        string.Equals(a.SummonHotkeyKey, b.SummonHotkeyKey, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.SummonHotkeyDisplay, b.SummonHotkeyDisplay, StringComparison.Ordinal) &&
+        (a.SummonHotkeyModifiers ?? []).SequenceEqual(b.SummonHotkeyModifiers ?? [], StringComparer.OrdinalIgnoreCase);
+
+    internal static bool IsProcessAllowedByFilter(string processName, string filterMode, IReadOnlySet<string> processList)
+    {
+        if (string.Equals(filterMode, "whitelist", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrEmpty(processName) && processList.Contains(processName);
+        }
+        return string.IsNullOrEmpty(processName) || !processList.Contains(processName);
+    }
+
+    private static bool IsTriggerModifierHeld(string triggerModifier) =>
+        triggerModifier switch
+        {
+            "alt" => (GetAsyncKeyState(VkMenu) & 0x8000) != 0,
+            "ctrl" => (GetAsyncKeyState(VkControl) & 0x8000) != 0,
+            "shift" => (GetAsyncKeyState(VkShift) & 0x8000) != 0,
+            _ => true
+        };
+
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && lParam != IntPtr.Zero)
@@ -334,49 +569,71 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             if (cfg.Enabled)
             {
                 var info = Marshal.PtrToStructure<MsLlHookStruct>(lParam);
-                if ((info.flags & LlmhfInjected) == 0)
+                // Do NOT filter LLMHF_INJECTED: remote desktop clients (GameViewer, RDP, Parsec, ToDesk)
+                // and virtual HID/touchpad drivers deliver legitimate user drags with LLMHF_INJECTED set.
+                // SelectionDot never injects mouse events itself.
+                var msg = wParam.ToInt32();
+                var insideDot = cfg.SurfaceActive && IsPointInsideWindow(cfg.DotWindowHandle, info.pt.X, info.pt.Y);
+                var tick = Environment.TickCount64;
+                var hasTriggerMod = !string.Equals(cfg.TriggerModifier, "none", StringComparison.OrdinalIgnoreCase);
+                switch (msg)
                 {
-                    var msg = wParam.ToInt32();
-                    var insideDot = IsPointInsideWindow(cfg.DotWindowHandle, info.pt.X, info.pt.Y);
-                    var tick = Environment.TickCount64;
-                    switch (msg)
+                    case WmMouseMove:
                     {
-                        case WmLButtonDown:
+                        _stateMachine.OnPointerMove(tick, QueryCurrentCursorClass);
+                        break;
+                    }
+                    case WmLButtonDown:
+                    {
+                        var cursor = insideDot ? PointerCursorClass.ArrowOrHand : QueryCurrentCursorClass();
+                        var modHeld = !hasTriggerMod || IsTriggerModifierHeld(cfg.TriggerModifier);
+                        var (_, dismiss) = _stateMachine.OnLeftButtonDown(
+                            info.pt.X,
+                            info.pt.Y,
+                            tick,
+                            insideDot,
+                            cfg.SurfaceActive,
+                            cursor,
+                            modHeld);
+                        if (dismiss is not null) _onDismiss(dismiss);
+                        break;
+                    }
+                    case WmLButtonUp:
+                    {
+                        var dblTime = (int)Math.Clamp(GetDoubleClickTime(), 150u, 1200u);
+                        var dblRadius = Math.Clamp(GetSystemMetrics(SmCxDoubleClk), 8, 20);
+                        var cursor = insideDot ? PointerCursorClass.ArrowOrHand : QueryCurrentCursorClass();
+                        var modHeld = !hasTriggerMod || IsTriggerModifierHeld(cfg.TriggerModifier);
+                        var candidate = _stateMachine.OnLeftButtonUp(
+                            info.pt.X,
+                            info.pt.Y,
+                            tick,
+                            insideDot,
+                            cfg.TriggerOnDrag,
+                            cfg.TriggerOnDoubleClick,
+                            doubleClickTimeMs: dblTime,
+                            doubleClickRadiusPx: dblRadius,
+                            cursor: cursor,
+                            requiredModifierHeld: modHeld,
+                            hasTriggerModifier: hasTriggerMod);
+                        if (candidate is { } ready)
                         {
-                            var (_, dismiss) = _stateMachine.OnLeftButtonDown(info.pt.X, info.pt.Y, tick, insideDot, cfg.SurfaceActive);
-                            if (dismiss is not null) _onDismiss(dismiss);
-                            break;
+                            _captureQueue.Writer.TryWrite(ready);
                         }
-                        case WmLButtonUp:
-                        {
-                            var dblTime = (int)Math.Clamp(GetDoubleClickTime(), 150u, 1200u);
-                            var candidate = _stateMachine.OnLeftButtonUp(
-                                info.pt.X,
-                                info.pt.Y,
-                                tick,
-                                insideDot,
-                                cfg.TriggerOnDrag,
-                                cfg.TriggerOnDoubleClick,
-                                doubleClickTimeMs: dblTime);
-                            if (candidate is { } ready)
-                            {
-                                _captureQueue.Writer.TryWrite(ready);
-                            }
-                            break;
-                        }
-                        case WmRButtonDown:
-                        case WmMButtonDown:
-                        {
-                            var dismiss = _stateMachine.OnOtherButtonOrWheel(insideDot, cfg.SurfaceActive, isWheel: false);
-                            if (dismiss is not null) _onDismiss(dismiss);
-                            break;
-                        }
-                        case WmMouseWheel:
-                        {
-                            var dismiss = _stateMachine.OnOtherButtonOrWheel(insideDot, cfg.SurfaceActive, isWheel: true);
-                            if (dismiss is not null) _onDismiss(dismiss);
-                            break;
-                        }
+                        break;
+                    }
+                    case WmRButtonDown:
+                    case WmMButtonDown:
+                    {
+                        var dismiss = _stateMachine.OnOtherButtonOrWheel(insideDot, cfg.SurfaceActive, isWheel: false);
+                        if (dismiss is not null) _onDismiss(dismiss);
+                        break;
+                    }
+                    case WmMouseWheel:
+                    {
+                        var dismiss = _stateMachine.OnOtherButtonOrWheel(insideDot, cfg.SurfaceActive, isWheel: true);
+                        if (dismiss is not null) _onDismiss(dismiss);
+                        break;
                     }
                 }
             }
@@ -395,7 +652,7 @@ internal sealed class SelectionDotHookMonitor : IDisposable
                 if (msg is WmKeyDown or WmSysKeyDown)
                 {
                     var info = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
-                    if ((info.flags & LlkhfInjected) == 0)
+                    if ((info.flags & LlkhfInjected) == 0 && !SelectionDotTriggerStateMachine.IsModifierOnlyKey(info.vkCode))
                     {
                         _onDismiss("key_press");
                     }
@@ -414,7 +671,22 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             {
                 while (reader.TryRead(out var candidate))
                 {
-                    ProcessCandidate(candidate, cancellation);
+                    try
+                    {
+                        ProcessCandidate(candidate, cancellation);
+                    }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write("warning", "selection_dot.capture.worker_error", candidate.CorrelationId, new Dictionary<string, object?>
+                        {
+                            ["error_type"] = ex.GetType().Name,
+                            ["hresult"] = $"0x{ex.HResult:X8}"
+                        });
+                    }
                 }
             }
         }
@@ -442,24 +714,42 @@ internal sealed class SelectionDotHookMonitor : IDisposable
         if (pid == 0 || pid == _desktopProcessId || pid == _selfProcessId) return;
 
         var processName = TryQueryProcessName(pid);
-        if (!string.IsNullOrEmpty(processName) && _excludedSet.Contains(processName))
+        if (!IsProcessAllowedByFilter(processName, cfg.ProcessFilterMode, _excludedSet))
+        {
+            var reason = string.Equals(cfg.ProcessFilterMode, "whitelist", StringComparison.OrdinalIgnoreCase)
+                ? "not_in_whitelist"
+                : "excluded_process";
+            LogCaptureSkipped(candidate, reason, processName);
             return;
+        }
 
         if (cfg.SuppressInFullscreen && IsFullscreenActive())
+        {
+            LogCaptureSkipped(candidate, "fullscreen", processName);
             return;
+        }
 
         // Reject drags that began on window chrome (caption, scrollbars, resize borders, caption buttons).
-        if (!candidate.IsDoubleClick && IsNonClientDragStart(candidate.StartX, candidate.StartY))
+        if (!candidate.IsDoubleClick && !candidate.IsKeyboardSummon && IsNonClientDragStart(candidate.StartX, candidate.StartY))
+        {
+            LogCaptureSkipped(candidate, "non_client_drag", processName);
             return;
+        }
 
         var focusHwnd = QueryFocusWindow(fgThread, root);
+        var windowClass = TryQueryWindowClass(root);
+        var windowTitle = TryQueryWindowTitle(root);
         var context = new SelectionCaptureContext(
             root.ToInt64(),
             focusHwnd.ToInt64(),
             pid,
             processName,
             candidate.EndX,
-            candidate.EndY);
+            candidate.EndY,
+            candidate.HasTextSelectionCursor,
+            windowClass,
+            windowTitle,
+            candidate.WaitForModifierRelease);
 
         var result = _textCapture.Capture(
             context,
@@ -467,7 +757,10 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             candidate.CorrelationId,
             cancellation);
         if (!result.Succeeded || string.IsNullOrWhiteSpace(result.Text))
+        {
+            LogCaptureSkipped(candidate, result.Reason, processName, result.NativeErrorCode);
             return;
+        }
 
         var monitor = WindowsPlatformAdapter.QueryMonitorAtPoint(result.AnchorX, result.AnchorY)
             ?? WindowsPlatformAdapter.QueryCurrentCursorMonitor();
@@ -495,6 +788,22 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             ["is_double_click"] = candidate.IsDoubleClick
         });
         _onCaptured(payload);
+    }
+
+    private void LogCaptureSkipped(
+        SelectionGestureCandidate candidate,
+        string reason,
+        string processName,
+        int? nativeErrorCode = null)
+    {
+        _log.Write("info", "selection_dot.capture.skipped", candidate.CorrelationId, new Dictionary<string, object?>
+        {
+            ["reason"] = reason,
+            ["process_name"] = processName,
+            ["has_text_cursor"] = candidate.HasTextSelectionCursor,
+            ["is_double_click"] = candidate.IsDoubleClick,
+            ["native_error_code"] = nativeErrorCode
+        });
     }
 
     internal static bool IsNonClientHitTestCode(int hitTest) =>
@@ -539,6 +848,34 @@ internal sealed class SelectionDotHookMonitor : IDisposable
         var hwnd = new IntPtr(hwndValue);
         if (!GetWindowRect(hwnd, out var rect)) return false;
         return x >= rect.Left && x < rect.Right && y >= rect.Top && y < rect.Bottom;
+    }
+
+    private static PointerCursorClass QueryCurrentCursorClass()
+    {
+        var info = new CursorInfo { cbSize = Marshal.SizeOf<CursorInfo>() };
+        if (!GetCursorInfo(ref info) || (info.flags & CursorShowing) == 0 || info.hCursor == IntPtr.Zero)
+            return PointerCursorClass.ArrowOrHand;
+        if (info.hCursor == SystemIBeamCursor)
+            return PointerCursorClass.IBeam;
+        if (info.hCursor == SystemArrowCursor || info.hCursor == SystemHandCursor)
+            return PointerCursorClass.ArrowOrHand;
+        if (ForbiddenDragCursors.Contains(info.hCursor))
+            return PointerCursorClass.NonSelectableDrag;
+        return PointerCursorClass.UnknownOrCustom;
+    }
+
+    private static string TryQueryWindowClass(IntPtr hwnd)
+    {
+        var buffer = new char[128];
+        var len = GetClassNameW(hwnd, buffer, buffer.Length);
+        return len > 0 ? new string(buffer, 0, len) : string.Empty;
+    }
+
+    private static string TryQueryWindowTitle(IntPtr hwnd)
+    {
+        var buffer = new char[256];
+        var len = GetWindowTextW(hwnd, buffer, buffer.Length);
+        return len > 0 ? new string(buffer, 0, len) : string.Empty;
     }
 
     private static string TryQueryProcessName(uint pid)
@@ -592,6 +929,15 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo
+    {
+        public int cbSize;
+        public uint flags;
+        public IntPtr hCursor;
+        public PointStruct ptScreenPos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct GuiThreadInfo
     {
         public int cbSize;
@@ -629,6 +975,8 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     [DllImport("user32.dll")]
     private static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
@@ -644,4 +992,24 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetGUIThreadInfo(uint idThread, ref GuiThreadInfo lpgui);
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorInfo(ref CursorInfo pci);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hWnd, [Out] char[] lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hWnd, [Out] char[] lpString, int nMaxCount);
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out PointStruct lpPoint);
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 }

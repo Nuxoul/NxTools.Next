@@ -1078,6 +1078,7 @@ fn audit3_floating_assistant_updates_download_projection_on_task_progress_event(
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: Some(1024),

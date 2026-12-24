@@ -434,7 +434,8 @@ impl WorkerRequest {
                 .read_transport
                 .is_some_and(|transport| !(1..=256 << 20).contains(&transport.max_total_bytes))
             || self.read_contract == Some(2)
-                && (self.limits.max_entries > 1_000_000 || self.limits.max_metadata_bytes > 256 << 20)
+                && (self.limits.max_entries > 1_000_000
+                    || self.limits.max_metadata_bytes > 256 << 20)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -1319,6 +1320,15 @@ fn execute<W: Write + Send>(
     });
     if let Some(lease) = &source_lease {
         control.protect_source(lease.path.clone());
+    } else if request.version == 2
+        && matches!(request.operation.as_str(), "open" | "test" | "extract")
+        && request.volume_paths.len() > 1
+        && request
+            .extract_options
+            .as_ref()
+            .is_none_or(|options| options.reclamation.is_none())
+    {
+        control.protect_sources(request.volume_paths.iter().map(std::path::PathBuf::from));
     }
     if request
         .extract_options
@@ -1589,7 +1599,7 @@ fn execute_opened_attempt<W: Write + Send>(
         catalog
     } else if request.operation == "open" {
         (
-            engine.open(open, control)?,
+            engine.open_browser(open, control)?,
             crate::engine::RetainedCatalog::default(),
         )
     } else {

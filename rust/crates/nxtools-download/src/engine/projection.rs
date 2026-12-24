@@ -25,6 +25,7 @@ impl DownloadTaskSummary {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: self.total_bytes,
@@ -56,6 +57,7 @@ impl DownloadTaskSummary {
             queue_eligible: self.queue_eligible,
             has_final_artifact: self.has_final_artifact,
             scheduled: self.scheduled,
+            waiting_for_space_bytes: self.waiting_for_space_bytes,
         })
     }
 }
@@ -289,6 +291,7 @@ impl DownloadEngine {
                     has_final_artifact: state.transfer.final_committed
                         && state.transfer.final_path.is_some(),
                     scheduled: request.scheduled_at_unix_ms.is_some(),
+                    waiting_for_space_bytes: state.waiting_for_space_bytes,
                 }
             })
             .filter(|summary| {
@@ -482,6 +485,7 @@ pub(super) fn snapshot_from_state(state: &EngineTaskState) -> DownloadEngineTask
         queue_eligible: false,
         has_final_artifact: state.transfer.final_committed && state.transfer.final_path.is_some(),
         scheduled: state.task.request().scheduled_at_unix_ms.is_some(),
+        waiting_for_space_bytes: state.waiting_for_space_bytes,
     }
 }
 

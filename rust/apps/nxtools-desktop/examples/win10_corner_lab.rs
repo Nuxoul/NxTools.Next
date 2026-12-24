@@ -17,12 +17,12 @@ use gpui_kit::{
     div, prelude::*, px, size, transparent_black,
 };
 
+#[path = "win10_corner_lab/host.rs"]
+mod host;
 #[path = "win10_corner_lab/native.rs"]
 mod native;
 #[path = "win10_corner_lab/shadow.rs"]
 mod shadow;
-#[path = "win10_corner_lab/host.rs"]
-mod host;
 
 use native::{Backdrop, Corners, DragMode, Throttle};
 
@@ -182,7 +182,10 @@ fn open_surface(surface: Surface, cx: &mut App) {
         cx.new(|cx| LabView::new(surface, state, window, cx))
     });
     if let Err(error) = opened {
-        log_line(format!("lab.open_failed surface={} error={error}", surface.tag()));
+        log_line(format!(
+            "lab.open_failed surface={} error={error}",
+            surface.tag()
+        ));
     }
 }
 
@@ -294,7 +297,11 @@ impl LabView {
         let button = Button::new(id)
             .label(label)
             .on_click(cx.listener(move |_, _, _, cx| update(cx, edit)));
-        if active { button.primary() } else { button.outline() }
+        if active {
+            button.primary()
+        } else {
+            button.outline()
+        }
     }
 
     fn controls(&self, state: LabState, muted: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
@@ -501,11 +508,19 @@ impl Render for LabView {
         let build = native::windows_build();
         let status = format!(
             "Windows build {build} · {} · {} · 拖动{} · {} · {} · {}",
-            if state.frosted { state.backdrop.label() } else { "实底" },
+            if state.frosted {
+                state.backdrop.label()
+            } else {
+                "实底"
+            },
             state.corners.label(),
             state.drag.label(),
             state.throttle.label(),
-            if state.drag_hide_shadow { "拖动隐藏阴影" } else { "阴影跟随" },
+            if state.drag_hide_shadow {
+                "拖动隐藏阴影"
+            } else {
+                "阴影跟随"
+            },
             if dark { "深色" } else { "浅色" }
         );
         let log = LOG_PATH
@@ -521,7 +536,11 @@ impl Render for LabView {
             .p_5()
             .bg(content_fill)
             .when(state.frosted && !self.solid_drag, |panel| {
-                panel.rounded_tl(px(RADIUS)).border_t_1().border_l_1().border_color(border)
+                panel
+                    .rounded_tl(px(RADIUS))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(border)
             })
             .child(div().text_xl().child(match self.surface {
                 Surface::Main => "主窗口",
@@ -565,17 +584,20 @@ impl Render for LabView {
             .flex_col()
             .gap_1()
             .bg(sidebar_fill)
-            .children(["下载", "速启", "剪贴板", "扩展"].into_iter().enumerate().map(
-                |(index, label)| {
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(6.0))
-                        .when(index == 0, |item| item.bg(with_alpha(foreground, 0.08)))
-                        .text_color(if index == 0 { foreground } else { muted })
-                        .child(label)
-                },
-            ));
+            .children(
+                ["下载", "速启", "剪贴板", "扩展"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .when(index == 0, |item| item.bg(with_alpha(foreground, 0.08)))
+                            .text_color(if index == 0 { foreground } else { muted })
+                            .child(label)
+                    }),
+            );
         let mut body = div()
             .flex()
             .flex_col()
@@ -593,7 +615,14 @@ impl Render for LabView {
                         .child(SharedString::from("NxTools · Win10 圆角实验")),
                 ),
             )
-            .child(div().flex().flex_1().min_h_0().child(sidebar).child(content));
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar)
+                    .child(content),
+            );
         if shaped {
             body = body.border_1().border_color(contour);
         }
@@ -619,7 +648,12 @@ impl Render for LabView {
             .when(margin, |outer| outer.p(px(MARGIN)));
         outer = if client && !tiled {
             let edge = px(-1.0);
-            outer.absolute().top(edge).left(edge).right(edge).bottom(edge)
+            outer
+                .absolute()
+                .top(edge)
+                .left(edge)
+                .right(edge)
+                .bottom(edge)
         } else {
             outer.size_full()
         };
@@ -645,7 +679,11 @@ fn main() {
     let corners = arguments
         .iter()
         .find_map(|argument| argument.strip_prefix("--corners="))
-        .and_then(|tag| Corners::ALL.into_iter().find(|corners| corners.tag() == tag))
+        .and_then(|tag| {
+            Corners::ALL
+                .into_iter()
+                .find(|corners| corners.tag() == tag)
+        })
         .unwrap_or(Corners::RegionShadow);
     let state = LabState {
         frosted: !flag("--solid"),

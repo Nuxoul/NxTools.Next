@@ -299,9 +299,13 @@ impl DownloadApplication {
         }
         let view = window
             .update(cx, |root, _, cx| {
-                root.downcast::<Root>()
-                    .ok()
-                    .and_then(|root| root.read(cx).view().clone().downcast::<NewDownloadView>().ok())
+                root.downcast::<Root>().ok().and_then(|root| {
+                    root.read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<NewDownloadView>()
+                        .ok()
+                })
             })
             .ok()
             .flatten();
@@ -949,11 +953,9 @@ impl DownloadApplication {
     }
 
     pub(super) fn cleanup_stale_url_refresh(&mut self, cx: &App) {
-        if self
-            .active_url_refresh
-            .as_ref()
-            .is_some_and(|target| !cx.windows().contains(&target.window) || target.view.upgrade().is_none())
-        {
+        if self.active_url_refresh.as_ref().is_some_and(|target| {
+            !cx.windows().contains(&target.window) || target.view.upgrade().is_none()
+        }) {
             self.active_url_refresh = None;
         }
     }
@@ -1035,17 +1037,18 @@ impl DownloadApplication {
         {
             return false;
         }
-        let refreshed_context =
-            if !request.headers.is_empty() || request.cookie.is_some() || request.referrer.is_some()
-            {
-                Some(nxtools_download::DownloadUrlRefreshContext {
-                    headers: (!request.headers.is_empty()).then(|| request.headers.clone()),
-                    cookie: request.cookie.clone(),
-                    referrer: request.referrer.clone(),
-                })
-            } else {
-                None
-            };
+        let refreshed_context = if !request.headers.is_empty()
+            || request.cookie.is_some()
+            || request.referrer.is_some()
+        {
+            Some(nxtools_download::DownloadUrlRefreshContext {
+                headers: (!request.headers.is_empty()).then(|| request.headers.clone()),
+                cookie: request.cookie.clone(),
+                referrer: request.referrer.clone(),
+            })
+        } else {
+            None
+        };
         if request.source_url == target.expected_source_url && refreshed_context.is_none() {
             return false;
         }
@@ -1138,15 +1141,14 @@ impl DownloadApplication {
         };
         if let Some(window) = self.new_download_window {
             if initial_source.is_some() && explicit_url.is_none() {
-                if window.update(cx, |_, native_window, _| native_window.refresh()).is_ok() {
+                if window
+                    .update(cx, |_, native_window, _| native_window.refresh())
+                    .is_ok()
+                {
                     if let (Some(source), Some(browser_ctx)) = (initial_source, browser_context) {
                         if self.queued_browser_dialogs.len() >= MAX_QUEUED_BROWSER_DOWNLOAD_DIALOGS
                         {
-                            self.cleanup_unopened_initial_source(
-                                &source,
-                                "dialog_queue_full",
-                                cx,
-                            );
+                            self.cleanup_unopened_initial_source(&source, "dialog_queue_full", cx);
                             warn!(
                                 event = "download.browser_dialog.queue_full",
                                 correlation_id = %browser_ctx.0,
@@ -1156,10 +1158,11 @@ impl DownloadApplication {
                             );
                             return Err("待确认的浏览器下载队列已满，请先处理当前窗口".into());
                         }
-                        self.queued_browser_dialogs.push_back(QueuedBrowserDownloadDialog {
-                            source,
-                            browser_context: browser_ctx,
-                        });
+                        self.queued_browser_dialogs
+                            .push_back(QueuedBrowserDownloadDialog {
+                                source,
+                                browser_context: browser_ctx,
+                            });
                         let queued_count = self.queued_browser_dialogs.len();
                         info!(
                             event = "download.browser_dialog.queued",

@@ -5,9 +5,7 @@ mod bulk_peer;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bulk_peer::{read_frame, write_frame};
-use nxtools_archive::{
-    ArchiveEngine, OpenRequest, OperationControl, worker::WorkerRequest,
-};
+use nxtools_archive::{ArchiveEngine, OpenRequest, OperationControl, worker::WorkerRequest};
 use nxtools_protocol::{
     archive_browser::{ArchiveBrowserContext, ArchiveSourceBinding},
     archive_job::{
@@ -170,7 +168,8 @@ fn write_plain_sevenz(path: &Path, count: usize) {
             "item-{idx:05}.txt"
         )));
         readers.push(sevenz_rust2::SourceReader::new(Cursor::new(vec![
-            (idx % 251) as u8;
+            (idx % 251)
+                as u8;
             4
         ])));
     }
@@ -423,7 +422,8 @@ fn encrypted_zip_add_encrypts_new_file_with_aes256_preserves_mtime_and_requires_
         let opts = zip::write::FileOptions::<()>::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .with_aes_encryption(zip::AesMode::Aes256, "vault-pass");
-        zip.start_file("existing.txt", opts).expect("start existing");
+        zip.start_file("existing.txt", opts)
+            .expect("start existing");
         zip.write_all(b"old-secret").expect("write existing");
         zip.finish().expect("finish");
     }
@@ -618,7 +618,9 @@ fn encrypted_zip_add_encrypts_new_file_with_aes256_preserves_mtime_and_requires_
         assert!(entry.encrypted(), "{name} must have encrypted flag");
         if name != "existing.txt" {
             assert_eq!(
-                entry.last_modified().map(|dt| (dt.datepart(), dt.timepart())),
+                entry
+                    .last_modified()
+                    .map(|dt| (dt.datepart(), dt.timepart())),
                 Some((0x5A21u16, 0x6248u16)),
                 "{name} must preserve source DOS mtime"
             );

@@ -21,6 +21,7 @@ internal sealed record ClipboardContentOperations(
     ClipboardSourceIcon SourceIcon)
 {
     internal Func<IntPtr, ClipboardNativeBuffers, ClipboardNativeCaptureResult>? CaptureFormats { get; init; }
+    internal Func<IntPtr, ClipboardNativeBuffers, ulong, ClipboardNativeCaptureResult>? CaptureFormatsWithLimits { get; init; }
     internal Func<string, string> PersistImageFallback { get; init; } = ClipboardImageFallbackStore.Persist;
     internal ClipboardImageRewrite RewriteImage { get; init; } = NativeClipboardFormats.TryRewriteWithImageFallbacks;
 
@@ -32,6 +33,7 @@ internal sealed record ClipboardContentOperations(
         () => Clipboard.ContainsText(TextDataFormat.UnicodeText) ? Clipboard.GetText(TextDataFormat.UnicodeText) : null,
         ClipboardImageEncoding.SavePng, ClipboardNativeBuffers.WriteFile, foreground.TryStageProcessIcon)
     {
-        CaptureFormats = NativeClipboardFormats.CaptureWithPrivacyCheck
+        CaptureFormats = NativeClipboardFormats.CaptureWithPrivacyCheck,
+        CaptureFormatsWithLimits = NativeClipboardFormats.CaptureWithPrivacyCheck
     };
 }

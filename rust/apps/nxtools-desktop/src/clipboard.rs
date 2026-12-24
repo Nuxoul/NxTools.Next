@@ -41,7 +41,9 @@ use nxtools_protocol::{
 use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 
-use crate::notifications::{NotificationAction, NotificationCenter, NotificationDetail};
+use crate::notifications::{
+    AppNotification, NotificationAction, NotificationCenter, NotificationDetail, NotificationLevel,
+};
 use crate::popup_lifecycle::{PopupCloseReason, PopupLifecycle, TopmostResolution};
 use crate::tools::link_detector::DetectedLinkKind;
 use crate::tools::link_panel::LinkPanelRoute;
@@ -57,20 +59,25 @@ const CF_HDROP: u32 = 15;
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 const PREVIEW_HOVER_DELAY: Duration = Duration::from_millis(800);
-const PREVIEW_LEAVE_DELAY: Duration = Duration::from_millis(90);
+const PREVIEW_LEAVE_DELAY: Duration = Duration::from_millis(300);
 const PREVIEW_SCROLL_RESUME_DELAY: Duration = Duration::from_millis(260);
 #[path = "clipboard_capacity.rs"]
 mod capacity;
 mod capture_pause;
 mod currency_tool;
 pub(crate) mod extension_adapter;
+pub(crate) mod image_library;
 mod link_detection;
 mod link_placement;
+pub(crate) mod multi_select;
 pub(crate) mod paste_queue;
 mod popup_activation;
 mod popup_material;
+pub(crate) mod queue_capsule;
 pub(crate) mod quick_actions;
+pub(crate) mod quick_paste;
 pub(crate) mod smart_paste;
+pub(crate) mod sticky;
 pub(crate) use capture_pause::CapturePauseSnapshot;
 pub(crate) use currency_tool::CurrencyStatus;
 #[path = "clipboard_preview_presentation.rs"]
@@ -160,7 +167,20 @@ pub struct ClipboardApplication {
         Option<WeakEntity<ClipboardPanel>>,
     )>,
     paste_queue: paste_queue::SequentialPasteQueue,
+    queue_capsule: queue_capsule::QueueCapsuleSession,
+    quick_paste: quick_paste::QuickPasteSession,
     pending_queue_paste: Option<(uuid::Uuid, i64, ClipboardAction)>,
+    pending_queue_step: Option<(uuid::Uuid, u64, paste_queue::QueueStepDirection)>,
+    pending_queue_collect: Option<(
+        uuid::Uuid,
+        ForegroundContext,
+        Option<nxtools_protocol::CursorMonitorSnapshot>,
+        Instant,
+    )>,
+    last_external_foreground: Option<ForegroundContext>,
+    merge_in_flight: bool,
+    pending_merge_paste: Option<multi_select::PendingMergePaste>,
+    sticky_notes: sticky::StickyNoteRegistry,
     pending_quick_action_copy: HashMap<uuid::Uuid, i64>,
     management_operation_active: bool,
     deferred_captures: Vec<ClipboardCapture>,
@@ -269,6 +289,13 @@ struct OcrOverlaySession {
 struct ClipboardPopupSnapshot {
     page: ClipboardHistoryPage,
     summary_counts: HashMap<i64, usize>,
+    search_snippets: HashMap<i64, nxtools_clipboard::SearchSnippet>,
+    tags: Vec<nxtools_clipboard::ClipboardTag>,
+    item_tags: HashMap<i64, Vec<nxtools_clipboard::ClipboardTag>>,
+    item_notes: HashMap<i64, String>,
+    edited_overlay_items: HashSet<i64>,
+    use_counts: HashMap<i64, u32>,
+    html_format_ids: HashSet<i64>,
     categories: Vec<ClipboardCategory>,
     category_sources: HashMap<String, HashSet<String>>,
     source_process_names: Vec<String>,
@@ -394,6 +421,12 @@ impl SuppressedWritePayload {
                         .is_some_and(|source| source.eq_ignore_ascii_case(&expected[0]))
             }
             Self::Image { path } => {
+                if capture.image.is_none() && capture.paths.is_empty() {
+                    return capture
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| matches_image_fallback_path_text(text, path));
+                }
                 let Some(image) = capture.image.as_ref() else {
                     return false;
                 };
@@ -411,6 +444,47 @@ impl SuppressedWritePayload {
             }
         }
     }
+}
+
+fn matches_image_fallback_path_text(captured_text: &str, expected_path: &str) -> bool {
+    if expected_path.is_empty() {
+        return false;
+    }
+    let trimmed = captured_text.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.eq_ignore_ascii_case(expected_path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct ImagePasteFallbackMarker {
+    #[serde(default)]
+    image_fallback_path: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    process: String,
+}
+
+fn normalize_rule_process_name(value: &str) -> String {
+    let normalized = value.trim().replace('/', "\\").to_ascii_lowercase();
+    normalized
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&normalized)
+        .trim()
+        .to_owned()
+}
+
+fn parse_image_fallback_result_marker(data: Option<&str>) -> Option<ImagePasteFallbackMarker> {
+    let raw = data?.trim();
+    if !raw.starts_with('{') || !raw.contains("image_fallback_path") {
+        return None;
+    }
+    let marker: ImagePasteFallbackMarker = serde_json::from_str(raw).ok()?;
+    marker.image_fallback_path.then_some(marker)
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +508,26 @@ struct PendingLinkPanelAction {
 struct PreviewWindow {
     window: AnyWindowHandle,
     view: WeakEntity<ClipboardPreview>,
+}
+
+fn clipboard_hotkey_to_queue_spec(
+    hotkey: &ClipboardHotKey,
+) -> nxtools_protocol::ClipboardQueueHotKeySpec {
+    nxtools_protocol::ClipboardQueueHotKeySpec {
+        modifiers: hotkey
+            .modifiers
+            .iter()
+            .map(|modifier| match modifier {
+                ClipboardHotKeyModifier::Control => "control",
+                ClipboardHotKeyModifier::Alt => "alt",
+                ClipboardHotKeyModifier::Shift => "shift",
+                ClipboardHotKeyModifier::Win => "win",
+            })
+            .map(ToOwned::to_owned)
+            .collect(),
+        key: hotkey.key.clone(),
+        display: hotkey.display.clone(),
+    }
 }
 
 fn resolve_pending_hotkey(
@@ -524,11 +618,51 @@ async fn load_clipboard_popup_snapshot(
         .iter()
         .map(|row| (row.item.id, row.text_character_count))
         .collect();
+    let search_snippets = page
+        .items
+        .iter()
+        .filter_map(|row| {
+            row.search_match
+                .as_ref()
+                .map(|snippet| (row.item.id, snippet.clone()))
+        })
+        .collect();
+    let item_tags = page
+        .items
+        .iter()
+        .filter(|row| !row.tags.is_empty())
+        .map(|row| (row.item.id, row.tags.clone()))
+        .collect();
+    let item_notes = page
+        .items
+        .iter()
+        .filter(|row| !row.note.is_empty())
+        .map(|row| (row.item.id, row.note.clone()))
+        .collect();
+    let edited_overlay_items = page
+        .items
+        .iter()
+        .filter(|row| row.has_edited_overlay)
+        .map(|row| row.item.id)
+        .collect();
+    let use_counts = page
+        .items
+        .iter()
+        .filter(|row| row.use_count > 0)
+        .map(|row| (row.item.id, row.use_count))
+        .collect();
+    let html_format_ids = page
+        .items
+        .iter()
+        .filter(|row| row.has_html_format)
+        .map(|row| row.item.id)
+        .collect();
     let page = ClipboardHistoryPage {
         items: page.items.into_iter().map(|row| row.item).collect(),
         total: page.total,
         has_more: page.has_more,
     };
+    let tags = worker.tags_async().await.unwrap_or_default();
     let categories = worker.categories_async().await?;
     let mut category_sources = HashMap::new();
     for category in categories
@@ -548,6 +682,13 @@ async fn load_clipboard_popup_snapshot(
     Ok(ClipboardPopupSnapshot {
         page,
         summary_counts,
+        search_snippets,
+        tags,
+        item_tags,
+        item_notes,
+        edited_overlay_items,
+        use_counts,
+        html_format_ids,
         categories,
         category_sources,
         source_process_names,
@@ -638,6 +779,13 @@ impl ClipboardApplication {
                 .await;
             }
         });
+        let mut paste_queue = paste_queue::SequentialPasteQueue::default();
+        paste_queue.set_options(paste_queue::PasteQueueOptions {
+            reverse: config.clipboard.paste_queue.reverse,
+            loop_paste: config.clipboard.paste_queue.loop_paste,
+            keep_completed: config.clipboard.paste_queue.keep_completed,
+            allow_duplicates: config.clipboard.paste_queue.allow_duplicates,
+        });
         let application = Self {
             history_worker,
             platform,
@@ -661,8 +809,16 @@ impl ClipboardApplication {
             pending_archive_picker: None,
             pending_storage_picker: None,
             pending_image_save_picker: None,
-            paste_queue: paste_queue::SequentialPasteQueue::default(),
+            paste_queue,
+            queue_capsule: queue_capsule::QueueCapsuleSession::default(),
+            quick_paste: quick_paste::QuickPasteSession::default(),
             pending_queue_paste: None,
+            pending_queue_step: None,
+            pending_queue_collect: None,
+            last_external_foreground: None,
+            merge_in_flight: false,
+            pending_merge_paste: None,
+            sticky_notes: sticky::StickyNoteRegistry::default(),
             pending_quick_action_copy: HashMap::new(),
             management_operation_active: false,
             deferred_captures: Vec::new(),
@@ -844,8 +1000,17 @@ impl ClipboardApplication {
         self.capture_suppression = None;
         self.pending_image_save_picker = None;
         self.pending_queue_paste = None;
+        self.pending_queue_step = None;
+        self.pending_queue_collect = None;
+        self.merge_in_flight = false;
+        if let Some(pending) = self.pending_merge_paste.take() {
+            pending.cleanup_staging();
+        }
         self.pending_quick_action_copy.clear();
         self.paste_queue.clear();
+        self.hide_queue_capsule("feature_disabled", cx);
+        self.hide_quick_paste("feature_disabled", cx);
+        self.close_all_sticky_notes("feature_disabled", cx);
         for window in current
             .into_iter()
             .chain(previous)
@@ -1876,6 +2041,25 @@ impl ClipboardApplication {
         command_id: uuid::Uuid,
         correlation_id: Option<uuid::Uuid>,
     ) -> Option<uuid::Uuid> {
+        let mut active_hotkeys: Vec<&ClipboardHotKey> = vec![&settings.hotkey];
+        if let Some(hk) = settings.paste_queue.collect_hotkey.as_ref() {
+            active_hotkeys.push(hk);
+        }
+        if let Some(hk) = settings.paste_queue.paste_next_hotkey.as_ref() {
+            active_hotkeys.push(hk);
+        }
+        if let Some(hk) = settings.paste_queue.paste_previous_hotkey.as_ref() {
+            active_hotkeys.push(hk);
+        }
+        if settings.quick_paste.enabled {
+            active_hotkeys.push(&settings.quick_paste.hotkey);
+        }
+        let ctrl_v_hotkey_conflict = active_hotkeys
+            .iter()
+            .any(|hk| nxtools_core::hotkey_is_ctrl_v(hk));
+        let shift_insert_hotkey_conflict = active_hotkeys
+            .iter()
+            .any(|hk| nxtools_core::hotkey_is_shift_insert(hk));
         let command = PlatformCommand::ConfigureClipboard(ConfigureClipboardCommand {
             enabled: settings.enabled,
             hotkey_modifiers: settings
@@ -1897,6 +2081,61 @@ impl ClipboardApplication {
             max_text_bytes: settings.max_text_bytes,
             max_image_bytes: settings.max_image_bytes,
             max_image_pixels: settings.max_image_pixels,
+            queue_collect_hotkey: settings
+                .paste_queue
+                .collect_hotkey
+                .as_ref()
+                .map(|hk| Box::new(clipboard_hotkey_to_queue_spec(hk))),
+            queue_paste_next_hotkey: settings
+                .paste_queue
+                .paste_next_hotkey
+                .as_ref()
+                .map(|hk| Box::new(clipboard_hotkey_to_queue_spec(hk))),
+            queue_paste_previous_hotkey: settings
+                .paste_queue
+                .paste_previous_hotkey
+                .as_ref()
+                .map(|hk| Box::new(clipboard_hotkey_to_queue_spec(hk))),
+            paste_key_mode: settings.paste_key_mode.as_str().to_owned(),
+            image_paste_fallback_mode: settings.image_paste_fallback.as_str().to_owned(),
+            ctrl_v_hotkey_conflict,
+            shift_insert_hotkey_conflict,
+            double_tap: settings.double_tap.enabled.then(|| {
+                Box::new(nxtools_protocol::ClipboardDoubleTapSpec {
+                    key: settings.double_tap.key.as_str().to_owned(),
+                    interval_ms: settings.double_tap.interval_ms,
+                })
+            }),
+            middle_mouse: settings.middle_mouse.enabled.then(|| {
+                Box::new(nxtools_protocol::ClipboardMiddleMouseSpec {
+                    modifier: settings.middle_mouse.modifier.map(|m| {
+                        match m {
+                            ClipboardClickModifier::Control => "control",
+                            ClipboardClickModifier::Alt => "alt",
+                            ClipboardClickModifier::Shift => "shift",
+                        }
+                        .to_owned()
+                    }),
+                    hold_threshold_ms: settings.middle_mouse.hold_threshold_ms,
+                })
+            }),
+            quick_paste_hotkey: settings
+                .quick_paste
+                .enabled
+                .then(|| Box::new(clipboard_hotkey_to_queue_spec(&settings.quick_paste.hotkey))),
+            app_rules: settings
+                .app_rules
+                .iter()
+                .map(|rule| nxtools_protocol::ClipboardAppRuleSpec {
+                    process: rule.process.clone(),
+                    disable_capture: rule.disable_capture,
+                    disable_hotkeys: rule.disable_hotkeys,
+                    disable_edge_hide: rule.disable_edge_hide,
+                    image_paste_as_path: rule.image_paste_as_path,
+                })
+                .collect(),
+            global_number_keys_enabled: settings.number_key_scope
+                == nxtools_core::ClipboardNumberKeyScope::Global,
         });
         let started = Instant::now();
         if let Some((old_id, old_started)) = self.latest_configuration.take() {
@@ -2077,6 +2316,7 @@ impl ClipboardApplication {
             "clipboard paste queue membership toggled"
         );
         self.sync_panel_paste_queue(panel.clone(), cx);
+        self.sync_queue_capsule_after_update(None, cx);
         if let Some(panel) = panel {
             let _ = panel.update(cx, |panel, cx| {
                 panel.set_operation_status_notice(
@@ -2106,6 +2346,7 @@ impl ClipboardApplication {
             "clipboard paste queue skipped front item"
         );
         self.sync_panel_paste_queue(panel.clone(), cx);
+        self.sync_queue_capsule_after_update(None, cx);
         if let Some(panel) = panel {
             let _ = panel.update(cx, |panel, cx| {
                 panel.set_operation_status_notice(
@@ -2135,6 +2376,7 @@ impl ClipboardApplication {
             "clipboard paste queue cleared"
         );
         self.sync_panel_paste_queue(panel.clone(), cx);
+        self.sync_queue_capsule_after_update(None, cx);
         if let Some(panel) = panel
             && cleared > 0
         {
@@ -2146,6 +2388,7 @@ impl ClipboardApplication {
     }
 
     pub(crate) fn remove_from_paste_queue(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        self.prune_deleted_sticky_note(item_id, cx);
         if self.paste_queue.remove_item(item_id) {
             info!(
                 event = "clipboard.paste_queue.pruned_deleted",
@@ -2154,8 +2397,36 @@ impl ClipboardApplication {
                 "removed deleted clipboard item from sequential paste queue"
             );
             self.sync_panel_paste_queue(None, cx);
+            self.sync_queue_capsule_after_update(None, cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn prune_deleted_items(&mut self, deleted_ids: &[i64], cx: &mut Context<Self>) {
+        if deleted_ids.is_empty() {
+            return;
+        }
+        let mut queue_changed = false;
+        for &item_id in deleted_ids {
+            self.prune_deleted_sticky_note(item_id, cx);
+            if self.paste_queue.remove_item(item_id) {
+                queue_changed = true;
+            }
+        }
+        if queue_changed {
+            self.sync_panel_paste_queue(None, cx);
+            self.sync_queue_capsule_after_update(None, cx);
+        }
+        if let Some(current) = self.popup.lifecycle.current().cloned() {
+            let ids = deleted_ids.to_vec();
+            let panel = current.panel.clone();
+            cx.defer(move |cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.prune_deleted_item_ids(&ids, cx);
+                });
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn paste_next_in_queue(
@@ -2165,141 +2436,13 @@ impl ClipboardApplication {
         panel: Option<WeakEntity<ClipboardPanel>>,
         cx: &mut Context<Self>,
     ) {
-        if !self.config.clipboard.enabled {
-            if let Some(panel) = panel {
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.set_operation_status_error("剪贴板历史功能已停用".into(), cx);
-                });
-            }
-            return;
-        }
-        if self.pending_queue_paste.is_some() {
-            return;
-        }
-        let Some(entry) = self.paste_queue.peek_next().cloned() else {
-            if let Some(panel) = panel {
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.set_operation_status_notice("粘贴队列为空".into(), cx);
-                });
-            }
-            return;
-        };
-        if action != ClipboardAction::CopyOnly && target.window_handle == 0 {
-            if let Some(panel) = panel {
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.set_operation_status_error("原目标窗口已经不可用".into(), cx);
-                });
-            }
-            return;
-        }
-        let command_id = uuid::Uuid::new_v4();
-        let remaining_before = self.paste_queue.len();
-        self.pending_queue_paste = Some((command_id, entry.id, action));
-        info!(
-            event = "clipboard.paste_queue.paste_next.started",
-            correlation_id = %command_id,
-            item_id = entry.id,
-            remaining_before,
-            ?action,
-            "clipboard sequential paste next started"
+        self.execute_queue_step(
+            paste_queue::QueueStepDirection::Next,
+            target,
+            action,
+            panel,
+            cx,
         );
-        let worker = self.history_worker.clone();
-        let application = cx.entity().downgrade();
-        let entry_id = entry.id;
-        cx.spawn(async move |_, cx| {
-            let hydrated_result = worker.active_item_async(entry_id).await;
-            let hydrated = match hydrated_result {
-                Ok(item)
-                    if item.kind != ClipboardKind::Image
-                        || (!item.image_path.trim().is_empty()
-                            && Path::new(&item.image_path).is_file()) =>
-                {
-                    Some(item)
-                }
-                _ => None,
-            };
-            let Some(hydrated) = hydrated else {
-                let _ = application.update(cx, |application, cx| {
-                    if application
-                        .pending_queue_paste
-                        .is_none_or(|(id, _, _)| id != command_id)
-                    {
-                        return;
-                    }
-                    application.pending_queue_paste = None;
-                    application.paste_queue.remove_item(entry_id);
-                    let remaining = application.paste_queue.len();
-                    warn!(
-                        event = "clipboard.paste_queue.paste_next.skipped_missing",
-                        correlation_id = %command_id,
-                        item_id = entry_id,
-                        remaining_after = remaining,
-                        "dropped missing or purged clipboard item from sequential paste queue"
-                    );
-                    application.sync_panel_paste_queue(panel.clone(), cx);
-                    if remaining > 0 {
-                        application.paste_next_in_queue(target, action, panel, cx);
-                    } else if let Some(panel) = panel {
-                        let _ = panel.update(cx, |panel, cx| {
-                            panel.set_operation_status_notice(
-                                "队列中的条目已失效，队列已清空".into(),
-                                cx,
-                            );
-                        });
-                    }
-                    cx.notify();
-                });
-                return;
-            };
-            let native_formats = worker
-                .native_formats_async(entry_id)
-                .await
-                .unwrap_or_default();
-            let _ = application.update(cx, |application, cx| {
-                if application
-                    .pending_queue_paste
-                    .is_none_or(|(id, _, _)| id != command_id)
-                {
-                    return;
-                }
-                match application.send_clipboard_action_with_native_formats(
-                    &hydrated,
-                    &target,
-                    action,
-                    native_formats,
-                    command_id,
-                ) {
-                    Ok(_) => {
-                        if let Some(panel) = panel {
-                            let _ = panel.update(cx, |panel, cx| {
-                                panel.set_operation_status_notice("正在顺序粘贴…".into(), cx);
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        application.pending_queue_paste = None;
-                        warn!(
-                            event = "clipboard.paste_queue.paste_next.completed",
-                            correlation_id = %command_id,
-                            item_id = entry_id,
-                            success = false,
-                            reason = %error,
-                            "clipboard sequential paste dispatch failed"
-                        );
-                        if let Some(panel) = panel {
-                            let _ = panel.update(cx, |panel, cx| {
-                                panel.set_operation_status_error(
-                                    format!("顺序粘贴失败：{error}"),
-                                    cx,
-                                );
-                            });
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn execute_text_quick_action(
@@ -2709,7 +2852,10 @@ impl ClipboardApplication {
         if let Err(error) = self
             .platform
             .send_command(PlatformCommand::BeginWindowResize(
-                BeginWindowResizeCommand { window_handle },
+                BeginWindowResizeCommand {
+                    window_handle,
+                    edge: None,
+                },
             ))
         {
             error!(%error, window_handle, "failed to request clipboard popup resize");
@@ -2763,6 +2909,28 @@ impl ClipboardApplication {
         if !self.config.clipboard.enabled {
             return;
         }
+        match self.config.clipboard.preview_trigger {
+            nxtools_core::ClipboardPreviewTrigger::Off => {
+                self.dismiss_preview(cx);
+                return;
+            }
+            nxtools_core::ClipboardPreviewTrigger::Space => {
+                if entered {
+                    self.preview.hovered_item_id = Some(item.id);
+                    self.preview.candidate = Some(PreviewCandidate {
+                        item,
+                        panel_bounds,
+                        pointer_position,
+                        panel_scale_factor,
+                    });
+                } else if self.preview.hovered_item_id == Some(item.id) && !self.preview.visible {
+                    self.preview.hovered_item_id = None;
+                    self.preview.candidate = None;
+                }
+                return;
+            }
+            nxtools_core::ClipboardPreviewTrigger::Hover => {}
+        }
         if crate::ui::components::native_context_menu::any_active(cx) {
             self.dismiss_preview(cx);
             return;
@@ -2804,12 +2972,16 @@ impl ClipboardApplication {
         } else if self.preview.hovered_item_id == Some(item.id) {
             self.preview.hovered_item_id = None;
             self.preview.candidate = None;
-            self.schedule_preview_hide(PREVIEW_LEAVE_DELAY, cx);
+            if !self.preview.pointer_inside {
+                self.schedule_preview_hide(PREVIEW_LEAVE_DELAY, cx);
+            }
         }
     }
 
     fn schedule_preview_candidate(&mut self, candidate: PreviewCandidate, cx: &mut Context<Self>) {
-        if !self.config.clipboard.enabled {
+        if !self.config.clipboard.enabled
+            || self.config.clipboard.preview_trigger != nxtools_core::ClipboardPreviewTrigger::Hover
+        {
             return;
         }
         let generation = self.preview.generation;
@@ -2864,7 +3036,10 @@ impl ClipboardApplication {
                     return;
                 }
                 this.preview.scroll_suppressed = false;
-                if let Some(candidate) = this.preview.candidate.clone() {
+                if this.config.clipboard.preview_trigger
+                    == nxtools_core::ClipboardPreviewTrigger::Hover
+                    && let Some(candidate) = this.preview.candidate.clone()
+                {
                     this.preview.generation = this.preview.generation.wrapping_add(1);
                     this.schedule_preview_candidate(candidate, cx);
                 }
@@ -2881,7 +3056,9 @@ impl ClipboardApplication {
         panel_scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        if !self.config.clipboard.enabled {
+        if !self.config.clipboard.enabled
+            || self.config.clipboard.preview_trigger == nxtools_core::ClipboardPreviewTrigger::Off
+        {
             return;
         }
         if crate::ui::components::native_context_menu::any_active(cx) {
@@ -3206,18 +3383,18 @@ impl ClipboardApplication {
             let callback_owner = application.clone();
             let update_result = window.update(cx, move |_, window, app| {
                 // Native offscreen bounds already match the replacement frame.
-                if view
-                    .update(app, |preview, cx| {
-                        preview.set_ocr_available(ocr_available, cx);
-                        if stage.item.kind != ClipboardKind::Text {
-                            preview.set_item(stage.item.clone(), stage.layout, window, cx);
-                        } else {
-                            preview.set_measured_layout(stage.layout, cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    return;
+                let _ = view.update(app, |preview, cx| {
+                    preview.set_ocr_available(ocr_available, cx);
+                    if stage.item.kind != ClipboardKind::Text {
+                        preview.set_item(stage.item.clone(), stage.layout, window, cx);
+                    } else {
+                        preview.set_measured_layout(stage.layout, cx);
+                    }
+                });
+                if stage.item.kind == ClipboardKind::Text {
+                    let _ = callback_owner.update(app, |owner, cx| {
+                        owner.load_html_preview_for_window(stage.item.id, cx);
+                    });
                 }
                 window.on_next_frame(move |_, cx| {
                     cx.defer(move |cx| {
@@ -3406,6 +3583,10 @@ fn command_for_action(
     let paste_after_write = action != ClipboardAction::CopyOnly;
     let image_profile = (entry.kind == ClipboardKind::Image)
         .then(|| clipboard_image_paste_profile(&target.process_name));
+    let image_fallback_text_path = (entry.kind == ClipboardKind::Image
+        && paste_after_write
+        && !entry.image_path.is_empty())
+    .then(|| entry.image_path.clone());
     let native_formats = if entry.kind == ClipboardKind::Image {
         native_formats
             .into_iter()
@@ -3438,11 +3619,26 @@ fn command_for_action(
                 image_path_fallback: (image_profile
                     == Some(ClipboardImagePasteProfile::NativeImageWithFileDrop))
                 .then(|| entry.image_path.clone()),
+                image_fallback_text_path,
                 paste_after_write,
                 target_window_handle: target.window_handle,
                 target_focus_window_handle: target.focus_window_handle,
             },
         ));
+    }
+    if action == ClipboardAction::PlainText
+        && entry.kind == ClipboardKind::Image
+        && !entry.image_path.is_empty()
+    {
+        return Ok(PlatformCommand::PasteText(PasteTextCommand {
+            text: nxtools_core::format_image_path_for_target(
+                &entry.image_path,
+                &target.process_name,
+            ),
+            paste_after_write,
+            target_window_handle: target.window_handle,
+            target_focus_window_handle: target.focus_window_handle,
+        }));
     }
     if let Some(text) = action_text_payload(entry, action) {
         return Ok(PlatformCommand::PasteText(PasteTextCommand {
@@ -3469,6 +3665,7 @@ fn command_for_action(
             image_path: entry.image_path.clone(),
             include_file_drop_fallback: image_profile
                 == Some(ClipboardImagePasteProfile::NativeImageWithFileDrop),
+            image_fallback_text_path,
             paste_after_write,
             target_window_handle: target.window_handle,
             target_focus_window_handle: target.focus_window_handle,
@@ -3626,11 +3823,18 @@ impl ClipboardApplication {
                 }
                 self.pending_image_save_picker = None;
                 self.pending_queue_paste = None;
+                self.pending_queue_step = None;
+                self.pending_queue_collect = None;
+                self.merge_in_flight = false;
+                if let Some(pending) = self.pending_merge_paste.take() {
+                    pending.cleanup_staging();
+                }
                 self.pending_quick_action_copy.clear();
                 self.hotkey_recording_active = false;
                 self.hotkey_recording_desired = false;
                 self.clipboard_configuration_dirty = false;
                 self.send_clipboard_configuration();
+                self.restore_sticky_notes_on_startup(cx);
                 if let Some((id, _)) = self.latest_configuration {
                     self.schedule_feature_configuration_timeout(id, cx);
                 }
@@ -3695,6 +3899,14 @@ impl ClipboardApplication {
                 }
                 self.pending_image_save_picker = None;
                 self.pending_queue_paste = None;
+                self.pending_queue_step = None;
+                self.pending_queue_collect = None;
+                self.merge_in_flight = false;
+                if let Some(pending) = self.pending_merge_paste.take() {
+                    pending.cleanup_staging();
+                }
+                self.hide_queue_capsule("disconnected", cx);
+                self.hide_quick_paste("disconnected", cx);
                 self.pending_quick_action_copy.clear();
                 self.hotkey_recording_active = false;
                 cx.notify();
@@ -3978,6 +4190,7 @@ impl ClipboardApplication {
                             }
                         } else {
                             self.send_clipboard_configuration();
+                            self.restore_sticky_notes_on_startup(cx);
                         }
                     }
                     cx.notify();
@@ -4138,6 +4351,7 @@ impl ClipboardApplication {
                     return;
                 }
                 self.complete_action_capture_suppression(correlation_id);
+                self.maybe_notify_image_path_fallback(correlation_id, &result, cx);
                 if let Some(item_id) = self.pending_quick_action_copy.remove(&correlation_id) {
                     info!(
                         event = "clipboard.quick_action.completed",
@@ -4164,6 +4378,12 @@ impl ClipboardApplication {
                     }
                     return;
                 }
+                if self.finish_pending_queue_collect(correlation_id, &result, cx) {
+                    return;
+                }
+                if self.finish_pending_merge_paste(correlation_id, &result, cx) {
+                    return;
+                }
                 if self
                     .pending_queue_paste
                     .is_some_and(|(id, _, _)| id == correlation_id)
@@ -4172,9 +4392,17 @@ impl ClipboardApplication {
                         .pending_queue_paste
                         .take()
                         .expect("matching sequential paste must exist");
+                    let matched_step = self
+                        .pending_queue_step
+                        .take()
+                        .filter(|(id, _, _)| *id == correlation_id);
                     if result.success {
-                        self.paste_queue.advance_if_front(item_id);
-                        let remaining_after = self.paste_queue.len();
+                        if let Some((_, uid, dir)) = matched_step {
+                            self.paste_queue.commit_step_success(uid, dir);
+                        } else {
+                            self.paste_queue.advance_if_front(item_id);
+                        }
+                        let remaining_after = self.paste_queue.snapshot().pending_len;
                         info!(
                             event = "clipboard.paste_queue.paste_next.completed",
                             %correlation_id,
@@ -4183,14 +4411,17 @@ impl ClipboardApplication {
                             remaining_after,
                             "clipboard sequential paste next completed"
                         );
-                        let worker = self.history_worker.clone();
-                        cx.spawn(async move |_, _| {
-                            let _ = worker
-                                .mark_used_async(item_id, nxtools_ipc::unix_time_ms())
-                                .await;
-                        })
-                        .detach();
+                        if item_id > 0 {
+                            let worker = self.history_worker.clone();
+                            cx.spawn(async move |_, _| {
+                                let _ = worker
+                                    .mark_used_async(item_id, nxtools_ipc::unix_time_ms())
+                                    .await;
+                            })
+                            .detach();
+                        }
                         self.sync_panel_paste_queue(None, cx);
+                        self.sync_queue_capsule_after_update(None, cx);
                         if let Some(current) = self.popup.lifecycle.current().cloned() {
                             let _ = current.window.update(cx, |_, window, app| {
                                 let _ = current.panel.update(app, |panel, cx| {
@@ -4210,7 +4441,7 @@ impl ClipboardApplication {
                             item_id,
                             success = false,
                             native_error_code = ?result.native_error_code,
-                            remaining_after = self.paste_queue.len(),
+                            remaining_after = self.paste_queue.snapshot().pending_len,
                             "clipboard sequential paste next failed"
                         );
                         if let Some(current) = self.popup.lifecycle.current().cloned() {
@@ -4351,7 +4582,25 @@ impl ClipboardApplication {
                     info!(request_age, "ignored stale clipboard panel request");
                 }
             }
+            PlatformEvent::ClipboardQueueHotKeyRequested(event) => {
+                self.handle_clipboard_queue_hotkey(event, cx);
+            }
+            PlatformEvent::ClipboardQuickPasteEvent(event) => {
+                self.handle_quick_paste_event(event, cx);
+            }
+            PlatformEvent::ClipboardNumberKeyRequested(event) => {
+                self.handle_global_number_key_event(event, cx);
+            }
             PlatformEvent::ForegroundChanged(foreground) => {
+                if foreground.window_handle != 0
+                    && foreground.process_id != std::process::id()
+                    && !crate::notifications::screen::owns_native_window(
+                        foreground.window_handle,
+                        cx,
+                    )
+                {
+                    self.last_external_foreground = Some(foreground.clone());
+                }
                 if let Some(overlay) = self.ocr_overlay.current.clone() {
                     let elapsed =
                         nxtools_ipc::unix_time_ms().saturating_sub(overlay.opened_at_unix_ms);
@@ -4427,6 +4676,12 @@ impl ClipboardApplication {
                     )
                 {
                     self.close_ocr_overlay("outside_pointer", cx);
+                }
+                if self.queue_capsule.visible
+                    && pointer.root_window_handle != self.queue_capsule.native_hwnd
+                    && pointer.window_handle != self.queue_capsule.native_hwnd
+                {
+                    self.handle_queue_capsule_outside_click(cx);
                 }
                 let Some(popup) = self.popup.lifecycle.current().cloned() else {
                     return;
@@ -4544,6 +4799,13 @@ impl ClipboardApplication {
                             has_more: false,
                         },
                         summary_counts: HashMap::new(),
+                        search_snippets: HashMap::new(),
+                        tags: Vec::new(),
+                        item_tags: HashMap::new(),
+                        item_notes: HashMap::new(),
+                        edited_overlay_items: HashSet::new(),
+                        use_counts: HashMap::new(),
+                        html_format_ids: HashSet::new(),
                         categories: Vec::new(),
                         category_sources: HashMap::new(),
                         source_process_names: Vec::new(),
@@ -4579,6 +4841,8 @@ impl ClipboardApplication {
         let native_window_slot = Rc::new(RefCell::new(None));
         let opened_panel_slot = Rc::clone(&panel_slot);
         let opened_native_window_slot = Rc::clone(&native_window_slot);
+        let panel_prefs = crate::ui::ClipboardPanelPrefs::from_settings(&self.config.clipboard);
+        let gallery_root = PathBuf::from(self.clipboard_storage_directory()).join("gallery");
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -4619,6 +4883,13 @@ impl ClipboardApplication {
                         cx,
                     )
                     .with_summary_counts(snapshot.summary_counts)
+                    .with_search_snippets(snapshot.search_snippets)
+                    .with_tags_and_notes(snapshot.tags, snapshot.item_tags, snapshot.item_notes)
+                    .with_edited_overlay_items(snapshot.edited_overlay_items)
+                    .with_use_counts(snapshot.use_counts)
+                    .with_html_format_ids(snapshot.html_format_ids)
+                    .with_gallery_root(gallery_root)
+                    .with_panel_prefs(panel_prefs)
                     .with_text_card_max_height(text_card_max_height)
                     .with_capture_pause(capture_pause)
                     .with_ocr_available(ocr_available)
@@ -4814,6 +5085,334 @@ impl ClipboardApplication {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn update_paste_queue_settings(
+        &mut self,
+        mutate: impl FnOnce(&mut nxtools_core::ClipboardPasteQueueSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.config.clipboard.paste_queue.clone();
+        mutate(&mut next);
+        let hotkeys_changed = next.collect_hotkey
+            != self.config.clipboard.paste_queue.collect_hotkey
+            || next.paste_next_hotkey != self.config.clipboard.paste_queue.paste_next_hotkey
+            || next.paste_previous_hotkey
+                != self.config.clipboard.paste_queue.paste_previous_hotkey;
+        match AppConfig::update_section(&self.config_path, |config| {
+            config.clipboard.paste_queue = next.clone();
+        }) {
+            Ok(merged) => {
+                let panel = self.config.clipboard_panel;
+                self.config = merged;
+                self.config.clipboard_panel = panel;
+                self.paste_queue
+                    .set_options(paste_queue::PasteQueueOptions {
+                        reverse: next.reverse,
+                        loop_paste: next.loop_paste,
+                        keep_completed: next.keep_completed,
+                        allow_duplicates: next.allow_duplicates,
+                    });
+                self.sync_panel_paste_queue(None, cx);
+                if next.capsule_enabled {
+                    if !self.paste_queue.is_empty() {
+                        self.sync_queue_capsule_after_update(None, cx);
+                    }
+                } else {
+                    self.hide_queue_capsule("capsule_disabled", cx);
+                }
+                if hotkeys_changed {
+                    self.send_clipboard_configuration();
+                }
+            }
+            Err(_) => {
+                self.notify_error(
+                    "clipboard-paste-queue-settings",
+                    "粘贴队列设置",
+                    "保存失败，请检查配置文件是否可写。",
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn update_clipboard_settings_and_sync(
+        &mut self,
+        resync_platform: bool,
+        dismiss_preview: bool,
+        mutate: impl FnOnce(&mut ClipboardSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.config.clipboard.clone();
+        mutate(&mut next);
+        next.normalize();
+        match AppConfig::update_section(&self.config_path, |config| {
+            let mut merged_clipboard = next.clone();
+            merged_clipboard.storage_directory = config.clipboard.storage_directory.clone();
+            merged_clipboard.capacity_mib = config.clipboard.capacity_mib;
+            config.clipboard = merged_clipboard;
+        }) {
+            Ok(merged) => {
+                let panel = self.config.clipboard_panel;
+                self.config = merged;
+                self.config.clipboard_panel = panel;
+                let prefs = crate::ui::ClipboardPanelPrefs::from_settings(&self.config.clipboard);
+                let popup = self.popup.lifecycle.current().cloned();
+                cx.defer(move |cx| {
+                    if let Some(popup) = popup {
+                        let _ = popup.panel.update(cx, |panel, cx| {
+                            panel.update_panel_prefs(prefs, cx);
+                        });
+                    }
+                });
+                if dismiss_preview {
+                    self.dismiss_preview(cx);
+                }
+                if !next.quick_paste.enabled {
+                    self.hide_quick_paste("disabled", cx);
+                }
+                if resync_platform {
+                    self.send_clipboard_configuration();
+                }
+            }
+            Err(_) => {
+                self.notify_error(
+                    "clipboard-group2-settings",
+                    "剪贴板设置",
+                    "保存失败，请检查配置文件是否可写。",
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn update_clipboard_ui_prefs(
+        &mut self,
+        mutate: impl FnOnce(&mut nxtools_core::ClipboardUiPreferences),
+        cx: &mut Context<Self>,
+    ) {
+        self.update_clipboard_settings_and_sync(false, false, |s| mutate(&mut s.ui_prefs), cx);
+    }
+
+    pub(crate) fn paste_material_text(
+        &mut self,
+        text: String,
+        target: ForegroundContext,
+        command_id: uuid::Uuid,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.config.clipboard.enabled || text.is_empty() || target.window_handle == 0 {
+            return false;
+        }
+        self.arm_action_capture_suppression(
+            command_id,
+            ClipboardAction::OriginalPaste,
+            SuppressedWritePayload::Text(text.clone()),
+        );
+        let command = PlatformCommand::PasteText(PasteTextCommand {
+            text,
+            target_window_handle: target.window_handle,
+            target_focus_window_handle: target.focus_window_handle,
+            paste_after_write: true,
+        });
+        if self
+            .platform
+            .send_command_with_id(command, command_id)
+            .is_err()
+        {
+            if self
+                .capture_suppression
+                .as_ref()
+                .is_some_and(|s| s.command_id == Some(command_id))
+            {
+                self.capture_suppression = None;
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn remember_image_paste_as_path(&mut self, process: &str, cx: &mut Context<Self>) {
+        let normalized = normalize_rule_process_name(process);
+        if normalized.is_empty() {
+            return;
+        }
+        let target_process = normalized.clone();
+        self.update_clipboard_settings_and_sync(
+            true,
+            false,
+            move |settings| {
+                if let Some(existing) = settings
+                    .app_rules
+                    .iter_mut()
+                    .find(|rule| rule.process.eq_ignore_ascii_case(&target_process))
+                {
+                    existing.image_paste_as_path = true;
+                } else {
+                    settings.app_rules.push(nxtools_core::ClipboardAppRule {
+                        process: target_process,
+                        disable_capture: false,
+                        disable_hotkeys: false,
+                        disable_edge_hide: false,
+                        image_paste_as_path: true,
+                    });
+                }
+            },
+            cx,
+        );
+        if self
+            .config
+            .clipboard
+            .app_rule_for(&normalized)
+            .is_some_and(|rule| rule.image_paste_as_path)
+        {
+            info!(
+                event = "clipboard.image_paste.app_rule_remembered",
+                process = %normalized,
+                "remembered image-paste-as-path rule for process"
+            );
+            self.notify_info(
+                "clipboard-image-path-fallback",
+                "已记住图片粘贴规则",
+                format!("后续向 {normalized} 粘贴图片将直接输出本地路径。"),
+                cx,
+            );
+        }
+    }
+
+    fn maybe_notify_image_path_fallback(
+        &mut self,
+        correlation_id: uuid::Uuid,
+        result: &nxtools_protocol::PlatformCommandResult,
+        cx: &mut Context<Self>,
+    ) {
+        if !result.success {
+            return;
+        }
+        let Some(marker) = parse_image_fallback_result_marker(result.data.as_deref()) else {
+            return;
+        };
+        info!(
+            event = "clipboard.image_paste.fallback_completed",
+            %correlation_id,
+            reason = %marker.reason,
+            process = %marker.process,
+            "image paste fell back to local file path"
+        );
+        if !matches!(
+            marker.reason.as_str(),
+            "delayed_unconsumed" | "uia_single_line_edit"
+        ) {
+            return;
+        }
+        let process = normalize_rule_process_name(&marker.process);
+        let already_remembered = !process.is_empty()
+            && self
+                .config
+                .clipboard
+                .app_rule_for(&process)
+                .is_some_and(|rule| rule.image_paste_as_path);
+        let message = if process.is_empty() {
+            "当前窗口未接受图片格式，已改为粘贴图片路径。".to_owned()
+        } else {
+            format!("{process} 未接受图片格式，已改为粘贴图片路径。")
+        };
+        let mut notification = AppNotification::new(
+            "clipboard-image-path-fallback",
+            NotificationLevel::Info,
+            "目标不支持图片，已自动粘贴图片路径",
+            message,
+        );
+        if !process.is_empty() && !already_remembered {
+            let app = cx.entity().downgrade();
+            let remember_process = process.clone();
+            notification = notification.actions(vec![NotificationAction::new(
+                "此软件始终转路径",
+                move |_, cx| {
+                    let app = app.clone();
+                    let proc_name = remember_process.clone();
+                    cx.defer(move |cx| {
+                        let _ = app.update(cx, |application, cx| {
+                            application.remember_image_paste_as_path(&proc_name, cx);
+                        });
+                    });
+                },
+            )]);
+        }
+        self.notifications.update(cx, |notifications, cx| {
+            notifications.push(notification, cx);
+        });
+    }
+
+    pub(crate) fn paste_material_image(
+        &mut self,
+        image_path: PathBuf,
+        target: ForegroundContext,
+        command_id: uuid::Uuid,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.config.clipboard.enabled || target.window_handle == 0 {
+            return false;
+        }
+        let path_str = image_path.to_string_lossy().into_owned();
+        if path_str.is_empty() || !image_path.is_file() {
+            return false;
+        }
+        let profile = clipboard_image_paste_profile(&target.process_name);
+        self.arm_action_capture_suppression(
+            command_id,
+            ClipboardAction::OriginalPaste,
+            SuppressedWritePayload::Image {
+                path: path_str.clone(),
+            },
+        );
+        let command = PlatformCommand::PasteImage(PasteImageCommand {
+            image_path: path_str.clone(),
+            include_file_drop_fallback: profile
+                == ClipboardImagePasteProfile::NativeImageWithFileDrop,
+            image_fallback_text_path: Some(path_str),
+            target_window_handle: target.window_handle,
+            target_focus_window_handle: target.focus_window_handle,
+            paste_after_write: true,
+        });
+        if self
+            .platform
+            .send_command_with_id(command, command_id)
+            .is_err()
+        {
+            if self
+                .capture_suppression
+                .as_ref()
+                .is_some_and(|s| s.command_id == Some(command_id))
+            {
+                self.capture_suppression = None;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn load_html_preview_for_window(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let worker = self.history_worker.clone();
+        let preview_view = self.preview.window.as_ref().map(|w| w.view.clone());
+        let Some(preview_view) = preview_view else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let Ok(Some(raw_html)) = worker.html_format_payload_async(item_id, 64 * 1024).await
+            else {
+                return;
+            };
+            let parsed = nxtools_clipboard::parse_html_preview(&raw_html, 4_000);
+            if parsed.as_ref().is_some_and(|p| p.has_rich_formatting) {
+                let _ = preview_view.update(cx, |view, cx| {
+                    view.set_html_preview(item_id, parsed, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn bind_ocr_runtime(
@@ -6285,10 +6884,210 @@ mod asset_tests {
             command,
             PlatformCommand::PasteImage(PasteImageCommand {
                 ref image_path,
+                ref image_fallback_text_path,
                 paste_after_write: true,
                 ..
             }) if image_path == "C:/images/capture.png"
+                && image_fallback_text_path.as_deref() == Some("C:/images/capture.png")
         ));
+    }
+    #[test]
+    fn image_paste_fallback_text_path_is_set_only_for_paste_and_plain_text_quotes_terminals() {
+        let mut image = fixture_text();
+        image.kind = ClipboardKind::Image;
+        image.text.clear();
+        image.image_path = "C:/my shots/screen 1.png".into();
+        image.image_width = 320;
+        image.image_height = 200;
+
+        let directory = tempfile::tempdir().expect("native format fixture directory");
+        let dib_path = directory.path().join("image-dib.bin");
+        std::fs::write(&dib_path, vec![0_u8; 512]).expect("write dib fixture");
+        let dib = StoredClipboardNativeFormat {
+            format_id: 8,
+            format_name: String::new(),
+            data_path: dib_path.to_string_lossy().into_owned(),
+            size_bytes: 512,
+            sort_order: 0,
+        };
+
+        let mut terminal = fixture_target();
+        terminal.process_name = "WindowsTerminal.exe".into();
+        let mut editor = fixture_target();
+        editor.process_name = "notepad.exe".into();
+
+        let paste_native = command_for_action(
+            &image,
+            &terminal,
+            ClipboardAction::OriginalPaste,
+            vec![dib.clone()],
+        )
+        .expect("native paste");
+        assert!(matches!(
+            paste_native,
+            PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
+                image_fallback_text_path: Some(ref path),
+                paste_after_write: true,
+                ..
+            }) if path == "C:/my shots/screen 1.png"
+        ));
+
+        let copy_only_native = command_for_action(
+            &image,
+            &terminal,
+            ClipboardAction::CopyOnly,
+            vec![dib],
+        )
+        .expect("native copy only");
+        assert!(matches!(
+            copy_only_native,
+            PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
+                image_fallback_text_path: None,
+                paste_after_write: false,
+                ..
+            })
+        ));
+
+        let copy_only_image =
+            command_for_action(&image, &terminal, ClipboardAction::CopyOnly, Vec::new())
+                .expect("image copy only");
+        assert!(matches!(
+            copy_only_image,
+            PlatformCommand::PasteImage(PasteImageCommand {
+                image_fallback_text_path: None,
+                paste_after_write: false,
+                ..
+            })
+        ));
+
+        let terminal_plain =
+            command_for_action(&image, &terminal, ClipboardAction::PlainText, Vec::new())
+                .expect("terminal plain text");
+        assert!(matches!(
+            terminal_plain,
+            PlatformCommand::PasteText(PasteTextCommand {
+                ref text,
+                paste_after_write: true,
+                ..
+            }) if text == "\"C:/my shots/screen 1.png\""
+        ));
+
+        let editor_plain =
+            command_for_action(&image, &editor, ClipboardAction::PlainText, Vec::new())
+                .expect("editor plain text");
+        assert!(matches!(
+            editor_plain,
+            PlatformCommand::PasteText(PasteTextCommand {
+                ref text,
+                paste_after_write: true,
+                ..
+            }) if text == "C:/my shots/screen 1.png"
+        ));
+    }
+    #[test]
+    fn image_capture_suppression_matches_fallback_path_text_echoes_and_rejects_unrelated_text() {
+        let suppressed = SuppressedWritePayload::Image {
+            path: "C:/my shots/screen 1.png".into(),
+        };
+        let make_text_capture = |text: &str| ClipboardCapture {
+            text: Some(text.to_owned()),
+            image: None,
+            paths: Vec::new(),
+            native_formats: Vec::new(),
+            source_icon_staging_path: None,
+            source: fixture_target(),
+            captured_at_unix_ms: 1_000,
+        };
+        assert!(suppressed.matches(&make_text_capture("C:/my shots/screen 1.png")));
+        assert!(suppressed.matches(&make_text_capture("\"C:/my shots/screen 1.png\"")));
+        assert!(!suppressed.matches(&make_text_capture("unrelated user copy")));
+    }
+    #[gpui_kit::test]
+    fn image_fallback_notification_offers_remember_action_and_persists_per_app_rule(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        assert_eq!(parse_image_fallback_result_marker(None), None);
+        assert_eq!(parse_image_fallback_result_marker(Some("C:/file.png")), None);
+        let parsed = parse_image_fallback_result_marker(Some(
+            r#"{"image_fallback_path":true,"reason":"delayed_unconsumed","process":"customapp.exe"}"#,
+        ))
+        .expect("parse valid fallback marker");
+        assert_eq!(parsed.reason, "delayed_unconsumed");
+        assert_eq!(parsed.process, "customapp.exe");
+
+        let temporary = tempfile::tempdir().expect("create fallback notification test dir");
+        let config_path = temporary.path().join("config.json");
+        AppConfig::default()
+            .save_to(&config_path)
+            .expect("seed config file for section update");
+        let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
+            temporary.path().join("history.db"),
+            temporary.path().join("assets"),
+            ClipboardRetentionPolicy {
+                max_items: 100,
+                retention_days: 30,
+            },
+            1_000,
+        )
+        .expect("spawn fallback test worker");
+        let shutdown = worker.clone();
+        let (platform, _receiver) = nxtools_ipc::platform_bridge(16);
+        let notifications = cx.update(|cx| cx.new(|_| NotificationCenter::default()));
+        let notifications_check = notifications.clone();
+        let application = cx.update(|cx| {
+            cx.new(|cx| {
+                ClipboardApplication::new(
+                    worker,
+                    Rc::new(platform),
+                    AppConfig::default(),
+                    config_path.clone(),
+                    notifications,
+                    cx,
+                )
+            })
+        });
+
+        let result = nxtools_protocol::PlatformCommandResult {
+            success: true,
+            error: None,
+            data: Some(
+                r#"{"image_fallback_path":true,"reason":"delayed_unconsumed","process":"CustomApp.exe"}"#
+                    .into(),
+            ),
+            native_error_code: None,
+        };
+        application.update(cx, |app, cx| {
+            app.maybe_notify_image_path_fallback(uuid::Uuid::new_v4(), &result, cx);
+        });
+        cx.update(|cx| {
+            let items = notifications_check.read(cx).items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id.as_ref(), "clipboard-image-path-fallback");
+            assert_eq!(
+                items[0].action.as_ref().map(|a| a.label.as_ref()),
+                Some("此软件始终转路径")
+            );
+        });
+
+        application.update(cx, |app, cx| {
+            app.remember_image_paste_as_path("CustomApp.exe", cx);
+            let rule = app
+                .config
+                .clipboard
+                .app_rule_for("customapp.exe")
+                .expect("per-app image fallback rule must be persisted");
+            assert!(rule.image_paste_as_path);
+            assert!(!rule.disable_capture);
+            // Subsequent fallback for an already-remembered app omits the remember button.
+            app.maybe_notify_image_path_fallback(uuid::Uuid::new_v4(), &result, cx);
+        });
+        cx.update(|cx| {
+            let items = notifications_check.read(cx).items();
+            assert_eq!(items[0].id.as_ref(), "clipboard-image-path-fallback");
+            assert!(items[0].action.is_none());
+        });
+        shutdown.shutdown().expect("flush fallback test worker");
     }
     #[test]
     fn clipboard_popup_is_hidden_until_topmost_confirmation() {
@@ -7347,10 +8146,10 @@ mod asset_tests {
                 cx,
             );
             let snap = app.paste_queue_snapshot();
-            assert_eq!(snap.len, 1);
+            assert_eq!(snap.pending_len, 1);
             assert_eq!(snap.next_item_id, Some(item2_id));
             app.skip_paste_queue_next(None, cx);
-            assert_eq!(app.paste_queue_snapshot().len, 0);
+            assert_eq!(app.paste_queue_snapshot().pending_len, 0);
         });
 
         // 2. Quick action transform + capture suppression.

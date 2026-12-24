@@ -21,16 +21,34 @@ pub enum SelectionDotCommand {
     OpenBrowserUrl(SelectionDotOpenBrowserCommand),
 }
 
+fn default_trigger_modifier() -> String {
+    "none".into()
+}
+
+fn default_process_filter_mode() -> String {
+    "blacklist".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectionDotConfigureCommand {
     pub enabled: bool,
     pub trigger_on_drag: bool,
     pub trigger_on_double_click: bool,
+    #[serde(default = "default_trigger_modifier")]
+    pub trigger_modifier: String,
     pub clipboard_fallback_enabled: bool,
     pub suppress_in_fullscreen: bool,
+    #[serde(default = "default_process_filter_mode")]
+    pub process_filter_mode: String,
     #[serde(default)]
     pub excluded_processes: Vec<String>,
+    #[serde(default)]
+    pub summon_hotkey_modifiers: Vec<String>,
+    #[serde(default)]
+    pub summon_hotkey_key: String,
+    #[serde(default)]
+    pub summon_hotkey_display: String,
     #[serde(default)]
     pub dot_window_handle: i64,
     #[serde(default)]
@@ -39,7 +57,27 @@ pub struct SelectionDotConfigureCommand {
 
 impl SelectionDotConfigureCommand {
     pub fn is_valid(&self) -> bool {
-        self.excluded_processes.len() <= MAX_EXCLUDED_PROCESSES
+        let modifier_ok = matches!(
+            self.trigger_modifier.as_str(),
+            "none" | "alt" | "ctrl" | "shift"
+        );
+        let filter_ok = matches!(self.process_filter_mode.as_str(), "blacklist" | "whitelist");
+        let hotkey_ok = if self.summon_hotkey_key.trim().is_empty() {
+            self.summon_hotkey_modifiers.is_empty()
+        } else {
+            !self.summon_hotkey_modifiers.is_empty()
+                && !self.summon_hotkey_display.trim().is_empty()
+                && self.summon_hotkey_modifiers.iter().all(|m| {
+                    matches!(
+                        m.to_ascii_lowercase().as_str(),
+                        "control" | "alt" | "shift" | "win"
+                    )
+                })
+        };
+        modifier_ok
+            && filter_ok
+            && hotkey_ok
+            && self.excluded_processes.len() <= MAX_EXCLUDED_PROCESSES
             && self.excluded_processes.iter().all(|name| {
                 let trimmed = name.trim();
                 !trimmed.is_empty()
@@ -213,9 +251,14 @@ mod tests {
             enabled: true,
             trigger_on_drag: true,
             trigger_on_double_click: true,
+            trigger_modifier: "alt".into(),
             clipboard_fallback_enabled: true,
             suppress_in_fullscreen: true,
+            process_filter_mode: "whitelist".into(),
             excluded_processes: vec!["code".into()],
+            summon_hotkey_modifiers: vec!["alt".into()],
+            summon_hotkey_key: "Q".into(),
+            summon_hotkey_display: "Alt+Q".into(),
             dot_window_handle: 42,
             surface_active: true,
         };

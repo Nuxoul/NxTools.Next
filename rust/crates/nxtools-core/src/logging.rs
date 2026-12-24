@@ -18,14 +18,32 @@ pub fn init_file_logging(paths: &AppPaths, process_name: &str) -> Result<LogGuar
     );
     let appender = tracing_appender::rolling::daily(&paths.log_dir, format!("{process_name}.log"));
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_ansi(false)
-        .with_writer(writer)
-        .try_init()
-        .map_err(|error| anyhow::anyhow!("failed to initialize logging: {error}"))?;
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    #[cfg(feature = "profiling-tracy")]
+    {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(writer);
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(fmt_layer)
+            .with(tracing_tracy::TracyLayer::default())
+            .try_init()
+            .map_err(|error| anyhow::anyhow!("failed to initialize logging: {error}"))?;
+    }
+    #[cfg(not(feature = "profiling-tracy"))]
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .try_init()
+            .map_err(|error| anyhow::anyhow!("failed to initialize logging: {error}"))?;
+    }
     Ok(guard)
 }
 

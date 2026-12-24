@@ -42,7 +42,7 @@ internal static class Hz3BatchTests
             await using var jobs = ArchiveJobSession.ForOwnedTestPackage(root);
             var hits = 0;
             jobs.ProbeOutputCommitForFixture(stage => {
-                if (stage == (directory ? "before_directory_metadata" : "before_flush")) { hits++; throw new ArchiveOutputException("io_failure"); }
+                if (stage == (directory ? "before_directory_metadata" : "before_metadata")) { hits++; throw new ArchiveOutputException("io_failure"); }
             });
             var command = new ArchiveJobCommand {
                 Version = 1, OperationId = Guid.NewGuid(), SessionId = Guid.NewGuid(), Generation = 1, Action = "start",
@@ -62,7 +62,10 @@ internal static class Hz3BatchTests
             Check(File.ReadAllBytes(source).SequenceEqual(original), "source unchanged");
             Check(directory ? Directory.Exists(Path.Combine(target, "published-empty")) && terminal.ResultLocation?.Target == Path.Combine(target, "published-empty")
                 : Directory.GetFileSystemEntries(target).Length == 0 && terminal.ResultLocation is null, "surviving directory / real zero-output control");
-            Check(!directory || terminal.Journal is { Count: 0 } && terminal.CommitState is null, "directory is outside file journal");
+            Check(terminal.CommitState == "FailedBeforeCommit" && terminal.BytesCommitted == 0, "metadata failure precedes file commit");
+            Check(directory ? terminal.Journal is { Count: 0 }
+                : terminal.Journal is [{ State: "FailedBeforeCommit", Published: false, Cleanup: "partial_removed" }],
+                "only the incomplete file belongs in the file journal");
             var fresh = ArchiveSpacePreflight.Observe(observationCommand with { OperationId = Guid.NewGuid(), ExpectedSource = baseline.SourceSet!.Identity, ExpectedTarget = baseline.TargetIdentity });
             Check(fresh.Success, "source/target root observation still matches");
             var wireTerminal = JsonSerializer.SerializeToElement(terminal, JsonDefaults.Options);

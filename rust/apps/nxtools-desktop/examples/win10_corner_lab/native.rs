@@ -93,7 +93,10 @@ impl DragMode {
     }
 
     pub fn next(self) -> Self {
-        let index = Self::ALL.iter().position(|value| *value == self).unwrap_or(0);
+        let index = Self::ALL
+            .iter()
+            .position(|value| *value == self)
+            .unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
 }
@@ -129,7 +132,10 @@ impl Throttle {
     }
 
     pub fn next(self) -> Self {
-        let index = Self::ALL.iter().position(|value| *value == self).unwrap_or(0);
+        let index = Self::ALL
+            .iter()
+            .position(|value| *value == self)
+            .unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
 
@@ -183,7 +189,10 @@ impl Corners {
     }
 
     pub fn next(self) -> Self {
-        let index = Self::ALL.iter().position(|value| *value == self).unwrap_or(0);
+        let index = Self::ALL
+            .iter()
+            .position(|value| *value == self)
+            .unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
 
@@ -338,8 +347,7 @@ unsafe extern "system" {
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
-    fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, size: u32)
-    -> i32;
+    fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, size: u32) -> i32;
     fn DwmGetCompositionTimingInfo(hwnd: *mut c_void, info: *mut u8) -> i32;
 }
 
@@ -471,7 +479,6 @@ fn blur_accent(hwnd: *mut c_void) -> i32 {
     set_accent(hwnd, ACCENT_BLUR, 0, 0x0100_0000)
 }
 
-
 /// Receiver of this window's solid-drag transitions.
 pub fn drag_events(hwnd: *mut c_void) -> async_channel::Receiver<bool> {
     let (sender, receiver) = async_channel::unbounded();
@@ -548,9 +555,10 @@ pub fn install(hwnd: *mut c_void, config: Config) {
     if LABS.with(|labs| labs.borrow().contains_key(&key)) {
         return;
     }
+    let callback: WndProc = lab_proc;
     // SAFETY: replaces this window's procedure with `lab_proc`, which forwards every message
     // to the previous procedure stored below.
-    let old_proc = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, lab_proc as WndProc as isize) };
+    let old_proc = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, callback as usize as isize) };
     LABS.with(|labs| {
         labs.borrow_mut().insert(
             key,
@@ -694,7 +702,12 @@ fn hit_test_margin(hwnd: *mut c_void, lparam: isize, lab: &Lab) -> Option<isize>
     })
 }
 
-unsafe extern "system" fn lab_proc(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
+unsafe extern "system" fn lab_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
     let key = hwnd as isize;
     let Some(lab) = LABS.with(|labs| labs.borrow().get(&key).copied()) else {
         // SAFETY: default processing for a window the lab never recorded.
@@ -791,7 +804,9 @@ unsafe extern "system" fn lab_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
                                 drag.held += 1;
                                 let wait = (drag.interval_ms - elapsed).ceil().max(1.0) as u32;
                                 // SAFETY: `hwnd` is this thread's window; the timer is ours.
-                                unsafe { SetTimer(hwnd, THROTTLE_TIMER_ID, wait, std::ptr::null()) };
+                                unsafe {
+                                    SetTimer(hwnd, THROTTLE_TIMER_ID, wait, std::ptr::null())
+                                };
                             }
                             _ => {
                                 // The loop proposes from the current position, so held steps
@@ -803,7 +818,7 @@ unsafe extern "system" fn lab_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
                             }
                         }
                     }
-                    }
+                }
             });
         }
         WM_TIMER if wparam == THROTTLE_TIMER_ID => {
@@ -899,9 +914,8 @@ fn sync_shadow(hwnd: *mut c_void) {
     }
     let shadow = lab.shadow as *mut c_void;
     // SAFETY: `hwnd` is a live window of this thread.
-    let presented = unsafe {
-        IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0
-    };
+    let presented =
+        unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 };
     let dragging_hidden = lab.config.drag_hide_shadow && lab.drag.is_some();
     if lab.config.corners != Corners::RegionShadow || !presented || dragging_hidden {
         crate::shadow::hide(shadow);
@@ -918,10 +932,8 @@ fn sync_shadow(hwnd: *mut c_void) {
     }
     let rendered = crate::shadow::render(
         shadow,
-        rect.left,
-        rect.top,
-        width,
-        height,
+        (rect.left, rect.top),
+        (width, height),
         margin,
         lab.radius_px,
         factor,

@@ -793,6 +793,7 @@ impl Render for DownloadTaskbarOverlayView {
                         match resize_platform.send_command_correlated(
                             PlatformCommand::BeginWindowResize(BeginWindowResizeCommand {
                                 window_handle: resize_handle,
+                                edge: None,
                             }),
                             correlation_id,
                         ) {

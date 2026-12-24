@@ -118,7 +118,10 @@ fn currency_tool_capture_uses_shared_notification_and_privacy_guards(cx: &mut Te
                     }
                     2 => {
                         owner.config.set_process_blacklist(Vec::new(), true, false);
-                        owner.arm_capture_suppression(ClipboardAction::CopyOnly);
+                        owner.arm_capture_suppression(
+                            ClipboardAction::CopyOnly,
+                            SuppressedWritePayload::Text("5CAD".to_owned()),
+                        );
                     }
                     _ => {
                         owner.set_capture_pause(true, false, cx);
@@ -283,7 +286,12 @@ fn currency_tool_copy_result_action_and_yen_config_prevent_popup_loop(cx: &mut T
                     ("USD".into(), "US Dollar".into()),
                 ]
                 .into(),
-                rates: [("CNY".into(), 1.0), ("JPY".into(), 20.0), ("USD".into(), 0.14)].into(),
+                rates: [
+                    ("CNY".into(), 1.0),
+                    ("JPY".into(), 20.0),
+                    ("USD".into(), 0.14),
+                ]
+                .into(),
             });
         });
     });
@@ -334,10 +342,8 @@ fn currency_tool_copy_result_action_and_yen_config_prevent_popup_loop(cx: &mut T
     cx.update(|cx| {
         owner.update(cx, |owner, cx| {
             owner.config.clipboard.currency_conversion.target = "USD".into();
-            owner.handle_platform_event(
-                PlatformEvent::ClipboardCaptured(capture(&copied_text)),
-                cx,
-            );
+            owner
+                .handle_platform_event(PlatformEvent::ClipboardCaptured(capture(&copied_text)), cx);
             owner.handle_currency_capture(&copied_text, cx);
         });
     });
@@ -349,7 +355,10 @@ fn currency_tool_copy_result_action_and_yen_config_prevent_popup_loop(cx: &mut T
             .iter()
             .filter(|item| !item.exiting)
             .count();
-        assert_eq!(active_items, 0, "copied result must not re-trigger currency popup");
+        assert_eq!(
+            active_items, 0,
+            "copied result must not re-trigger currency popup"
+        );
     });
 
     worker.shutdown().expect("shutdown");

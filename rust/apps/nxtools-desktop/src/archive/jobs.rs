@@ -167,6 +167,8 @@ pub(super) struct Jobs {
     batch_order: VecDeque<Uuid>,
     observations: HashMap<Uuid, batch_jobs::JobObservation>,
     confirmation_batches: HashMap<Uuid, Uuid>,
+    pub(super) silent_test_waiters: HashMap<Uuid, async_channel::Sender<ArchiveJobTerminal>>,
+    pub(super) silent_test_password_prompts: std::collections::HashSet<Uuid>,
 }
 impl ArchiveApplication {
     fn restore_prompt_surface(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -634,6 +636,27 @@ impl ArchiveApplication {
         self.submit_job_with_id(Uuid::new_v4(), request, completion, cx)
     }
 
+    pub(in crate::archive) fn submit_silent_test_job(
+        &mut self,
+        id: Uuid,
+        request: ArchiveJobRequest,
+        reply: async_channel::Sender<ArchiveJobTerminal>,
+        cx: &mut Context<Self>,
+    ) {
+        if request.kind != ArchiveJobKind::Test {
+            let _ = reply.try_send(local_terminal("invalid_request", true));
+            return;
+        }
+        self.jobs.silent_test_waiters.insert(id, reply.clone());
+        if self
+            .submit_job_with_id(id, request, FormCompletion::default(), cx)
+            .is_err()
+        {
+            self.jobs.silent_test_waiters.remove(&id);
+            let _ = reply.try_send(local_terminal("not_submitted", true));
+        }
+    }
+
     pub(super) fn submit_job_with_id(
         &mut self,
         id: Uuid,
@@ -728,7 +751,7 @@ impl ArchiveApplication {
         } else {
             tracing::info!(event="archive.job.accepted",job_id=%id,queued=self.jobs.queue.queued_count(),"archive job accepted");
         }
-        if !self.jobs.defer_presentation {
+        if !self.jobs.defer_presentation && !self.jobs.silent_test_waiters.contains_key(&id) {
             self.show_job(id, cx);
         }
         if !self.jobs.defer_pump {
@@ -1404,6 +1427,11 @@ impl ArchiveApplication {
                     self.finish_job_control(id, receipt, "observed", None, cx);
                 }
                 if event.kind == ArchiveJobEventKind::Prompt {
+                    if self.jobs.silent_test_waiters.contains_key(&id) {
+                        self.jobs.silent_test_password_prompts.insert(id);
+                        self.control_job(id, ArchiveJobAction::Cancel, cx);
+                        return true;
+                    }
                     self.restore_declined_stop(id, cx);
                     self.restore_prompt_surface(id, cx);
                 }
@@ -1608,6 +1636,20 @@ impl ArchiveApplication {
                             local_terminal("disconnected_before_start", true),
                             cx,
                         );
+                    } else if let Some(waiter) = self.jobs.silent_test_waiters.remove(&id) {
+                        self.jobs.silent_test_password_prompts.remove(&id);
+                        let terminal = local_terminal("disconnected", false);
+                        if let Some(record) = self.jobs.records.get_mut(&id) {
+                            record.terminal = Some(terminal.clone());
+                            record.prompt = None;
+                            record.connection = None;
+                            record.stop_confirmation = None;
+                            record.state = outcome_label(terminal.outcome).into();
+                        }
+                        self.jobs.queue.finish(id, true);
+                        self.jobs.retired.push_back(id);
+                        self.prune_retired_jobs();
+                        let _ = waiter.try_send(terminal);
                     } else if let Some(record) = self.jobs.records.get_mut(&id) {
                         if let Some(runtime) = self.jobs.readmissions.get_mut(&id) {
                             runtime.control.cancel();
@@ -1771,6 +1813,23 @@ impl ArchiveApplication {
                     }); });
                 }
             }
+        }
+        if let Some(waiter) = self.jobs.silent_test_waiters.remove(&id) {
+            let silent_password = self.jobs.silent_test_password_prompts.remove(&id);
+            let mut resolved = terminal;
+            if silent_password
+                && matches!(
+                    resolved.outcome,
+                    ArchiveJobOutcome::Cancelled | ArchiveJobOutcome::Failed
+                )
+            {
+                resolved.outcome = ArchiveJobOutcome::Failed;
+                resolved.code = Some("password_required".into());
+            }
+            let _ = waiter.try_send(resolved);
+            self.jobs.retired.push_back(id);
+            self.prune_retired_jobs();
+            return;
         }
         self.notify_job(id, cx);
         self.present_job_terminal(id, current_terminal, cx);
@@ -2292,6 +2351,9 @@ impl ArchiveApplication {
             .is_none_or(|batch| batch.selected == Some(id))
     }
     pub(in crate::archive) fn show_job(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.jobs.silent_test_waiters.contains_key(&id) {
+            return;
+        }
         let surface_id = self.job_surface_id(id);
         if let Some(batch) = self
             .jobs
@@ -3040,5 +3102,102 @@ impl ArchiveApplication {
         } else {
             self.job_terminal(id, terminal, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod silent_test_disconnect_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn r6_silent_test_disconnect_clears_terminal_and_active_job_gate(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (bridge, endpoint) = nxtools_ipc::platform_bridge(32);
+        endpoint.set_connected_for_contract_test(true);
+        let bridge = Rc::new(bridge);
+        let archive_app = cx.new(|cx| ArchiveApplication::new(Rc::clone(&bridge), None, cx));
+        cx.update(|cx| cx.set_global(ArchiveGlobal(archive_app.clone())));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let engine =
+            nxtools_download::DownloadEngine::open_in_memory().expect("in-memory download engine");
+        let notifications =
+            cx.update(|cx| cx.new(|_| crate::notifications::NotificationCenter::default()));
+        let download_app = cx.update(|cx| {
+            cx.new(|cx| {
+                crate::downloads::DownloadApplication::new(
+                    engine,
+                    bridge,
+                    notifications,
+                    crate::downloads::DownloadRuntimeContext {
+                        fallback_default_directory: temp.path().to_path_buf(),
+                        config: nxtools_core::AppConfig::default(),
+                        config_path: temp.path().join("config.json"),
+                        log_directory: temp.path().join("logs"),
+                        database_path: temp.path().join("downloads.sqlite3"),
+                        ffmpeg_install_directory: temp.path().join("ffmpeg"),
+                    },
+                    cx,
+                )
+            })
+        });
+
+        let job_id = Uuid::new_v4();
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        let request = ArchiveJobRequest {
+            kind: ArchiveJobKind::Test,
+            paths: vec![r"C:\owned\silent-verify.7z".to_owned()],
+            destination: None,
+            codepage: 0,
+            limits: Default::default(),
+            extract: None,
+            create: None,
+            readmission: None,
+            modify: None,
+        };
+        archive_app.update(cx, |app, cx| {
+            app.submit_silent_test_job(job_id, request, reply_tx, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            archive_app.read_with(cx, |app, _| {
+                app.jobs
+                    .records
+                    .get(&job_id)
+                    .is_some_and(|r| r.terminal.is_none())
+                    && app.jobs.queue.is_running(job_id)
+            }),
+            "silent test job should initially be running without terminal"
+        );
+        assert!(cx.read(crate::archive::has_active_jobs));
+        assert!(download_app.read_with(cx, |app, cx| app.has_pending_archive_extracts(cx)));
+
+        let generation = archive_app
+            .read_with(cx, |app, _| app.platform.connection_generation())
+            .expect("connected generation");
+        let disconnected = nxtools_ipc::PlatformNotification::Disconnected {
+            generation,
+            pending_command_ids: Vec::new(),
+        };
+        archive_app.update(cx, |app, cx| {
+            assert!(!app.job_notification(&disconnected, cx));
+        });
+
+        let terminal = reply_rx
+            .try_recv()
+            .expect("waiter receives disconnected terminal");
+        assert_eq!(terminal.code.as_deref(), Some("disconnected"));
+        assert!(archive_app.read_with(cx, |app, _| {
+            app.jobs
+                .records
+                .get(&job_id)
+                .is_some_and(|r| r.terminal.is_some())
+                && !app.jobs.queue.is_running(job_id)
+        }));
+        assert!(!cx.read(crate::archive::has_active_jobs));
+        assert!(!download_app.read_with(cx, |app, cx| app.has_pending_archive_extracts(cx)));
     }
 }

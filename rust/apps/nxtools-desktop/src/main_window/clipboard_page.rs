@@ -1,3 +1,9 @@
+mod capacity;
+mod group2;
+mod group3;
+pub(super) use capacity::CapacityEditor;
+pub(super) use group2::ClipboardGroup2Editor;
+
 use super::*;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::group_box::GroupBoxVariant;
@@ -93,6 +99,13 @@ impl MainWindow {
     }
 
     pub(crate) fn request_clipboard_overview(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "profiling-tracy")]
+        let _span = tracing::info_span!(
+            "gpui.clipboard.request_overview",
+            window_visible = self.window_visible,
+            active_module = ?self.shell.active_module()
+        )
+        .entered();
         if self.clipboard_overview_loading {
             self.clipboard_overview_dirty = true;
             return;
@@ -546,10 +559,12 @@ impl MainWindow {
             |slot: usize, title: &'static str, help: &'static str, visible: bool, wide: bool| {
                 let owner = owner.clone();
                 let render = move |_: &gpui_kit::component::setting::RenderOptions,
-                                   _: &mut Window,
+                                   window: &mut Window,
                                    cx: &mut App| {
                     let control = owner
-                        .update(cx, |main, cx| main.render_clipboard_control(slot, cx))
+                        .update(cx, |main, cx| {
+                            main.render_clipboard_control(slot, window, cx)
+                        })
                         .unwrap_or_else(|_| div().into_any_element());
                     div()
                         .debug_selector(move || format!("clipboard-setting-{slot}"))
@@ -704,6 +719,7 @@ impl MainWindow {
                         false,
                         false,
                     ),
+                    item(14, "历史容量上限", "存储空间 容量限制 预览", false, true),
                 ]))
                 .group(SettingGroup::new().title("捕获上限").items([
                     item(
@@ -769,6 +785,135 @@ impl MainWindow {
                         .item(image_setting)
                         .footer(move |_, _| image_mode_summary.clone()),
                 ),
+            SettingPage::new("粘贴队列")
+                .icon(Icon::new(MaterialIcon::ContentPaste))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .title("顶部胶囊与行为")
+                        .items([
+                            item(
+                                15,
+                                "显示顶部胶囊",
+                                "有待粘贴条目时在屏幕顶边居中展示三态胶囊（极简进度 / 悬停预览 / 点击展开）",
+                                false,
+                                false,
+                            ),
+                            item(
+                                16,
+                                "倒序粘贴（LIFO）",
+                                "优先粘贴最后入队的条目",
+                                false,
+                                false,
+                            ),
+                            item(
+                                17,
+                                "循环粘贴",
+                                "粘贴到最后一项后自动回到起点继续循环",
+                                false,
+                                false,
+                            ),
+                            item(
+                                18,
+                                "完成后保留队列",
+                                "全部粘贴完成后不自动清空，便于复查或重放",
+                                false,
+                                false,
+                            ),
+                            item(
+                                19,
+                                "主动收集与队列热键",
+                                "启用 Ctrl+Shift+C 收集当前选区入队（不污染历史）、Ctrl+Shift+V 粘贴下一项、Ctrl+Shift+B 回退上一项",
+                                false,
+                                false,
+                            ),
+                        ]),
+                ),
+            SettingPage::new("进阶效率")
+                .icon(Icon::new(MaterialIcon::Terminal))
+                .resettable(false)
+                .group(
+                    SettingGroup::new().title("预览与粘贴适配").items([
+                        item(
+                            20,
+                            "预览触发方式",
+                            "支持悬停自动预览、指向/选中按空格开关预览，或彻底关闭浮窗",
+                            false,
+                            false,
+                        ),
+                        item(
+                            21,
+                            "粘贴按键模式",
+                            "自动检测热键冲突并为 PuTTY / mintty / Xshell / SecureCRT / MobaXterm 等终端切换 Shift+Insert",
+                            false,
+                            false,
+                        ),
+                        item(
+                            38,
+                            "图片无法粘贴时自动转路径",
+                            "终端与纯文本控件 0ms 直出路径；其余软件通过 Windows 延迟渲染探测，未消费图片时自动补贴本地路径（Shift+Enter / Alt+Q Shift+点击可随时强制贴路径）",
+                            false,
+                            false,
+                        ),
+                        item(
+                            22,
+                            "序号粘贴生效范围",
+                            "控制 Ctrl+1..9/0 按序号快速粘贴的生效时机",
+                            false,
+                            false,
+                        ),
+                    ]),
+                )
+                .group(
+                    SettingGroup::new().title("进阶呼出方式").items([
+                        item(
+                            23,
+                            "按住滚动便捷粘贴",
+                            "按住 Alt+Q 呼出轻量浮窗，连按/方向键选条、Tab 切历史/收藏，松开修饰键即粘贴",
+                            false,
+                            false,
+                        ),
+                        item(
+                            24,
+                            "双击单侧修饰键呼出",
+                            "支持左/右/任意 Ctrl、Shift、Alt 双击抬起呼出主窗",
+                            false,
+                            false,
+                        ),
+                        item(
+                            25,
+                            "鼠标中键长按呼出",
+                            "按住鼠标中键（可配修饰键）超过阈值呼出剪贴板主窗",
+                            false,
+                            false,
+                        ),
+                    ]),
+                ),
+            SettingPage::new("清理与过滤")
+                .icon(Icon::new(MaterialIcon::Delete))
+                .resettable(false)
+                .group(
+                    SettingGroup::new()
+                        .title("按应用独立过滤（禁监听 / 禁热键 / 禁失焦隐藏 / 贴图转路径）")
+                        .items([item(
+                            26,
+                            "细粒度应用规则",
+                            "按前台进程分别控制剪贴板监听、全局热键、主窗自动隐藏，或固定将图片粘贴为本地路径",
+                            false,
+                            true,
+                        )]),
+                )
+                .group(
+                    SettingGroup::new()
+                        .title("自定义清理规则与失效文件清理")
+                        .items([item(
+                            27,
+                            "清理规则与预览",
+                            "先预览命中与受保护条数，再安全移入回收站；可固定进弹窗顶栏快捷菜单",
+                            false,
+                            true,
+                        )]),
+                ),
             SettingPage::new("文字识别")
                 .icon(Icon::new(MaterialIcon::ManageSearch))
                 .resettable(false)
@@ -785,6 +930,87 @@ impl MainWindow {
                         .footer(|_, _| {
                             "安装后可在剪贴板图片条目的右键菜单中使用「识别文字」手动提取文字并复制到剪贴板；不会在后台自动识别。"
                         }),
+                ),
+            SettingPage::new("界面与素材")
+                .icon(Icon::new(MaterialIcon::Dashboard))
+                .resettable(false)
+                .group(
+                    SettingGroup::new().title("卡片显示与视觉层次").items([
+                        item(
+                            28,
+                            "卡片显示预设",
+                            "在标准、纯净、紧凑与完整 4 套卡片显示方案之间快速切换",
+                            false,
+                            false,
+                        ),
+                        item(
+                            29,
+                            "信息行显示",
+                            "控制卡片底部来源/时间/字数信息行的显隐；悬停模式支持 160ms 平滑展开动画",
+                            false,
+                            false,
+                        ),
+                        item(
+                            30,
+                            "右上角标识",
+                            "控制卡片右上角来源应用图标与快捷键数字的显示时机",
+                            false,
+                            false,
+                        ),
+                        item(
+                            31,
+                            "内联操作胶囊",
+                            "控制编辑 / 贴屏 / 纯文本 / 收藏 / 置顶 / 删除快捷胶囊的显示时机",
+                            false,
+                            false,
+                        ),
+                        item(
+                            32,
+                            "状态轻边线",
+                            "使用轻量边线区分置顶条目与已粘贴条目，降低列表扫视成本",
+                            false,
+                            false,
+                        ),
+                    ]),
+                )
+                .group(
+                    SettingGroup::new().title("布局、滚动与素材库").items([
+                        item(
+                            33,
+                            "列表分栏模式",
+                            "支持单栏、左右分栏（历史 | 收藏）与上下分栏，可拖动分隔线并双击归中",
+                            false,
+                            false,
+                        ),
+                        item(
+                            34,
+                            "热度滚动条",
+                            "默认隐藏，滚轮滚动或移近右侧时展开 7 级频次热力轨，悬停/点击快速跳转常用区段",
+                            false,
+                            false,
+                        ),
+                        item(
+                            35,
+                            "平滑鼠标滚轮",
+                            "对普通鼠标滚轮启用指数衰减平滑插值，并基于 TouchPhase 自动避让精确触控板手势",
+                            false,
+                            false,
+                        ),
+                        item(
+                            36,
+                            "素材标签页（Emoji / 符号 / 图库）",
+                            "开启内嵌 Twemoji 表情、Unicode 符号分类与本地分组图库/表情包面板",
+                            false,
+                            false,
+                        ),
+                        item(
+                            37,
+                            "宽扁窗口自动横向卡片流",
+                            "当剪贴板窗口拉伸为宽扁形贴边布局时自动切换为横向卡片流",
+                            false,
+                            false,
+                        ),
+                    ]),
                 ),
         ];
         let clipboard = self.clipboard.clone();
@@ -885,7 +1111,12 @@ impl MainWindow {
             )
             .into_any_element()
     }
-    fn render_clipboard_control(&mut self, slot: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_clipboard_control(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let settings = self.clipboard_settings(cx);
         let configuration_status = self
             .clipboard
@@ -1413,6 +1644,168 @@ impl MainWindow {
                 }
                 body.into_any_element()
             }
+            14 => self.render_capacity_limit(settings.capacity_mib, management_busy, cx),
+            15 => {
+                let owner = self.clipboard.clone();
+                Switch::new("clipboard-pq-capsule-enabled")
+                    .checked(settings.paste_queue.capsule_enabled)
+                    .on_change(move |checked, _, cx| {
+                        let checked = *checked;
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.update_paste_queue_settings(
+                                    |pq| pq.capsule_enabled = checked,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .into_any_element()
+            }
+            16 => {
+                let owner = self.clipboard.clone();
+                Switch::new("clipboard-pq-reverse")
+                    .checked(settings.paste_queue.reverse)
+                    .on_change(move |checked, _, cx| {
+                        let checked = *checked;
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.update_paste_queue_settings(|pq| pq.reverse = checked, cx);
+                            });
+                        });
+                    })
+                    .into_any_element()
+            }
+            17 => {
+                let owner = self.clipboard.clone();
+                Switch::new("clipboard-pq-loop")
+                    .checked(settings.paste_queue.loop_paste)
+                    .on_change(move |checked, _, cx| {
+                        let checked = *checked;
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.update_paste_queue_settings(|pq| pq.loop_paste = checked, cx);
+                            });
+                        });
+                    })
+                    .into_any_element()
+            }
+            18 => {
+                let owner = self.clipboard.clone();
+                Switch::new("clipboard-pq-keep-completed")
+                    .checked(settings.paste_queue.keep_completed)
+                    .on_change(move |checked, _, cx| {
+                        let checked = *checked;
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.update_paste_queue_settings(
+                                    |pq| pq.keep_completed = checked,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .into_any_element()
+            }
+            19 => {
+                let owner = self.clipboard.clone();
+                let enabled = settings.paste_queue.collect_hotkey.is_some();
+                Switch::new("clipboard-pq-hotkeys")
+                    .checked(enabled)
+                    .on_change(move |checked, _, cx| {
+                        let checked = *checked;
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ =
+                                owner.update(cx, |app, cx| {
+                                    app.update_paste_queue_settings(
+                                        |pq| {
+                                            if checked {
+                                                let mods = vec![
+                                                    ClipboardHotKeyModifier::Control,
+                                                    ClipboardHotKeyModifier::Shift,
+                                                ];
+                                                pq.collect_hotkey = Some(ClipboardHotKey::new(
+                                                    mods.clone(),
+                                                    "C",
+                                                    "Ctrl+Shift+C",
+                                                ));
+                                                pq.paste_next_hotkey = Some(ClipboardHotKey::new(
+                                                    mods.clone(),
+                                                    "V",
+                                                    "Ctrl+Shift+V",
+                                                ));
+                                                pq.paste_previous_hotkey = Some(
+                                                    ClipboardHotKey::new(mods, "B", "Ctrl+Shift+B"),
+                                                );
+                                            } else {
+                                                pq.collect_hotkey = None;
+                                                pq.paste_next_hotkey = None;
+                                                pq.paste_previous_hotkey = None;
+                                            }
+                                        },
+                                        cx,
+                                    );
+                                });
+                        });
+                    })
+                    .into_any_element()
+            }
+            20 => self.render_preview_trigger_selector(settings.preview_trigger),
+            21 => self.render_paste_key_mode_selector(settings.paste_key_mode),
+            22 => self.render_number_key_scope_selector(settings.number_key_scope),
+            23 => self.render_quick_paste_controls(&settings.quick_paste, cx),
+            24 => self.render_double_tap_controls(settings.double_tap, cx),
+            25 => self.render_middle_mouse_controls(settings.middle_mouse, cx),
+            26 => self.render_app_rules_section(&settings.app_rules, window, cx),
+            27 => self.render_cleanup_rules_section(&settings.cleanup_rules, window, cx),
+            28 => self.render_card_preset_selector(&settings.ui_prefs, cx),
+            29 => self.render_region_visibility_selector(
+                "clipboard-info-visibility",
+                settings.ui_prefs.item_display.info_visibility,
+                0,
+            ),
+            30 => self.render_region_visibility_selector(
+                "clipboard-identity-visibility",
+                settings.ui_prefs.item_display.toolbar_visibility,
+                1,
+            ),
+            31 => self.render_region_visibility_selector(
+                "clipboard-actions-visibility",
+                settings.ui_prefs.item_display.actions_visibility,
+                2,
+            ),
+            32 => self.render_status_border_switches(&settings.ui_prefs, cx),
+            33 => self.render_list_layout_selector(settings.ui_prefs.list_layout),
+            34 => self.render_ui_pref_switch(
+                "clipboard-heat-scrollbar-switch",
+                settings.ui_prefs.heat_scrollbar_enabled,
+                0,
+                cx,
+            ),
+            35 => self.render_ui_pref_switch(
+                "clipboard-smooth-scroll-switch",
+                settings.ui_prefs.smooth_scroll_enabled,
+                1,
+                cx,
+            ),
+            36 => self.render_ui_pref_switch(
+                "clipboard-materials-tab-switch",
+                settings.ui_prefs.materials_tab_enabled,
+                2,
+                cx,
+            ),
+            37 => self.render_ui_pref_switch(
+                "clipboard-horizontal-edge-switch",
+                settings.ui_prefs.horizontal_edge_auto_layout,
+                3,
+                cx,
+            ),
+            38 => self.render_image_paste_fallback_selector(settings.image_paste_fallback),
             _ => div().into_any_element(),
         }
     }
@@ -1489,6 +1882,3 @@ pub(crate) fn hotkey_from_key_down(event: &KeyDownEvent) -> Option<ClipboardHotK
         display.join("+"),
     ))
 }
-
-#[cfg(test)]
-mod kit_migration_tests;

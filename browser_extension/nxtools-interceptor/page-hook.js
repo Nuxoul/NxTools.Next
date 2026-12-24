@@ -128,6 +128,9 @@
         ext,
         width: Number(extra.width || 0),
         height: Number(extra.height || 0),
+        duration: Number.isFinite(Number(extra.duration)) && Number(extra.duration) > 0 ? Number(extra.duration) : 0,
+        poster: typeof extra.poster === "string" ? extra.poster : "",
+        elementKind: typeof extra.elementKind === "string" ? extra.elementKind : "",
         filename: extra.filename || "",
         sourceUrl: extra.sourceUrl || "",
         sourceMime: extra.sourceMime || "",
@@ -1194,6 +1197,41 @@
     };
   }
 
+  function notifyElementMediaUrl(element, url, reason = "element-src") {
+    if (isSiteBlocked()) {
+      return;
+    }
+    const text = String(url || "").trim();
+    if (!text) {
+      return;
+    }
+    if (text.startsWith("blob:")) {
+      notifyElementBlobUrl(element, text, reason);
+      return;
+    }
+    if (!/^(?:https?:|\/\/|\/)/i.test(text)) {
+      return;
+    }
+    const tag = String(element?.tagName || "").toLowerCase();
+    if (tag !== "audio" && tag !== "video") {
+      return;
+    }
+    const mime = mediaMimeFromTag(tag, "");
+    const duration = Number.isFinite(element?.duration) && element.duration > 0 ? element.duration : 0;
+    const poster = tag === "video" && typeof element?.poster === "string" ? element.poster : "";
+    notify(text, {
+      source: `media-${reason}`,
+      mime,
+      elementKind: tag,
+      width: Number(element?.videoWidth || 0),
+      height: Number(element?.videoHeight || 0),
+      duration,
+      poster,
+      filename: filenameFromUrl(text),
+      capturedAt: Date.now()
+    });
+  }
+
   function installBlobMediaSrcHook(ctor, tagName) {
     const descriptor = Object.getOwnPropertyDescriptor(ctor?.prototype || {}, "src");
     if (!descriptor?.set || !descriptor?.get) {
@@ -1207,7 +1245,11 @@
       set(value) {
         descriptor.set.call(this, value);
         try {
-          notifyElementBlobUrl(this, value, `${tagName}-src`);
+          if (tagName === "media") {
+            notifyElementMediaUrl(this, value, `${tagName}-src`);
+          } else {
+            notifyElementBlobUrl(this, value, `${tagName}-src`);
+          }
         } catch {
           // Keep native src assignment behavior.
         }
@@ -1218,12 +1260,62 @@
   installBlobMediaSrcHook(globalThis.HTMLMediaElement, "media");
   installBlobMediaSrcHook(globalThis.HTMLImageElement, "image");
 
+  if (typeof globalThis.HTMLMediaElement === "function" && typeof HTMLMediaElement.prototype?.play === "function") {
+    const nativeMediaPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function nxToolsMediaPlay() {
+      try {
+        const directUrl = this.currentSrc || this.src || this.getAttribute?.("src") || "";
+        if (directUrl) {
+          notifyElementMediaUrl(this, directUrl, "play");
+        } else if (typeof this.querySelectorAll === "function") {
+          for (const source of this.querySelectorAll("source[src]")) {
+            const sourceUrl = source.src || source.getAttribute?.("src") || "";
+            if (sourceUrl) {
+              notifyElementMediaUrl(this, sourceUrl, "play-source");
+            }
+          }
+        }
+      } catch {
+        // Keep native play() behavior untouched.
+      }
+      return nativeMediaPlay.apply(this, arguments);
+    };
+    HTMLMediaElement.prototype.play.toString = function () {
+      return nativeMediaPlay.toString();
+    };
+  }
+
+  if (typeof window.Audio === "function") {
+    const NativeAudio = window.Audio;
+    const NxToolsAudio = function Audio(src) {
+      const instance = arguments.length > 0 ? new NativeAudio(src) : new NativeAudio();
+      try {
+        if (src) {
+          notifyElementMediaUrl(instance, src, "audio-ctor");
+        }
+      } catch {
+        // Keep native Audio constructor behavior untouched.
+      }
+      return instance;
+    };
+    NxToolsAudio.prototype = NativeAudio.prototype;
+    Object.setPrototypeOf(NxToolsAudio, NativeAudio);
+    NxToolsAudio.toString = function () {
+      return NativeAudio.toString();
+    };
+    try {
+      window.Audio = NxToolsAudio;
+    } catch {
+      // Ignore read-only Audio globals.
+    }
+  }
+
   const nativeSetAttribute = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function nxToolsSetAttribute(name, value) {
     const result = nativeSetAttribute.apply(this, arguments);
     try {
       if (String(name || "").toLowerCase() === "src") {
-        notifyElementBlobUrl(this, value, "set-attribute-src");
+        notifyElementMediaUrl(this, value, "set-attribute-src");
       }
     } catch {
       // Preserve native setAttribute behavior.

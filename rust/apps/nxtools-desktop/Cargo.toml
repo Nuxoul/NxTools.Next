@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+profiling-tracy = ["nxtools-core/profiling-tracy", "dep:tracy-client"]
+gpui-profiler = ["gpui-kit/profiler"]
+gpui-inspector = ["gpui-kit/inspector"]
+profiling = ["profiling-tracy", "gpui-profiler"]
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
@@ -22,6 +29,7 @@ jiff.workspace = true
 markdown.workspace = true
 reqwest.workspace = true
 flate2 = { version = "=1.1.9", default-features = false, features = ["zlib-rs"] }
+zstd-safe = { version = "=7.2.4", default-features = false, features = ["std"] }
 nxtools-archive = { path = "../../crates/nxtools-archive" }
 nxtools-clipboard = { path = "../../crates/nxtools-clipboard" }
 nxtools-core = { path = "../../crates/nxtools-core" }
@@ -43,6 +51,7 @@ url.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracy-client = { version = "0.19.1", optional = true, features = ["ondemand", "only-localhost", "demangle"] }
 unicode-width.workspace = true
 uuid.workspace = true
 # Windows 10 frosted material: the host-backdrop visual through Windows.UI.Composition.

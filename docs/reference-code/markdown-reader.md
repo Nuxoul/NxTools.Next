@@ -164,3 +164,9 @@ Both Markdown and source load terminals resume `Reader::continue_pending_opens` 
 the original queue, including a retired source origin. `source_preview_tests.rs`
 checks actual target-row geometry, readonly input, original dirty Markdown/editor
 identity, repeated relative/absolute links, close, failure and queued-open continuation.
+
+## Reader images and formula ownership
+
+Legacy NxTools MainWindowImageViewModel.cs:1241–1248,1939–1946 copies Markdown image syntax but has no independent reader. Winc-dev crates/winc-preview/src/markdown.rs:289,357–364,447,934–939 models pictures as inline objects with alternative text and separates inline and display math. In Next, show_window creates the Reader inside the GPUI Root, material::prepare/present owns the real reveal, and the window close hook defers request_close for unsaved drafts. Keep that activation, close and tab contract. No independent image HWND.
+
+Use locked Kit 0.12.0 Base text/markdown_ext.rs MarkdownPlugin::parse/render, TextView::markdown_extensions and InlineElement for rendered media, matching the source spans in viewport projection. Official Kit Dialog::width/keyboard, DialogFooter and outlined Button controls provide zoom and dismissal. Keep a single document scroll owner and the existing editor. The image-only HTML subset never enables arbitrary HTML. Document-local files, Windows drive/file URLs, embedded data and references share resolution with offline export; no unrequested HTTP, no network shares from explicit remote file URIs. Network approval is per tab, initially off. Use the current NetworkPolicy and retire outdated loads on source replacement, close or permission change. Show placeholder and retry without logging addresses or content. Freeze the export revision and use the same resolved media for both standalone HTML and staged PDF. Ordinary clipboard, quick launch and archive projections do not inherit reader permissions.

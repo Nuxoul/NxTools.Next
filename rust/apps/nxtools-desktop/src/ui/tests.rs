@@ -9,7 +9,10 @@ use std::rc::Rc;
 
 #[test]
 fn history_count_belongs_to_the_header_not_the_search_row() {
-    assert_eq!(clipboard_header_summary("全部", 134), "全部 · 134 条");
+    let summary = clipboard_header_summary("全部", 134);
+    assert_eq!(summary, "全部 · 134 条");
+    assert!(!header_summary_fits(&summary, 300.0 - 236.0));
+    assert!(header_summary_fits(&summary, 360.0 - 236.0));
 }
 
 #[test]
@@ -1672,7 +1675,9 @@ fn summon_hotkey_panel_ignores_lingering_alt_click_and_allows_re_pressed_alt(
                 window,
                 cx,
             )
-            .with_summon_modifiers(modifiers_from_hotkey(&nxtools_core::ClipboardHotKey::default()))
+            .with_summon_modifiers(modifiers_from_hotkey(
+                &nxtools_core::ClipboardHotKey::default(),
+            ))
         });
         *panel_slot_for_window.borrow_mut() = Some(panel.clone());
         Root::new(panel, window, cx)
@@ -1713,7 +1718,9 @@ fn summon_hotkey_panel_ignores_lingering_alt_click_and_allows_re_pressed_alt(
     assert!(
         matches!(
             first_envelope.message,
-            nxtools_protocol::Message::PlatformCommand(nxtools_protocol::PlatformCommand::PasteImage(_))
+            nxtools_protocol::Message::PlatformCommand(
+                nxtools_protocol::PlatformCommand::PasteImage(_)
+            )
         ),
         "expected PasteImage, got {:?}",
         first_envelope.message
@@ -1733,7 +1740,9 @@ fn summon_hotkey_panel_ignores_lingering_alt_click_and_allows_re_pressed_alt(
             cx,
         );
     });
-    window.refresh().expect("redraw panel after first command result");
+    window
+        .refresh()
+        .expect("redraw panel after first command result");
     assert!(
         window.read(|cx| panel.read(cx).suppressed_summon_modifiers.get().alt),
         "Alt latch must remain active until Alt-up is observed"
@@ -1748,7 +1757,9 @@ fn summon_hotkey_panel_ignores_lingering_alt_click_and_allows_re_pressed_alt(
         !window.read(|cx| panel.read(cx).suppressed_summon_modifiers.get().alt),
         "pointer motion without Alt must release the summon-modifier latch"
     );
-    window.refresh().expect("redraw panel before intentional Alt+Click");
+    window
+        .refresh()
+        .expect("redraw panel before intentional Alt+Click");
     let row_bounds = window
         .debug_bounds("history-row-slot-0")
         .expect("history row 0 bounds before second click");
@@ -1943,8 +1954,8 @@ fn category_tab_click_keeps_keyboard_navigation_and_shift_enter_plain_text(
     let db_path = directory.path().join("history.db");
     let (first, second) = {
         let mut history = nxtools_clipboard::ClipboardHistory::open(&db_path).expect("seed db");
-        let seed = |history: &mut nxtools_clipboard::ClipboardHistory, text: &str, ts: i64| {
-            match history
+        let seed =
+            |history: &mut nxtools_clipboard::ClipboardHistory, text: &str, ts: i64| match history
                 .capture(nxtools_clipboard::TextCapture {
                     text: text.into(),
                     native_formats: Vec::new(),
@@ -1961,9 +1972,11 @@ fn category_tab_click_keeps_keyboard_navigation_and_shift_enter_plain_text(
             {
                 nxtools_clipboard::CaptureOutcome::Inserted(item) => item,
                 other => panic!("expected inserted item: {other:?}"),
-            }
-        };
-        (seed(&mut history, "第一条文本", 10), seed(&mut history, "第二条文本", 20))
+            };
+        (
+            seed(&mut history, "第一条文本", 10),
+            seed(&mut history, "第二条文本", 20),
+        )
     };
     let worker = crate::clipboard_worker::ClipboardCaptureWorkerHandle::spawn(
         db_path,
@@ -2044,22 +2057,55 @@ fn category_tab_click_keeps_keyboard_navigation_and_shift_enter_plain_text(
     window.refresh().expect("initial panel");
     let panel = panel_slot.borrow().clone().expect("panel");
 
+    assert!(
+        window
+            .debug_bounds("clipboard-category-tab-builtin-text")
+            .is_none(),
+        "redundant built-in category strip stays hidden when no custom categories exist"
+    );
+    assert!(
+        window.debug_bounds("clipboard-search-row").is_none(),
+        "collapsible search bar starts collapsed in compact 2-row mode"
+    );
+
+    let search_toggle = window
+        .debug_bounds("clipboard-header-search")
+        .expect("header search toggle");
+    window.simulate_click(search_toggle.center(), Default::default());
+    window.run_until_parked();
+    window.refresh().expect("after expanding search");
+    assert!(
+        window.debug_bounds("clipboard-search-row").is_some(),
+        "clicking header search toggle expands the collapsible search row"
+    );
+    window.simulate_click(search_toggle.center(), Default::default());
+    window.run_until_parked();
+    window.refresh().expect("after collapsing search");
+    assert!(
+        window.debug_bounds("clipboard-search-row").is_none(),
+        "clicking header search toggle again collapses the empty search row"
+    );
+
     let tab_bounds = window
-        .debug_bounds("clipboard-category-tab-builtin-text")
-        .expect("text category tab");
+        .debug_bounds("clipboard-quick-filter-0")
+        .expect("unified text quick filter tab");
     window.simulate_click(tab_bounds.center(), Default::default());
     for _ in 0..40 {
         window.run_until_parked();
         if panel.read_with(window, |panel, _| {
-            panel.active_category_id == "builtin-text" && !panel.search_pending
+            panel.history_filters.query.kind == Some(nxtools_clipboard::ClipboardKind::Text)
+                && !panel.search_pending
         }) {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    window.refresh().expect("after category click");
+    window.refresh().expect("after text quick filter click");
     let generation_after_click = panel.read_with(window, |panel, _| {
-        assert_eq!(panel.active_category_id, "builtin-text");
+        assert_eq!(
+            panel.history_filters.query.kind,
+            Some(nxtools_clipboard::ClipboardKind::Text)
+        );
         assert_eq!(panel.selected_entry_index, Some(0));
         panel.query_dispatch_generation
     });
@@ -2125,8 +2171,8 @@ fn escape_clears_non_empty_search_before_closing_and_delete_preserves_search_edi
     let db_path = directory.path().join("history.db");
     let (item_a, item_b) = {
         let mut history = nxtools_clipboard::ClipboardHistory::open(&db_path).expect("seed db");
-        let seed = |history: &mut nxtools_clipboard::ClipboardHistory, text: &str, ts: i64| {
-            match history
+        let seed =
+            |history: &mut nxtools_clipboard::ClipboardHistory, text: &str, ts: i64| match history
                 .capture(nxtools_clipboard::TextCapture {
                     text: text.into(),
                     native_formats: Vec::new(),
@@ -2143,8 +2189,7 @@ fn escape_clears_non_empty_search_before_closing_and_delete_preserves_search_edi
             {
                 nxtools_clipboard::CaptureOutcome::Inserted(item) => item,
                 other => panic!("expected inserted item: {other:?}"),
-            }
-        };
+            };
         (
             seed(&mut history, "abc target one", 10),
             seed(&mut history, "bc target two", 20),
@@ -2225,7 +2270,10 @@ fn escape_clears_non_empty_search_before_closing_and_delete_preserves_search_edi
     search_input.update_in(window, |input, window, cx| {
         input.set_value("abc", window, cx);
         input.set_cursor_position(
-            gpui_kit::component::input::Position { line: 0, character: 0 },
+            gpui_kit::component::input::Position {
+                line: 0,
+                character: 0,
+            },
             window,
             cx,
         );
@@ -2266,9 +2314,7 @@ fn escape_clears_non_empty_search_before_closing_and_delete_preserves_search_edi
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    window
-        .executor()
-        .advance_clock(Duration::from_millis(150));
+    window.executor().advance_clock(Duration::from_millis(150));
     window.run_until_parked();
     panel.update_in(window, |panel, window, cx| {
         assert_eq!(
@@ -2277,7 +2323,10 @@ fn escape_clears_non_empty_search_before_closing_and_delete_preserves_search_edi
             "no debounced Change query may fire after clear_search_query"
         );
         assert!(!panel.search_pending);
-        assert!(panel.is_open, "first Escape with query must keep panel open");
+        assert!(
+            panel.is_open,
+            "first Escape with query must keep panel open"
+        );
         assert!(panel.search_input.read(cx).value().is_empty());
         assert!(panel.search_input.focus_handle(cx).is_focused(window));
     });
@@ -2629,10 +2678,12 @@ fn scroll_hover_recovery_retracks_stationary_pointer_and_resets_scroll_timer(
 
     // Continuous scroll ticks must advance scroll_generation each time instead of early returning.
     application.update(window, |app, cx| app.suspend_preview_for_scroll(cx));
-    let (suppressed_1, gen_1) = window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    let (suppressed_1, gen_1) =
+        window.read(|cx| application.read(cx).preview_scroll_state_for_test());
     assert!(suppressed_1);
     application.update(window, |app, cx| app.suspend_preview_for_scroll(cx));
-    let (suppressed_2, gen_2) = window.read(|cx| application.read(cx).preview_scroll_state_for_test());
+    let (suppressed_2, gen_2) =
+        window.read(|cx| application.read(cx).preview_scroll_state_for_test());
     assert!(suppressed_2);
     assert!(
         gen_2 > gen_1,
@@ -2649,7 +2700,9 @@ fn scroll_hover_recovery_retracks_stationary_pointer_and_resets_scroll_timer(
         source: Default::default(),
     });
     window.run_until_parked();
-    window.refresh().expect("paint scrolled rows under stationary pointer");
+    window
+        .refresh()
+        .expect("paint scrolled rows under stationary pointer");
     window.run_until_parked();
     let hovered_after_scroll = window.read(|cx| application.read(cx).preview_hover_for_test().1);
     assert!(
@@ -2687,5 +2740,34 @@ fn scroll_hover_recovery_retracks_stationary_pointer_and_resets_scroll_timer(
         gen_after_dismiss > gen_before_dismiss,
         "dismiss_preview must clear scroll suppression and invalidate old scroll resume timer"
     );
+
+    // Gliding the pointer across the right-edge heat scrollbar toward the hover preview
+    // must NOT cancel the active hover preview; only an intentional scrub/jump dismisses it.
+    panel.update_in(window, |panel, _, _| {
+        panel.preview_motion_anchor.set(None);
+    });
+    window.simulate_mouse_move(stationary_cursor, None, Default::default());
+    window.run_until_parked();
+    assert!(
+        window.read(|cx| application.read(cx).has_pending_preview_for_test()),
+        "row hover should arm preview before crossing heat scrollbar"
+    );
+    panel.update_in(window, |panel, _, cx| {
+        panel.set_heat_scrollbar_hovered(true, cx);
+    });
+    window.run_until_parked();
+    assert!(
+        window.read(|cx| application.read(cx).has_pending_preview_for_test()),
+        "hovering heat scrollbar on the way to preview must not dismiss preview"
+    );
+    panel.update_in(window, |panel, _, cx| {
+        panel.apply_heat_scrollbar_ratio(0.5, false, cx);
+    });
+    window.run_until_parked();
+    assert!(
+        !window.read(|cx| application.read(cx).has_pending_preview_for_test()),
+        "scrubbing heat scrollbar must dismiss preview"
+    );
+
     shutdown.shutdown().expect("close worker");
 }

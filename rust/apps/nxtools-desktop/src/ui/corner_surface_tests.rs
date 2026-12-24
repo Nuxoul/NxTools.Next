@@ -63,8 +63,7 @@ pub(crate) fn layers(surface: &mut VisualTestContext) -> crate::theme::material:
     surface.update(|_, cx| crate::theme::material::layers(cx))
 }
 
-/// The Root foundation must be one 8 DIP rounded quad carrying `fill`, or the official Root fill
-/// (the palette background) when `None`.
+/// Check the Root's 8 DIP contour and its material tint (palette background when `None`).
 pub(crate) fn assert_exterior(surface: &mut VisualTestContext, fill: Option<gpui_kit::Hsla>) {
     surface.refresh().expect("production popup scene");
     surface.update(|window, cx| {
@@ -84,7 +83,17 @@ pub(crate) fn assert_exterior(surface: &mut VisualTestContext, fill: Option<gpui
                     && !quad.background.is_transparent()
             })
             .expect("actual Root foundation quad");
-        assert_eq!(foundation.corner_radii, Corners::all(px(8.0)).scale(scale));
+        // GPUI keeps full bounds on both the square interior and the masked edge strips.
+        let edge = quads
+            .iter()
+            .find(|quad| {
+                quad.bounds == foundation.bounds
+                    && quad.content_mask.bounds.contains(&quad.bounds.origin)
+                    && !quad.background.is_transparent()
+            })
+            .expect("Root strip covering the top-left corner");
+        assert_eq!(edge.corner_radii, Corners::all(px(8.0)).scale(scale));
+        assert_eq!(edge.background.as_solid(), foundation.background.as_solid());
         let actual = foundation
             .background
             .as_solid()
@@ -105,10 +114,11 @@ pub(crate) fn assert_exterior(surface: &mut VisualTestContext, fill: Option<gpui
             .iter()
             .filter(|quad| !quad.background.is_transparent() || quad.border_color.a > 0.0)
         {
-            let left = quad.bounds.left().as_f32() / scale;
-            let top = quad.bounds.top().as_f32() / scale;
-            let right = width - quad.bounds.right().as_f32() / scale;
-            let bottom = height - quad.bounds.bottom().as_f32() / scale;
+            let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+            let left = visible.left().as_f32() / scale;
+            let top = visible.top().as_f32() / scale;
+            let right = width - visible.right().as_f32() / scale;
+            let bottom = height - visible.bottom().as_f32() / scale;
             for (x, y, radius) in [
                 (left, top, quad.corner_radii.top_left),
                 (right, top, quad.corner_radii.top_right),
@@ -116,6 +126,10 @@ pub(crate) fn assert_exterior(surface: &mut VisualTestContext, fill: Option<gpui
                 (right, bottom, quad.corner_radii.bottom_right),
             ] {
                 if (0.0..8.0).contains(&x) && (0.0..8.0).contains(&y) {
+                    // An interior mask can enter the corner box without crossing the arc.
+                    if (8.0 - x).hypot(8.0 - y) <= 8.0 {
+                        continue;
+                    }
                     let snap_tolerance = if x > 0.0 || y > 0.0 { 0.5 / scale } else { 0.0 };
                     assert!(
                         radius.as_f32() / scale >= 8.0 - x.max(y) - snap_tolerance - 0.01,
@@ -268,7 +282,7 @@ fn corner_surface_tiled_maximized_and_fullscreen_policy(_cx: &mut TestAppContext
         corner_radii(Decorations::Server, false, false, px(8.0)),
         Corners::all(px(8.0))
     );
-    // Windows 10 reports no system rounding: the popup stays square.
+    // Before material capabilities arrive, the popup stays square.
     assert_eq!(
         corner_radii(Decorations::Server, false, false, px(0.0)),
         Corners::default()

@@ -16,20 +16,28 @@ internal sealed record IconCacheKey(
         int? iconIndex,
         uint size,
         long lastWriteTicks,
-        string targetType)
+        string targetType,
+        string? selectorOverride = null)
     {
         if (targetType == "namespace")
         {
             return new IconCacheKey(targetPath, "namespace/icon-only", size, 0, "NAMESPACE");
         }
-        var normalizedPath = NormalizePath(targetPath);
-        var selector = iconIndex?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "shell";
+        var trimmedType = targetType.Trim();
+        var isTypeTarget = trimmedType.StartsWith("file-type", StringComparison.OrdinalIgnoreCase)
+            || trimmedType.StartsWith("directory-type", StringComparison.OrdinalIgnoreCase);
+        var normalizedPath = isTypeTarget
+            ? targetPath.Trim().ToLowerInvariant()
+            : NormalizePath(targetPath);
+        var selector = selectorOverride
+            ?? iconIndex?.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            ?? "shell";
         return new IconCacheKey(
             normalizedPath,
             selector,
             size,
-            lastWriteTicks,
-            targetType.Trim().ToUpperInvariant());
+            isTypeTarget ? 0 : lastWriteTicks,
+            trimmedType.ToUpperInvariant());
     }
 
     internal string Fingerprint()
@@ -94,6 +102,65 @@ internal sealed class IconCache
 
     internal string GetPath(IconCacheKey key) =>
         Path.Combine(_directory, $"{key.Fingerprint()}.png");
+
+    internal bool TryGetExisting(
+        IconCacheKey key,
+        out string path,
+        Func<string, bool>? validate = null)
+    {
+        var fingerprint = key.Fingerprint();
+        path = GetPath(key);
+        lock (_gate)
+        {
+            if (TryGetMemoryPath(fingerprint, path, out var memoryPath))
+            {
+                Touch(memoryPath);
+                path = memoryPath;
+                return true;
+            }
+        }
+        if (!File.Exists(path) || (validate is not null && !validate(path)))
+        {
+            return false;
+        }
+        Touch(path);
+        lock (_gate)
+        {
+            Remember(fingerprint, path);
+        }
+        return true;
+    }
+
+    internal void StoreCopy(IconCacheKey aliasKey, string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            return;
+        }
+        var destination = GetPath(aliasKey);
+        if (destination.Equals(sourcePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            var temp = $"{destination}.{Guid.NewGuid():N}.tmp";
+            File.Copy(sourcePath, temp, overwrite: true);
+            File.Move(temp, destination, overwrite: true);
+            Touch(destination);
+            lock (_gate)
+            {
+                Remember(aliasKey.Fingerprint(), destination);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
 
     internal bool TryGetOrCreate(
         IconCacheKey key,

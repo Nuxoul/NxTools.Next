@@ -45,7 +45,8 @@ internal sealed partial class ArchiveWorkerRunner
 
     private static PendingBulk BeginBulk(Run run, ArchiveBulkBinding binding)
     {
-        if (!run.BulkRequested || !run.Negotiated || run.SawTerminal || run.Output is null || run.Failure is not null ||
+        if (!run.BulkRequested || !run.Negotiated || run.SawTerminal || run.Output is null ||
+            run.Failure is { } failure && !(failure.Category == "cancelled" && binding.Kind == 1 && run.Output.PipelinedExtraction) ||
             run.Source is null && run.CreationSources is null || !binding.Valid || binding.OperationId != run.Request.OperationId)
             throw new ArchiveFault("stdout_invalid_frame");
         lock (run.BulkGate) {
@@ -114,6 +115,13 @@ internal sealed partial class ArchiveWorkerRunner
                 throw new ArchiveFault("stdout_invalid_frame");
             }
             run.ObserveBulkBuffers(1, body.Length - ArchiveBulkFrame.HeaderLength);
+            // Ordinary writes already queued in stdout have no ACK. Drain them so the worker
+            // can finish its current record and publish the cooperative cancellation terminal.
+            if (run.Output!.PipelinedExtraction && run.Failure?.Category == "cancelled") {
+                run.Output.DrainCancelledWrite(binding);
+                lock (run.BulkGate) run.BulkPending = null;
+                return;
+            }
             var reply = run.Output!.Execute(run.Request.OperationId, binding.NativeCall("write"), out var nativeFailure,
                 body.AsMemory(ArchiveBulkFrame.HeaderLength), binding);
             if (run.Output.PipelinedExtraction) {

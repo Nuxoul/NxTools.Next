@@ -12,6 +12,8 @@ pub struct SegmentedArtifact {
     allocation: ArtifactAllocation,
     #[cfg(test)]
     pub(crate) write_delay: std::time::Duration,
+    #[cfg(test)]
+    pub(crate) fail_write_os_error: std::sync::Arc<std::sync::Mutex<Option<(i32, bool)>>>,
 }
 
 impl SegmentedArtifact {
@@ -32,6 +34,8 @@ impl SegmentedArtifact {
             allocation,
             #[cfg(test)]
             write_delay: std::time::Duration::ZERO,
+            #[cfg(test)]
+            fail_write_os_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -53,6 +57,8 @@ impl SegmentedArtifact {
             total_bytes,
             #[cfg(test)]
             write_delay: std::time::Duration::ZERO,
+            #[cfg(test)]
+            fail_write_os_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -82,9 +88,13 @@ impl SegmentedArtifact {
             segment_index: segment.index(),
             remaining_bytes: segment.len() - segment.downloaded_bytes(),
             #[cfg(test)]
+            path: self.path.clone(),
+            #[cfg(test)]
             fail_write_after: None,
             #[cfg(test)]
             write_delay: self.write_delay,
+            #[cfg(test)]
+            fail_write_os_error: std::sync::Arc::clone(&self.fail_write_os_error),
         })
     }
 
@@ -102,6 +112,13 @@ impl SegmentedArtifact {
 
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_write_os_error(&self, os_error: i32, remove_file_on_fault: bool) {
+        if let Ok(mut slot) = self.fail_write_os_error.lock() {
+            *slot = Some((os_error, remove_file_on_fault));
+        }
     }
 
     pub const fn allocation(&self) -> ArtifactAllocation {
@@ -209,7 +226,7 @@ fn mark_file_sparse(file: &std::fs::File) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-fn artifact_allocation(path: &Path) -> ArtifactAllocation {
+pub(crate) fn artifact_allocation(path: &Path) -> ArtifactAllocation {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -230,9 +247,13 @@ pub struct SegmentWriter {
     segment_index: u32,
     remaining_bytes: u64,
     #[cfg(test)]
+    path: PathBuf,
+    #[cfg(test)]
     fail_write_after: Option<usize>,
     #[cfg(test)]
     write_delay: std::time::Duration,
+    #[cfg(test)]
+    fail_write_os_error: std::sync::Arc<std::sync::Mutex<Option<(i32, bool)>>>,
 }
 
 impl SegmentWriter {
@@ -260,6 +281,18 @@ impl SegmentWriter {
                 .await?;
             self.file.flush().await?;
             return Err(std::io::Error::other("injected partial write failure").into());
+        }
+        #[cfg(test)]
+        if let Some((os_error, remove_file)) = self
+            .fail_write_os_error
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            if remove_file {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            return Err(std::io::Error::from_raw_os_error(os_error).into());
         }
         self.file.write_all(bytes).await?;
         self.remaining_bytes -= attempted_bytes;

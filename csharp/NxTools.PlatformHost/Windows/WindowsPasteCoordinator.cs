@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
 
@@ -81,9 +82,12 @@ internal sealed record ImageClipboardPastePayload(
     long TargetWindowHandle,
     long TargetFocusWindowHandle,
     bool IncludeFileDropFallback,
-    bool PasteAfterWrite) : ClipboardPastePayload(TargetWindowHandle, TargetFocusWindowHandle, PasteAfterWrite)
+    bool PasteAfterWrite,
+    string? ImageFallbackTextPath = null) : ClipboardPastePayload(TargetWindowHandle, TargetFocusWindowHandle, PasteAfterWrite)
 {
     public override string Kind => "image";
+    public string EffectiveFallbackTextPath =>
+        !string.IsNullOrWhiteSpace(ImageFallbackTextPath) ? ImageFallbackTextPath : ImagePath;
 }
 
 internal sealed record NativeFormatsClipboardPastePayload(
@@ -91,9 +95,12 @@ internal sealed record NativeFormatsClipboardPastePayload(
     string? ImagePathFallback,
     long TargetWindowHandle,
     long TargetFocusWindowHandle,
-    bool PasteAfterWrite) : ClipboardPastePayload(TargetWindowHandle, TargetFocusWindowHandle, PasteAfterWrite)
+    bool PasteAfterWrite,
+    string? ImageFallbackTextPath = null) : ClipboardPastePayload(TargetWindowHandle, TargetFocusWindowHandle, PasteAfterWrite)
 {
     public override string Kind => "native_formats";
+    public string? EffectiveFallbackTextPath =>
+        !string.IsNullOrWhiteSpace(ImageFallbackTextPath) ? ImageFallbackTextPath : ImagePathFallback;
 }
 
 internal interface IWindowsPasteOperations
@@ -101,12 +108,27 @@ internal interface IWindowsPasteOperations
     bool IsWindow(long windowHandle);
     uint GetClipboardSequenceNumber();
     ClipboardWriteResult WriteClipboard(ClipboardPastePayload payload);
+    ImageTargetProbeContext ProbeImagePasteTarget(
+        long targetWindowHandle,
+        long targetFocusWindowHandle,
+        string targetProcessName) =>
+        new(targetProcessName, targetWindowHandle, targetFocusWindowHandle, null, false);
+    ClipboardWriteResult WriteClipboardDelayedProbe(
+        ClipboardPastePayload payload,
+        out IDisposable? probeHandle)
+    {
+        probeHandle = null;
+        return WriteClipboard(payload);
+    }
+    bool WaitForDelayedImageConsumption(IDisposable probeHandle, int timeoutMs) => true;
+    void ClearDelayedImageProbe(IDisposable probeHandle) => probeHandle.Dispose();
     PasteWindowSnapshot CaptureWindowState(long targetWindowHandle);
     bool TryActivateWindow(long targetWindowHandle, long focusWindowHandle);
     bool IsForegroundWindowForTarget(long targetWindowHandle);
     ModifierReleaseResult PrepareActivationModifiers() => new(true, [], [], 0, []);
     ModifierReleaseResult ReleaseActivationModifiers();
     PasteShortcutResult SendPasteShortcut();
+    PasteShortcutResult SendPasteShortcut(ClipboardPasteKey pasteKey) => SendPasteShortcut();
     PostPasteResult PostPaste(long targetWindowHandle);
     void Delay(int milliseconds);
 }
@@ -134,14 +156,21 @@ internal sealed class WindowsPasteCoordinator(
         => Execute(new ImageClipboardPastePayload(
             command.ImagePath, command.TargetWindowHandle,
             command.TargetFocusWindowHandle, command.IncludeFileDropFallback,
-            command.PasteAfterWrite), correlationId);
+            command.PasteAfterWrite, command.ImageFallbackTextPath), correlationId);
 
     public WindowsCommandResult Execute(PasteNativeFormatsCommand command, Guid correlationId = default)
         => Execute(new NativeFormatsClipboardPastePayload(
             command.Formats, command.ImagePathFallback, command.TargetWindowHandle,
-            command.TargetFocusWindowHandle, command.PasteAfterWrite), correlationId);
+            command.TargetFocusWindowHandle, command.PasteAfterWrite,
+            command.ImageFallbackTextPath), correlationId);
 
-    internal WindowsCommandResult Execute(ClipboardPastePayload command, Guid correlationId)
+    internal WindowsCommandResult Execute(
+        ClipboardPastePayload command,
+        Guid correlationId,
+        ClipboardPasteKey pasteKey = ClipboardPasteKey.CtrlV,
+        ClipboardImagePasteFallbackMode imageFallbackMode = ClipboardImagePasteFallbackMode.Auto,
+        bool appRuleForceImagePath = false,
+        string targetProcessName = "")
     {
         Log("info", "paste.start", correlationId, new Dictionary<string, object?>()
         {
@@ -151,6 +180,7 @@ internal sealed class WindowsPasteCoordinator(
             ["text_length"] = command.TextLength,
             ["path_count"] = command.PathCount,
             ["paste_after_write"] = command.PasteAfterWrite,
+            ["paste_key"] = ClipboardPasteKeyResolver.DiagnosticName(pasteKey),
             ["input_struct_size"] = WindowsPlatformAdapter.NativeInputSize
         });
         if (command.PasteAfterWrite &&
@@ -159,32 +189,207 @@ internal sealed class WindowsPasteCoordinator(
             return Fail(correlationId, "paste.target_invalid", "The target window no longer exists.");
         }
 
+        // Three-layer smart image-to-path fallback when pasting an image to a target window.
+        var fallbackSourcePath = TryExtractImageFallbackSourcePath(command);
+        ImageFallbackDecision? fallbackDecision = null;
+        if (command.PasteAfterWrite && !string.IsNullOrWhiteSpace(fallbackSourcePath))
+        {
+            var probeTarget = operations.ProbeImagePasteTarget(
+                command.TargetWindowHandle,
+                command.TargetFocusWindowHandle,
+                targetProcessName);
+            fallbackDecision = ClipboardImagePathFallback.Classify(
+                imageFallbackMode,
+                appRuleForceImagePath,
+                probeTarget);
+
+            // Layer 1 (and Layer 3 UIA single-line Chromium / per-app rule): 0ms fast path.
+            if (fallbackDecision.Kind == ImageFallbackDecisionKind.FastPathTextOnly)
+            {
+                var fallbackText = ClipboardImagePathFallback.ResolveFallbackText(
+                    fallbackSourcePath,
+                    fallbackDecision.QuoteForShell);
+                if (!string.IsNullOrWhiteSpace(fallbackText))
+                {
+                    Log("info", "clipboard.image_paste.fallback_fast_path", correlationId,
+                        new Dictionary<string, object?>
+                        {
+                            ["reason"] = fallbackDecision.Reason,
+                            ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
+                            ["focus_class"] = probeTarget.FocusClassName,
+                            ["quoted"] = fallbackDecision.QuoteForShell
+                        });
+                    var textPayload = new TextClipboardPastePayload(
+                        fallbackText,
+                        command.TargetWindowHandle,
+                        command.TargetFocusWindowHandle,
+                        PasteAfterWrite: true);
+                    var fastResult = ExecuteDirect(textPayload, correlationId, pasteKey);
+                    return fastResult.Success
+                        ? new WindowsCommandResult(
+                            true,
+                            Data: ClipboardImagePathFallback.BuildFallbackResultData(
+                                fallbackDecision.Reason,
+                                targetProcessName))
+                        : fastResult;
+                }
+            }
+        }
+
+        // Layer 2: Windows WM_RENDERFORMAT delayed rendering observation for unknown targets.
+        if (command.PasteAfterWrite &&
+            !string.IsNullOrWhiteSpace(fallbackSourcePath) &&
+            fallbackDecision?.Kind == ImageFallbackDecisionKind.DelayedProbe)
+        {
+            return ExecuteImageWithDelayedProbe(
+                command,
+                fallbackSourcePath,
+                targetProcessName,
+                correlationId,
+                pasteKey);
+        }
+
+        return ExecuteDirect(command, correlationId, pasteKey);
+    }
+
+    private static string? TryExtractImageFallbackSourcePath(ClipboardPastePayload payload) =>
+        payload switch
+        {
+            ImageClipboardPastePayload image => image.EffectiveFallbackTextPath,
+            NativeFormatsClipboardPastePayload native => native.EffectiveFallbackTextPath,
+            _ => null,
+        };
+
+    private WindowsCommandResult ExecuteImageWithDelayedProbe(
+        ClipboardPastePayload command,
+        string fallbackSourcePath,
+        string targetProcessName,
+        Guid correlationId,
+        ClipboardPasteKey pasteKey)
+    {
+        var startedAt = Stopwatch.GetTimestamp();
+        var clipboardBefore = operations.GetClipboardSequenceNumber();
+        var probeWrite = operations.WriteClipboardDelayedProbe(command, out var probeHandle);
+        LogClipboardWriteAttempts(correlationId, probeWrite);
+        if (!probeWrite.Success)
+        {
+            return FailClipboardWrite(correlationId, clipboardBefore, probeWrite);
+        }
+
+        // If the host did not create a delayed probe handle (e.g. unit-test default stub),
+        // proceed with regular paste input directly.
+        if (probeHandle is null)
+        {
+            return DispatchPasteInput(command, correlationId, pasteKey);
+        }
+
+        var sequenceAfterProbeWrite = operations.GetClipboardSequenceNumber();
+        Log("info", "clipboard.image_paste.delayed_probe_started", correlationId,
+            new Dictionary<string, object?>
+            {
+                ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
+                ["timeout_ms"] = ClipboardImagePathFallback.DelayedRenderProbeTimeoutMs,
+                ["sequence_after"] = sequenceAfterProbeWrite
+            });
+
+        var pasteResult = DispatchPasteInput(command, correlationId, pasteKey);
+        if (!pasteResult.Success)
+        {
+            operations.ClearDelayedImageProbe(probeHandle);
+            return pasteResult;
+        }
+
+        var consumed = operations.WaitForDelayedImageConsumption(
+            probeHandle,
+            ClipboardImagePathFallback.DelayedRenderProbeTimeoutMs);
+        var elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+        if (consumed)
+        {
+            // Keep the delayed session alive until WM_DESTROYCLIPBOARD so multi-format targets
+            // can still read additional formats after the first hit.
+            Log("info", "clipboard.image_paste.delayed_consumed", correlationId,
+                new Dictionary<string, object?>
+                {
+                    ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
+                    ["elapsed_ms"] = Math.Round(elapsedMs, 1)
+                });
+            return pasteResult;
+        }
+
+        operations.ClearDelayedImageProbe(probeHandle);
+
+        if (!operations.IsForegroundWindowForTarget(command.TargetWindowHandle))
+        {
+            Log("info", "clipboard.image_paste.fallback_skipped", correlationId,
+                new Dictionary<string, object?>
+                {
+                    ["reason"] = "foreground_changed",
+                    ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
+                    ["elapsed_ms"] = Math.Round(elapsedMs, 1)
+                });
+            return pasteResult;
+        }
+        if (operations.GetClipboardSequenceNumber() != sequenceAfterProbeWrite)
+        {
+            Log("info", "clipboard.image_paste.fallback_skipped", correlationId,
+                new Dictionary<string, object?>
+                {
+                    ["reason"] = "clipboard_changed",
+                    ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
+                    ["elapsed_ms"] = Math.Round(elapsedMs, 1)
+                });
+            return pasteResult;
+        }
+
+        var fallbackText = ClipboardImagePathFallback.ResolveFallbackText(
+            fallbackSourcePath,
+            quoteForShell: ClipboardImagePathFallback.IsTerminalProcess(targetProcessName));
+        if (string.IsNullOrWhiteSpace(fallbackText))
+        {
+            Log("warning", "clipboard.image_paste.fallback_skipped", correlationId,
+                new Dictionary<string, object?>
+                {
+                    ["reason"] = "fallback_path_unavailable",
+                    ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName)
+                });
+            return pasteResult;
+        }
+
+        var fallbackPayload = new TextClipboardPastePayload(
+            fallbackText,
+            command.TargetWindowHandle,
+            command.TargetFocusWindowHandle,
+            PasteAfterWrite: true);
+        var fallbackResult = ExecuteDirect(fallbackPayload, correlationId, pasteKey);
+        Log(fallbackResult.Success ? "info" : "warning", "clipboard.image_paste.delayed_fallback_path",
+            correlationId,
+            new Dictionary<string, object?>
+            {
+                ["success"] = fallbackResult.Success,
+                ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
+                ["elapsed_ms"] = Math.Round(Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, 1),
+                ["error"] = fallbackResult.Error
+            });
+        return fallbackResult.Success
+            ? new WindowsCommandResult(
+                true,
+                Data: ClipboardImagePathFallback.BuildFallbackResultData(
+                    "delayed_unconsumed",
+                    targetProcessName))
+            : fallbackResult;
+    }
+
+    private WindowsCommandResult ExecuteDirect(
+        ClipboardPastePayload command,
+        Guid correlationId,
+        ClipboardPasteKey pasteKey)
+    {
         var clipboardBefore = operations.GetClipboardSequenceNumber();
         var clipboardWrite = operations.WriteClipboard(command);
-        foreach (var attempt in clipboardWrite.Attempts)
-        {
-            Log(attempt.Success ? "info" : "warning", "paste.clipboard_write_attempt",
-                correlationId, new Dictionary<string, object?>
-                {
-                    ["attempt"] = attempt.Attempt,
-                    ["success"] = attempt.Success,
-                    ["hresult"] = $"0x{attempt.HResult:X8}",
-                    ["error"] = attempt.Error
-                });
-        }
+        LogClipboardWriteAttempts(correlationId, clipboardWrite);
         if (!clipboardWrite.Success)
         {
-            Log("error", "paste.clipboard_write", correlationId, new Dictionary<string, object?>()
-            {
-                ["success"] = false,
-                ["sequence_before"] = clipboardBefore,
-                ["sequence_after"] = operations.GetClipboardSequenceNumber(),
-                ["error"] = clipboardWrite.Error
-            });
-            return Fail(
-                correlationId,
-                "paste.failed",
-                clipboardWrite.Error ?? "Could not write the Windows clipboard.");
+            return FailClipboardWrite(correlationId, clipboardBefore, clipboardWrite);
         }
         Log("info", "paste.clipboard_write", correlationId, new Dictionary<string, object?>()
         {
@@ -200,8 +405,16 @@ internal sealed class WindowsPasteCoordinator(
             return new WindowsCommandResult(true);
         }
 
+        return DispatchPasteInput(command, correlationId, pasteKey);
+    }
+
+    private WindowsCommandResult DispatchPasteInput(
+        ClipboardPastePayload command,
+        Guid correlationId,
+        ClipboardPasteKey pasteKey)
+    {
         var input = new ElevatedPasteInput(
-            command.TargetWindowHandle, command.TargetFocusWindowHandle, correlationId);
+            command.TargetWindowHandle, command.TargetFocusWindowHandle, correlationId, pasteKey);
         if (elevatedInput?.TryPasteInput(input) is { } elevatedResult)
         {
             Log(elevatedResult.Success ? "info" : "error", "paste.elevated_result", correlationId,
@@ -210,6 +423,39 @@ internal sealed class WindowsPasteCoordinator(
             return elevatedResult;
         }
         return ExecuteInput(input);
+    }
+
+    private void LogClipboardWriteAttempts(Guid correlationId, ClipboardWriteResult clipboardWrite)
+    {
+        foreach (var attempt in clipboardWrite.Attempts)
+        {
+            Log(attempt.Success ? "info" : "warning", "paste.clipboard_write_attempt",
+                correlationId, new Dictionary<string, object?>
+                {
+                    ["attempt"] = attempt.Attempt,
+                    ["success"] = attempt.Success,
+                    ["hresult"] = $"0x{attempt.HResult:X8}",
+                    ["error"] = attempt.Error
+                });
+        }
+    }
+
+    private WindowsCommandResult FailClipboardWrite(
+        Guid correlationId,
+        uint clipboardBefore,
+        ClipboardWriteResult clipboardWrite)
+    {
+        Log("error", "paste.clipboard_write", correlationId, new Dictionary<string, object?>()
+        {
+            ["success"] = false,
+            ["sequence_before"] = clipboardBefore,
+            ["sequence_after"] = operations.GetClipboardSequenceNumber(),
+            ["error"] = clipboardWrite.Error
+        });
+        return Fail(
+            correlationId,
+            "paste.failed",
+            clipboardWrite.Error ?? "Could not write the Windows clipboard.");
     }
 
     internal WindowsCommandResult ExecuteInput(ElevatedPasteInput command)
@@ -324,7 +570,7 @@ internal sealed class WindowsPasteCoordinator(
         if (!operations.IsForegroundWindowForTarget(command.TargetWindowHandle))
             return Fail(correlationId, "paste.foreground_changed", "The target window is no longer in the foreground.");
 
-        var shortcut = operations.SendPasteShortcut();
+        var shortcut = operations.SendPasteShortcut(command.PasteKey);
         foreach (var step in shortcut.Steps)
         {
             Log(step.Sent == 1 ? "info" : "error", "paste.send_input_step", correlationId,
@@ -335,6 +581,7 @@ internal sealed class WindowsPasteCoordinator(
             Log("info", "paste.completed", correlationId, new Dictionary<string, object?>()
             {
                 ["method"] = "send_input",
+                ["paste_key"] = ClipboardPasteKeyResolver.DiagnosticName(command.PasteKey),
                 ["sent"] = shortcut.Sent
             });
             return new WindowsCommandResult(true);

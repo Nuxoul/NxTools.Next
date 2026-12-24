@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using NxTools.PlatformHost.Diagnostics;
@@ -43,6 +44,8 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private static readonly TimeSpan DefaultRefreshWaitBudget = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ContextRefreshInterval = TimeSpan.FromMilliseconds(250);
     private const int MaxWarmPidsPerRefresh = 64;
+    private const double SlowHookCallbackThresholdMs = 50.0;
+    private const long SlowHookLogCooldownMs = 5000;
 
     private readonly MouseGestureStateMachine _stateMachine;
     private readonly Action<MouseGestureEventPayload> _publish;
@@ -54,6 +57,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private readonly Func<bool> _isAnyModifierKeyHeld;
     private readonly Func<IntPtr> _installMouseHook;
     private readonly Action<IntPtr> _uninstallMouseHook;
+    private readonly Func<uint, uint, bool> _postThreadMessage;
     private readonly TimeSpan _threadWaitBudget;
     private readonly TimeSpan _refreshWaitBudget;
     private readonly Channel<(MouseGestureTriggerButton Button, int X, int Y)> _replayQueue =
@@ -73,6 +77,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
     private IntPtr _moduleHandle;
     private IntPtr _mouseHook;
     private uint _hookThreadId;
+    private long _lastSlowHookLogTickMs;
     private int _disposed;
 
     private delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -147,6 +152,9 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         Func<bool>? isAnyModifierKeyHeld = null,
         Func<IntPtr>? installMouseHook = null,
         Action<IntPtr>? uninstallMouseHook = null,
+        Func<IntPtr>? installKeyboardHook = null,
+        Action<IntPtr>? uninstallKeyboardHook = null,
+        Func<uint, uint, bool>? postThreadMessage = null,
         Func<bool>? queryFullscreen = null,
         Func<uint, string>? queryProcessName = null,
         Func<uint>? queryForegroundPid = null,
@@ -164,6 +172,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         _isAnyModifierKeyHeld = isAnyModifierKeyHeld ?? IsAnyModifierKeyHeld;
         _installMouseHook = installMouseHook ?? (() => SetWindowsHookExW(WhMouseLl, _mouseProc, _moduleHandle, 0));
         _uninstallMouseHook = uninstallMouseHook ?? (handle => _ = UnhookWindowsHookEx(handle));
+        _postThreadMessage = postThreadMessage ?? ((threadId, msg) => PostThreadMessageW(threadId, msg, IntPtr.Zero, IntPtr.Zero));
         _threadWaitBudget = threadWaitBudget ?? DefaultThreadWaitBudget;
         _refreshWaitBudget = refreshWaitBudget ?? DefaultRefreshWaitBudget;
         _contextCache = new MouseGesturePointerContextCache(
@@ -173,13 +182,20 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             contextRefreshInterval ?? ContextRefreshInterval,
             queryWarmPids ?? QueryCursorAndVisibleWindowPids);
         _keyboardHookController = new OnDemandKeyboardHookController(
-            install: () => SetWindowsHookExW(WhKeyboardLl, _keyboardProc, _moduleHandle, 0),
-            uninstall: handle => _ = UnhookWindowsHookEx(handle));
+            install: installKeyboardHook ?? (() => SetWindowsHookExW(WhKeyboardLl, _keyboardProc, _moduleHandle, 0)),
+            uninstall: uninstallKeyboardHook ?? (handle => _ = UnhookWindowsHookEx(handle)));
         _replayTask = Task.Run(RunReplayLoopAsync);
     }
 
     internal void ConfigureStateMachineForTest(MouseGestureConfigureRequest config) =>
         _stateMachine.Configure(config);
+
+    internal void SetHookThreadIdForTest(uint threadId) => Volatile.Write(ref _hookThreadId, threadId);
+
+    internal MouseGestureHookDecision ProcessMouseHookForTest(int msg, MsLlHookStruct hookStruct) =>
+        ProcessMouseHook(msg, hookStruct);
+
+    internal bool IsKeyboardHookInstalledForTest => _keyboardHookController.IsInstalled;
 
     internal bool IsGesturePendingOrActiveForTest => _stateMachine.IsPending || _stateMachine.IsActive;
     internal string CurrentPatternForTest => _stateMachine.CurrentPattern;
@@ -330,8 +346,9 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         try
         {
             _ = PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
-            _hookThreadId = GetCurrentThreadId();
-            Volatile.Write(ref run.ThreadId, _hookThreadId);
+            var hookThreadId = GetCurrentThreadId();
+            Volatile.Write(ref _hookThreadId, hookThreadId);
+            Volatile.Write(ref run.ThreadId, hookThreadId);
             if (Volatile.Read(ref run.StopRequested) != 0) return;
 
             _moduleHandle = GetModuleHandleW(null);
@@ -380,7 +397,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                 _uninstallMouseHook(_mouseHook);
                 _mouseHook = IntPtr.Zero;
             }
-            _hookThreadId = 0;
+            Volatile.Write(ref _hookThreadId, 0);
             run.CancelRefresh();
             var cancelled = _stateMachine.Cancel("hook_stopped", triggerButtonStillHeld: false);
             if (cancelled is not null) _publish(cancelled);
@@ -414,23 +431,72 @@ internal sealed class MouseGestureHookMonitor : IDisposable
         {
             var msg = (int)wParam;
             var hookStruct = Marshal.PtrToStructure<MsLlHookStruct>(lParam);
-            var decision = HandleMouseMessage(msg, hookStruct);
-            _keyboardHookController.Sync(_stateMachine.IsPending || _stateMachine.IsActive);
-
-            if (decision.Event is not null)
-            {
-                _publish(decision.Event);
-            }
-            if (decision.ReplayTriggerClick)
-            {
-                _replayQueue.Writer.TryWrite((decision.ReplayButton, decision.ReplayX, decision.ReplayY));
-            }
+            var decision = ProcessMouseHook(msg, hookStruct);
             if (decision.Swallow)
             {
                 return (IntPtr)1;
             }
         }
         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+    }
+
+    private MouseGestureHookDecision ProcessMouseHook(int msg, MsLlHookStruct hookStruct)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var decision = HandleMouseMessage(msg, hookStruct);
+        ScheduleKeyboardHookSync();
+
+        if (decision.Event is not null)
+        {
+            _publish(decision.Event);
+        }
+        if (decision.ReplayTriggerClick)
+        {
+            _replayQueue.Writer.TryWrite((decision.ReplayButton, decision.ReplayX, decision.ReplayY));
+        }
+
+        var elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        if (elapsedMs >= SlowHookCallbackThresholdMs)
+        {
+            var now = Environment.TickCount64;
+            var previous = Interlocked.Read(ref _lastSlowHookLogTickMs);
+            if (now - previous >= SlowHookLogCooldownMs
+                && Interlocked.CompareExchange(ref _lastSlowHookLogTickMs, now, previous) == previous)
+            {
+                _log.Write(
+                    "warning",
+                    "mouse_gestures.hook.callback_slow",
+                    decision.Event?.SessionId,
+                    new Dictionary<string, object?>
+                    {
+                        ["message"] = msg,
+                        ["phase"] = decision.Event?.Phase,
+                        ["swallowed"] = decision.Swallow,
+                        ["elapsed_ms"] = elapsedMs
+                    });
+            }
+        }
+        return decision;
+    }
+
+    private void ScheduleKeyboardHookSync()
+    {
+        var wantKeyboardHook = _stateMachine.IsPending || _stateMachine.IsActive;
+        if (wantKeyboardHook == _keyboardHookController.IsInstalled)
+        {
+            return;
+        }
+        // Never call SetWindowsHookExW / UnhookWindowsHookEx synchronously inside WH_MOUSE_LL;
+        // defer onto the hook thread message loop so input dispatch stays non-blocking.
+        var threadId = Volatile.Read(ref _hookThreadId);
+        if (threadId != 0)
+        {
+            _ = _postThreadMessage(threadId, WmAppSyncKeyboardHook);
+        }
+        else
+        {
+            _keyboardHookController.Sync(wantKeyboardHook);
+        }
     }
 
     internal MouseGestureHookDecision HandleMouseMessage(int msg, MsLlHookStruct hookStruct)
@@ -523,9 +589,10 @@ internal sealed class MouseGestureHookMonitor : IDisposable
                 if (vkCode == VkEscape)
                 {
                     var decision = _stateMachine.OnCancelKeyOrButton("escape");
-                    if (_hookThreadId != 0)
+                    var threadId = Volatile.Read(ref _hookThreadId);
+                    if (threadId != 0)
                     {
-                        _ = PostThreadMessageW(_hookThreadId, WmAppSyncKeyboardHook, IntPtr.Zero, IntPtr.Zero);
+                        _ = _postThreadMessage(threadId, WmAppSyncKeyboardHook);
                     }
                     if (decision.Event is not null)
                     {
@@ -559,7 +626,7 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             _ = GetWindowThreadProcessId(root, out pid);
         }
         var processName = pid != 0 ? _contextCache.GetCachedProcessNameOrSchedule(pid) : string.Empty;
-        var cursorMonitor = WindowsPlatformAdapter.QueryCurrentCursorMonitor();
+        var cursorMonitor = WindowsPlatformAdapter.QueryMonitorAtPoint(x, y);
         var dpi = cursorMonitor?.Dpi ?? 96u;
         var isFullscreen = Volatile.Read(ref _desiredConfig).SuppressInFullscreen
             && _contextCache.IsFullscreenCached;

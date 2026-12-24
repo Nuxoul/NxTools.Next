@@ -261,9 +261,7 @@ impl Render for StarterGalleryView {
                                 .child(if !is_installed {
                                     Tag::secondary().small().child("未安装")
                                 } else if is_enabled {
-                                    Tag::success()
-                                        .small()
-                                        .child("已启用（事件触发独立可控）")
+                                    Tag::success().small().child("已启用（事件触发独立可控）")
                                 } else {
                                     Tag::warning().small().child("已安装 · 已停用")
                                 }),
@@ -306,11 +304,7 @@ impl Render for StarterGalleryView {
                             let app = app_action.clone();
                             cx.defer(move |cx| {
                                 app.update(cx, |app, cx| {
-                                    app.set_enabled(
-                                        WORKFLOW_STARTERS_PACKAGE_ID.into(),
-                                        true,
-                                        cx,
-                                    );
+                                    app.set_enabled(WORKFLOW_STARTERS_PACKAGE_ID.into(), true, cx);
                                 });
                             });
                         })
@@ -355,145 +349,148 @@ impl Render for StarterGalleryView {
                     .debug_selector(move || format!("workflow-starters-tab-{idx}"))
             }));
 
-        let list_container = if filtered.is_empty() {
-            div()
-                .py_6()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(muted)
-                .child("没有匹配的内置入门模板，请尝试切换分类或清空搜索词。")
-                .into_any_element()
-        } else {
-            let mut rows = div().flex().flex_col().gap_2();
-            for starter in filtered {
-                let starter_clone = starter.handler.clone();
-                let clone_title = format!("{}（副本）", starter.title);
-                let clone_desc = starter.summary.to_owned();
-                let app_clone = self.application.clone();
-                let app_edit = self.application.clone();
-                let pkg_edit = installed.clone();
-                let handler_id_edit = starter.id.clone();
-                let row_id = starter.id.clone();
-                let row = ListItem::new(SharedString::from(format!(
-                    "workflow-starter-item-{row_id}"
-                )))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
+        let list_container =
+            if filtered.is_empty() {
+                div()
+                    .py_6()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("没有匹配的内置入门模板，请尝试切换分类或清空搜索词。")
+                    .into_any_element()
+            } else {
+                let mut rows = div().flex().flex_col().gap_2();
+                for starter in filtered {
+                    let starter_clone = starter.handler.clone();
+                    let clone_title = format!("{}（副本）", starter.title);
+                    let clone_desc = starter.summary.to_owned();
+                    let app_clone = self.application.clone();
+                    let app_edit = self.application.clone();
+                    let pkg_edit = installed.clone();
+                    let handler_id_edit = starter.id.clone();
+                    let row_id = starter.id.clone();
+                    let row =
+                        ListItem::new(SharedString::from(format!(
+                            "workflow-starter-item-{row_id}"
+                        )))
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .w_full()
                                 .flex()
-                                .flex_col()
-                                .gap_1()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .child(starter.title.clone()),
+                                                )
+                                                .child(
+                                                    Tag::secondary()
+                                                        .small()
+                                                        .child(starter.feature_label),
+                                                )
+                                                .child(
+                                                    Tag::secondary()
+                                                        .outline()
+                                                        .small()
+                                                        .child(starter.entry_label),
+                                                )
+                                                .child(
+                                                    Tag::secondary().outline().small().child(
+                                                        format!("{} 步", starter.step_count),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(div().text_xs().text_color(muted).child(format!(
+                                            "{} {}",
+                                            starter.summary, starter.safety_note
+                                        ))),
+                                )
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_shrink_0()
                                         .items_center()
-                                        .flex_wrap()
                                         .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .child(starter.title.clone()),
-                                        )
-                                        .child(
-                                            Tag::secondary().small().child(starter.feature_label),
-                                        )
-                                        .child(
-                                            Tag::secondary()
-                                                .outline()
+                                        .when_some(pkg_edit, |actions, pkg| {
+                                            actions.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "extension-starter-edit-{row_id}"
+                                                )))
+                                                .debug_selector({
+                                                    let id = row_id.clone();
+                                                    move || format!("extension-starter-edit-{id}")
+                                                })
+                                                .label("编辑原示例")
                                                 .small()
-                                                .child(starter.entry_label),
-                                        )
-                                        .child(
-                                            Tag::secondary()
                                                 .outline()
-                                                .small()
-                                                .child(format!("{} 步", starter.step_count)),
-                                        ),
-                                )
-                                .child(div().text_xs().text_color(muted).child(format!(
-                                    "{} {}",
-                                    starter.summary, starter.safety_note
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1p5()
-                                .when_some(pkg_edit, |actions, pkg| {
-                                    actions.child(
-                                        Button::new(SharedString::from(format!(
-                                            "extension-starter-edit-{row_id}"
-                                        )))
-                                        .debug_selector({
-                                            let id = row_id.clone();
-                                            move || format!("extension-starter-edit-{id}")
+                                                .disabled(busy)
+                                                .on_click(move |_, window, cx| {
+                                                    let app = app_edit.clone();
+                                                    let pkg = pkg.clone();
+                                                    let handler_id = handler_id_edit.clone();
+                                                    window.close_dialog(cx);
+                                                    cx.defer(move |cx| {
+                                                        let _ = workflow_window::open_for_handler(
+                                                            app, pkg, handler_id, cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
                                         })
-                                        .label("编辑原示例")
-                                        .small()
-                                        .outline()
-                                        .disabled(busy)
-                                        .on_click(move |_, window, cx| {
-                                            let app = app_edit.clone();
-                                            let pkg = pkg.clone();
-                                            let handler_id = handler_id_edit.clone();
-                                            window.close_dialog(cx);
-                                            cx.defer(move |cx| {
-                                                let _ = workflow_window::open_for_handler(
-                                                    app, pkg, handler_id, cx,
-                                                );
-                                            });
-                                        }),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "extension-starter-clone-{row_id}"
-                                    )))
-                                    .debug_selector({
-                                        let id = row_id.clone();
-                                        move || format!("extension-starter-clone-{id}")
-                                    })
-                                    .label("创建副本并编辑")
-                                    .small()
-                                    .primary()
-                                    .disabled(busy)
-                                    .on_click(move |_, window, cx| {
-                                        let app = app_clone.clone();
-                                        let handler = starter_clone.clone();
-                                        let name = clone_title.clone();
-                                        let desc = clone_desc.clone();
-                                        window.close_dialog(cx);
-                                        cx.defer(move |cx| {
-                                            let _ = workflow_window::open_from_template(
-                                                app, handler, name, desc, cx,
-                                            );
-                                        });
-                                    }),
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "extension-starter-clone-{row_id}"
+                                            )))
+                                            .debug_selector({
+                                                let id = row_id.clone();
+                                                move || format!("extension-starter-clone-{id}")
+                                            })
+                                            .label("创建副本并编辑")
+                                            .small()
+                                            .primary()
+                                            .disabled(busy)
+                                            .on_click(move |_, window, cx| {
+                                                let app = app_clone.clone();
+                                                let handler = starter_clone.clone();
+                                                let name = clone_title.clone();
+                                                let desc = clone_desc.clone();
+                                                window.close_dialog(cx);
+                                                cx.defer(move |cx| {
+                                                    let _ = workflow_window::open_from_template(
+                                                        app, handler, name, desc, cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
                                 ),
-                        ),
-                );
-                rows = rows.child(row);
-            }
-            rows.into_any_element()
-        };
+                        );
+                    rows = rows.child(row);
+                }
+                rows.into_any_element()
+            };
 
         div()
             .id("workflow-starters-dialog")
@@ -604,10 +601,7 @@ impl Render for StarterPickerView {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(starter.summary),
+                                        div().text_xs().text_color(muted).child(starter.summary),
                                     ),
                             )
                             .child(
@@ -621,21 +615,23 @@ impl Render for StarterPickerView {
                                 .label("套用模板")
                                 .small()
                                 .primary()
-                                .on_click(move |_, window, cx| {
-                                    let editor = editor_apply.clone();
-                                    let handler = handler.clone();
-                                    let title = title.clone();
-                                    let desc = desc.clone();
-                                    window.close_dialog(cx);
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = editor.update(cx, |editor, cx| {
-                                            editor.dialog_open = false;
-                                            editor.apply_starter_template(
-                                                handler, title, desc, window, cx,
-                                            );
+                                .on_click(
+                                    move |_, window, cx| {
+                                        let editor = editor_apply.clone();
+                                        let handler = handler.clone();
+                                        let title = title.clone();
+                                        let desc = desc.clone();
+                                        window.close_dialog(cx);
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = editor.update(cx, |editor, cx| {
+                                                editor.dialog_open = false;
+                                                editor.apply_starter_template(
+                                                    handler, title, desc, window, cx,
+                                                );
+                                            });
                                         });
-                                    });
-                                }),
+                                    },
+                                ),
                             ),
                     ),
             );
@@ -696,9 +692,8 @@ impl ExtensionManagerView {
         let manager = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let starters = load_starters();
-            let gallery_view = cx.new(|cx| {
-                StarterGalleryView::new(starters, application, manager, window, cx)
-            });
+            let gallery_view =
+                cx.new(|cx| StarterGalleryView::new(starters, application, manager, window, cx));
             window.open_dialog(cx, move |dialog, _, cx| {
                 let dialog = dialog.bg(crate::theme::overlay_background(cx));
                 dialog

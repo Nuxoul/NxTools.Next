@@ -177,16 +177,22 @@ mod tests {
 
     #[test]
     fn validation_rejects_out_of_range_values_and_equal_schedule_bounds() {
-        let mut too_warm = BlueLightFilterSettings::default();
-        too_warm.manual_kelvin = 1800;
+        let too_warm = BlueLightFilterSettings {
+            manual_kelvin: 1800,
+            ..Default::default()
+        };
         assert!(too_warm.validate().is_err());
 
-        let mut too_cool = BlueLightFilterSettings::default();
-        too_cool.day_kelvin = 7000;
+        let too_cool = BlueLightFilterSettings {
+            day_kelvin: 7000,
+            ..Default::default()
+        };
         assert!(too_cool.validate().is_err());
 
-        let mut bad_time = BlueLightFilterSettings::default();
-        bad_time.night_start_minutes = 1440;
+        let bad_time = BlueLightFilterSettings {
+            night_start_minutes: 1440,
+            ..Default::default()
+        };
         assert!(bad_time.validate().is_err());
 
         let mut equal_scheduled = BlueLightFilterSettings {
@@ -200,8 +206,10 @@ mod tests {
         equal_scheduled.mode = BlueLightFilterMode::Manual;
         assert!(equal_scheduled.validate().is_ok());
 
-        let mut bad_transition = BlueLightFilterSettings::default();
-        bad_transition.transition_minutes = 20;
+        let bad_transition = BlueLightFilterSettings {
+            transition_minutes: 20,
+            ..Default::default()
+        };
         assert!(bad_transition.validate().is_err());
     }
 

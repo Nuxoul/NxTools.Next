@@ -2754,6 +2754,7 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",
@@ -3129,6 +3130,7 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",
@@ -3735,6 +3737,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "byteorder",
+ "num-traits",
+]
+
+[[package]]
 name = "heapless"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4055,6 +4067,7 @@ version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710"
 dependencies = [
+ "core_maths",
  "icu_collections",
  "icu_locale_fallback",
  "icu_provider",
@@ -5211,7 +5224,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-archive"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "aes 0.8.4",
  "ar",
@@ -5253,7 +5266,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-browser-host"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "nxtools-core",
@@ -5267,7 +5280,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-cli"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5286,9 +5299,11 @@ dependencies = [
 
 [[package]]
 name = "nxtools-clipboard"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "chrono",
+ "icu_segmenter",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5301,7 +5316,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-core"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "directories",
@@ -5315,12 +5330,13 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "tracing-tracy",
  "uuid",
 ]
 
 [[package]]
 name = "nxtools-desktop"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5355,6 +5371,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracy-client",
  "unicode-width",
  "url",
  "uuid",
@@ -5363,18 +5380,21 @@ dependencies = [
  "windows-numerics 0.3.1",
  "windows-sys 0.61.2",
  "zip",
+ "zstd-safe",
 ]
 
 [[package]]
 name = "nxtools-download"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "aes 0.8.4",
  "async-channel",
+ "brotli",
  "cbc 0.1.2",
  "chrono",
  "crc32fast",
  "flate2",
+ "nxtools-archive",
  "nxtools-core",
  "nxtools-network",
  "rcgen",
@@ -5394,11 +5414,12 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zip",
+ "zstd-safe",
 ]
 
 [[package]]
 name = "nxtools-download-ipc"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5418,7 +5439,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-extensions"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "base64 0.22.1",
  "fs2",
@@ -5437,7 +5458,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-finder"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5451,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-indexer"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -5471,7 +5492,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-ipc"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5485,7 +5506,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-network"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "http",
  "hyper-util",
@@ -5493,11 +5514,12 @@ dependencies = [
  "reqwest",
  "thiserror 2.0.18",
  "tokio",
+ "winreg",
 ]
 
 [[package]]
 name = "nxtools-ocr"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "anyhow",
  "image",
@@ -5516,7 +5538,7 @@ dependencies = [
 
 [[package]]
 name = "nxtools-protocol"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -7057,6 +7079,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -8724,6 +8747,38 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "tracing-tracy"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b326790213b869d948a5d1ea56472ed5b20c7cefde07684ee35d6b7a980fef1"
+dependencies = [
+ "tracing-core",
+ "tracing-subscriber",
+ "tracy-client",
+]
+
+[[package]]
+name = "tracy-client"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35acccc9485dbf035f1c6d5b73125e5c31141e8e4a7b7af0cfa5004fcd186db2"
+dependencies = [
+ "once_cell",
+ "rustc-demangle",
+ "tracy-client-sys",
+]
+
+[[package]]
+name = "tracy-client-sys"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "971f90be8b682a04fb4df866413f0d39bf9ea64876df726e076e8e1450821872"
+dependencies = [
+ "cc",
+ "windows-targets 0.53.5",
 ]
 
 [[package]]

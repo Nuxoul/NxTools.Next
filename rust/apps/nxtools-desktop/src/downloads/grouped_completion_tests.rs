@@ -13,6 +13,7 @@ fn request(name: &str, directory: &Path) -> DownloadRequest {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -118,7 +119,15 @@ fn grouped_and_standalone_completion_notices_have_no_actions(cx: &mut TestAppCon
                 .find(|task| task.task_id == members[0])
                 .expect("first member")
                 .status = DownloadStatus::Completed;
-            app.completion_actions.settle_completion_members(&snapshot);
+            // The engine can finish the second item after the compact task list was read.
+            snapshot
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == members[1])
+                .expect("second engine terminal")
+                .status = DownloadStatus::Failed;
+            app.completion_actions
+                .settle_completion_members(&snapshot, &app.notified_terminal_states);
             app.flush_completion_feedback(cx);
         })
     });
@@ -131,13 +140,8 @@ fn grouped_and_standalone_completion_notices_have_no_actions(cx: &mut TestAppCon
         application.update(cx, |app, cx| {
             app.completion_actions
                 .record_terminal_attempt(terminal(members[1], DownloadStatus::Failed), 0);
-            snapshot
-                .tasks
-                .iter_mut()
-                .find(|task| task.task_id == members[1])
-                .expect("second member")
-                .status = DownloadStatus::Failed;
-            app.completion_actions.settle_completion_members(&snapshot);
+            app.completion_actions
+                .settle_completion_members(&snapshot, &app.notified_terminal_states);
             app.flush_completion_feedback(cx);
         })
     });

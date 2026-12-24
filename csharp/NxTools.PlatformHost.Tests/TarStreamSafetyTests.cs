@@ -290,6 +290,17 @@ internal sealed class TarStreamFixturePackage
         try { using var stream = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); return false; }
         catch (IOException failure) when ((failure.HResult & 0xffff) is 32 or 33) { return true; }
     }
+    internal static async Task<(bool Source, bool Helper)> WaitForReleaseAsync(string source, string helper)
+    {
+        // Windows can briefly retain the executable image after the worker has exited.
+        bool sourceReleased = false, helperReleased = false;
+        await TarStreamSafetyTests.Until(() => {
+            sourceReleased = IsReleased(source);
+            helperReleased = IsReleased(helper);
+            return sourceReleased && helperReleased;
+        }, "exclusive source/helper reopen after actual cleanup");
+        return (sourceReleased, helperReleased);
+    }
     internal static bool IsReleased(string path)
     {
         try { using var stream = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); return true; }
@@ -457,7 +468,7 @@ internal sealed class TarStreamFixtureAttempt : IAsyncDisposable
         TarStreamSafetyTests.Check(terminal.CleanupComplete && Runner.ActiveCount == 0 && Events.Count(e => e.Kind == "started") == 1
             && Events.All(e => e.OperationId == Id), "one correlated original runner/Job, actual cleanup, no C# replacement");
         TarStreamSafetyTests.Check(Audit.NativeCount > 0 && Audit.NativeCount >= Audit.Writes + Audit.Published, "actual original native_result acknowledgements observed");
-        TarStreamSafetyTests.Check(TarStreamFixturePackage.IsReleased(Source) && TarStreamFixturePackage.IsReleased(Package.Helper.Executable), "exclusive original source/helper reopen after actual cleanup");
+        await TarStreamFixturePackage.WaitForReleaseAsync(Source, Package.Helper.Executable);
         return terminal;
     }
     public async ValueTask DisposeAsync()

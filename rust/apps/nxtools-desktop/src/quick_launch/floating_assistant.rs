@@ -36,14 +36,18 @@ impl QuickLaunchApplication {
                 return;
             }
             let _ = popup.window.update(cx, |_, window, cx| {
-                let input = popup.panel.upgrade().and_then(|panel| {
-                    let panel = panel.read(cx);
-                    (panel.is_open && panel.query_dispatch_generation == query_generation)
-                        .then(|| panel.search_input.clone())
-                        .filter(|input| input.read(cx).value().is_empty())
-                });
-                if let Some(input) = input {
-                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                if let Some(panel) = popup.panel.upgrade() {
+                    let should_apply = {
+                        let panel_ref = panel.read(cx);
+                        panel_ref.is_open
+                            && panel_ref.query_dispatch_generation == query_generation
+                            && panel_ref.search_input.read(cx).value().is_empty()
+                    };
+                    if should_apply {
+                        panel.update(cx, |panel, cx| {
+                            panel.apply_programmatic_query(text, window, cx);
+                        });
+                    }
                 }
             });
         });
@@ -171,6 +175,24 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(query(&application, cx), "first");
+        application.read_with(cx, |app, cx| {
+            let panel = app
+                .popup
+                .as_ref()
+                .expect("opened popup")
+                .panel
+                .upgrade()
+                .expect("panel");
+            let panel = panel.read(cx);
+            assert!(
+                panel.results_visible,
+                "programmatic floating search must expand results"
+            );
+            assert!(
+                panel.committed_query.as_ref() == "first" || panel.search_pending,
+                "programmatic floating search must actually dispatch search"
+            );
+        });
         let original = application.read_with(cx, |app, _| app.popup.clone().expect("opened popup"));
         let original_input = original
             .panel
@@ -197,6 +219,8 @@ mod tests {
             let panel = panel.read(cx);
             assert_eq!(panel.search_input.entity_id(), original_input);
             assert_eq!(panel.target.window_handle, 92);
+            assert!(panel.results_visible);
+            assert!(panel.committed_query.as_ref() == "second" || panel.search_pending);
             assert_eq!(app.active_summon.map(|(target, _)| target), Some(92));
         });
         assert!(

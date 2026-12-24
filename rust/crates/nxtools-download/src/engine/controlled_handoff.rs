@@ -255,6 +255,7 @@ impl DownloadEngine {
                         paused_url_replacement: None,
                         completion_batch_id: None,
                         accepted_revision,
+                        waiting_for_space_bytes: None,
                     },
                 );
                 drop(tasks);

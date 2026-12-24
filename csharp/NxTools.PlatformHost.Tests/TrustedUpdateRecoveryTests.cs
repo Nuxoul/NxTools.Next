@@ -157,6 +157,16 @@ internal static class TrustedUpdateRecoveryTests
             "legacy recovery never authorizes a new request, same-identity shortcut or downgrade");
     }
 
+    internal static void AssertLegacySnapshotIsRecoveryOnly()
+    {
+        using var fixture = new Fixture();
+        var identity = fixture.SeedLegacy();
+        using var recovered = fixture.Verify(fixture.Active, identity);
+        Assert(recovered.RecoveryOnly, "Only exact recovery may admit a historical snapshot");
+        Reject(() => TrustedReleaseManifest.ValidateApplicationRelease(recovered, fixture.PublicKey));
+        Reject(() => TrustedReleaseManifest.VerifyPackage(fixture.Active, fixture.PublicKey, 0).Dispose());
+    }
+
     private sealed class Fixture : IDisposable
     {
         internal string Root { get; } = Path.Combine(Environment.GetEnvironmentVariable("PI_SCRATCH_DIR") ?? Path.GetTempPath(), "trusted-recovery-" + Guid.NewGuid().ToString("N"));

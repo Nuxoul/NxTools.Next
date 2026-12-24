@@ -177,7 +177,11 @@ impl CompletionActionCoordinator {
             }
         }
     }
-    pub(crate) fn settle_completion_members(&mut self, snapshot: &DownloadCompletionSnapshot) {
+    pub(crate) fn settle_completion_members(
+        &mut self,
+        snapshot: &DownloadCompletionSnapshot,
+        seen: &HashSet<(DownloadTaskId, DownloadStatus)>,
+    ) {
         let statuses: HashMap<_, _> = snapshot
             .tasks
             .iter()
@@ -194,12 +198,9 @@ impl CompletionActionCoordinator {
                     .any(|terminal| terminal.task_id == *id)
                     || statuses.get(id).is_none_or(|(current, status)| {
                         current != attempt
-                            || matches!(
-                                status,
-                                DownloadStatus::Completed
-                                    | DownloadStatus::Failed
-                                    | DownloadStatus::Cancelled
-                            )
+                            || *status == DownloadStatus::Cancelled
+                            // The engine snapshot can lead the desktop task list by one refresh.
+                            || seen.contains(&(*id, *status))
                     })
             }) {
                 group.settled = true;

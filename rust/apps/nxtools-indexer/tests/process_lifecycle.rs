@@ -14,6 +14,7 @@ fn spawn_indexer() -> (tempfile::TempDir, Child, ChildStdin, BufReader<ChildStdo
     let mut child = Command::new(env!("CARGO_BIN_EXE_nxtools-indexer"))
         .env("LOCALAPPDATA", data_root.path())
         .env("APPDATA", data_root.path())
+        .env("PROGRAMDATA", data_root.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

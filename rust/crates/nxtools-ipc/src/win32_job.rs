@@ -184,14 +184,10 @@ mod tests {
         BufReader::new(stdout)
             .read_line(&mut line)
             .expect("read grandchild pid");
-        let grandchild_pid: u32 = line
-            .trim()
-            .parse()
-            .expect("valid numeric grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("valid numeric grandchild pid");
 
-        let grandchild_handle = unsafe {
-            OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, grandchild_pid)
-        };
+        let grandchild_handle =
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, grandchild_pid) };
         assert!(
             !grandchild_handle.is_null(),
             "grandchild process must be running before job close"

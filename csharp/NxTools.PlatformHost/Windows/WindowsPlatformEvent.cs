@@ -1,5 +1,6 @@
 namespace NxTools.PlatformHost.Windows;
 
+using System.Text.Json.Serialization;
 using NxTools.PlatformHost.Protocol;
 
 internal abstract record WindowsPlatformEvent;
@@ -47,7 +48,9 @@ internal sealed record GlobalPointerPressedEvent(
 internal sealed record ClipboardImageData(
     string StagingPath,
     uint Width,
-    uint Height);
+    uint Height,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? SourcePath = null);
 
 internal sealed record ClipboardCapturedEvent(
     string? Text,
@@ -71,6 +74,29 @@ internal sealed record ClipboardPanelRequestedEvent(
     ulong EventSequence = 0,
     Guid? CorrelationId = null,
     CursorMonitorSnapshot? CursorMonitor = null) : WindowsPlatformEvent;
+
+internal sealed record ClipboardQueueHotKeyRequestedEvent(
+    string Action,
+    ForegroundContext Target,
+    CursorMonitorSnapshot? CursorMonitor,
+    long RequestedAtUnixMs,
+    Guid CorrelationId) : WindowsPlatformEvent;
+
+internal sealed record ClipboardQuickPastePlatformEvent(
+    string Action,
+    ForegroundContext Target,
+    int CursorX,
+    int CursorY,
+    uint CursorMonitorDpi,
+    CursorMonitorSnapshot? CursorMonitor,
+    long RequestedAtUnixMs,
+    Guid CorrelationId) : WindowsPlatformEvent;
+
+internal sealed record ClipboardNumberKeyRequestedEvent(
+    byte Index,
+    ForegroundContext Target,
+    long RequestedAtUnixMs,
+    Guid CorrelationId) : WindowsPlatformEvent;
 
 internal sealed record ExplorerContext(
     long WindowHandle,

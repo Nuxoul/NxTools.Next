@@ -6,6 +6,11 @@ Before any package/build-release request, read [PACKAGING.md](PACKAGING.md). It 
 existing workstation PEM/ledger locations and the reusable `scripts/package-local.ps1` entry.
 Use `-CheckOnly` for read-only discovery; never invent a key, reset a ledger or depend on prior
 AI-session scratch for required publishing material. Private PEM bytes stay outside Git/artifacts.
+After every successful Release packaging run, automatically publish the verified installer,
+`.sha256`, `release-verification.json`, and third-party source/license assets to GitHub Releases
+via `scripts/publish-github-release.ps1` (or `scripts/package-local.ps1 -PublishGitHub`), unless
+the user explicitly asks for a local-only build. Never push private keys, sequence ledgers, or
+uncommitted working-tree changes as part of release publishing.
 
 Engineering and UI guidance starts at [.trellis/spec/index.md](.trellis/spec/index.md).
 Read its applicable owner topics and shared contracts before code changes. The approved UI
@@ -156,6 +161,17 @@ The protected desktop, PlatformHost, and indexer form one atomic release. Startu
 the protected copy only when all three protected binaries match their packaged counterparts, and a
 service smoke test must reject a protected indexer whose approved/runtime hash differs from the
 current package.
+
+## Test retention policy
+
+Keep the test suite lean: only write and retain tests for **new feature behavior** and **real bug
+debugging/regressions**. Do not accumulate one-off migration checks, historical phase/audit gates,
+pixel/layout nitpick tests, or redundant duplicate coverage. Continuously prune temporary debugging
+tests and obsolete migration/polish tests once the underlying change has settled so build and
+verification times stay fast. When packaging after targeted verification of the changed scope (or
+when the user requests fast packaging without re-running the entire suite), use
+`scripts/package-local.ps1 -SkipVerification` and disclose the reused verification provenance in the
+delivery summary per [PACKAGING.md](PACKAGING.md).
 <!-- TRELLIS:START -->
 # Trellis Instructions
 

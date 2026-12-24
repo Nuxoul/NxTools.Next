@@ -144,6 +144,7 @@ function cacheResource(resource, expectedBucket = null) {
 
   enforceResourceCapacity(cachedResource.tabId);
   schedulePersistResources();
+  return cachedResource;
 }
 
 function pruneResources() {
@@ -263,6 +264,7 @@ async function ensurePersistentResourcesLoaded() {
 
 function clearTabResources(tabId) {
   pageThumbnailByTab.delete(tabId);
+  if (typeof overlayNotifiedUrlsByTab !== "undefined") overlayNotifiedUrlsByTab.delete(tabId);
   lastFrameScanByTab.delete(tabId);
   selectedMediaIndexByTab.delete(tabId);
   if (linkReview?.tabId === tabId) linkReview = null;

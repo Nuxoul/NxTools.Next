@@ -185,6 +185,7 @@ impl HttpDownloadClient {
             task_id = ?context.task_id, segment_index = assignment.index, worker,
             resumed_bytes = assignment.written, conditional_resume = use_if_range,
             "segment response started");
+        let session = self.resolve_operation_session(Some(context.correlation_id));
         let result = async {
             request.validate()?;
             if state.is_stopped() { return Ok(SegmentReceiveOutcome::Stopped); }
@@ -196,29 +197,111 @@ impl HttpDownloadClient {
             if *control.rebalance.borrow() { return Ok(SegmentReceiveOutcome::Rebalanced); }
             let _active_transfer = control.task.statistics.worker();
             let total = probe.total_bytes.ok_or(HttpDownloadError::SegmentedTransferNeedsKnownLength)?;
-            let overlap = assignment.written.min(64);
-            let requested_start = assignment.from - overlap;
             let mut directives = control.subscribe_task();
             let mut rebalances = control.subscribe_rebalance();
-            let response_request = self.send_range(request, &probe.final_url, requested_start,
-                assignment.to - 1, &probe.validator, use_if_range);
-            tokio::pin!(response_request);
-            let mut response = tokio::select! {
-                biased;
-                _ = state.wait_for_stop() => return Ok(SegmentReceiveOutcome::Stopped),
-                _ = directives.changed() => return Ok(match control.task.current_directive() {
-                    TransferDirective::Cancel => SegmentReceiveOutcome::Cancelled,
-                    _ => SegmentReceiveOutcome::Paused,
-                }),
-                _ = rebalances.changed() => return Ok(SegmentReceiveOutcome::Rebalanced),
-                result = &mut response_request => result?,
-                _ = tokio::time::sleep(self.stall_timeout) => return Err(HttpDownloadError::Stalled { timeout_ms: duration_millis(self.stall_timeout) }),
+
+            let mut effective_use_if_range = use_if_range;
+            let mut drift_verified = false;
+            let (mut response, overlap, requested_start, pre_accepted, pre_ended) = loop {
+                let overlap = if drift_verified {
+                    assignment.written.min(RESUME_OVERLAP_VERIFY_BYTES)
+                } else {
+                    assignment.written.min(64)
+                };
+                let requested_start = assignment.from - overlap;
+                let response_request = self.send_range_with_session(
+                    request,
+                    &probe.final_url,
+                    requested_start,
+                    assignment.to - 1,
+                    &probe.validator,
+                    effective_use_if_range,
+                    &session,
+                );
+                tokio::pin!(response_request);
+                let (mut response, _) = tokio::select! {
+                    biased;
+                    _ = state.wait_for_stop() => return Ok(SegmentReceiveOutcome::Stopped),
+                    _ = directives.changed() => return Ok(match control.task.current_directive() {
+                        TransferDirective::Cancel => SegmentReceiveOutcome::Cancelled,
+                        _ => SegmentReceiveOutcome::Paused,
+                    }),
+                    _ = rebalances.changed() => return Ok(SegmentReceiveOutcome::Rebalanced),
+                    result = &mut response_request => result?,
+                    _ = tokio::time::sleep(self.stall_timeout) => return Err(HttpDownloadError::Stalled { timeout_ms: duration_millis(self.stall_timeout) }),
+                };
+
+                let mut content_guard =
+                    web_page::ContentGuard::new(request, probe, &response, requested_start == 0)?;
+                let mut pre_accepted = Vec::new();
+                let mut pre_ended = false;
+                let mut pre_progress = Instant::now();
+                while content_guard.checking() {
+                    if state.is_stopped() { return Ok(SegmentReceiveOutcome::Stopped); }
+                    match control.task.current_directive() {
+                        TransferDirective::Running => {},
+                        TransferDirective::Pause => return Ok(SegmentReceiveOutcome::Paused),
+                        TransferDirective::Cancel => return Ok(SegmentReceiveOutcome::Cancelled),
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = state.wait_for_stop() => return Ok(SegmentReceiveOutcome::Stopped),
+                        _ = directives.changed() => continue,
+                        _ = rebalances.changed() => return Ok(SegmentReceiveOutcome::Rebalanced),
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(pre_progress + self.stall_timeout)) => {
+                            return Err(HttpDownloadError::Stalled { timeout_ms: duration_millis(self.stall_timeout) });
+                        }
+                        chunk = response.chunk() => {
+                            let chunk = chunk.map_err(|error| self.client_error(error))?;
+                            let ended = chunk.is_none();
+                            let bytes = chunk.as_deref().unwrap_or_default();
+                            let (prefix, consumed) = content_guard.accept(bytes, ended)?;
+                            pre_accepted.extend_from_slice(&prefix);
+                            pre_accepted.extend_from_slice(&bytes[consumed..]);
+                            pre_progress = Instant::now();
+                            if ended {
+                                pre_ended = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                match validate_segment_response(
+                    &response,
+                    requested_start,
+                    assignment.to - 1,
+                    total,
+                    &probe.validator,
+                    effective_use_if_range,
+                ) {
+                    Ok(()) => break (response, overlap, requested_start, pre_accepted, pre_ended),
+                    Err(error)
+                        if !drift_verified
+                            && is_validator_drift_error(&error, effective_use_if_range) =>
+                    {
+                        self.verify_segment_drift_overlap(
+                            &session,
+                            context,
+                            request,
+                            probe,
+                            artifact,
+                            state,
+                            assignment,
+                            &response,
+                            total,
+                            error,
+                        )
+                        .await?;
+                        drift_verified = true;
+                        effective_use_if_range = false;
+                        drop(response);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             };
-            let mut content_guard = web_page::ContentGuard::new(request, probe, &response, requested_start == 0)?;
-            let mut validation_pending = content_guard.checking();
-            if !validation_pending {
-                validate_segment_response(&response, requested_start, assignment.to - 1, total, &probe.validator, use_if_range)?;
-            }
+
             let mut disk_overlap = vec![0_u8; overlap as usize];
             if overlap > 0 {
                 let mut file = tokio::fs::File::open(artifact.path()).await?;
@@ -241,6 +324,66 @@ impl HttpDownloadClient {
             flush_tick.tick().await;
             let mut last_body_progress = Instant::now();
             let receive_result = async {
+                if !pre_accepted.is_empty() {
+                    let mut bytes = pre_accepted.as_slice();
+                    if verified < disk_overlap.len() {
+                        let count = bytes.len().min(disk_overlap.len() - verified);
+                        if bytes[..count] != disk_overlap[verified..verified + count] {
+                            return Err(HttpDownloadError::FileChanged);
+                        }
+                        verified += count;
+                        bytes = &bytes[count..];
+                    }
+                    if !bytes.is_empty() {
+                        let limiter_started = Instant::now();
+                        let bandwidth = control.acquire_bandwidth(bytes.len() as u64);
+                        tokio::pin!(bandwidth);
+                        tokio::select! {
+                            biased;
+                            _ = state.wait_for_stop() => return Ok(SegmentReceiveOutcome::Stopped),
+                            _ = directives.changed() => {
+                                return Ok(match control.task.current_directive() {
+                                    TransferDirective::Cancel => SegmentReceiveOutcome::Cancelled,
+                                    _ => SegmentReceiveOutcome::Paused,
+                                });
+                            }
+                            _ = rebalances.changed() => return Ok(SegmentReceiveOutcome::Rebalanced),
+                            () = &mut bandwidth => {},
+                        }
+                        let waited = limiter_started.elapsed();
+                        limiter_wait += waited;
+                        last_body_progress += waited;
+                        let at = sink.position + sink.buffer.len() as u64;
+                        let (count, full) = {
+                            let mut planner = state.lock()?;
+                            let Claim::Granted(count) = planner.claim(worker, at, bytes.len() as u64) else {
+                                return Ok(SegmentReceiveOutcome::Lost);
+                            };
+                            (count as usize, planner.room(worker, at + count) == Some(0))
+                        };
+                        sink.buffer.extend_from_slice(&bytes[..count]);
+                        if received == 0 && count > 0 {
+                            on_progress(DownloadSegmentTransferProgress {
+                                segment_index: assignment.index,
+                                downloaded_bytes: sink.position - sink.start,
+                                segment_bytes: segment.len(),
+                            });
+                        }
+                        received += count as u64;
+                        if sink.buffer.len() >= WRITE_BATCH || full || flushed_at.elapsed() >= FLUSH_INTERVAL {
+                            let previous_disk_wait = sink.disk_wait;
+                            if let Some(end) = sink.flush(&mut on_progress).await? {
+                                return Ok(SegmentReceiveOutcome::Completed { end });
+                            }
+                            last_body_progress += sink.disk_wait - previous_disk_wait;
+                            flushed_at = Instant::now();
+                        }
+                    }
+                }
+                if pre_ended {
+                    return Err(HttpDownloadError::ShortBody);
+                }
+
                 loop {
                     if state.is_stopped() { return Ok(SegmentReceiveOutcome::Stopped); }
                     match control.task.current_directive() {
@@ -267,15 +410,9 @@ impl HttpDownloadClient {
                         chunk = response.chunk() => {
                             let chunk = chunk.map_err(|error| self.client_error(error))?;
                             let ended = chunk.is_none();
-                            let bytes = chunk.as_deref().unwrap_or_default();
-                            let (prefix, consumed) = content_guard.accept(bytes, ended)?;
-                            if validation_pending && !content_guard.checking() {
-                                validate_segment_response(&response, requested_start, assignment.to - 1, total, &probe.validator, use_if_range)?;
-                                validation_pending = false;
-                            }
+                            let mut bytes = chunk.as_deref().unwrap_or_default();
                             last_body_progress = Instant::now();
-                            for mut bytes in [prefix.as_slice(), &bytes[consumed..]] {
-                            if bytes.is_empty() { continue; }
+                            if !bytes.is_empty() {
                             if verified < disk_overlap.len() {
                                 let count = bytes.len().min(disk_overlap.len() - verified);
                                 if bytes[..count] != disk_overlap[verified..verified + count] {
@@ -283,8 +420,8 @@ impl HttpDownloadClient {
                                 }
                                 verified += count;
                                 bytes = &bytes[count..];
-                                if bytes.is_empty() { continue; }
                             }
+                            if !bytes.is_empty() {
                             let limiter_started = Instant::now();
                             let bandwidth = control.acquire_bandwidth(bytes.len() as u64);
                             tokio::pin!(bandwidth);
@@ -331,6 +468,7 @@ impl HttpDownloadClient {
                                 flushed_at = Instant::now();
                             }
                             }
+                            }
                             if ended { return Err(HttpDownloadError::ShortBody); }
                         }
                     }
@@ -367,6 +505,122 @@ impl HttpDownloadClient {
             }
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_segment_drift_overlap(
+        &self,
+        session: &HttpOperationSession,
+        context: DownloadTransferContext,
+        request: &DownloadRequest,
+        probe: &DownloadProbe,
+        artifact: &SegmentedArtifact,
+        state: &SegmentReceiveState,
+        assignment: Assignment,
+        response: &Response,
+        total: u64,
+        original_error: HttpDownloadError,
+    ) -> Result<(), HttpDownloadError> {
+        let Some((verify_start, verify_end)) = find_overlap_verify_range(assignment, state)? else {
+            return Err(original_error);
+        };
+        let verify_len = usize::try_from(verify_end - verify_start + 1)
+            .map_err(|_| HttpDownloadError::LengthOverflow)?;
+        let mut local_bytes = vec![0_u8; verify_len];
+        let mut file = tokio::fs::File::open(artifact.path()).await?;
+        file.seek(std::io::SeekFrom::Start(verify_start)).await?;
+        file.read_exact(&mut local_bytes).await?;
+
+        let remote_bytes = match self
+            .fetch_validated_range_bytes_with_options(
+                request,
+                &probe.final_url,
+                verify_start,
+                verify_end,
+                total,
+                &probe.validator,
+                false,
+                session,
+            )
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(
+                HttpDownloadError::RangeNotHonored { .. }
+                | HttpDownloadError::MissingContentRange
+                | HttpDownloadError::MalformedContentRange(_)
+                | HttpDownloadError::ContentRangeMismatch { .. }
+                | HttpDownloadError::ContentLengthMismatch { .. },
+            ) => return Err(drift_mismatch_error(original_error, probe, response)),
+            Err(error) => return Err(error),
+        };
+
+        if remote_bytes != local_bytes {
+            return Err(drift_mismatch_error(original_error, probe, response));
+        }
+
+        info!(
+            event = "download.segment.validator_drift_verified",
+            correlation_id = %context.correlation_id,
+            task_id = ?context.task_id,
+            segment_index = assignment.index,
+            verify_bytes = verify_len,
+            "verified byte overlap after validator drift"
+        );
+        Ok(())
+    }
+}
+
+fn is_validator_drift_error(error: &HttpDownloadError, effective_use_if_range: bool) -> bool {
+    matches!(error, HttpDownloadError::ResourceValidatorMismatch { .. })
+        || (effective_use_if_range
+            && matches!(error, HttpDownloadError::RangeNotHonored { status: 200 }))
+}
+
+fn find_overlap_verify_range(
+    assignment: Assignment,
+    state: &SegmentReceiveState,
+) -> Result<Option<(u64, u64)>, HttpDownloadError> {
+    if assignment.written > 0 {
+        let len = assignment.written.min(RESUME_OVERLAP_VERIFY_BYTES);
+        return Ok(Some((assignment.from - len, assignment.from - 1)));
+    }
+    let planner = state.lock()?;
+    let best = planner
+        .segments()
+        .iter()
+        .filter_map(|seg| {
+            let written = seg.cursor.saturating_sub(seg.start);
+            (written > 0).then_some((seg.cursor, written))
+        })
+        .max_by_key(|(_, written)| *written);
+    Ok(best.map(|(cursor, written)| {
+        let len = written.min(RESUME_OVERLAP_VERIFY_BYTES);
+        (cursor - len, cursor - 1)
+    }))
+}
+
+fn drift_mismatch_error(
+    original_error: HttpDownloadError,
+    probe: &DownloadProbe,
+    response: &Response,
+) -> HttpDownloadError {
+    if matches!(
+        original_error,
+        HttpDownloadError::ResourceValidatorMismatch { .. }
+    ) {
+        return original_error;
+    }
+    let (validator, expected) = probe.validator.if_range().unwrap_or(("etag", ""));
+    let header_name = if validator == "etag" {
+        ETAG
+    } else {
+        LAST_MODIFIED
+    };
+    HttpDownloadError::ResourceValidatorMismatch {
+        validator,
+        expected: expected.to_owned(),
+        actual: header_string(response.headers().get(header_name)),
     }
 }
 

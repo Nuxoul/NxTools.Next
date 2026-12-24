@@ -74,7 +74,10 @@ fn auto_uses_script_evidence_not_decode_success_and_keeps_real_ambiguity_manual(
             &OperationControl::default(),
         )
         .expect("Shift-JIS with kana no longer collides with GBK extension");
-    assert_eq!(sjis_long.entries()[0].display_path(), "日本語のファイル.txt");
+    assert_eq!(
+        sjis_long.entries()[0].display_path(),
+        "日本語のファイル.txt"
+    );
     assert_eq!(
         sjis_long.entries()[0].name_provenance(),
         nxtools_archive::NameProvenance::Heuristic(NameEncoding::ShiftJis)
@@ -323,7 +326,10 @@ fn auto_gbk_recognizes_short_and_punctuated_chinese_filenames_without_shift_jis_
     let control = OperationControl::default();
     let cases = [
         ("说明.pdf", b"\xcb\xb5\xc3\xf7.pdf".as_slice()),
-        ("测试文档.txt", b"\xb2\xe2\xca\xd4\xce\xc4\xb5\xb5.txt".as_slice()),
+        (
+            "测试文档.txt",
+            b"\xb2\xe2\xca\xd4\xce\xc4\xb5\xb5.txt".as_slice(),
+        ),
         (
             "【重要】会议纪要.docx",
             b"\xa1\xbe\xd6\xd8\xd2\xaa\xa1\xbf\xbb\xe1\xd2\xe9\xbc\xcd\xd2\xaa.docx".as_slice(),
@@ -344,7 +350,11 @@ fn auto_gbk_recognizes_short_and_punctuated_chinese_filenames_without_shift_jis_
         let snapshot = engine
             .open(OpenRequest::new(&zip_path), &control)
             .expect("open gbk zip");
-        assert_eq!(snapshot.entries()[0].display_path(), *expected, "case {idx}");
+        assert_eq!(
+            snapshot.entries()[0].display_path(),
+            *expected,
+            "case {idx}"
+        );
         assert_eq!(
             snapshot.entries()[0].name_provenance(),
             nxtools_archive::NameProvenance::Heuristic(NameEncoding::Gbk),

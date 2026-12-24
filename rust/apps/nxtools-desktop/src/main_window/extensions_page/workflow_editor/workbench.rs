@@ -344,7 +344,9 @@ impl WorkflowEditor {
 
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_tab = match self.inspector_mode {
-            InspectorMode::Entry | InspectorMode::Variables => 0,
+            InspectorMode::Entry => 0,
+            #[cfg(debug_assertions)]
+            InspectorMode::Variables => 0,
             InspectorMode::Step(_) => 1,
             InspectorMode::Result => 2,
         };
@@ -353,9 +355,9 @@ impl WorkflowEditor {
             .clone()
             .or_else(|| self.validation_error.clone());
         let body: gpui_kit::AnyElement = match self.inspector_mode {
-            InspectorMode::Entry | InspectorMode::Variables => {
-                self.render_entry_inspector(cx).into_any_element()
-            }
+            InspectorMode::Entry => self.render_entry_inspector(cx).into_any_element(),
+            #[cfg(debug_assertions)]
+            InspectorMode::Variables => self.render_entry_inspector(cx).into_any_element(),
             InspectorMode::Step(step_id) => {
                 self.render_step_inspector(step_id, cx).into_any_element()
             }

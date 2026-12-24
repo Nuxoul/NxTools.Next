@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use gpui_kit::SharedString;
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::IconNamed;
 
 pub(crate) fn shell_icon_path_is_renderable(path: &Path) -> bool {
@@ -47,65 +48,74 @@ impl CaptionIcon {
         &[Self::Minimize, Self::Maximize, Self::Restore, Self::Close];
 }
 
-macro_rules! material_icons {
-    ($( $variant:ident => $path:literal ),+ $(,)?) => {
+macro_rules! app_icons {
+    ($( $variant:ident => $lucide:ident ),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum MaterialIcon {
             $( $variant, )+
-        }
-
-        impl IconNamed for MaterialIcon {
-            fn path(self) -> SharedString {
-                match self {
-                    $( Self::$variant => $path, )+
-                }
-                .into()
-            }
         }
 
         impl MaterialIcon {
             pub(crate) const ALL: &'static [Self] = &[
                 $( Self::$variant, )+
             ];
+
+            pub(crate) const fn lucide(self) -> LucideIcon {
+                match self {
+                    $( Self::$variant => LucideIcon::$lucide, )+
+                }
+            }
+        }
+
+        impl From<MaterialIcon> for LucideIcon {
+            fn from(icon: MaterialIcon) -> Self {
+                icon.lucide()
+            }
+        }
+
+        impl IconNamed for MaterialIcon {
+            fn path(self) -> SharedString {
+                self.lucide().path()
+            }
         }
     };
 }
 
-material_icons! {
-    Calculate => "material-symbols/calculate.svg",
-    DataObject => "material-symbols/data-object.svg",
-    Language => "material-symbols/language.svg",
-    Terminal => "material-symbols/terminal.svg",
-    Dashboard => "material-symbols/dashboard.svg",
-    Star => "material-symbols/star.svg",
-    TextFields => "material-symbols/text-fields.svg",
-    Image => "material-symbols/image.svg",
-    Folder => "material-symbols/folder.svg",
-    FolderFilled => "material-symbols/folder-filled.svg",
-    FolderZip => "material-symbols/folder-zip.svg",
-    Add => "material-symbols/add.svg",
-    Edit => "material-symbols/edit.svg",
-    Keep => "material-symbols/keep.svg",
-    Delete => "material-symbols/delete.svg",
-    ArrowUpward => "material-symbols/arrow-upward.svg",
-    Undo => "material-symbols/undo.svg",
-    OpenInFull => "material-symbols/open-in-full.svg",
-    Search => "material-symbols/search.svg",
-    Settings => "material-symbols/settings.svg",
-    History => "material-symbols/history.svg",
-    ManageSearch => "material-symbols/manage-search.svg",
-    OpenInNew => "material-symbols/open-in-new.svg",
-    Download => "material-symbols/download.svg",
-    ContentCopy => "material-symbols/content-copy.svg",
-    ContentPaste => "material-symbols/content-paste.svg",
-    Check => "material-symbols/check.svg",
-    Close => "material-symbols/close.svg",
-    Info => "material-symbols/info.svg",
-    ProgressActivity => "material-symbols/progress-activity.svg",
-    CalendarMonth => "material-symbols/calendar-month.svg",
-    ExpandMore => "material-symbols/expand-more.svg",
-    ExpandLess => "material-symbols/expand-less.svg",
-    ChevronLeft => "material-symbols/chevron-left.svg",
-    ChevronRight => "material-symbols/chevron-right.svg",
-    Cancel => "material-symbols/cancel.svg",
+app_icons! {
+    Calculate => Calculator,
+    DataObject => Braces,
+    Language => Globe,
+    Terminal => Terminal,
+    Dashboard => LayoutGrid,
+    Star => Star,
+    TextFields => FileText,
+    Image => Image,
+    Folder => Folder,
+    FolderFilled => FolderClosed,
+    FolderZip => FolderArchive,
+    Add => Plus,
+    Edit => Pencil,
+    Keep => Pin,
+    Delete => Trash,
+    ArrowUpward => ArrowUp,
+    Undo => Undo2,
+    OpenInFull => Maximize2,
+    Search => Search,
+    Settings => Settings,
+    History => RotateCcwClock,
+    ManageSearch => ScanSearch,
+    OpenInNew => ExternalLink,
+    Download => Download,
+    ContentCopy => Copy,
+    ContentPaste => ClipboardPaste,
+    Check => Check,
+    Close => X,
+    Info => Info,
+    ProgressActivity => LoaderCircle,
+    CalendarMonth => Calendar,
+    ExpandMore => ChevronDown,
+    ExpandLess => ChevronUp,
+    ChevronLeft => ChevronLeft,
+    ChevronRight => ChevronRight,
+    Cancel => CircleX,
 }

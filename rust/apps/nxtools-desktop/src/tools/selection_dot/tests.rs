@@ -3,12 +3,17 @@ use std::rc::Rc;
 
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use nxtools_core::{
-    AppConfig, SelectionDotButtonStyle, SelectionDotDirection, SelectionDotSettings,
+    AppConfig, ClipboardHotKey, ClipboardHotKeyModifier, CustomQuickActionEntry, MaterialStyle,
+    SelectionDotButtonStyle, SelectionDotClickAction, SelectionDotDirection,
+    SelectionDotProcessFilterMode, SelectionDotSettings, SelectionDotTriggerModifier,
 };
 use nxtools_ipc::{PlatformNotification, PlatformServerEndpoint};
 use nxtools_protocol::selection_dot::{
     SelectionAnchorSource, SelectionCaptureSource, SelectionCapturedEvent, SelectionDismissEvent,
     SelectionDismissReason, SelectionDotCommand, SelectionDotEvent,
+};
+use nxtools_protocol::window_material::{
+    MaterialSurface, SystemMaterialCapabilitiesChanged, WindowMaterialStyle,
 };
 use nxtools_protocol::{CursorMonitorSnapshot, Message, PlatformCommand, PlatformEvent};
 use uuid::Uuid;
@@ -44,11 +49,15 @@ fn harness(
     let (bridge, endpoint) = nxtools_ipc::platform_bridge(128);
     endpoint.set_connected_for_contract_test(true);
     let notifications = cx.new(|_| NotificationCenter::default());
+    let network_policy =
+        nxtools_network::NetworkPolicy::new(nxtools_core::NetworkSettings::default())
+            .expect("network policy");
     let owner = cx.new(|_| {
         SelectionDotApplication::new(
             Rc::new(bridge),
             config,
             config_path.clone(),
+            network_policy,
             gpui_kit::WeakEntity::new_invalid(),
             gpui_kit::WeakEntity::new_invalid(),
             gpui_kit::WeakEntity::new_invalid(),
@@ -103,6 +112,7 @@ fn dot_to_4_direction_expand_and_baidu_cloud_action_lifecycle(cx: &mut TestAppCo
         cx,
         SelectionDotSettings {
             enabled: true,
+            dot_size_px: 30,
             direction: SelectionDotDirection::AutoHorizontal,
             button_style: SelectionDotButtonStyle::IconAndLabel,
             ..Default::default()
@@ -110,9 +120,32 @@ fn dot_to_4_direction_expand_and_baidu_cloud_action_lifecycle(cx: &mut TestAppCo
     );
 
     owner.update(cx, |app, cx| app.start(cx));
+    cx.update(|cx| {
+        crate::theme::set_appearance_preferences(
+            nxtools_core::ThemePreference::Dark,
+            MaterialStyle::Acrylic,
+            cx,
+        );
+        let mut caps = crate::ui::material::UiMaterialCapabilities::default();
+        caps.connected();
+        caps.apply(SystemMaterialCapabilitiesChanged {
+            correlation_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            revision: 1,
+            supported: true,
+            transparency_enabled: true,
+            high_contrast: false,
+            energy_saver: false,
+            remote_session: false,
+            native_error_code: 0,
+            system_backdrop: true,
+            rounded_corners: true,
+        });
+        cx.set_global(caps);
+    });
     let _ = drain_commands(&endpoint);
 
-    // Capture near right edge -> dot opens once, expand flips Left.
+    // Capture near right edge -> dot opens once, registers native Acrylic Transient material, expand flips Left.
     owner.update(cx, |app, cx| {
         app.handle(
             PlatformNotification::Event(PlatformEvent::SelectionDot(
@@ -134,6 +167,25 @@ fn dot_to_4_direction_expand_and_baidu_cloud_action_lifecycle(cx: &mut TestAppCo
     let hwnd = owner
         .read_with(cx, |app, _| app.test_surface_hwnd())
         .expect("reused passive HWND");
+    let open_commands = drain_commands(&endpoint);
+    assert!(
+        open_commands.iter().any(|c| matches!(
+            c,
+            PlatformCommand::ApplyWindowMaterial(m)
+                if m.window_handle == hwnd
+                    && m.surface == MaterialSurface::Transient
+                    && m.style == WindowMaterialStyle::Acrylic
+        )),
+        "expected native Acrylic Transient material request for selection dot HWND"
+    );
+    assert!(
+        open_commands.iter().any(|c| matches!(
+            c,
+            PlatformCommand::SelectionDot(SelectionDotCommand::PrepareSurface(s))
+                if s.window_handle == hwnd && s.width == 30 && s.height == 30
+        )),
+        "expected custom 30px dot size in PrepareSurface"
+    );
 
     // Expand toolbar -> must flip Left because anchor_x = 1860 is near right edge of 1920.
     owner.update(cx, |app, cx| app.request_expand(gen1, cx));
@@ -346,4 +398,133 @@ fn settings_view_renders_cleanly_and_persists_changes(cx: &mut TestAppContext) {
     assert!(reloaded.selection_dot.enabled);
     assert_eq!(reloaded.selection_dot.excluded_processes, vec!["wechat"]);
     assert!(reloaded.blue_light_filter.enabled);
+}
+
+#[gpui::test]
+fn pause_click_action_open_all_custom_action_and_filter_sync(cx: &mut TestAppContext) {
+    let (_dir, _config_path, endpoint, owner, _notifications) = harness(
+        cx,
+        SelectionDotSettings {
+            enabled: true,
+            dot_click_action: SelectionDotClickAction::Search,
+            trigger_modifier: SelectionDotTriggerModifier::Alt,
+            process_filter_mode: SelectionDotProcessFilterMode::Whitelist,
+            excluded_processes: vec!["chrome".into()],
+            summon_hotkey: Some(ClipboardHotKey::new(
+                vec![ClipboardHotKeyModifier::Alt],
+                "Q",
+                "Alt+Q",
+            )),
+            custom_actions: vec![CustomQuickActionEntry {
+                id: "deepl".into(),
+                name: "DeepL".into(),
+                url_template: "https://www.deepl.com/translator#auto/zh/%s".into(),
+                enabled: true,
+            }],
+            ..Default::default()
+        },
+    );
+
+    owner.update(cx, |app, cx| app.start(cx));
+    let startup_cmds = drain_commands(&endpoint);
+    assert!(startup_cmds.iter().any(|c| matches!(
+        c,
+        PlatformCommand::SelectionDot(SelectionDotCommand::Configure(cfg))
+            if cfg.enabled
+                && cfg.trigger_modifier == "alt"
+                && cfg.process_filter_mode == "whitelist"
+                && cfg.summon_hotkey_key == "Q"
+    )));
+
+    // Temporary pause sends enabled=false to PlatformHost; resume sends enabled=true.
+    owner.update(cx, |app, cx| app.pause_for_minutes(30, cx));
+    assert!(owner.read_with(cx, |app, _| app.is_temporarily_paused()));
+    let pause_cmds = drain_commands(&endpoint);
+    assert!(pause_cmds.iter().any(|c| matches!(
+        c,
+        PlatformCommand::SelectionDot(SelectionDotCommand::Configure(cfg)) if !cfg.enabled
+    )));
+    owner.update(cx, |app, cx| app.resume_from_pause(cx));
+    assert!(!owner.read_with(cx, |app, _| app.is_temporarily_paused()));
+    let resume_cmds = drain_commands(&endpoint);
+    assert!(resume_cmds.iter().any(|c| matches!(
+        c,
+        PlatformCommand::SelectionDot(SelectionDotCommand::Configure(cfg)) if cfg.enabled
+    )));
+
+    // Dot click action = Search dispatches search directly without waiting to expand.
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::SelectionDot(
+                SelectionDotEvent::SelectionCaptured(capture_event("hello world", 300, 300)),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (gen1, _, _, _) = owner
+        .read_with(cx, |app, _| app.test_active_state())
+        .expect("dot active");
+    let _ = drain_commands(&endpoint);
+    owner.update(cx, |app, cx| app.handle_dot_click(gen1, cx));
+    cx.run_until_parked();
+    assert!(drain_commands(&endpoint).iter().any(|c| matches!(
+        c,
+        PlatformCommand::SelectionDot(SelectionDotCommand::OpenBrowserUrl(b))
+            if b.url.contains("hello%20world")
+    )));
+
+    // Multi-URL open-all dispatches OpenBrowserUrl for every target.
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::SelectionDot(
+                SelectionDotEvent::SelectionCaptured(capture_event(
+                    "https://example.com https://rust-lang.org",
+                    300,
+                    300,
+                )),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (gen2, _, _, _) = owner
+        .read_with(cx, |app, _| app.test_active_state())
+        .expect("multi-url active");
+    let _ = drain_commands(&endpoint);
+    owner.update(cx, |app, cx| app.execute_open_all_smart_targets(gen2, cx));
+    cx.run_until_parked();
+    let open_all_cmds = drain_commands(&endpoint);
+    let opened_urls: Vec<String> = open_all_cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            PlatformCommand::SelectionDot(SelectionDotCommand::OpenBrowserUrl(b)) => Some(b.url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened_urls.len(), 2);
+
+    // Custom quick action dispatches encoded %s URL.
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::SelectionDot(
+                SelectionDotEvent::SelectionCaptured(capture_event("Rust", 300, 300)),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (gen3, _, _, _) = owner
+        .read_with(cx, |app, _| app.test_active_state())
+        .expect("custom active");
+    let _ = drain_commands(&endpoint);
+    owner.update(cx, |app, cx| {
+        app.execute_custom_action(gen3, "deepl".into(), cx)
+    });
+    cx.run_until_parked();
+    assert!(drain_commands(&endpoint).iter().any(|c| matches!(
+        c,
+        PlatformCommand::SelectionDot(SelectionDotCommand::OpenBrowserUrl(b))
+            if b.url == "https://www.deepl.com/translator#auto/zh/Rust"
+    )));
 }

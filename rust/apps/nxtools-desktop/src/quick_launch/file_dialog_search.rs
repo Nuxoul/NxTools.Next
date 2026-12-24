@@ -1338,9 +1338,9 @@ impl QuickLaunchApplication {
             return;
         }
         let local_results = self.unified_catalog_results(&query, &[], true);
-        let request = self
-            .file_dialog_search
-            .begin_request(&host, &query, local_results.is_empty());
+        let request =
+            self.file_dialog_search
+                .begin_request(&host, &query, local_results.is_empty());
         let generation = request.generation;
         let indexer_connected = self.indexer.is_connected();
         let index_available = index_status_has_searchable_snapshot(self.index_status.as_ref());
@@ -1723,51 +1723,9 @@ pub(super) fn file_dialog_test_result(target: &str, source: ApplicationSource) -
 }
 
 #[cfg(test)]
-pub(super) fn polish_keyboard_fixture(
-    window: &mut Window,
-    cx: &mut Context<FileDialogSearchPanel>,
-) -> FileDialogSearchPanel {
-    let host = QuickLaunchFileDialogSearchHost {
-        window_handle: 77,
-        current_directory: Some(r"C:\synthetic".into()),
-        left: 100,
-        top: 200,
-        width: 900,
-        height: 640,
-        monitor_dpi: 96,
-        visible: true,
-        changed_at_unix_ms: 1,
-        quick_switch_source: None,
-    };
-    let mut panel = FileDialogSearchPanel::new(&host, WeakEntity::new_invalid(), window, cx);
-    panel.expanded = true;
-    panel.results = ["first", "second"]
-        .into_iter()
-        .map(|name| {
-            file_dialog_test_result(
-                &format!(r"C:\synthetic\{name}.txt"),
-                ApplicationSource::IndexedFile,
-            )
-        })
-        .collect::<Vec<_>>()
-        .into();
-    panel
-}
-
-#[cfg(test)]
 impl FileDialogSearchPanel {
     pub(super) fn polish_focus_search(&self, window: &mut Window, cx: &mut App) {
         self.search_input.focus_handle(cx).focus(window, cx);
-    }
-    pub(super) fn polish_selected(&self) -> usize {
-        self.selected
-    }
-    pub(super) fn polish_search_input(&self) -> Entity<InputState> {
-        self.search_input.clone()
-    }
-    pub(super) fn polish_search_state(&mut self, expanded: bool, pending: bool) {
-        self.expanded = expanded;
-        self.search_pending = pending;
     }
 }
 
@@ -2317,9 +2275,8 @@ mod tests {
         let dialog_owner = application.downgrade();
         let host_for_panel = test_host.clone();
         let dialog_window = cx.add_window(move |window, cx| {
-            let panel = cx.new(|cx| {
-                FileDialogSearchPanel::new(&host_for_panel, dialog_owner, window, cx)
-            });
+            let panel =
+                cx.new(|cx| FileDialogSearchPanel::new(&host_for_panel, dialog_owner, window, cx));
             *dialog_slot.borrow_mut() = Some(panel.clone());
             Root::new(panel, window, cx)
         });
@@ -2589,9 +2546,8 @@ mod tests {
             super::super::tests::quick_launch_application_fixture(cx);
         let h = host(96);
         let app_weak = application.downgrade();
-        let (panel, window) = cx.add_window_view(|window, cx| {
-            FileDialogSearchPanel::new(&h, app_weak, window, cx)
-        });
+        let (panel, window) =
+            cx.add_window_view(|window, cx| FileDialogSearchPanel::new(&h, app_weak, window, cx));
         application.update(window, |app, _| {
             app.file_dialog_search.host = Some(h.clone());
         });
@@ -2645,7 +2601,10 @@ mod tests {
             composition_seen: true,
             pending_confirmation_enter: true,
         };
-        assert!(!gate.consume_enter(), "first confirmation Enter is suppressed");
+        assert!(
+            !gate.consume_enter(),
+            "first confirmation Enter is suppressed"
+        );
         assert!(
             gate.consume_enter(),
             "second Enter must pass immediately instead of being swallowed by || short-circuit"
@@ -2670,7 +2629,9 @@ mod tests {
             panel.search_pending = false;
             panel.polish_focus_search(window, cx);
         });
-        window.refresh().expect("render file dialog panel for key-up reset");
+        window
+            .refresh()
+            .expect("render file dialog panel for key-up reset");
         window.simulate_event(gpui_kit::KeyUpEvent {
             keystroke: gpui_kit::Keystroke::parse("space").expect("space keyup"),
         });

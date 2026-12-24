@@ -548,7 +548,7 @@ impl IntegrationSetupView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(theme.canvas)
+                            .text_color(theme.accent_foreground)
                             .child("✓"),
                     )
                     .child(Self::page_header(

@@ -233,23 +233,27 @@ impl DownloadApplication {
                                     .label("取消")
                                     .outline()
                             }))
-                            .child(DialogAction::new().child(
-                                Button::new("download-rename-file-confirm")
-                                    .debug_selector(|| "download-rename-file-confirm".into())
-                                    .label("保存")
-                                    .primary()
-                                    .disabled(busy)
-                                    .on_click(|event, window, cx| {
-                                        if event.is_keyboard() {
-                                            window.dispatch_action(
-                                                Box::new(gpui_kit::component::dialog::Confirm {
-                                                    secondary: false,
-                                                }),
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                            )),
+                            .child(
+                                DialogAction::new().child(
+                                    Button::new("download-rename-file-confirm")
+                                        .debug_selector(|| "download-rename-file-confirm".into())
+                                        .label("保存")
+                                        .primary()
+                                        .disabled(busy)
+                                        .on_click(|event, window, cx| {
+                                            if event.is_keyboard() {
+                                                window.dispatch_action(
+                                                    Box::new(
+                                                        gpui_kit::component::dialog::Confirm {
+                                                            secondary: false,
+                                                        },
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                ),
+                            ),
                     )
                     .on_ok(move |_, window, cx| {
                         let draft = confirm_draft.clone();
@@ -290,10 +294,7 @@ fn submit_rename_draft(
         });
         return;
     }
-    let Some(engine) = application
-        .read_with(cx, |app, _| app.engine.clone())
-        .ok()
-    else {
+    let Some(engine) = application.read_with(cx, |app, _| app.engine.clone()).ok() else {
         window.close_dialog(cx);
         return;
     };
@@ -379,7 +380,11 @@ mod tests {
     };
     use nxtools_download::{DownloadRequestMedia, DownloadTask, HlsDownloadRequest};
 
-    fn fixture_task(status: DownloadStatus, media: bool, has_final_artifact: bool) -> DownloadEngineTask {
+    fn fixture_task(
+        status: DownloadStatus,
+        media: bool,
+        has_final_artifact: bool,
+    ) -> DownloadEngineTask {
         let mut request = DownloadRequest {
             source_url: "https://example.test/sample.bin".into(),
             save_directory: PathBuf::from(r"D:\Downloads"),
@@ -390,6 +395,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -456,6 +462,7 @@ mod tests {
             queue_eligible: false,
             has_final_artifact,
             scheduled: false,
+            waiting_for_space_bytes: None,
         }
     }
 

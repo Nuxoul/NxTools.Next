@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     Animation, AnimationExt, Context, Div, ObjectFit, Render, WeakEntity, Window, div,
@@ -16,7 +16,6 @@ use nxtools_clipboard::{ClipboardItem, ClipboardKind};
 use unicode_width::UnicodeWidthStr;
 
 use crate::clipboard::ClipboardApplication;
-use crate::icons::MaterialIcon;
 use crate::theme::{Theme, UI_MONO_FONT_FAMILY};
 use crate::ui::metrics::RADIUS_CONTROL;
 use crate::ui::typography::{TEXT_BODY, TEXT_LABEL, active_ui_font_family};
@@ -72,11 +71,13 @@ pub(crate) struct ClipboardPreview {
     ocr_available: bool,
     appearance_generation: u64,
     rich: rich::PreparedText,
+    html_preview: Option<nxtools_clipboard::ParsedHtmlPreview>,
     measured_for: Option<(rich::ViewingMode, f32, gpui_kit::SharedString)>,
     measured_callback: Option<MeasuredLayoutCallback>,
     viewport_body_height: f32,
     text_scroll: gpui_kit::ScrollHandle,
     image_scroll: gpui_kit::ScrollHandle,
+    reported_move_inside: bool,
 }
 
 impl ClipboardPreview {
@@ -89,6 +90,7 @@ impl ClipboardPreview {
     ) -> Self {
         Self {
             rich: rich::PreparedText::new(&item, rich::ViewingMode::Auto, window, cx),
+            html_preview: None,
             item,
             layout,
             theme: Theme::zed_dark(),
@@ -100,6 +102,7 @@ impl ClipboardPreview {
             viewport_body_height: layout.body_height,
             text_scroll: gpui_kit::ScrollHandle::new(),
             image_scroll: gpui_kit::ScrollHandle::new(),
+            reported_move_inside: false,
         }
     }
 
@@ -124,6 +127,7 @@ impl ClipboardPreview {
         cx: &mut Context<Self>,
     ) {
         self.rich = rich::PreparedText::new(&item, rich::ViewingMode::Auto, window, cx);
+        self.html_preview = None;
         self.item = item;
         self.layout = layout;
         self.appearance_generation = self.appearance_generation.wrapping_add(1);
@@ -132,6 +136,7 @@ impl ClipboardPreview {
             .set_offset(gpui_kit::point(px(0.0), px(0.0)));
         self.image_scroll
             .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+        self.reported_move_inside = false;
         cx.notify();
     }
     pub(crate) fn on_measured_layout(
@@ -143,6 +148,18 @@ impl ClipboardPreview {
     }
     pub(crate) fn set_measured_layout(&mut self, layout: PreviewLayout, cx: &mut Context<Self>) {
         self.layout = layout;
+        cx.notify();
+    }
+    pub(crate) fn set_html_preview(
+        &mut self,
+        item_id: i64,
+        preview: Option<nxtools_clipboard::ParsedHtmlPreview>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.item.id != item_id {
+            return;
+        }
+        self.html_preview = preview;
         cx.notify();
     }
     pub(super) fn body_viewport_height(&self) -> f32 {
@@ -233,12 +250,37 @@ impl Render for ClipboardPreview {
             })
         .max(TEXT_LINE_HEIGHT);
         let layout = self.layout;
-        let application = self.application.clone();
         let appearance_generation = self.appearance_generation;
         let meta = preview_meta(&self.item);
         let content = match self.item.kind {
             ClipboardKind::Text => {
-                if let Some(body) = self.rich_text_body(cx) {
+                if self.rich.mode == rich::ViewingMode::Auto
+                    && let Some(parsed_html) =
+                        self.html_preview.as_ref().filter(|p| p.has_rich_formatting)
+                {
+                    let surface_bg = if theme.canvas.a == 0.0 {
+                        crate::theme::material::layers(cx).opaque
+                    } else {
+                        theme.canvas.into()
+                    };
+                    let styled = super::html_preview::render_adaptive_html_text(
+                        parsed_html,
+                        surface_bg,
+                        theme,
+                    );
+                    let body = div()
+                        .debug_selector(|| "clipboard-preview-html".into())
+                        .w_full()
+                        .h(px(self.body_viewport_height()))
+                        .flex_none()
+                        .overflow_hidden()
+                        .text_size(px(TEXT_BODY))
+                        .line_height(px(TEXT_LINE_HEIGHT))
+                        .whitespace_normal()
+                        .text_color(theme.text)
+                        .child(styled);
+                    body.overflow_y_scrollbar().into_any_element()
+                } else if let Some(body) = self.rich_text_body(cx) {
                     body
                 } else {
                     let body = div()
@@ -317,9 +359,12 @@ impl Render for ClipboardPreview {
             .debug_selector(|| "clipboard-preview-root".into())
             .p(px(10.0))
             .gap(px(CONTENT_META_GAP))
-            .on_hover(move |hovered, _window, cx| {
-                let application = application.clone();
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 let hovered = *hovered;
+                if !hovered {
+                    this.reported_move_inside = false;
+                }
+                let application = this.application.clone();
                 // A preview render/hover can run while ClipboardApplication is leased.
                 // Defer even the fast path; never write back into its current lease.
                 cx.defer(move |cx| {
@@ -327,10 +372,27 @@ impl Render for ClipboardPreview {
                         application.set_preview_pointer_inside(hovered, cx);
                     });
                 });
-            })
+            }))
+            .on_mouse_move(cx.listener(|this, _event, _window, cx| {
+                // Reinforce passive WS_EX_NOACTIVATE entry when GPUI latched `hovered = true`
+                // during hidden staging and skipped a second `on_hover(true)` after reveal.
+                if this.reported_move_inside {
+                    return;
+                }
+                this.reported_move_inside = true;
+                let application = this.application.clone();
+                cx.defer(move |cx| {
+                    let _ = application.update(cx, |application, cx| {
+                        application.set_preview_pointer_inside(true, cx);
+                    });
+                });
+            }))
             .child(content)
             .when(!meta.is_empty(), |preview| {
                 let text = self.item.kind == ClipboardKind::Text;
+                let parsed_color = text
+                    .then(|| nxtools_clipboard::parse_color_literal(&self.item.text))
+                    .flatten();
                 let image_ocr = self.item.kind == ClipboardKind::Image
                     && self.ocr_available
                     && Path::new(&self.item.image_path).is_file();
@@ -350,6 +412,23 @@ impl Render for ClipboardPreview {
                         .flex()
                         .items_center()
                         .gap_2()
+                        .when_some(parsed_color, |row, color| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "clipboard-preview-color-swatch".into())
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(super::history::color_swatch(theme, color))
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_LABEL))
+                                            .text_color(theme.text_secondary)
+                                            .child(color.to_hex()),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -365,13 +444,57 @@ impl Render for ClipboardPreview {
                         .when(text && self.rich.can_toggle, |row| {
                             row.child(self.text_controls(cx))
                         })
+                        .when(text, |row| {
+                            let split_app = self.application.clone();
+                            let split_item = self.item.clone();
+                            row.child(
+                                Button::new("clipboard-preview-word-split")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(gpui_kit::assets::IconName::Scissors)
+                                    .tooltip("拆词复制")
+                                    .accessibility_label("拆词复制")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let app = split_app.clone();
+                                        let item = split_item.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = app.update(cx, |application, cx| {
+                                                application.dismiss_preview(cx);
+                                                application.open_sticky_note(item, true, cx);
+                                            });
+                                        });
+                                    }),
+                            )
+                        })
+                        .child({
+                            let sticky_app = self.application.clone();
+                            let sticky_item = self.item.clone();
+                            Button::new("clipboard-preview-pin-sticky")
+                                .xsmall()
+                                .ghost()
+                                .icon(gpui_kit::assets::IconName::StickyNote)
+                                .tooltip("贴到屏幕（桌面便签）")
+                                .accessibility_label("贴到屏幕")
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let app = sticky_app.clone();
+                                    let item = sticky_item.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = app.update(cx, |application, cx| {
+                                            application.dismiss_preview(cx);
+                                            application.open_sticky_note(item, false, cx);
+                                        });
+                                    });
+                                })
+                        })
                         .when(image_ocr, |row| {
                             row.child(
                                 Button::new("clipboard-preview-ocr")
                                     .small()
                                     .outline()
                                     .debug_selector(|| "clipboard-preview-ocr".into())
-                                    .icon(MaterialIcon::ManageSearch)
+                                    .icon(gpui_kit::assets::IconName::ScanText)
                                     .label("识别文字")
                                     .on_click(move |_, _window, cx| {
                                         cx.stop_propagation();
@@ -1068,7 +1191,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         state.read_with(window, |state, _| {
-            assert_eq!(state.mode(), crate::ui::markdown_document::DocumentMode::Markdown);
+            assert_eq!(
+                state.mode(),
+                crate::ui::markdown_document::DocumentMode::Markdown
+            );
             let rendered = state.rendered_text();
             assert!(rendered.as_str().contains("强调") && rendered.as_str().contains("第一项"));
             assert!(!rendered.as_str().contains("_强调_") && !rendered.as_str().contains("`代码`"));
@@ -1117,7 +1243,10 @@ mod tests {
                 "ordinary plain text must not be forced into Markdown parsing"
             );
             let rendered = state.rendered_text();
-            assert!(rendered.contains("foo_bar_baz"), "underscores preserved: {rendered}");
+            assert!(
+                rendered.contains("foo_bar_baz"),
+                "underscores preserved: {rendered}"
+            );
             assert!(
                 rendered.contains("C:\\Users\\demo\\file.txt"),
                 "Windows backslashes preserved: {rendered}"
@@ -1172,7 +1301,12 @@ mod tests {
         view.read_with(window, |view, cx| {
             assert_eq!(view.rich.mode, rich::ViewingMode::Source);
             assert_eq!(
-                view.rich.markdown.as_ref().expect("literal doc").read(cx).mode(),
+                view.rich
+                    .markdown
+                    .as_ref()
+                    .expect("literal doc")
+                    .read(cx)
+                    .mode(),
                 crate::ui::markdown_document::DocumentMode::Literal(None)
             );
         });
@@ -1249,7 +1383,11 @@ mod tests {
             tiny_layout.window_width
         );
         assert!(
-            tiny_layout.image.expect("tiny image viewport").content_width <= 32.01,
+            tiny_layout
+                .image
+                .expect("tiny image viewport")
+                .content_width
+                <= 32.01,
             "tiny image must not upscale to fill minimum window width"
         );
         view.update_in(window, |view, window, cx| {

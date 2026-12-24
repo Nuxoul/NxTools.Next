@@ -33,27 +33,12 @@ fn codec(error: ArchiveError) -> sevenz_rust2::Error {
 }
 fn stamp(path: &str, control: &OperationControl) -> Result<([u8; 32], u64, u64)> {
     let mut file = File::open(path)?;
-    let before = file.metadata()?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        control.checkpoint()?;
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    let after = file.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ArchiveError::SourceChanged);
-    }
+    let (digest, len, modified) = crate::source_digest::compute_file_digest(&mut file, control)?;
     Ok((
-        hash.finalize().into(),
-        after.len(),
+        digest,
+        len,
         u64::try_from(
-            after
-                .modified()?
+            modified
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| ArchiveError::SourceChanged)?
                 .as_nanos(),

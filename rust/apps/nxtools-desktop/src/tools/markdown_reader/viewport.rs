@@ -1,10 +1,7 @@
 //! Source locations for the two laid-out panes of the Markdown reader.
 use std::cell::Cell;
 
-use gpui_kit::base::text::{
-    MarkdownExtensions,
-    editor_host::{BlockNode, parse_markdown},
-};
+use gpui_kit::base::text::editor_host::{BlockNode, parse_markdown};
 use gpui_kit::{AnyElement, ListOffset, Pixels, canvas};
 
 use super::*;
@@ -21,8 +18,11 @@ const HEADING_FLASH: Duration = Duration::from_millis(1200);
 
 impl Projection {
     fn new(source: &str, headings: Vec<Heading>) -> Self {
-        let parsed =
-            parse_markdown(source, Arc::new(MarkdownExtensions::default())).unwrap_or_default();
+        let parsed = parse_markdown(
+            source,
+            Arc::new(media::Media::new(Arc::default()).extensions(0, 1.)),
+        )
+        .unwrap_or_default();
         let fences = parsed
             .iter()
             .enumerate()
@@ -120,6 +120,11 @@ impl Navigation {
             .map_or(&document.headings, |(_, map)| &map.headings)
     }
 
+    pub(super) fn reset_document_path(&mut self) {
+        self.content_changed();
+        self.projection = None;
+    }
+
     pub(super) fn content_changed(&mut self) {
         self.projection_current = false;
         self.project_task = None;
@@ -191,16 +196,20 @@ impl Reader {
         }
         let source = rendered.source().to_owned();
         let path = tab.document.path.clone();
-        let headings = (!tab.draft.dirty()).then(|| tab.document.headings.clone());
+        let committed = (!tab.draft.dirty())
+            .then(|| (tab.document.headings.clone(), tab.document.images.clone()));
         let work = cx.background_spawn(async move {
-            let headings = headings.unwrap_or_else(|| document::project(&path, &source).0);
-            Projection::new(&source, headings)
+            let (headings, images) = committed.unwrap_or_else(|| {
+                let (headings, images) = document::project(&path, &source);
+                (headings, Arc::new(images))
+            });
+            (Projection::new(&source, headings), images)
         });
         let revision = rendered.clone();
         tab.navigation.project_task = Some((
             rendered,
             cx.spawn(async move |owner, cx| {
-                let map = work.await;
+                let (map, images) = work.await;
                 let _ = owner.update(cx, |reader, cx| {
                     let Some(tab) = reader.tabs.iter_mut().find(|tab| tab.id == id) else {
                         return;
@@ -221,6 +230,11 @@ impl Reader {
                         tab.outline.update(cx, |tree, cx| {
                             tree.set_items(outline_items(&map.headings), cx)
                         });
+                    }
+                    if tab.draft.dirty() {
+                        tab.media.replace(images);
+                    } else {
+                        tab.media.replace(tab.document.images.clone());
                     }
                     tab.navigation.projection = Some((revision, Arc::new(map)));
                     tab.navigation.projection_current = true;

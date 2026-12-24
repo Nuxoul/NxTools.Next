@@ -906,7 +906,11 @@ impl ClipboardOcrOverlay {
         let OcrOverlayStatus::Ready(presentation) = &self.status else {
             return None;
         };
-        let mut pill_bg = theme.canvas;
+        let mut pill_bg = if theme.canvas.a == 0.0 {
+            theme.surface_raised
+        } else {
+            theme.canvas
+        };
         pill_bg.a = 0.88;
         let plan = self.plan;
         let nodes = presentation

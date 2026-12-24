@@ -10,7 +10,7 @@ use nxtools_download::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const EXPECTED_AGENT: &str = "Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko";
+const EXPECTED_AGENT: &str = nxtools_core::DEFAULT_DOWNLOAD_USER_AGENT;
 const CONTENT: &[u8] = b"B4 written bytes";
 
 struct HeaderServer {
@@ -137,6 +137,7 @@ async fn b4_default_headers_reach_actual_probe_and_transfer() {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -200,6 +201,7 @@ fn request(server: &HeaderServer, directory: &std::path::Path, path: &str) -> Do
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,

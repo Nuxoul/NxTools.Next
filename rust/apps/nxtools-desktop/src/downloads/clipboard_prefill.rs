@@ -90,6 +90,53 @@ pub(super) fn valid_download_url(value: &str) -> bool {
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
+fn trim_candidate_url_punctuation(value: &str) -> &str {
+    let trimmed = value.trim().trim_end_matches(|ch: char| {
+        matches!(
+            ch,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '('
+                | '`'
+                | '。'
+                | '，'
+                | '；'
+                | '！'
+                | '？'
+                | '、'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '』'
+                | '『'
+                | '（'
+                | '）'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | ','
+                | ';'
+                | '.'
+                | '!'
+                | '?'
+        )
+    });
+    // Remove surrounding prose delimiters, not balanced filename or IPv6 brackets.
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if trimmed.ends_with(close)
+            && trimmed.matches(close).count() > trimmed.matches(open).count()
+        {
+            return &trimmed[..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
 fn resolve_candidate_download_url(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if valid_download_url(trimmed) {
@@ -98,38 +145,93 @@ fn resolve_candidate_download_url(value: &str) -> Option<String> {
     decode_legacy_download_scheme(trimmed)
 }
 
-fn extract_inline_legacy_urls(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .filter_map(|token| {
-            let trimmed = token.trim_matches(|ch: char| {
-                matches!(
-                    ch,
-                    '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '。' | '，' | '；' | '！'
-                        | '？' | '、' | '】' | '》' | '」' | '』' | '）' | ',' | ';' | '.'
-                )
-            });
-            decode_legacy_download_scheme(trimmed)
-        })
-        .collect()
-}
+pub(super) const MAX_BATCH_IMPORT_URLS: usize = 500;
+pub(super) const MAX_DOWNLOAD_INTAKE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) fn single_download_url(text: &str) -> Option<String> {
-    let lines: Vec<_> = text
-        .lines()
-        .filter_map(resolve_candidate_download_url)
-        .collect();
-    let candidates = if lines.is_empty() {
-        let mut extracted = nxtools_clipboard::extract_web_urls(text);
-        extracted.extend(extract_inline_legacy_urls(text));
-        extracted
-    } else {
-        lines
-    };
-    let mut links = candidates
-        .into_iter()
-        .filter(|value| valid_download_url(value));
-    let first = links.next()?;
-    links.next().is_none().then_some(first)
+    if text.len() > MAX_DOWNLOAD_INTAKE_BYTES {
+        return None;
+    }
+    let mut urls = extract_download_urls(text);
+    (urls.len() == 1).then(|| urls.remove(0))
+}
+
+// Locate schemes after prose labels without rewriting signed URLs or treating an
+// embedded redirect query parameter as a separate download.
+fn candidate_start(token: &str) -> Option<usize> {
+    token.match_indices("://").find_map(|(end, _)| {
+        ["http", "https", "thunder", "flashget", "qqdl"]
+            .into_iter()
+            .find_map(|scheme| {
+                let start = end.checked_sub(scheme.len())?;
+                token
+                    .get(start..end)?
+                    .eq_ignore_ascii_case(scheme)
+                    .then_some(start)
+            })
+    })
+}
+
+pub(crate) fn extract_download_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        if is_legacy_download_scheme(line)
+            && line.matches("://").count() == 1
+            && let Some(url) = decode_legacy_download_scheme(line)
+        {
+            if seen.insert(url.clone()) {
+                urls.push(url);
+            }
+            continue;
+        }
+        for token in line.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '<'
+                        | '>'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '！'
+                        | '？'
+                        | '）'
+                        | '】'
+                        | '、'
+                        | '`'
+                )
+        }) {
+            let Some(start) = candidate_start(token) else {
+                continue;
+            };
+            let mut rest = &token[start..];
+            loop {
+                let boundary = rest.match_indices([',', ';']).find_map(|(i, _)| {
+                    let next = &rest[i + 1..];
+                    (is_legacy_download_scheme(next)
+                        || next
+                            .get(..7)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                        || next
+                            .get(..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("https://")))
+                    .then_some(i)
+                });
+                let raw = &rest[..boundary.unwrap_or(rest.len())];
+                let candidate = trim_candidate_url_punctuation(raw);
+                if let Some(url) = resolve_candidate_download_url(candidate)
+                    && seen.insert(url.clone())
+                {
+                    urls.push(url);
+                }
+                let Some(i) = boundary else { break };
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    urls
 }
 
 impl DownloadApplication {
@@ -221,21 +323,61 @@ impl DownloadApplication {
             self.retire_new_download_clipboard("stale_window");
             return true;
         }
-        let Some(url) = result.data.as_deref().and_then(single_download_url) else {
-            self.retire_new_download_clipboard("no_single_link");
+        let Some(text) = result.data.as_deref() else {
+            self.retire_new_download_clipboard("no_clipboard_text");
             return true;
         };
-        let Some(pending) = self.pending_new_download_clipboard.take() else {
+        if text.len() > MAX_DOWNLOAD_INTAKE_BYTES {
+            self.retire_new_download_clipboard("input_too_large");
             return true;
-        };
-        cx.defer(move |cx| {
-            let applied = pending.window.update(cx, |_, window, cx| {
-                pending.view.update(cx, |view, cx| view.prefill_clipboard_url(url, window, cx))
-            }).ok().and_then(Result::ok).unwrap_or(false);
-            info!(event = "download.clipboard_prefill.finished", correlation_id = %pending.command_id,
-                outcome = if applied { "filled" } else { "draft_retired" },
-                elapsed_ms = pending.started_at.elapsed().as_millis());
-        });
+        }
+        let mut multi = extract_download_urls(text);
+        if multi.len() == 1 {
+            let url = multi.remove(0);
+            let Some(pending) = self.pending_new_download_clipboard.take() else {
+                return true;
+            };
+            cx.defer(move |cx| {
+                let applied = pending.window.update(cx, |_, window, cx| {
+                    pending.view.update(cx, |view, cx| view.prefill_clipboard_url(url, window, cx))
+                }).ok().and_then(Result::ok).unwrap_or(false);
+                info!(event = "download.clipboard_prefill.finished", correlation_id = %pending.command_id,
+                    outcome = if applied { "filled" } else { "draft_retired" },
+                    elapsed_ms = pending.started_at.elapsed().as_millis());
+            });
+            return true;
+        }
+        if multi.len() >= 2 {
+            let count = multi.len();
+            let Some(pending) = self.pending_new_download_clipboard.take() else {
+                return true;
+            };
+            cx.defer(move |cx| {
+                let applied = pending
+                    .window
+                    .update(cx, |_, window, cx| {
+                        pending.view.update(cx, |view, cx| {
+                            if !view.clipboard_prefill_eligible(cx) {
+                                return false;
+                            }
+                            view.offer_multi_link_clipboard(multi, window, cx);
+                            true
+                        })
+                    })
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+                info!(
+                    event = "download.clipboard_prefill.finished",
+                    correlation_id = %pending.command_id,
+                    outcome = if applied { "multi_link_offered" } else { "draft_retired" },
+                    detected_count = count,
+                    elapsed_ms = pending.started_at.elapsed().as_millis()
+                );
+            });
+            return true;
+        }
+        self.retire_new_download_clipboard("no_single_link");
         true
     }
 }
@@ -276,10 +418,16 @@ mod tests {
             "THUNDER://{}",
             b64(&format!("AA{target}ZZ")).trim_end_matches('=')
         );
-        let flashget = format!("flashget://{}&19269", b64(&format!("[FLASHGET]{target}[FLASHGET]")));
+        let flashget = format!(
+            "flashget://{}&19269",
+            b64(&format!("[FLASHGET]{target}[FLASHGET]"))
+        );
         let qqdl = format!("qqdl://{}", b64(target));
 
-        assert_eq!(decode_legacy_download_scheme(&thunder).as_deref(), Some(target));
+        assert_eq!(
+            decode_legacy_download_scheme(&thunder).as_deref(),
+            Some(target)
+        );
         assert_eq!(
             decode_legacy_download_scheme(&thunder_no_pad).as_deref(),
             Some(target)
@@ -288,17 +436,32 @@ mod tests {
             decode_legacy_download_scheme(&flashget).as_deref(),
             Some(target)
         );
-        assert_eq!(decode_legacy_download_scheme(&qqdl).as_deref(), Some(target));
+        assert_eq!(
+            decode_legacy_download_scheme(&qqdl).as_deref(),
+            Some(target)
+        );
         assert_eq!(single_download_url(&thunder).as_deref(), Some(target));
         assert_eq!(
             single_download_url(&format!("迅雷链接： {flashget}")).as_deref(),
             Some(target)
         );
 
+        assert_eq!(
+            extract_download_urls(&format!("{flashget} 备用: https://example.test/file(2)")),
+            [target, "https://example.test/file(2)"]
+        );
+        assert_eq!(
+            single_download_url("https://[::1]").as_deref(),
+            Some("https://[::1]")
+        );
+
         let rejected = [
             format!("thunder://{}", b64("AAjavascript:alert(1)ZZ")),
             format!("thunder://{}", b64("AAfile:///C:/Windows/win.iniZZ")),
-            format!("flashget://{}&1", b64("[FLASHGET]file:///etc/passwd[FLASHGET]")),
+            format!(
+                "flashget://{}&1",
+                b64("[FLASHGET]file:///etc/passwd[FLASHGET]")
+            ),
             format!("qqdl://{}", b64("ftp://example.test/file.bin")),
             format!("thunder://{}", b64("https://example.test/no-markers")),
             "thunder://***bad-base64***".to_owned(),
@@ -312,5 +475,84 @@ mod tests {
             );
             assert_eq!(single_download_url(&raw), None);
         }
+    }
+
+    #[test]
+    fn extract_download_urls_deduplicates_mixed_and_legacy_links_before_paging() {
+        let thunder_b64 = base64::engine::general_purpose::STANDARD
+            .encode("AAhttps://cdn.example.test/legacy.7zZZ");
+        let text = format!(
+            "下载列表:\nhttps://example.test/a.zip\nthunder://{thunder_b64}\nhttps://example.test/a.zip\nnot a link\n"
+        );
+        assert_eq!(
+            extract_download_urls(&text),
+            vec![
+                "https://example.test/a.zip".to_owned(),
+                "https://cdn.example.test/legacy.7z".to_owned(),
+            ]
+        );
+        let mixed = format!(
+            "https://a.test/main\n备份：HTTPS://b.test/backup，镜像：thunder://{thunder_b64}\nhttps://a.test/main"
+        );
+        assert_eq!(single_download_url(&mixed), None);
+        assert_eq!(
+            extract_download_urls(&mixed),
+            [
+                "https://a.test/main",
+                "HTTPS://b.test/backup",
+                "https://cdn.example.test/legacy.7z",
+            ]
+        );
+        assert_eq!(
+            single_download_url(&format!(
+                "thunder://{thunder_b64}\nhttps://cdn.example.test/legacy.7z"
+            ))
+            .as_deref(),
+            Some("https://cdn.example.test/legacy.7z")
+        );
+        assert_eq!(single_download_url(&text), None);
+
+        let mut many = String::new();
+        for index in 0..1001 {
+            many.push_str(&format!("https://example.test/file-{index}.bin\n"));
+        }
+        many.push_str("https://example.test/file-0.bin");
+        let urls = extract_download_urls(&many);
+        assert_eq!(urls.len(), 1001);
+        for index in [0, 499, 500, 1000] {
+            assert_eq!(
+                urls[index],
+                format!("https://example.test/file-{index}.bin")
+            );
+        }
+    }
+
+    #[test]
+    fn extract_download_urls_strips_trailing_punctuation_and_deduplicates() {
+        let text = concat!(
+            "https://example.test/a.zip。\n",
+            "https://example.test/a.zip,\n",
+            "https://example.test/a.zip\n",
+            "(https://example.test/b.zip)\n",
+            "[https://example.test/c.zip]；\n",
+            "<https://example.test/d.zip>！\n",
+            "\"https://example.test/e.zip\"？\n",
+            "HTTP://example.test/f.zip。\n"
+        );
+        assert_eq!(
+            extract_download_urls(text),
+            vec![
+                "https://example.test/a.zip".to_owned(),
+                "https://example.test/b.zip".to_owned(),
+                "https://example.test/c.zip".to_owned(),
+                "https://example.test/d.zip".to_owned(),
+                "https://example.test/e.zip".to_owned(),
+                "HTTP://example.test/f.zip".to_owned(),
+            ]
+        );
+        assert_eq!(
+            single_download_url("下载链接： https://example.test/file.zip。").as_deref(),
+            Some("https://example.test/file.zip")
+        );
     }
 }

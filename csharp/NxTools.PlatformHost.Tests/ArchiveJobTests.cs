@@ -333,22 +333,31 @@ internal static class ArchiveJobTests {
                 var target=Path.Combine(destination,"file.txt");File.WriteAllText(target,"keep");
                 await using var guarded=ArchiveJobSession.ForOwnedTestPackage(root);
                 var command=Start(Extract(archive,destination,"ask") with{Extract=new(){Strategy="here",SingleFileFolder=false,Conflict="ask",CopyMotw=false}});
-                if(mode=="unknown")guarded.ProbeOutputCommitForFixture(stage=>{if(stage=="commit_in_flight")throw new ArchiveOutputException("replace_file",64);});
+                // Ordinary output closes the final name after metadata; there is no rename checkpoint.
+                if(mode=="unknown")guarded.ProbeOutputCommitForFixture(stage=>{
+                    if(stage=="metadata_applied")throw new ArchiveOutputException("close_file",64,ArchiveCommitState.CommitOutcomeUnknown);
+                });
                 Check(guarded.Dispatch(Wire(command)).Success,"guarded worker admission");
                 ArchiveJobEvent prompt;do{prompt=await Next(guarded);Check(prompt.Terminal is null,"expected conflict after directory output");}while(prompt.Prompt is null);
                 Check(Directory.Exists(Path.Combine(destination,"empty")),"guard must run after actual directory output");
+                if(mode=="failed")File.WriteAllText(target,"changed");
+                using var held=mode=="failed"?File.Open(target,FileMode.Open,FileAccess.Read,FileShare.Read):null;
                 if(mode=="cancelled")Check(guarded.Dispatch(Wire(Control(command,"cancel"))).Success,"cancel original worker");
                 else {
-                    if(mode=="failed")File.WriteAllText(target,"changed");
                     Check(guarded.Dispatch(Wire(Control(command,"reply",new(){Ticket=prompt.Prompt!.Ticket,Kind="conflict",Decision="overwrite",ApplyToAll=false}))).Success,"original conflict approval");
                 }
                 var terminal=await Finish(guarded);
-                var code=mode=="failed"?"target_changed":mode=="cancelled"?"cancelled":"commit_outcome_unknown";
+                var code=mode=="failed"?"open_component":mode=="cancelled"?"cancelled":"commit_outcome_unknown";
                 Check(terminal.Outcome==(mode=="cancelled"?"cancelled":"failed") && terminal.Code==code && terminal.CleanupComplete && terminal.FilesCommitted==0 && terminal.BytesCommitted==0,"actual directory output must not rewrite failure/cancel/unknown terminal "+mode+":"+terminal.Code);
                 Check(terminal.ResultLocation is {Action:"open"} location && location.Target==Path.Combine(destination,"empty"),"retained actual directory location lost on "+mode);
-                Check(File.ReadAllText(target)==(mode=="failed"?"changed":"keep"),"guarded existing target changed");
-                Check(Directory.GetFiles(destination,".nxpart-*").Length==(mode=="unknown"?1:0),"original unknown evidence/failed-cancel cleanup changed");
-                if(mode=="unknown")Check(terminal.CommitState=="CommitOutcomeUnknown" && terminal.NativeErrorCode==64,"unknown native ownership facts changed");
+                Check(Directory.GetFiles(destination,".nxpart-*").Length==0,"ordinary extraction staged a sibling partial");
+                if(mode=="unknown") {
+                    Check(terminal.CommitState=="CommitOutcomeUnknown" && terminal.NativeErrorCode==64,"unknown native ownership facts changed");
+                    Check(!File.Exists(target) && terminal.Journal is [{ Replaced:true, Published:false, Cleanup:"partial_removed" }],"incomplete replacement cleanup lost");
+                } else {
+                    if(mode=="failed")Check(terminal.NativeErrorCode==32 && terminal.CommitState=="FailedBeforeCommit","sharing violation did not block overwrite");
+                    Check(File.ReadAllText(target)==(mode=="failed"?"changed":"keep"),"guarded existing target changed");
+                }
                 ExportDirectoryTerminal("guard-"+mode,terminal);
                 Check(!guarded.Events.TryRead(out _),"duplicate guarded terminal");
             }

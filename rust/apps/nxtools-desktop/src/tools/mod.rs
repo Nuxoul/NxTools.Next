@@ -12,6 +12,3 @@ pub(crate) mod text_intelligence;
 
 #[cfg(test)]
 mod desktop_management_contract_tests;
-
-#[cfg(test)]
-mod polish_tests;

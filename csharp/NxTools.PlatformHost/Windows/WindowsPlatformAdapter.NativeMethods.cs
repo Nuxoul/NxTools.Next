@@ -399,12 +399,14 @@ private static extern bool GetClientRect(
         internal static ModifierReleaseResult ReleaseActivationModifiers() =>
             ActivationModifierReleaser.Release(IsKeyDown, SendKeyboardBatch, Thread.Sleep);
 
-        internal static PasteShortcutResult SendPasteShortcut() =>
+        internal static PasteShortcutResult SendPasteShortcut(
+            ClipboardPasteKey pasteKey = ClipboardPasteKey.CtrlV) =>
             ActivationModifierReleaser.SendPasteShortcut(
                 IsKeyDown,
                 SendKeyboardBatch,
                 Thread.Sleep,
-                Marshal.SizeOf<Input>());
+                Marshal.SizeOf<Input>(),
+                pasteKey);
 
         internal static PostPasteResult PostPaste(IntPtr target)
         {
@@ -1168,14 +1170,14 @@ private static extern bool GetClientRect(
                 : new WindowsCommandResult(false, $"SetWindowPos failed with Win32={Marshal.GetLastWin32Error()}.");
         }
 
-        internal static WindowsCommandResult BeginWindowResize(IntPtr window)
+        internal static WindowsCommandResult BeginWindowResize(IntPtr window, int systemCommand)
         {
             if (window == IntPtr.Zero || !IsWindow(window))
             {
                 return new WindowsCommandResult(false, "The GPUI window handle is invalid.");
             }
             _ = PostMessage(window, WmCancelMode, IntPtr.Zero, IntPtr.Zero);
-            var resizeCommand = new IntPtr(BottomRightResizeSystemCommand);
+            var resizeCommand = new IntPtr(systemCommand);
             return PostMessage(window, WmSysCommand, resizeCommand, IntPtr.Zero)
                 ? new WindowsCommandResult(true)
                 : new WindowsCommandResult(
@@ -1288,7 +1290,7 @@ private static extern bool GetClientRect(
             }
         };
 
-        private static bool IsKeyDown(ushort key) => (GetAsyncKeyState(key) & 0x8000) != 0;
+        internal static bool IsKeyDown(ushort key) => (GetAsyncKeyState(key) & 0x8000) != 0;
 
         private static IReadOnlyList<KeyboardInputStep> SendKeyboardBatch(
             IReadOnlyList<KeyboardInputSpec> specs)

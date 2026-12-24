@@ -355,6 +355,9 @@ internal sealed partial class ArchiveVolumeSources : IDisposable
                     var main = Vint(header, ref offset);
                     volume = (main & 1) != 0;
                     modern = volume;
+                    // Single-volume RAR5 declares volume=false in its first Main Header;
+                    // no need to scan all file headers across gigabytes of payload.
+                    if (!volume) return false;
                 }
                 if (type == 5) return volume && (Vint(header, ref offset) & 1) != 0;
                 if (data > (ulong)(file.Length - file.Position)) throw new ArchiveOutputException("invalid_source");
@@ -370,14 +373,25 @@ internal sealed partial class ArchiveVolumeSources : IDisposable
                 budget = checked(budget + size);
                 if (budget > metadata) throw new ArchiveOutputException("resource_limit");
                 var header = ReadExact(file, size - 7);
-                if (kind == 0x73) { volume = (flags & 1) != 0; modern = (flags & 0x10) != 0; }
+                if (kind == 0x73)
+                {
+                    volume = (flags & 1) != 0;
+                    modern = (flags & 0x10) != 0;
+                    // Single-volume RAR4 declares volume=false in its first Main Header.
+                    if (!volume) return false;
+                }
                 if (kind == 0x7b) return volume && (flags & 1) != 0;
                 if ((flags & 0x8000) != 0)
                 {
                     if (header.Length < 4) throw new ArchiveOutputException("invalid_source");
-                    var data = BinaryPrimitives.ReadUInt32LittleEndian(header);
-                    if (data > file.Length - file.Position) throw new ArchiveOutputException("invalid_source");
-                    file.Position += data;
+                    ulong data = BinaryPrimitives.ReadUInt32LittleEndian(header);
+                    if (kind == 0x74 && (flags & 0x0100) != 0)
+                    {
+                        if (header.Length < 29) throw new ArchiveOutputException("invalid_source");
+                        data |= (ulong)BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(25)) << 32;
+                    }
+                    if (data > (ulong)(file.Length - file.Position)) throw new ArchiveOutputException("invalid_source");
+                    file.Position += (long)data;
                 }
             }
         }

@@ -70,6 +70,44 @@ pub type HistoryOpenHandler = Rc<dyn Fn(ClipboardOpenTarget, &ClickEvent, &mut W
 pub type HistoryPreviewHandler =
     Rc<dyn Fn(bool, ClipboardItem, Bounds<Pixels>, Point<Pixels>, f32, &mut App)>;
 
+pub type RowHoverCallback = Rc<dyn Fn(bool, &mut App)>;
+pub type RowDragCallback = Rc<dyn Fn(super::reorder::ClipboardItemDrag, &mut App)>;
+pub type RowDropCallback = Rc<dyn Fn(super::reorder::ClipboardItemDrag, &mut Window, &mut App)>;
+
+pub struct HistoryRowDisplay {
+    pub config: nxtools_core::ClipboardItemDisplayConfig,
+    pub info_row_progress: f32,
+    pub use_count: u32,
+    pub html_preview: Option<nxtools_clipboard::ParsedHtmlPreview>,
+    pub horizontal: bool,
+    pub drag_displacement_px: f32,
+    pub is_drag_source: bool,
+    pub is_drop_target: bool,
+    pub on_hover_row: Option<RowHoverCallback>,
+    pub on_drag_start: Option<RowDragCallback>,
+    pub on_drag_hover: Option<RowDragCallback>,
+    pub on_drag_drop: Option<RowDropCallback>,
+}
+
+impl Default for HistoryRowDisplay {
+    fn default() -> Self {
+        Self {
+            config: nxtools_core::ClipboardItemDisplayConfig::default(),
+            info_row_progress: 1.0,
+            use_count: 0,
+            html_preview: None,
+            horizontal: false,
+            drag_displacement_px: 0.0,
+            is_drag_source: false,
+            is_drop_target: false,
+            on_hover_row: None,
+            on_drag_start: None,
+            on_drag_hover: None,
+            on_drag_drop: None,
+        }
+    }
+}
+
 pub struct HistoryRowHandlers {
     pub action: HistoryActionHandler,
     pub management: HistoryManagementHandler,
@@ -78,6 +116,7 @@ pub struct HistoryRowHandlers {
     pub list_image: Option<PathBuf>,
     pub source_icon_color: Option<[u8; 3]>,
     pub text_character_count: Option<usize>,
+    pub search_snippet: Option<nxtools_clipboard::SearchSnippet>,
     pub text_card_max_height: u32,
     pub open_targets: Option<Vec<ClipboardOpenTarget>>,
     pub(crate) extension_actions: Vec<crate::extensions::manual_actions::ManualAction>,
@@ -85,19 +124,38 @@ pub struct HistoryRowHandlers {
         Option<gpui_kit::Entity<super::extension_feedback::InlineExtensionFeedback>>,
     pub ocr_available: bool,
     pub paste_queue_position: Option<usize>,
+    pub multi_select_active: bool,
+    pub multi_select_position: Option<usize>,
+    pub all_tags: Vec<nxtools_clipboard::ClipboardTag>,
+    pub item_tags: Vec<nxtools_clipboard::ClipboardTag>,
+    pub item_note: Option<String>,
+    pub has_edited_overlay: bool,
+    pub display: HistoryRowDisplay,
     pub(crate) suppressed_summon_modifiers: Rc<std::cell::Cell<gpui_kit::Modifiers>>,
     pub(crate) scroll_hover_recovery: Rc<std::cell::Cell<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardItemAction {
+    SmartPaste,
     Edit,
+    RestoreOriginalText,
     RecognizeText,
     TogglePinned,
     ToggleFavorite,
     Delete,
     TogglePasteQueue,
+    ToggleMultiSelect,
+    SelectMultiSelectRange,
+    ToggleTag {
+        tag_id: String,
+    },
+    OpenTagManager,
+    EditNote,
+    PinToScreen,
+    WordSplit,
     SaveImageAs,
+    SaveToGallery,
     QuickAction(nxtools_clipboard::ClipboardQuickAction),
     ToggleCategorySource {
         category_id: String,
@@ -207,15 +265,77 @@ fn render_history_row(
         list_image,
         source_icon_color,
         text_character_count,
+        search_snippet,
         text_card_max_height,
         open_targets,
         extension_actions,
         extension_feedback,
         ocr_available,
         paste_queue_position,
+        multi_select_active,
+        multi_select_position,
+        all_tags,
+        item_tags,
+        item_note,
+        has_edited_overlay,
+        display,
         suppressed_summon_modifiers,
         scroll_hover_recovery,
     } = handlers;
+    let display_config = display.config;
+    let info_row_progress = display.info_row_progress.clamp(0.0, 1.0);
+    let item_use_count = display.use_count;
+    let html_preview = display.html_preview;
+    let horizontal_card = display.horizontal;
+    let drag_displacement_px = display.drag_displacement_px;
+    let is_drag_source = display.is_drag_source;
+    let is_drop_target = display.is_drop_target;
+    let on_hover_row = display.on_hover_row;
+    let on_drag_start = display.on_drag_start;
+    let on_drag_hover = display.on_drag_hover;
+    let on_drag_drop = display.on_drag_drop;
+    let shortcut_digit = (index < 10 && display_config.show_shortcut).then(|| {
+        if index == 9 {
+            "0".to_owned()
+        } else {
+            (index + 1).to_string()
+        }
+    });
+    let show_top_meta_bar = display_config.toolbar_visibility
+        != nxtools_core::ClipboardItemRegionVisibility::Hidden
+        || display_config.actions_visibility != nxtools_core::ClipboardItemRegionVisibility::Hidden
+        || display_config.info_visibility == nxtools_core::ClipboardItemRegionVisibility::Always
+        || multi_select_active;
+    let info_is_hover_animated = display_config.shows_info_row()
+        && display_config.info_visibility == nxtools_core::ClipboardItemRegionVisibility::Hover;
+    let info_is_always_bottom = display_config.shows_info_row()
+        && display_config.info_visibility == nxtools_core::ClipboardItemRegionVisibility::Always
+        && display_config.actions_visibility == nxtools_core::ClipboardItemRegionVisibility::Always
+        && !multi_select_active;
+    let toolbar_is_hover =
+        display_config.toolbar_visibility == nxtools_core::ClipboardItemRegionVisibility::Hover;
+    let actions_always_inline = display_config.actions_visibility
+        == nxtools_core::ClipboardItemRegionVisibility::Always
+        && !multi_select_active;
+    let show_inline_metric = display_config.show_length
+        && display_config.info_visibility != nxtools_core::ClipboardItemRegionVisibility::Hidden;
+    let card_fill = if multi_select_position.is_some() {
+        theme.accent_soft
+    } else {
+        theme.surface
+    };
+    let effective_card_bg = effective_card_background(theme, card_fill, cx);
+    let item_length_label = match entry.kind {
+        ClipboardKind::Text => format!(
+            "{} 字",
+            text_character_count.unwrap_or_else(|| entry.text.chars().count())
+        ),
+        ClipboardKind::Image if entry.image_width > 0 && entry.image_height > 0 => {
+            format!("{}×{}", entry.image_width, entry.image_height)
+        }
+        ClipboardKind::Image => "图片".to_owned(),
+        ClipboardKind::Files => format!("{} 个文件", entry.file_paths.len()),
+    };
     let text_card_max_height = text_card_max_height.clamp(
         nxtools_core::CLIPBOARD_TEXT_CARD_MIN_HEIGHT,
         nxtools_core::CLIPBOARD_TEXT_CARD_MAX_HEIGHT,
@@ -236,7 +356,13 @@ fn render_history_row(
     let card_height = row_card_height(&entry, available_image_width) + feedback_height;
     let slot_height = card_height + ROW_GAP;
     let can_edit = entry.kind == ClipboardKind::Text;
-    let can_ocr = entry.kind == ClipboardKind::Image && ocr_available;
+    let is_image = entry.kind == ClipboardKind::Image;
+    let plain_paste_label = if is_image {
+        "粘贴图片路径"
+    } else {
+        "纯文本粘贴"
+    };
+    let can_ocr = is_image && ocr_available;
     let is_pinned = entry.is_pinned;
     let is_favorite = entry.is_favorite;
     let open_targets = open_targets.unwrap_or_else(|| resolve_open_targets(&entry));
@@ -245,6 +371,10 @@ fn render_history_row(
             theme,
             &entry,
             text_character_count,
+            search_snippet,
+            html_preview,
+            effective_card_bg,
+            show_inline_metric,
             text_card_max_height
                 - ROW_VERTICAL_PADDING
                 - METADATA_HEIGHT
@@ -254,7 +384,7 @@ fn render_history_row(
             format!("history-row-actions-{}", entry.id),
         ),
         ClipboardKind::Image => image_content(theme, &entry, available_image_width, list_image),
-        ClipboardKind::Files => files_content(theme, &entry),
+        ClipboardKind::Files => files_content(theme, &entry, show_inline_metric),
     };
     let click_action = Rc::clone(&on_action);
     let move_preview = Rc::clone(&on_preview);
@@ -262,18 +392,28 @@ fn render_history_row(
     let original_action = Rc::clone(&on_action);
     let copy_action = Rc::clone(&on_action);
     let plain_action = Rc::clone(&on_action);
+    let hover_plain_action = Rc::clone(&on_action);
     let without_breaks_action = Rc::clone(&on_action);
     let edit_action = Rc::clone(&on_management);
+    let sticky_hover_action = Rc::clone(&on_management);
     let ocr_action = Rc::clone(&on_management);
     let pin_action = Rc::clone(&on_management);
     let favorite_action = Rc::clone(&on_management);
     let delete_action = Rc::clone(&on_management);
+    let menu_smart_paste = Rc::clone(&on_management);
     let menu_edit_action = Rc::clone(&on_management);
     let menu_ocr_action = Rc::clone(&on_management);
     let menu_pin_action = Rc::clone(&on_management);
     let menu_favorite_action = Rc::clone(&on_management);
     let menu_queue_action = Rc::clone(&on_management);
+    let menu_multi_select_action = Rc::clone(&on_management);
+    let click_multi_select_action = Rc::clone(&on_management);
+    let menu_note_action = Rc::clone(&on_management);
+    let menu_tag_action = Rc::clone(&on_management);
+    let menu_sticky_action = Rc::clone(&on_management);
+    let menu_word_split_action = Rc::clone(&on_management);
     let menu_save_image_action = Rc::clone(&on_management);
+    let menu_save_gallery_action = Rc::clone(&on_management);
     let menu_delete_action = Rc::clone(&on_management);
     let menu_category_action = Rc::clone(&on_management);
     let quick_actions = if entry.kind == ClipboardKind::Text {
@@ -311,6 +451,89 @@ fn render_history_row(
             })
             .collect()
     };
+    let mut extra_tools_items: Vec<MenuItem> = vec![
+        MenuItem::new("clipboard-menu-sticky", "贴到屏幕（桌面便签）")
+            .icon(gpui_kit::assets::IconName::StickyNote)
+            .on_click(move |event, window, cx| {
+                menu_sticky_action(ClipboardItemAction::PinToScreen, event, window, cx)
+            }),
+    ];
+    if entry.kind == ClipboardKind::Text {
+        extra_tools_items.push(
+            MenuItem::new("clipboard-menu-word-split", "拆词复制…")
+                .icon(gpui_kit::assets::IconName::Scissors)
+                .on_click(move |event, window, cx| {
+                    menu_word_split_action(ClipboardItemAction::WordSplit, event, window, cx)
+                }),
+        );
+        if has_edited_overlay {
+            let restore_action = Rc::clone(&on_management);
+            extra_tools_items.push(
+                MenuItem::new("clipboard-menu-restore-original", "恢复原文与原格式")
+                    .icon(MaterialIcon::History)
+                    .on_click(move |event, window, cx| {
+                        restore_action(ClipboardItemAction::RestoreOriginalText, event, window, cx)
+                    }),
+            );
+        }
+    }
+    extra_tools_items.push(
+        MenuItem::new(
+            "clipboard-menu-multi-select",
+            if multi_select_position.is_some() {
+                "取消多选此条目"
+            } else {
+                "多选此条目"
+            },
+        )
+        .icon(MaterialIcon::Check)
+        .on_click(move |event, window, cx| {
+            menu_multi_select_action(ClipboardItemAction::ToggleMultiSelect, event, window, cx)
+        }),
+    );
+    extra_tools_items.push(
+        MenuItem::new(
+            "clipboard-menu-note",
+            if item_note.as_deref().is_some_and(|n| !n.is_empty()) {
+                "编辑备注…"
+            } else {
+                "添加备注…"
+            },
+        )
+        .icon(MaterialIcon::Edit)
+        .on_click(move |event, window, cx| {
+            menu_note_action(ClipboardItemAction::EditNote, event, window, cx)
+        }),
+    );
+    extra_tools_items.push(MenuItem::separator());
+    for tag in &all_tags {
+        let management = Rc::clone(&menu_tag_action);
+        let tag_id = tag.id.clone();
+        let assigned = item_tags.iter().any(|t| t.id == tag.id);
+        extra_tools_items.push(
+            MenuItem::new(format!("clipboard-menu-tag-{}", tag.id), tag.name.clone())
+                .checked(assigned)
+                .on_click(move |event, window, cx| {
+                    management(
+                        ClipboardItemAction::ToggleTag {
+                            tag_id: tag_id.clone(),
+                        },
+                        event,
+                        window,
+                        cx,
+                    )
+                }),
+        );
+    }
+    let manage_tags_action = Rc::clone(&menu_tag_action);
+    extra_tools_items.push(
+        MenuItem::new("clipboard-menu-tag-manage", "新建 / 管理标签…")
+            .icon(MaterialIcon::Add)
+            .on_click(move |event, window, cx| {
+                manage_tags_action(ClipboardItemAction::OpenTagManager, event, window, cx)
+            }),
+    );
+
     let mut menu_items = vec![
         MenuItem::new("clipboard-menu-paste", "粘贴")
             .icon(MaterialIcon::ContentPaste)
@@ -322,10 +545,15 @@ fn render_history_row(
             .on_click(move |event, window, cx| {
                 copy_action(ClipboardAction::CopyOnly, event, window, cx)
             }),
-        MenuItem::new("clipboard-menu-plain-paste", "纯文本粘贴")
-            .icon(MaterialIcon::TextFields)
+        MenuItem::new("clipboard-menu-plain-paste", plain_paste_label)
+            .icon(gpui_kit::assets::IconName::ClipboardType)
             .on_click(move |event, window, cx| {
                 plain_action(ClipboardAction::PlainText, event, window, cx)
+            }),
+        MenuItem::new("clipboard-menu-smart-paste", "智能粘贴…")
+            .icon(gpui_kit::assets::IconName::Sparkles)
+            .on_click(move |event, window, cx| {
+                menu_smart_paste(ClipboardItemAction::SmartPaste, event, window, cx)
             }),
         MenuItem::new("clipboard-menu-without-breaks", "去除换行")
             .icon(MaterialIcon::Cancel)
@@ -344,7 +572,7 @@ fn render_history_row(
             "clipboard-menu-pin",
             if is_pinned { "取消置顶" } else { "置顶" },
         )
-        .icon(MaterialIcon::ArrowUpward)
+        .icon(gpui_kit::assets::IconName::Pin)
         .on_click(move |event, window, cx| {
             menu_pin_action(ClipboardItemAction::TogglePinned, event, window, cx)
         }),
@@ -368,7 +596,7 @@ fn render_history_row(
                 "加入粘贴队列".into()
             },
         )
-        .icon(MaterialIcon::ContentPaste)
+        .icon(gpui_kit::assets::IconName::ClipboardList)
         .on_click(move |event, window, cx| {
             menu_queue_action(ClipboardItemAction::TogglePasteQueue, event, window, cx)
         }),
@@ -380,12 +608,15 @@ fn render_history_row(
             }),
         MenuItem::separator(),
         MenuItem::new("clipboard-menu-categories", "来源分类").submenu(category_items),
+        MenuItem::new("clipboard-menu-tags-sticky", "标签与便签")
+            .icon(gpui_kit::assets::IconName::Tag)
+            .submenu(extra_tools_items),
     ];
     if entry.kind == ClipboardKind::Image && ocr_available {
         menu_items.insert(
             3,
             MenuItem::new("clipboard-menu-ocr", "识别文字")
-                .icon(MaterialIcon::ManageSearch)
+                .icon(gpui_kit::assets::IconName::ScanText)
                 .on_click(move |event, window, cx| {
                     menu_ocr_action(ClipboardItemAction::RecognizeText, event, window, cx)
                 }),
@@ -401,6 +632,14 @@ fn render_history_row(
                     menu_save_image_action(ClipboardItemAction::SaveImageAs, event, window, cx)
                 }),
         );
+        menu_items.insert(
+            save_idx + 1,
+            MenuItem::new("clipboard-menu-save-gallery", "保存到图库")
+                .icon(MaterialIcon::Image)
+                .on_click(move |event, window, cx| {
+                    menu_save_gallery_action(ClipboardItemAction::SaveToGallery, event, window, cx)
+                }),
+        );
     }
     if !quick_actions.is_empty() {
         let quick_children = quick_actions
@@ -409,21 +648,20 @@ fn render_history_row(
                 let management = Rc::clone(&on_management);
                 let quick_action = detected.action;
                 let label = match detected.preview.as_deref() {
-                    Some(preview) if !preview.is_empty() => format!("{}  ·  {preview}", detected.label),
+                    Some(preview) if !preview.is_empty() => {
+                        format!("{}  ·  {preview}", detected.label)
+                    }
                     _ => detected.label.to_owned(),
                 };
-                MenuItem::new(
-                    format!("clipboard-menu-quick-{}", quick_action.id()),
-                    label,
-                )
-                .on_click(move |event, window, cx| {
-                    management(
-                        ClipboardItemAction::QuickAction(quick_action),
-                        event,
-                        window,
-                        cx,
-                    )
-                })
+                MenuItem::new(format!("clipboard-menu-quick-{}", quick_action.id()), label)
+                    .on_click(move |event, window, cx| {
+                        management(
+                            ClipboardItemAction::QuickAction(quick_action),
+                            event,
+                            window,
+                            cx,
+                        )
+                    })
             })
             .collect::<Vec<_>>();
         menu_items.push(
@@ -467,17 +705,86 @@ fn render_history_row(
     let menu_trigger_id = format!("clipboard-history-menu-{}", entry.id);
     let preview_entry = entry.clone();
 
+    let drag_payload = super::reorder::ClipboardItemDrag {
+        item_id,
+        is_pinned,
+        source_index: index,
+        label: match entry.kind {
+            ClipboardKind::Text => entry.text.chars().take(24).collect(),
+            ClipboardKind::Image => "图片记录".into(),
+            ClipboardKind::Files => format!("{} 个文件", entry.file_paths.len()),
+        },
+    };
+    let status_accent = if display_config.pinned_border && is_pinned {
+        Some(theme.accent)
+    } else if display_config.pasted_border && item_use_count > 0 {
+        Some(theme.success)
+    } else {
+        None
+    };
+
+    let hover_action_count = usize::from(!open_targets.is_empty())
+        + usize::from(can_edit && display_config.show_edit)
+        + usize::from(display_config.show_pin_to_screen)
+        + usize::from(can_edit && display_config.show_plain_paste)
+        + usize::from(can_ocr)
+        + usize::from(display_config.show_pin)
+        + usize::from(display_config.show_favorite)
+        + usize::from(display_config.show_delete);
+    // Compact hover capsule: each compact icon button is 18px, 1px gap between buttons,
+    // 4px horizontal capsule padding + 2px border + 2px leading clearance.
+    let hover_capsule_width = if hover_action_count == 0 {
+        0.0
+    } else {
+        hover_action_count as f32 * 18.0 + hover_action_count.saturating_sub(1) as f32 * 1.0 + 8.0
+    };
+    let reserved_rail_width = HOVER_ACTION_RAIL_WIDTH.max(hover_capsule_width);
+
     div()
         .id(("history-row-slot", item_id as u64))
         .debug_selector(move || format!("history-row-slot-{index}"))
-        .when(entry.kind != ClipboardKind::Text, |slot| {
-            slot.h(px(slot_height))
+        .relative()
+        .when(horizontal_card, |slot| {
+            slot.w(px(220.0)).h_full().flex_none().pr(px(ROW_GAP))
         })
-        .when(entry.kind == ClipboardKind::Text, |slot| {
+        .when(!horizontal_card && entry.kind != ClipboardKind::Text, |slot| {
+            slot.min_h(px(slot_height)).pb(px(ROW_GAP))
+        })
+        .when(!horizontal_card && entry.kind == ClipboardKind::Text, |slot| {
             slot.min_h(px(TEXT_ROW_HEIGHT + ROW_GAP))
                 .max_h(px(text_card_max_height + ROW_GAP))
+                .pb(px(ROW_GAP))
         })
-        .pb(px(ROW_GAP))
+        .when(drag_displacement_px.abs() > 0.5, |slot| {
+            if horizontal_card {
+                slot.left(px(drag_displacement_px))
+            } else {
+                slot.top(px(drag_displacement_px))
+            }
+        })
+        .when(is_drag_source, |slot| slot.opacity(0.45))
+        .when_some(on_drag_start, |slot, start_cb| {
+            let drag_data = drag_payload.clone();
+            slot.on_drag(drag_payload.clone(), move |drag, _, _, cx| {
+                start_cb(drag.clone(), cx);
+                let preview_label = drag_data.label.clone();
+                cx.new(move |_| ReorderDragGhost {
+                    label: preview_label,
+                    theme,
+                })
+            })
+        })
+        .when_some(on_drag_hover, |slot, hover_cb| {
+            slot.drag_over::<super::reorder::ClipboardItemDrag>(move |style, drag, _, cx| {
+                hover_cb(drag.clone(), cx);
+                style
+            })
+        })
+        .when_some(on_drag_drop, |slot, drop_cb| {
+            slot.on_drop(move |drag: &super::reorder::ClipboardItemDrag, window, cx| {
+                drop_cb(drag.clone(), window, cx);
+            })
+        })
         .child(
             focused_action(
                 ("history-row-action", item_id as u64),
@@ -514,6 +821,16 @@ fn render_history_row(
                             "ignored lingering summon hotkey modifier on clipboard row click"
                         );
                     }
+                    if multi_select_active || (effective.control && effective.shift) {
+                        let select_action =
+                            if multi_select_active && effective.shift && !effective.control {
+                                ClipboardItemAction::SelectMultiSelectRange
+                            } else {
+                                ClipboardItemAction::ToggleMultiSelect
+                            };
+                        click_multi_select_action(select_action, event, window, cx);
+                        return;
+                    }
                     let Some(action) = action_from_click(effective, modifier_actions) else {
                         return;
                     };
@@ -534,7 +851,7 @@ fn render_history_row(
                         .aria_selected(selected)
                         .group(group_name.clone())
                         .when(entry.kind != ClipboardKind::Text, |row| {
-                            row.h(px(card_height))
+                            row.min_h(px(card_height))
                         })
                         .when(entry.kind == ClipboardKind::Text, |row| {
                             row.min_h(px(TEXT_ROW_HEIGHT))
@@ -542,9 +859,24 @@ fn render_history_row(
                         })
                         .px_2()
                         .border_1()
-                        .border_color(theme.border_subtle)
+                        .border_color(if is_drop_target || multi_select_position.is_some() {
+                            theme.accent
+                        } else {
+                            theme.border_subtle
+                        })
+                        .when_some(status_accent, |row, accent| {
+                            if horizontal_card {
+                                row.border_t_2().border_color(accent)
+                            } else {
+                                row.border_l_2().border_color(accent)
+                            }
+                        })
                         .rounded_md()
-                        .bg(theme.surface)
+                        .bg(if multi_select_position.is_some() {
+                            theme.accent_soft
+                        } else {
+                            theme.surface
+                        })
                         .when(finish_enabled(), |row| {
                             row.shadow(vec![
                                 gpui_kit::BoxShadow::new(
@@ -555,7 +887,7 @@ fn render_history_row(
                                 .blur_radius(px(1.0)),
                             ])
                         })
-                        .py_1()
+                        .py(px(4.0))
                         .overflow_hidden()
                         .on_mouse_enter({
                             let scroll_hover_recovery = Rc::clone(&scroll_hover_recovery);
@@ -576,6 +908,9 @@ fn render_history_row(
                             }
                         })
                         .on_hover(move |hovered, window, cx| {
+                            if let Some(hover_cb) = on_hover_row.as_ref() {
+                                hover_cb(*hovered, cx);
+                            }
                             // GPUI also emits hover entry from paint; admit paint-time hover entry
                             // only while recovering hover under a stationary pointer after scrolling.
                             if *hovered {
@@ -605,24 +940,76 @@ fn render_history_row(
                                 .flex()
                                 .flex_col()
                                 .gap(px(CONTENT_GAP))
-                                .child(
+                                .when(show_top_meta_bar, |col| col.child(
                                     div()
                                         .relative()
                                         .h(px(METADATA_HEIGHT))
                                         .flex_shrink_0()
-                                        .pr(px(HOVER_ACTION_RAIL_WIDTH))
+                                        .when(!actions_always_inline, |bar| {
+                                            bar.pr(px(reserved_rail_width))
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(source_icon(
-                                            theme,
-                                            source,
-                                            source_icon_path,
-                                            index,
-                                            item_id,
-                                            entry.kind,
-                                            source_icon_color,
-                                        ))
+                                        .when(multi_select_active, |row| {
+                                            row.child(if let Some(order) = multi_select_position {
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("clipboard-multi-select-badge-{index}")
+                                                    })
+                                                    .min_w(px(18.0))
+                                                    .h(px(16.0))
+                                                    .px_1()
+                                                    .rounded_full()
+                                                    .bg(theme.accent)
+                                                    .text_size(px(TEXT_META))
+                                                    .text_color(theme.accent_foreground)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(format!("{order}"))
+                                            } else {
+                                                div()
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                            })
+                                        })
+                                        .when(
+                                            display_config.toolbar_visibility
+                                                != nxtools_core::ClipboardItemRegionVisibility::Hidden
+                                                && display_config.show_source,
+                                            |row| {
+                                                row.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .when(toolbar_is_hover, |el| {
+                                                            el.invisible().group_hover(
+                                                                group_name.clone(),
+                                                                |style| style.visible(),
+                                                            )
+                                                        })
+                                                        .child(source_icon(
+                                                            theme,
+                                                            source.clone(),
+                                                            source_icon_path.clone(),
+                                                            index,
+                                                            item_id,
+                                                            entry.kind,
+                                                            source_icon_color,
+                                                        )),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            display_config.toolbar_visibility
+                                                == nxtools_core::ClipboardItemRegionVisibility::Hidden
+                                                || !display_config.show_source,
+                                            |row| row.child(div().flex_1()),
+                                        )
                                         .when(is_pinned, |row| {
                                             row.child(state_icon(
                                                 theme,
@@ -651,128 +1038,411 @@ fn render_history_row(
                                                     .child(format!("#{pos}")),
                                             )
                                         })
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .right_0()
-                                                .w(px(HOVER_ACTION_RAIL_WIDTH))
-                                                .h(px(METADATA_HEIGHT))
-                                                .flex()
-                                                .items_center()
-                                                .justify_end()
-                                                .gap(px(4.0))
-                                                .when(actions_focused, |slot| slot.invisible())
-                                                .group_hover(group_name.clone(), |style| {
-                                                    style.invisible()
-                                                })
-                                                .when_some(usage, |row, usage| {
-                                                    row.child(usage_badge(theme, usage))
-                                                })
-                                                .child(time_label(theme, relative_time)),
-                                        )
-                                        .child(
+                                        .when(has_edited_overlay, |row| {
+                                            row.child(
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("clipboard-edited-badge-{index}")
+                                                    })
+                                                    .px_1()
+                                                    .rounded(px(RADIUS_CONTROL))
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .text_size(px(TEXT_META))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("已编辑"),
+                                            )
+                                        })
+                                        .when(!actions_always_inline, |row| {
+                                            row.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .right_0()
+                                                    .w(px(HOVER_ACTION_RAIL_WIDTH))
+                                                    .h(px(METADATA_HEIGHT))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(px(4.0))
+                                                    .when(
+                                                        actions_focused
+                                                            && !multi_select_active
+                                                            && display_config.actions_visibility
+                                                                != nxtools_core::ClipboardItemRegionVisibility::Hidden,
+                                                        |slot| slot.invisible(),
+                                                    )
+                                                    .when(
+                                                        !multi_select_active
+                                                            && display_config.actions_visibility
+                                                                == nxtools_core::ClipboardItemRegionVisibility::Hover,
+                                                        |slot| {
+                                                            slot.group_hover(
+                                                                group_name.clone(),
+                                                                |style| style.invisible(),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(
+                                                        display_config.info_visibility
+                                                            == nxtools_core::ClipboardItemRegionVisibility::Always,
+                                                        |slot| {
+                                                            slot.when_some(
+                                                                usage.clone(),
+                                                                |row, usage| {
+                                                                    row.child(usage_badge(
+                                                                        theme, usage,
+                                                                    ))
+                                                                },
+                                                            )
+                                                            .when(display_config.show_time, |row| {
+                                                                row.child(time_label(
+                                                                    theme,
+                                                                    relative_time.clone(),
+                                                                ))
+                                                            })
+                                                        },
+                                                    )
+                                                    .when_some(
+                                                        (display_config.toolbar_visibility
+                                                            != nxtools_core::ClipboardItemRegionVisibility::Hidden)
+                                                            .then_some(shortcut_digit.clone())
+                                                            .flatten(),
+                                                        |slot, digit| {
+                                                            slot.child(
+                                                                div()
+                                                                    .debug_selector(move || {
+                                                                        format!("clipboard-shortcut-digit-{index}")
+                                                                    })
+                                                                    .when(toolbar_is_hover, |el| {
+                                                                        el.invisible().group_hover(
+                                                                            group_name.clone(),
+                                                                            |style| style.visible(),
+                                                                        )
+                                                                    })
+                                                                    .min_w(px(18.0))
+                                                                    .h(px(16.0))
+                                                                    .px(px(4.0))
+                                                                    .flex_none()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .whitespace_nowrap()
+                                                                    .rounded(px(RADIUS_CONTROL))
+                                                                    .bg(theme.accent_soft)
+                                                                    .text_size(px(TEXT_META))
+                                                                    .text_color(theme.accent_text)
+                                                                    .child(digit),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
+                                        })
+                                        .when(actions_always_inline, |row| {
+                                            row.when_some(
+                                                (display_config.toolbar_visibility
+                                                    != nxtools_core::ClipboardItemRegionVisibility::Hidden)
+                                                    .then_some(shortcut_digit.clone())
+                                                    .flatten(),
+                                                |slot, digit| {
+                                                    slot.child(
+                                                        div()
+                                                            .debug_selector(move || {
+                                                                format!("clipboard-shortcut-digit-{index}")
+                                                            })
+                                                            .when(toolbar_is_hover, |el| {
+                                                                el.invisible().group_hover(
+                                                                    group_name.clone(),
+                                                                    |style| style.visible(),
+                                                                )
+                                                            })
+                                                            .min_w(px(18.0))
+                                                            .h(px(16.0))
+                                                            .px(px(4.0))
+                                                            .flex_none()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .whitespace_nowrap()
+                                                            .rounded(px(RADIUS_CONTROL))
+                                                            .bg(theme.accent_soft)
+                                                            .text_size(px(TEXT_META))
+                                                            .text_color(theme.accent_text)
+                                                            .child(digit),
+                                                    )
+                                                },
+                                            )
+                                        })
+                                        .when(
+                                            display_config.actions_visibility
+                                                != nxtools_core::ClipboardItemRegionVisibility::Hidden,
+                                            |row| {
+                                                let always_visible = display_config.actions_visibility
+                                                    == nxtools_core::ClipboardItemRegionVisibility::Always;
+                                                row.child(
+                                                    div()
+                                                        .debug_selector(move || {
+                                                            format!("clipboard-history-actions-{index}")
+                                                        })
+                                                        .map(|rail| {
+                                                            #[cfg(test)]
+                                                            let rail = rail.child(
+                                                                feedback_tests::paint_probe("actions"),
+                                                            );
+                                                            rail
+                                                        })
+                                                        .when(!actions_always_inline, |rail| {
+                                                            rail.absolute().top_0().right_0()
+                                                        })
+                                                        .when(actions_always_inline, |rail| {
+                                                            rail.flex_none()
+                                                        })
+                                                        .when(
+                                                            multi_select_active
+                                                                || (!always_visible && !actions_focused),
+                                                            |rail| rail.invisible(),
+                                                        )
+                                                        .when(
+                                                            !multi_select_active && !always_visible,
+                                                            |rail| {
+                                                                rail.group_hover(
+                                                                    group_name.clone(),
+                                                                    |style| style.visible(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .h(px(METADATA_HEIGHT))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .child(
+                                                            div()
+                                                                .h(px(20.0))
+                                                                .px(px(2.0))
+                                                                .rounded(px(5.0))
+                                                                .border_1()
+                                                                .border_color(theme.border_subtle)
+                                                                .bg(theme.surface_raised)
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(
+                                                                    Toolbar::new((
+                                                                        "clipboard-history-toolbar",
+                                                                        item_id as u64,
+                                                                    ))
+                                                                    .xsmall()
+                                                                    .h(px(18.0))
+                                                                    .p_0()
+                                                                    .gap(px(1.0))
+                                                                    .when(!open_targets.is_empty(), |actions| {
+                                                                        actions.content(open_targets_button(
+                                                                            theme,
+                                                                            index,
+                                                                            item_id,
+                                                                            open_targets,
+                                                                            on_open,
+                                                                        ))
+                                                                    })
+                                                                    .when(can_edit && display_config.show_edit, |actions| {
+                                                                        actions.content(management_button(
+                                                                            index,
+                                                                            item_id,
+                                                                            MaterialIcon::Edit,
+                                                                            "编辑文本",
+                                                                            ClipboardItemAction::Edit,
+                                                                            edit_action,
+                                                                            false,
+                                                                        ))
+                                                                    })
+                                                                    .when(display_config.show_pin_to_screen, |actions| {
+                                                                        actions.content(management_button(
+                                                                            index,
+                                                                            item_id,
+                                                                            gpui_kit::assets::IconName::StickyNote,
+                                                                            "贴到屏幕",
+                                                                            ClipboardItemAction::PinToScreen,
+                                                                            sticky_hover_action,
+                                                                            false,
+                                                                        ))
+                                                                    })
+                                                                    .when((can_edit || is_image) && display_config.show_plain_paste, |actions| {
+                                                                        actions.content(
+                                                                            Button::new((
+                                                                                "clipboard-item-plain",
+                                                                                item_id as u64,
+                                                                            ))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .w(px(18.0))
+                                                                            .h(px(18.0))
+                                                                            .p_0()
+                                                                            .icon(
+                                                                                Icon::new(
+                                                                                    gpui_kit::assets::IconName::ClipboardType,
+                                                                                )
+                                                                                .size(px(12.0)),
+                                                                            )
+                                                                            .accessibility_label(plain_paste_label)
+                                                                            .tooltip(plain_paste_label)
+                                                                            .on_click(move |event, window, cx| {
+                                                                                cx.stop_propagation();
+                                                                                hover_plain_action(
+                                                                                    ClipboardAction::PlainText,
+                                                                                    event,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            }),
+                                                                        )
+                                                                    })
+                                                                    .when(can_ocr, |actions| {
+                                                                        actions.content(management_button(
+                                                                            index,
+                                                                            item_id,
+                                                                            gpui_kit::assets::IconName::ScanText,
+                                                                            "识别文字",
+                                                                            ClipboardItemAction::RecognizeText,
+                                                                            ocr_action,
+                                                                            false,
+                                                                        ))
+                                                                    })
+                                                                    .when(display_config.show_pin, |actions| {
+                                                                        actions.content(management_button(
+                                                                            index,
+                                                                            item_id,
+                                                                            MaterialIcon::Keep,
+                                                                            if is_pinned {
+                                                                                "取消置顶"
+                                                                            } else {
+                                                                                "置顶"
+                                                                            },
+                                                                            ClipboardItemAction::TogglePinned,
+                                                                            pin_action,
+                                                                            is_pinned,
+                                                                        ))
+                                                                    })
+                                                                    .when(display_config.show_favorite, |actions| {
+                                                                        actions.content(management_button(
+                                                                            index,
+                                                                            item_id,
+                                                                            MaterialIcon::Star,
+                                                                            if is_favorite {
+                                                                                "取消收藏"
+                                                                            } else {
+                                                                                "收藏"
+                                                                            },
+                                                                            ClipboardItemAction::ToggleFavorite,
+                                                                            favorite_action,
+                                                                            is_favorite,
+                                                                        ))
+                                                                    })
+                                                                    .when(display_config.show_delete, |actions| {
+                                                                        actions.content(management_button(
+                                                                            index,
+                                                                            item_id,
+                                                                            MaterialIcon::Delete,
+                                                                            "删除",
+                                                                            ClipboardItemAction::Delete,
+                                                                            delete_action,
+                                                                            false,
+                                                                        ))
+                                                                    }),
+                                                                ),
+                                                        ),
+                                                )
+                                            },
+                                        ),
+                                ))
+                                .child(content)
+                                .when(
+                                    info_is_always_bottom
+                                        || (info_is_hover_animated && info_row_progress > 0.01),
+                                    |col| {
+                                        let progress = if info_is_always_bottom {
+                                            1.0
+                                        } else {
+                                            info_row_progress
+                                        };
+                                        col.child(
                                             div()
                                                 .debug_selector(move || {
-                                                    format!("clipboard-history-actions-{index}")
+                                                    format!("clipboard-info-row-{index}")
                                                 })
-                                                .map(|rail| {
-                                                    #[cfg(test)]
-                                                    let rail = rail.child(
-                                                        feedback_tests::paint_probe("actions"),
-                                                    );
-                                                    rail
-                                                })
-                                                .absolute()
-                                                .top_0()
-                                                .right_0()
-                                                .w(px(HOVER_ACTION_RAIL_WIDTH))
-                                                .when(!actions_focused, |rail| rail.invisible())
-                                                .group_hover(group_name, |style| style.visible())
-                                                .h(px(METADATA_HEIGHT))
-                                                .pl_1()
+                                                .h(px(16.0 * progress))
+                                                .opacity(progress)
+                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
-                                                .justify_end()
-                                                .child(
-                                                    Toolbar::new((
-                                                        "clipboard-history-toolbar",
-                                                        item_id as u64,
-                                                    ))
-                                                    .xsmall()
-                                                    .h(px(METADATA_HEIGHT))
-                                                    .p_0()
-                                                    .gap_1()
-                                                    .when(!open_targets.is_empty(), |actions| {
-                                                        actions.content(open_targets_button(
-                                                            theme,
-                                                            index,
-                                                            item_id,
-                                                            open_targets,
-                                                            on_open,
-                                                        ))
-                                                    })
-                                                    .when(can_edit, |actions| {
-                                                        actions.content(management_button(
-                                                            index,
-                                                            item_id,
-                                                            MaterialIcon::Edit,
-                                                            "编辑文本",
-                                                            ClipboardItemAction::Edit,
-                                                            edit_action,
-                                                            false,
-                                                        ))
-                                                    })
-                                                    .when(can_ocr, |actions| {
-                                                        actions.content(management_button(
-                                                            index,
-                                                            item_id,
-                                                            MaterialIcon::ManageSearch,
-                                                            "识别文字",
-                                                            ClipboardItemAction::RecognizeText,
-                                                            ocr_action,
-                                                            false,
-                                                        ))
-                                                    })
-                                                    .content(management_button(
-                                                        index,
-                                                        item_id,
-                                                        MaterialIcon::Keep,
-                                                        if is_pinned {
-                                                            "取消置顶"
-                                                        } else {
-                                                            "置顶"
-                                                        },
-                                                        ClipboardItemAction::TogglePinned,
-                                                        pin_action,
-                                                        is_pinned,
-                                                    ))
-                                                    .content(management_button(
-                                                        index,
-                                                        item_id,
-                                                        MaterialIcon::Star,
-                                                        if is_favorite {
-                                                            "取消收藏"
-                                                        } else {
-                                                            "收藏"
-                                                        },
-                                                        ClipboardItemAction::ToggleFavorite,
-                                                        favorite_action,
-                                                        is_favorite,
-                                                    ))
-                                                    .content(management_button(
-                                                        index,
-                                                        item_id,
-                                                        MaterialIcon::Delete,
-                                                        "删除",
-                                                        ClipboardItemAction::Delete,
-                                                        delete_action,
-                                                        false,
-                                                    )),
-                                                ),
-                                        ),
+                                                .gap(px(8.0))
+                                                .text_size(px(TEXT_META))
+                                                .text_color(theme.text_muted)
+                                                .when(display_config.show_time, |row| {
+                                                    row.child(relative_time.clone())
+                                                })
+                                                .when_some(
+                                                    info_is_always_bottom
+                                                        .then(|| usage.clone())
+                                                        .flatten(),
+                                                    |row, u| row.child(u),
+                                                )
+                                                .when(display_config.show_length, |row| {
+                                                    row.child(item_length_label.clone())
+                                                })
+                                                .when(item_use_count > 0, |row| {
+                                                    row.child(format!("已贴 {} 次", item_use_count))
+                                                }),
+                                        )
+                                    },
                                 )
-                                .child(content)
+                                .when(!item_tags.is_empty() || item_note.as_deref().is_some_and(|n| !n.is_empty()), |col| {
+                                    col.child(
+                                        div()
+                                            .debug_selector(move || format!("clipboard-item-tags-note-{item_id}"))
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .children(item_tags.iter().map(|tag| {
+                                                let swatch = super::tags_panel::tag_hsla(&tag.color);
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(swatch.opacity(0.16))
+                                                    .border_1()
+                                                    .border_color(swatch.opacity(0.45))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(swatch),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(TEXT_META))
+                                                            .text_color(theme.text_secondary)
+                                                            .child(tag.name.clone()),
+                                                    )
+                                            }))
+                                            .when_some(
+                                                item_note.filter(|n| !n.is_empty()),
+                                                |row, note| {
+                                                    row.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(TEXT_META))
+                                                            .text_color(theme.text_muted)
+                                                            .child(format!("备注：{note}")),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                })
                                 .when_some(extension_feedback, |content, feedback| {
                                     content.child(feedback)
                                 }),
@@ -804,6 +1474,9 @@ fn open_targets_button(
     let button = Button::new(("clipboard-open-target", item_id as u64))
         .ghost()
         .xsmall()
+        .w(px(18.0))
+        .h(px(18.0))
+        .p_0()
         .debug_selector(move || format!("clipboard-open-target-{index}"))
         .tooltip(if targets.len() == 1 {
             single_target_tooltip
@@ -811,7 +1484,7 @@ fn open_targets_button(
             "选择并打开"
         })
         .accessibility_label(single_target_tooltip)
-        .icon(MaterialIcon::OpenInNew);
+        .icon(Icon::new(MaterialIcon::OpenInNew).size(px(12.0)));
     if targets.len() == 1 {
         let target = targets[0].clone();
         button
@@ -834,11 +1507,19 @@ fn open_targets_button(
                             compact_target_label(&target.value)
                         );
                         let icon = match target.kind {
-                            ClipboardOpenTargetKind::Web => MaterialIcon::Language,
-                            ClipboardOpenTargetKind::Directory => MaterialIcon::Folder,
-                            ClipboardOpenTargetKind::File => MaterialIcon::OpenInNew,
-                            ClipboardOpenTargetKind::RegistryKey => MaterialIcon::Settings,
-                            ClipboardOpenTargetKind::SystemTool => MaterialIcon::Terminal,
+                            ClipboardOpenTargetKind::Web => gpui_kit::assets::IconName::Link,
+                            ClipboardOpenTargetKind::Directory => {
+                                gpui_kit::assets::IconName::Folder
+                            }
+                            ClipboardOpenTargetKind::File => {
+                                gpui_kit::assets::IconName::ExternalLink
+                            }
+                            ClipboardOpenTargetKind::RegistryKey => {
+                                gpui_kit::assets::IconName::Settings
+                            }
+                            ClipboardOpenTargetKind::SystemTool => {
+                                gpui_kit::assets::IconName::Terminal
+                            }
                         };
                         menu.item(
                             context_menu_item(
@@ -892,20 +1573,30 @@ fn compact_target_label(value: &str) -> String {
 fn management_button(
     index: usize,
     item_id: i64,
-    icon: MaterialIcon,
+    icon: impl gpui_kit::component::IconNamed + 'static,
     tooltip: &'static str,
     action: ClipboardItemAction,
     handler: HistoryManagementHandler,
     active: bool,
 ) -> impl IntoElement {
     let key = match &action {
+        ClipboardItemAction::SmartPaste => "smart-paste",
         ClipboardItemAction::Edit => "edit",
+        ClipboardItemAction::RestoreOriginalText => "restore-original",
         ClipboardItemAction::RecognizeText => "ocr",
         ClipboardItemAction::TogglePinned => "pin",
         ClipboardItemAction::ToggleFavorite => "favorite",
         ClipboardItemAction::Delete => "delete",
         ClipboardItemAction::TogglePasteQueue => "queue",
+        ClipboardItemAction::ToggleMultiSelect => "multi-select",
+        ClipboardItemAction::SelectMultiSelectRange => "multi-select-range",
+        ClipboardItemAction::ToggleTag { .. } => "tag",
+        ClipboardItemAction::OpenTagManager => "tag-manager",
+        ClipboardItemAction::EditNote => "note",
+        ClipboardItemAction::PinToScreen => "sticky",
+        ClipboardItemAction::WordSplit => "word-split",
         ClipboardItemAction::SaveImageAs => "save-image",
+        ClipboardItemAction::SaveToGallery => "save-gallery",
         ClipboardItemAction::QuickAction(_) => "quick-action",
         ClipboardItemAction::ToggleCategorySource { .. } => "category",
         ClipboardItemAction::RunExtension { .. } => "extension",
@@ -916,10 +1607,13 @@ fn management_button(
     .debug_selector(move || format!("clipboard-item-action-{index}-{key}"))
     .ghost()
     .xsmall()
+    .w(px(18.0))
+    .h(px(18.0))
+    .p_0()
     .selected(active)
     .accessibility_label(tooltip)
     .tooltip(tooltip)
-    .icon(icon)
+    .icon(Icon::new(icon).size(px(12.0)))
     .on_click(move |event, window, cx| {
         cx.stop_propagation();
         handler(action.clone(), event, window, cx);
@@ -956,20 +1650,117 @@ fn action_from_click(
     }
 }
 
+pub(crate) fn color_swatch(
+    theme: Theme,
+    color: nxtools_clipboard::ParsedColor,
+) -> impl IntoElement {
+    let packed = ((u32::from(color.r)) << 24)
+        | ((u32::from(color.g)) << 16)
+        | ((u32::from(color.b)) << 8)
+        | u32::from(color.a);
+    let fill = gpui_kit::rgba(packed);
+    let light_cell = gpui_kit::rgba(0xE4E4E7FF);
+    let dark_cell = gpui_kit::rgba(0xA1A1AAFF);
+    div()
+        .debug_selector(|| "clipboard-color-swatch".into())
+        .relative()
+        .mt(px(2.0))
+        .size(px(14.0))
+        .flex_none()
+        .rounded(px(RADIUS_CONTROL))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .when(color.has_alpha(), |swatch| {
+            swatch.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_wrap()
+                    .child(div().size(px(6.0)).bg(light_cell))
+                    .child(div().size(px(6.0)).bg(dark_cell))
+                    .child(div().size(px(6.0)).bg(dark_cell))
+                    .child(div().size(px(6.0)).bg(light_cell)),
+            )
+        })
+        .child(div().absolute().inset_0().bg(fill))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn text_content(
     theme: Theme,
     entry: &ClipboardItem,
     character_count: Option<usize>,
+    search_snippet: Option<nxtools_clipboard::SearchSnippet>,
+    html_preview: Option<nxtools_clipboard::ParsedHtmlPreview>,
+    effective_card_bg: gpui_kit::Hsla,
+    show_inline_metric: bool,
     maximum_height: f32,
     selected: bool,
     group: String,
 ) -> gpui_kit::AnyElement {
     let character_count = character_count.unwrap_or_else(|| entry.text.chars().count());
-    let source: String = entry
-        .text
-        .chars()
-        .take(nxtools_clipboard::CLIPBOARD_SUMMARY_CHARACTERS)
-        .collect();
+    let parsed_color = (character_count <= 96)
+        .then(|| nxtools_clipboard::parse_color_literal(&entry.text))
+        .flatten();
+    let body: gpui_kit::AnyElement = if let Some(snippet) =
+        search_snippet.filter(|s| !s.highlight_ranges.is_empty())
+    {
+        let highlight = gpui_kit::HighlightStyle {
+            color: Some(theme.accent_text.into()),
+            background_color: Some(theme.accent_soft.into()),
+            font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let styled = gpui_kit::StyledText::new(snippet.snippet).with_highlights(
+            snippet
+                .highlight_ranges
+                .into_iter()
+                .map(move |range| (range, highlight)),
+        );
+        div()
+            .debug_selector(|| "clipboard-history-search-snippet".into())
+            .w_full()
+            .min_w_0()
+            .max_h(px(maximum_height))
+            .overflow_hidden()
+            .text_size(px(TEXT_BODY))
+            .line_height(px(LINE_HEIGHT_BODY))
+            .whitespace_normal()
+            .text_color(theme.text)
+            .child(styled)
+            .into_any_element()
+    } else if let Some(parsed_html) = html_preview.filter(|p| p.has_rich_formatting) {
+        let styled =
+            super::html_preview::render_adaptive_html_text(&parsed_html, effective_card_bg, theme);
+        div()
+            .debug_selector(|| "clipboard-history-html-preview".into())
+            .w_full()
+            .min_w_0()
+            .max_h(px(maximum_height))
+            .overflow_hidden()
+            .text_size(px(TEXT_BODY))
+            .line_height(px(LINE_HEIGHT_BODY))
+            .whitespace_normal()
+            .text_color(theme.text)
+            .child(styled)
+            .into_any_element()
+    } else {
+        let source: String = entry
+            .text
+            .chars()
+            .take(nxtools_clipboard::CLIPBOARD_SUMMARY_CHARACTERS)
+            .collect();
+        HistoryText {
+            id: entry.id,
+            source,
+            maximum_height,
+            selected,
+            group,
+        }
+        .into_any_element()
+    };
     div()
         .debug_selector(|| "clipboard-history-content".into())
         .min_w_0()
@@ -980,20 +1771,13 @@ fn text_content(
         .flex()
         .items_start()
         .gap(px(8.0))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(HistoryText {
-                    id: entry.id,
-                    source,
-                    maximum_height,
-                    selected,
-                    group,
-                }),
-        )
-        .child(metric_chip(theme, format!("{character_count} 字符")))
+        .when_some(parsed_color, |row, color| {
+            row.child(color_swatch(theme, color))
+        })
+        .child(div().min_w_0().flex_1().overflow_hidden().child(body))
+        .when(show_inline_metric, |row| {
+            row.child(metric_chip(theme, format!("{character_count} 字符")))
+        })
         .into_any_element()
 }
 
@@ -1070,6 +1854,14 @@ impl RenderOnce for HistoryText {
 pub(super) const BODY_FEATHER_HEIGHT: f32 = 20.0;
 const FROSTED_BODY_FEATHER_ALPHA: f32 = 0.92;
 
+fn effective_card_background(theme: Theme, card_fill: gpui_kit::Rgba, cx: &App) -> gpui_kit::Hsla {
+    if theme.canvas.a == 0.0 {
+        crate::theme::material::frosted_card_surface(card_fill, cx).into()
+    } else {
+        theme.surface_on_canvas(card_fill).into()
+    }
+}
+
 fn feather_color(theme: Theme, card_fill: gpui_kit::Rgba, cx: &App) -> gpui_kit::Rgba {
     if theme.canvas.a == 0.0 {
         let mut blended = crate::theme::material::frosted_card_surface(card_fill, cx);
@@ -1139,27 +1931,107 @@ fn body_feather(
         )
 }
 
-fn files_content(theme: Theme, entry: &ClipboardItem) -> gpui_kit::AnyElement {
-    let preview = entry
-        .file_paths
-        .iter()
-        .map(|path| {
-            PathBuf::from(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone())
-        })
-        .collect::<Vec<_>>()
-        .join("  ·  ");
+fn files_content(
+    theme: Theme,
+    entry: &ClipboardItem,
+    show_inline_metric: bool,
+) -> gpui_kit::AnyElement {
+    if entry.file_paths.len() <= 1 {
+        let preview = entry
+            .file_paths
+            .first()
+            .map(|path| {
+                PathBuf::from(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone())
+            })
+            .unwrap_or_default();
+        return div()
+            .debug_selector(|| "clipboard-history-content".into())
+            .min_w_0()
+            .h(px(TEXT_CONTENT_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(Label::new(preview).min_w_0().flex_1().text_sm().truncate())
+            .when(show_inline_metric, |row| {
+                row.child(metric_chip(theme, format!("{} 项", entry.file_paths.len())))
+            })
+            .into_any_element();
+    }
+
+    let total = entry.file_paths.len();
+    let rows = entry.file_paths.iter().take(3).map(|raw_path| {
+        let path = PathBuf::from(raw_path);
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw_path.clone());
+        let icon = if path.is_dir() {
+            MaterialIcon::Folder
+        } else {
+            MaterialIcon::DataObject
+        };
+        div()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                Icon::new(icon)
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(theme.text_secondary),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(TEXT_BODY))
+                            .line_height(px(16.0))
+                            .text_color(theme.text)
+                            .child(file_name),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(TEXT_META))
+                            .line_height(px(14.0))
+                            .text_color(theme.text_muted)
+                            .child(raw_path.clone()),
+                    ),
+            )
+    });
+
     div()
         .debug_selector(|| "clipboard-history-content".into())
         .min_w_0()
-        .h(px(TEXT_CONTENT_HEIGHT))
+        .w_full()
         .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(Label::new(preview).min_w_0().flex_1().text_sm().truncate())
-        .child(metric_chip(theme, format!("{} 项", entry.file_paths.len())))
+        .flex_col()
+        .gap(px(4.0))
+        .children(rows)
+        .when(total > 3 || show_inline_metric, |col| {
+            col.child(
+                div()
+                    .text_size(px(TEXT_META))
+                    .text_color(theme.text_muted)
+                    .child(if total > 3 {
+                        format!("共 {total} 个文件（另有 {} 项）", total - 3)
+                    } else {
+                        format!("共 {total} 个文件")
+                    }),
+            )
+        })
         .into_any_element()
 }
 
@@ -1200,6 +2072,33 @@ fn image_content(
             )
         })
         .into_any_element()
+}
+
+struct ReorderDragGhost {
+    label: String,
+    theme: Theme,
+}
+
+impl gpui_kit::Render for ReorderDragGhost {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .max_w(px(220.0))
+            .rounded(px(RADIUS_CONTROL))
+            .border_1()
+            .border_color(self.theme.accent)
+            .bg(self.theme.surface_raised)
+            .shadow_md()
+            .text_size(px(TEXT_META))
+            .text_color(self.theme.text)
+            .truncate()
+            .child(self.label.clone())
+    }
 }
 
 fn source_icon(
@@ -1297,12 +2196,25 @@ impl RenderOnce for SourceIconTint {
     }
 }
 
-fn usage_badge(_theme: Theme, text: String) -> impl IntoElement {
-    Label::new(text).text_xs().min_w(px(20.0)).truncate()
+fn usage_badge(theme: Theme, text: String) -> impl IntoElement {
+    Label::new(text)
+        .text_xs()
+        .text_color(theme.text_muted)
+        .flex_none()
+        .whitespace_nowrap()
+        .min_w(px(20.0))
+        .truncate()
 }
 
-fn time_label(_theme: Theme, text: String) -> impl IntoElement {
-    Label::new(text).text_xs().max_w(px(92.0)).px_1().truncate()
+fn time_label(theme: Theme, text: String) -> impl IntoElement {
+    Label::new(text)
+        .text_xs()
+        .text_color(theme.text_muted)
+        .flex_none()
+        .whitespace_nowrap()
+        .max_w(px(92.0))
+        .px_1()
+        .truncate()
 }
 
 fn metric_chip(_theme: Theme, text: String) -> impl IntoElement {
@@ -1344,7 +2256,7 @@ fn image_preview_height_with_cap(
     (height as f32 * scale).max(1.0)
 }
 
-fn relative_time(timestamp_ms: i64) -> String {
+pub(super) fn relative_time(timestamp_ms: i64) -> String {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -1435,10 +2347,6 @@ mod tests {
 #[cfg(test)]
 #[path = "history_menu_tests.rs"]
 mod menu_tests;
-
-#[cfg(test)]
-#[path = "history_kit_migration_tests.rs"]
-mod kit_migration_tests;
 
 #[cfg(test)]
 #[path = "history_feedback_tests.rs"]

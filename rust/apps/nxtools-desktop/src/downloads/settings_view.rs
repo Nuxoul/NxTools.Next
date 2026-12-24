@@ -2537,21 +2537,29 @@ impl DownloadSettingsView {
                             .debug_selector(|| "download-settings-aria2-rpc-copy-url".into())
                             .flex_none()
                             .child(
-                                action_button("download-settings-aria2-rpc-copy-url-button", "复制地址")
-                                    .icon(Icon::new(MaterialIcon::ContentCopy))
-                                    .small()
-                                    .outline()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                action_button(
+                                    "download-settings-aria2-rpc-copy-url-button",
+                                    "复制地址",
+                                )
+                                .icon(Icon::new(MaterialIcon::ContentCopy))
+                                .small()
+                                .outline()
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                                             copy_url.clone(),
                                         ));
                                         this.notify_operation(
-                                            format!("download-aria2-copy-url-{}", uuid::Uuid::new_v4()),
+                                            format!(
+                                                "download-aria2-copy-url-{}",
+                                                uuid::Uuid::new_v4()
+                                            ),
                                             crate::notifications::NotificationLevel::Success,
                                             format!("已复制 aria2 RPC 地址：{copy_url}"),
                                             cx,
                                         );
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .into_any_element()
@@ -2609,9 +2617,11 @@ impl DownloadSettingsView {
                                         .small()
                                         .outline()
                                         .disabled(self.saving || !self.aria2_rpc_enabled)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.regenerate_aria2_rpc_secret(window, cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.regenerate_aria2_rpc_secret(window, cx);
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
@@ -2628,16 +2638,20 @@ impl DownloadSettingsView {
                                         .small()
                                         .outline()
                                         .disabled(self.saving || secret_empty)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let secret =
-                                                this.aria2_rpc_secret.read(cx).value().to_string();
-                                            if secret.is_empty() {
-                                                return;
-                                            }
-                                            cx.write_to_clipboard(
-                                                gpui_kit::ClipboardItem::new_string(secret),
-                                            );
-                                            this.notify_operation(
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                let secret = this
+                                                    .aria2_rpc_secret
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                if secret.is_empty() {
+                                                    return;
+                                                }
+                                                cx.write_to_clipboard(
+                                                    gpui_kit::ClipboardItem::new_string(secret),
+                                                );
+                                                this.notify_operation(
                                                 format!(
                                                     "download-aria2-copy-secret-{}",
                                                     uuid::Uuid::new_v4()
@@ -2646,7 +2660,8 @@ impl DownloadSettingsView {
                                                 "已复制 aria2 RPC 密钥".into(),
                                                 cx,
                                             );
-                                        })),
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
@@ -3673,11 +3688,3 @@ mod background_limit_ui_tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 }
-
-#[cfg(test)]
-#[path = "settings_task_rem_tests.rs"]
-mod settings_task_rem_tests;
-
-#[cfg(all(test, target_os = "windows"))]
-#[path = "settings_native_paint_tests.rs"]
-mod settings_native_paint_tests;

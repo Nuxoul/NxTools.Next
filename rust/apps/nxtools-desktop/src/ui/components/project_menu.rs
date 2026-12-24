@@ -31,7 +31,7 @@ const PAD: f32 = SPACING_4;
 pub(crate) struct MenuItem {
     pub(super) id: SharedString,
     pub(super) label: SharedString,
-    pub(super) icon: Option<MaterialIcon>,
+    pub(super) icon: Option<gpui_kit::assets::IconName>,
     pub(super) tone: MenuTone,
     pub(super) disabled: bool,
     pub(super) checked: Option<bool>,
@@ -53,8 +53,8 @@ impl MenuItem {
             separator: false,
         }
     }
-    pub(crate) fn icon(mut self, icon: MaterialIcon) -> Self {
-        self.icon = Some(icon);
+    pub(crate) fn icon(mut self, icon: impl Into<gpui_kit::assets::IconName>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
     pub(crate) fn tone(mut self, tone: MenuTone) -> Self {

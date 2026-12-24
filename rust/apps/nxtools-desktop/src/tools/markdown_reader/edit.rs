@@ -291,6 +291,7 @@ impl Reader {
                         tab.draft.modified = (current != saved.text).then(|| current.to_owned());
                         tab.outline.update(cx, |outline, cx| outline.set_items(outline_items(&saved.headings), cx));
                         tab.watch_stamp = saved.stamp;
+                        if !tab.draft.dirty() { tab.media.replace(saved.images.clone()); }
                         tab.document = saved;
                         tab.external_conflict = false;
                         tab.problem = (!recorded).then_some("文件已保存，但新版本未能写入历史。");
@@ -356,6 +357,7 @@ impl Reader {
                             outline.set_items(outline_items(&loaded.headings), cx)
                         });
                         tab.watch_stamp = loaded.stamp;
+                        tab.media = media::Media::new(loaded.images.clone());
                         tab.document = loaded;
                         tab.external_conflict = false;
                         tab.problem = (!recorded).then_some("文件已重新加载，但未能写入版本历史。");
@@ -417,6 +419,7 @@ impl Reader {
                             outline.set_items(outline_items(&saved.headings), cx)
                         });
                         tab.watch_stamp = saved.stamp;
+                        if !tab.draft.dirty() { tab.media.replace(saved.images.clone()); }
                         tab.document = saved;
                         tab.external_conflict = false;
                         tab.problem = (!recorded).then_some("文件已覆盖保存，但新版本未能写入历史。");
@@ -466,10 +469,7 @@ impl Reader {
                         .flex_col()
                         .gap_2()
                         .child("原文件已被外部修改，可将当前草稿另存为新文件以保留两份内容。")
-                        .child(
-                            Input::new(&input)
-                                .aria_label("另存为文件名"),
-                        ),
+                        .child(Input::new(&input).aria_label("另存为文件名")),
                 )
                 .footer(
                     DialogFooter::new()
@@ -552,11 +552,14 @@ impl Reader {
                             outline.set_items(outline_items(&saved.headings), cx)
                         });
                         tab.watch_stamp = saved.stamp;
+                        tab.media = media::Media::new(saved.images.clone());
+                        tab.navigation.reset_document_path();
                         tab.document = saved;
                         tab.external_conflict = false;
                         tab.problem = (!recorded).then_some("文件已另存，但未能写入版本历史。");
                         this.notice = Some("已另存为新文件。");
                         tracing::info!(event = "markdown.conflict.save_as.finished", correlation_id = %correlation, outcome = "saved_as", elapsed_ms = started.elapsed().as_millis());
+                        this.project_navigation(tab_id, cx);
                     }
                     Err(error) => {
                         tab.problem = Some(match &error {

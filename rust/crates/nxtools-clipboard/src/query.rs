@@ -1,9 +1,15 @@
+use std::collections::HashMap;
+
 use rusqlite::{Row, params};
 
 use super::{
     CLIPBOARD_SUMMARY_CHARACTERS, ClipboardCategoryKind, ClipboardHistory, ClipboardHistoryCounts,
     ClipboardHistoryError, ClipboardHistoryPage, ClipboardItem, ClipboardItemSummary,
-    ClipboardKind, ClipboardPageCursor, ClipboardSearchScope, ClipboardSummaryPage, map_item,
+    ClipboardKind, ClipboardNativeFormat, ClipboardPageCursor, ClipboardSearchScope,
+    ClipboardSummaryPage, SEARCH_SNIPPET_MAX_HIGHLIGHTS, SearchSnippet, SearchSnippetSource,
+    find_highlight_ranges, map_item, map_native_format,
+    search_snippet::extract_search_snippet_text,
+    tags::parse_clipboard_search_query,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -11,6 +17,24 @@ pub struct ClipboardHistoryFilter {
     pub source_process: Option<String>,
     /// Inclusive start, exclusive end; both refer to capture time, not last use.
     pub captured_between_unix_ms: Option<(i64, i64)>,
+    /// Optional per-item color tag IDs (all specified tags must match).
+    pub tag_ids: Vec<String>,
+    /// When true, restrict results to entries with a non-empty user note.
+    pub note_only: bool,
+    /// Optional content kind filter orthogonal to History/Favorites view selection.
+    pub kind: Option<ClipboardKind>,
+    /// When true, restrict results to text entries containing an http(s) link.
+    pub links_only: bool,
+    /// Optional paste-status filter (`Some(true)` = pasted at least once, `Some(false)` = never pasted).
+    pub pasted_state: Option<bool>,
+}
+
+fn encode_pasted_state(state: Option<bool>) -> i64 {
+    match state {
+        Some(true) => 1,
+        Some(false) => -1,
+        None => 0,
+    }
 }
 
 // One filtered/order owner for the original full and bounded summary projections.
@@ -25,7 +49,18 @@ const FILTER: &str = "deleted_at_unix_ms = 0
     AND (?6 IS NULL OR source_process_name = ?6 COLLATE NOCASE)
     AND (?7 IS NULL OR captured_at_unix_ms >= ?7)
     AND (?8 IS NULL OR captured_at_unix_ms < ?8)
+    AND (?9 = '' OR (
+        SELECT COUNT(DISTINCT item_tag.tag_id)
+        FROM clipboard_item_tags AS item_tag
+        WHERE item_tag.item_id = clipboard_items.id
+          AND instr(?9, char(31) || item_tag.tag_id || char(31)) > 0
+    ) = ?10)
+    AND (?11 = 0 OR note != '')
+    AND (?12 = '' OR instr(lower(note), lower(?12)) > 0)
+    AND (?13 = 0 OR (content_type = 'text' AND (instr(lower(text), 'http://') > 0 OR instr(lower(text), 'https://') > 0)))
+    AND (?14 = 0 OR (?14 > 0 AND use_count > 0) OR (?14 < 0 AND use_count = 0))
     AND (?4 = '' OR instr(lower(text), lower(?4)) > 0
+        OR instr(lower(note), lower(?4)) > 0
         OR (content_type = 'files' AND instr(lower(file_paths_json), lower(?4)) > 0)
         OR (?5 = 1 AND (instr(lower(image_path), lower(?4)) > 0
             OR instr(lower(file_paths_json), lower(?4)) > 0
@@ -39,20 +74,92 @@ const FULL_COLUMNS: &str = "id, content_type, text, image_path, image_width, ima
 const SUMMARY_COLUMNS: &str = "id, content_type, nxt_clip_summary(text), image_path,
     image_width, image_height, file_paths_json, source_window_handle, source_process_id,
     source_process_name, source_process_icon_path, source_window_title, captured_at_unix_ms,
-    last_used_at_unix_ms, copy_count, is_favorite, is_pinned, deleted_at_unix_ms, nxt_clip_chars(text)";
+    last_used_at_unix_ms, copy_count, is_favorite, is_pinned, deleted_at_unix_ms,
+    nxt_clip_chars(text), nxt_clip_search_window(text, ?4), note,
+    nxt_clip_search_window(note, CASE WHEN ?12 != '' THEN ?12 ELSE ?4 END),
+    has_edited_overlay, use_count,
+    CASE WHEN has_edited_overlay = 0 AND EXISTS (
+        SELECT 1 FROM clipboard_item_formats AS fmt
+        WHERE fmt.clipboard_item_id = clipboard_items.id
+          AND lower(fmt.format_name) IN ('html format', 'text/html')
+    ) THEN 1 ELSE 0 END";
 // Keep the SQL projection's scalar limit tied to the public API constant.
 const _: [(); CLIPBOARD_SUMMARY_CHARACTERS] = [(); 400];
-const AFTER_CURSOR: &str = "(is_pinned < ?9
-    OR (is_pinned = ?9 AND last_used_at_unix_ms < ?10)
-    OR (is_pinned = ?9 AND last_used_at_unix_ms = ?10 AND captured_at_unix_ms < ?11)
-    OR (is_pinned = ?9 AND last_used_at_unix_ms = ?10
-        AND captured_at_unix_ms = ?11 AND id < ?12))";
+const AFTER_CURSOR: &str = "(is_pinned < ?15
+    OR (is_pinned = ?15 AND last_used_at_unix_ms < ?16)
+    OR (is_pinned = ?15 AND last_used_at_unix_ms = ?16 AND captured_at_unix_ms < ?17)
+    OR (is_pinned = ?15 AND last_used_at_unix_ms = ?16
+        AND captured_at_unix_ms = ?17 AND id < ?18))";
 
-fn map_summary(row: &Row<'_>) -> rusqlite::Result<ClipboardItemSummary> {
+fn map_summary(
+    row: &Row<'_>,
+    text_query: &str,
+    note_query: &str,
+) -> rusqlite::Result<ClipboardItemSummary> {
+    let item = map_item(row)?;
+    let text_character_count = row.get::<_, i64>(18)? as usize;
+    let body_snippet = row.get::<_, Option<String>>(19)?;
+    let note = row.get::<_, String>(20)?;
+    let note_snippet = row.get::<_, Option<String>>(21)?;
+    let has_edited_overlay = row.get::<_, i64>(22)? != 0;
+    let use_count = row.get::<_, u32>(23)?;
+    let has_html_format = row.get::<_, i64>(24)? != 0;
+    let search_match = if let Some(snippet) = body_snippet {
+        let highlight_ranges =
+            find_highlight_ranges(&snippet, text_query, SEARCH_SNIPPET_MAX_HIGHLIGHTS);
+        Some(SearchSnippet {
+            snippet,
+            highlight_ranges,
+            source: SearchSnippetSource::Body,
+        })
+    } else if let Some(snippet) = note_snippet {
+        let effective_note_query = if !note_query.is_empty() {
+            note_query
+        } else {
+            text_query
+        };
+        let highlight_ranges =
+            find_highlight_ranges(&snippet, effective_note_query, SEARCH_SNIPPET_MAX_HIGHLIGHTS);
+        Some(SearchSnippet {
+            snippet,
+            highlight_ranges,
+            source: SearchSnippetSource::Note,
+        })
+    } else {
+        None
+    };
     Ok(ClipboardItemSummary {
-        item: map_item(row)?,
-        text_character_count: row.get::<_, i64>(18)? as usize,
+        item,
+        text_character_count,
+        search_match,
+        note,
+        tags: Vec::new(),
+        has_edited_overlay,
+        use_count,
+        has_html_format,
     })
+}
+
+fn encode_tag_filter_ids(tag_ids: &[String]) -> (String, i64) {
+    if tag_ids.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut unique: Vec<&str> = Vec::with_capacity(tag_ids.len());
+    for id in tag_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !unique.contains(&trimmed) {
+            unique.push(trimmed);
+        }
+    }
+    if unique.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut encoded = String::from("\x1f");
+    for id in &unique {
+        encoded.push_str(id);
+        encoded.push('\x1f');
+    }
+    (encoded, unique.len() as i64)
 }
 
 pub(super) fn register_summary_functions(
@@ -70,6 +177,11 @@ pub(super) fn register_summary_functions(
     })?;
     connection.create_scalar_function("nxt_clip_chars", 1, flags, |context| {
         Ok(context.get_raw(0).as_str()?.chars().count() as i64)
+    })?;
+    connection.create_scalar_function("nxt_clip_search_window", 2, flags, |context| {
+        let text = context.get_raw(0).as_str()?;
+        let query = context.get_raw(1).as_str()?;
+        Ok(extract_search_snippet_text(text, query))
     })
 }
 
@@ -141,6 +253,60 @@ impl ClipboardHistory {
 
     pub fn recent(&self, limit: usize) -> Result<Vec<ClipboardItem>, ClipboardHistoryError> {
         self.query("", None, false, None, ClipboardSearchScope::Content, limit)
+    }
+
+    // Export has a fixed active-row snapshot and a known total. Seek the usage
+    // index directly rather than re-counting or walking the preceding pages.
+    pub(super) fn archive_page(
+        &self,
+        cursor: Option<ClipboardPageCursor>,
+        limit: usize,
+    ) -> Result<Vec<ClipboardItem>, ClipboardHistoryError> {
+        let Some(cursor) = cursor else {
+            return self.recent(limit);
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {FULL_COLUMNS} FROM clipboard_items
+             WHERE deleted_at_unix_ms = 0
+               AND (is_pinned, last_used_at_unix_ms, captured_at_unix_ms, id) < (?1, ?2, ?3, ?4)
+             ORDER BY {ORDER} LIMIT ?5"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                cursor.is_pinned,
+                cursor.last_used_at_unix_ms,
+                cursor.captured_at_unix_ms,
+                cursor.id,
+                limit as i64,
+            ],
+            map_item,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn native_formats_for_page(
+        &self,
+        items: &[ClipboardItem],
+    ) -> Result<HashMap<i64, Vec<ClipboardNativeFormat>>, ClipboardHistoryError> {
+        let placeholders = vec!["?"; items.len()].join(",");
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT f.format_id, f.format_name, f.data_path, f.size_bytes, f.sort_order, f.clipboard_item_id
+             FROM clipboard_item_formats f
+             INNER JOIN clipboard_items i ON i.id = f.clipboard_item_id
+             WHERE f.clipboard_item_id IN ({placeholders})
+               AND i.has_edited_overlay = 0
+             ORDER BY f.clipboard_item_id, f.sort_order, f.format_id, f.format_name"
+        ))?;
+        let ids = rusqlite::params_from_iter(items.iter().map(|item| item.id));
+        let mut rows = statement.query(ids)?;
+        let mut formats = HashMap::<i64, Vec<ClipboardNativeFormat>>::new();
+        while let Some(row) = rows.next()? {
+            formats
+                .entry(row.get(5)?)
+                .or_default()
+                .push(map_native_format(row)?);
+        }
+        Ok(formats)
     }
 
     pub fn counts(&self) -> Result<ClipboardHistoryCounts, ClipboardHistoryError> {
@@ -501,7 +667,7 @@ impl ClipboardHistory {
         filters: &ClipboardHistoryFilter,
     ) -> Result<ClipboardSummaryPage, ClipboardHistoryError> {
         let category = self.category_by_id(category_id)?;
-        let (kind, favorite, source) = match category.kind {
+        let (cat_kind, favorite, source) = match category.kind {
             ClipboardCategoryKind::All => (None, false, None),
             ClipboardCategoryKind::Favorite => (None, true, None),
             ClipboardCategoryKind::Text => (Some(ClipboardKind::Text), false, None),
@@ -509,41 +675,85 @@ impl ClipboardHistory {
             ClipboardCategoryKind::Files => (Some(ClipboardKind::Files), false, None),
             ClipboardCategoryKind::Custom => (None, false, Some(category_id)),
         };
-        let total =
-            self.filtered_total(query, kind, favorite, source, scope, known_total, filters)?;
+        let kind = match (cat_kind, filters.kind) {
+            (Some(a), Some(b)) if a != b => {
+                return Ok(ClipboardSummaryPage {
+                    items: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                });
+            }
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        };
+        let parsed = parse_clipboard_search_query(query);
+        let (query_tag_ids, missing_named_tag) =
+            self.resolve_tag_ids_by_names(&parsed.tag_names)?;
+        if missing_named_tag {
+            return Ok(ClipboardSummaryPage {
+                items: Vec::new(),
+                total: 0,
+                has_more: false,
+            });
+        }
+        let mut effective_filters = filters.clone();
+        for tag_id in query_tag_ids {
+            if !effective_filters.tag_ids.contains(&tag_id) {
+                effective_filters.tag_ids.push(tag_id);
+            }
+        }
+        let text_query = parsed.text_query.as_str();
+        let note_query = parsed.note_query.as_deref().unwrap_or("");
+        let total = self.filtered_total(
+            text_query,
+            note_query,
+            kind,
+            favorite,
+            source,
+            scope,
+            known_total,
+            &effective_filters,
+        )?;
         let page_limit = limit.clamp(1, 500);
         let (mut items, has_more) = if let Some(cursor) = cursor {
             let mut items = self.select_items_after(
-                query,
+                text_query,
+                note_query,
                 kind,
                 favorite,
                 source,
                 scope,
-                filters,
+                &effective_filters,
                 cursor,
                 page_limit.saturating_add(1),
                 SUMMARY_COLUMNS,
-                map_summary,
+                |row| map_summary(row, text_query, note_query),
             )?;
             let more = items.len() > page_limit;
             items.truncate(page_limit);
             (items, more)
         } else {
             let items = self.select_items(
-                query,
+                text_query,
+                note_query,
                 kind,
                 favorite,
                 source,
                 scope,
-                filters,
+                &effective_filters,
                 offset,
                 page_limit,
                 SUMMARY_COLUMNS,
-                map_summary,
+                |row| map_summary(row, text_query, note_query),
             )?;
             let more = offset.saturating_add(items.len()) < total;
             (items, more)
         };
+        let ids: Vec<i64> = items.iter().map(|summary| summary.item.id).collect();
+        let mut grouped_tags = self.item_tags_for_ids(&ids)?;
+        for summary in &mut items {
+            summary.tags = grouped_tags.remove(&summary.item.id).unwrap_or_default();
+        }
         Ok(ClipboardSummaryPage {
             items: std::mem::take(&mut items),
             total,
@@ -555,6 +765,7 @@ impl ClipboardHistory {
     fn filtered_total(
         &self,
         query: &str,
+        note_query: &str,
         kind: Option<ClipboardKind>,
         favorite: bool,
         source: Option<&str>,
@@ -565,6 +776,7 @@ impl ClipboardHistory {
         if let Some(total) = known_total {
             return Ok(total);
         }
+        let (tag_ids_delimited, tag_ids_count) = encode_tag_filter_ids(&filters.tag_ids);
         let sql = format!("SELECT COUNT(*) FROM clipboard_items WHERE {FILTER}");
         Ok(self.connection.query_row(
             &sql,
@@ -577,6 +789,12 @@ impl ClipboardHistory {
                 filters.source_process.as_deref(),
                 filters.captured_between_unix_ms.map(|(start, _)| start),
                 filters.captured_between_unix_ms.map(|(_, end)| end),
+                tag_ids_delimited,
+                tag_ids_count,
+                filters.note_only,
+                note_query,
+                filters.links_only,
+                encode_pasted_state(filters.pasted_state),
             ],
             |row| row.get::<_, i64>(0),
         )? as usize)
@@ -586,6 +804,7 @@ impl ClipboardHistory {
     fn select_items<T>(
         &self,
         query: &str,
+        note_query: &str,
         kind: Option<ClipboardKind>,
         favorite: bool,
         source: Option<&str>,
@@ -594,10 +813,11 @@ impl ClipboardHistory {
         offset: usize,
         limit: usize,
         columns: &str,
-        map: fn(&Row<'_>) -> rusqlite::Result<T>,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, ClipboardHistoryError> {
+        let (tag_ids_delimited, tag_ids_count) = encode_tag_filter_ids(&filters.tag_ids);
         let sql = format!(
-            "SELECT {columns} FROM clipboard_items WHERE {FILTER} ORDER BY {ORDER} LIMIT ?9 OFFSET ?10"
+            "SELECT {columns} FROM clipboard_items WHERE {FILTER} ORDER BY {ORDER} LIMIT ?15 OFFSET ?16"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(
@@ -610,6 +830,12 @@ impl ClipboardHistory {
                 filters.source_process.as_deref(),
                 filters.captured_between_unix_ms.map(|(start, _)| start),
                 filters.captured_between_unix_ms.map(|(_, end)| end),
+                tag_ids_delimited,
+                tag_ids_count,
+                filters.note_only,
+                note_query,
+                filters.links_only,
+                encode_pasted_state(filters.pasted_state),
                 limit as i64,
                 offset as i64,
             ],
@@ -622,6 +848,7 @@ impl ClipboardHistory {
     fn select_items_after<T>(
         &self,
         query: &str,
+        note_query: &str,
         kind: Option<ClipboardKind>,
         favorite: bool,
         source: Option<&str>,
@@ -630,10 +857,11 @@ impl ClipboardHistory {
         cursor: ClipboardPageCursor,
         limit: usize,
         columns: &str,
-        map: fn(&Row<'_>) -> rusqlite::Result<T>,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, ClipboardHistoryError> {
+        let (tag_ids_delimited, tag_ids_count) = encode_tag_filter_ids(&filters.tag_ids);
         let sql = format!(
-            "SELECT {columns} FROM clipboard_items WHERE {FILTER} AND {AFTER_CURSOR} ORDER BY {ORDER} LIMIT ?13"
+            "SELECT {columns} FROM clipboard_items WHERE {FILTER} AND {AFTER_CURSOR} ORDER BY {ORDER} LIMIT ?19"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(
@@ -646,6 +874,12 @@ impl ClipboardHistory {
                 filters.source_process.as_deref(),
                 filters.captured_between_unix_ms.map(|(start, _)| start),
                 filters.captured_between_unix_ms.map(|(_, end)| end),
+                tag_ids_delimited,
+                tag_ids_count,
+                filters.note_only,
+                note_query,
+                filters.links_only,
+                encode_pasted_state(filters.pasted_state),
                 i64::from(cursor.is_pinned),
                 cursor.last_used_at_unix_ms,
                 cursor.captured_at_unix_ms,
@@ -692,6 +926,7 @@ impl ClipboardHistory {
     ) -> Result<ClipboardHistoryPage, ClipboardHistoryError> {
         let total = self.filtered_total(
             query,
+            "",
             kind,
             favorite_only,
             source_category_id,
@@ -746,6 +981,7 @@ impl ClipboardHistory {
     ) -> Result<Vec<ClipboardItem>, ClipboardHistoryError> {
         self.select_items(
             query,
+            "",
             kind,
             favorite_only,
             source_category_id,
@@ -770,6 +1006,7 @@ impl ClipboardHistory {
     ) -> Result<Vec<ClipboardItem>, ClipboardHistoryError> {
         self.select_items_after(
             query,
+            "",
             kind,
             favorite_only,
             source_category_id,
@@ -889,6 +1126,7 @@ mod summary_seam_tests {
         let filters = ClipboardHistoryFilter {
             source_process: Some("Excel.exe".into()),
             captured_between_unix_ms: Some((20, 30)),
+            ..Default::default()
         };
         let page = |offset, cursor, total| {
             history
@@ -1286,5 +1524,205 @@ mod summary_seam_tests {
             .expect("extended scope matches process metadata");
         assert_eq!(by_source_in_extended.total, 1);
         assert_eq!(by_source_in_extended.items[0].item.id, file_item.id);
+        assert!(by_source_in_extended.items[0].search_match.is_none());
+    }
+
+    #[test]
+    fn summary_search_projects_tail_snippet_and_highlight_ranges() {
+        let directory = tempfile::tempdir().expect("history directory");
+        let mut history =
+            ClipboardHistory::open(directory.path().join("history.db")).expect("history");
+        let long_body = format!(
+            "{}\n日志片段: 查找TargetToken关键词位于末尾 {}",
+            "填充内容".repeat(300),
+            "后缀".repeat(200)
+        );
+        let item = match history
+            .capture(super::super::TextCapture {
+                text: long_body,
+                native_formats: Vec::new(),
+                source: CaptureSource {
+                    window_handle: 1,
+                    process_id: 2,
+                    process_name: "EditorApp.exe".into(),
+                    process_icon_path: String::new(),
+                    window_title: "Notes".into(),
+                },
+                captured_at_unix_ms: 200,
+            })
+            .expect("capture long text")
+        {
+            CaptureOutcome::Inserted(item) => item,
+            other => panic!("expected inserted item: {other:?}"),
+        };
+
+        let empty_page = history
+            .summary_category_page_with_total(
+                "",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("unfiltered summary");
+        assert!(empty_page.items[0].search_match.is_none());
+
+        let matched_page = history
+            .summary_category_page_with_total(
+                "targettoken",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("search summary");
+        assert_eq!(matched_page.total, 1);
+        assert_eq!(matched_page.items[0].item.id, item.id);
+        let snippet = matched_page.items[0]
+            .search_match
+            .as_ref()
+            .expect("search snippet should be projected for tail hit");
+        assert!(snippet.snippet.starts_with('…'));
+        assert!(snippet.snippet.chars().count() <= crate::SEARCH_SNIPPET_MAX_CHARS);
+        assert_eq!(snippet.highlight_ranges.len(), 1);
+        assert_eq!(
+            &snippet.snippet[snippet.highlight_ranges[0].clone()],
+            "TargetToken"
+        );
+
+        let metadata_hit = history
+            .summary_category_page_with_total(
+                "EditorApp",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Extended,
+                0,
+                10,
+                None,
+            )
+            .expect("metadata extended search");
+        assert_eq!(metadata_hit.total, 1);
+        assert!(metadata_hit.items[0].search_match.is_none());
+    }
+
+    #[test]
+    fn orthogonal_kind_link_pasted_filters_reorder_and_manual_favorite_work() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut history =
+            ClipboardHistory::open(directory.path().join("history.db")).expect("open history");
+        let source = CaptureSource {
+            window_handle: 1,
+            process_id: 2,
+            process_name: "Browser.exe".into(),
+            process_icon_path: String::new(),
+            window_title: "Web".into(),
+        };
+        let plain = match history
+            .capture(TextCapture {
+                text: "plain note".into(),
+                native_formats: Vec::new(),
+                source: source.clone(),
+                captured_at_unix_ms: 100,
+            })
+            .expect("capture plain")
+        {
+            CaptureOutcome::Inserted(i) => i,
+            other => panic!("unexpected {other:?}"),
+        };
+        let link = match history
+            .capture(TextCapture {
+                text: "check https://example.com/docs".into(),
+                native_formats: Vec::new(),
+                source: source.clone(),
+                captured_at_unix_ms: 200,
+            })
+            .expect("capture link")
+        {
+            CaptureOutcome::Inserted(i) => i,
+            other => panic!("unexpected {other:?}"),
+        };
+        let fav = history
+            .create_manual_favorite("saved snippet", "quick ref", 300)
+            .expect("manual favorite");
+        assert!(fav.is_favorite);
+
+        history.mark_used(link.id, 400).expect("mark used");
+
+        let link_filter = ClipboardHistoryFilter {
+            links_only: true,
+            ..Default::default()
+        };
+        let link_page = history
+            .filtered_summary_page(
+                "",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+                None,
+                &link_filter,
+            )
+            .expect("link page");
+        assert_eq!(link_page.total, 1);
+        assert_eq!(link_page.items[0].item.id, link.id);
+        assert_eq!(link_page.items[0].use_count, 1);
+
+        let pasted_filter = ClipboardHistoryFilter {
+            pasted_state: Some(true),
+            ..Default::default()
+        };
+        let pasted_page = history
+            .filtered_summary_page(
+                "",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+                None,
+                &pasted_filter,
+            )
+            .expect("pasted page");
+        assert_eq!(pasted_page.total, 1);
+        assert_eq!(pasted_page.items[0].item.id, link.id);
+
+        let unpasted_filter = ClipboardHistoryFilter {
+            pasted_state: Some(false),
+            ..Default::default()
+        };
+        let unpasted_page = history
+            .filtered_summary_page(
+                "",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+                None,
+                &unpasted_filter,
+            )
+            .expect("unpasted page");
+        assert_eq!(unpasted_page.total, 2);
+
+        // Reorder plain (bottom) to top (link's position) within unpinned partition.
+        assert!(history.reorder_item(plain.id, link.id).expect("reorder up"));
+        let after = history
+            .summary_category_page_with_total(
+                "",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("after reorder");
+        let ids: Vec<i64> = after.items.iter().map(|s| s.item.id).collect();
+        assert_eq!(ids, vec![plain.id, link.id, fav.id]);
+
+        // Cross-partition reorder (pinned vs unpinned) is rejected.
+        history.set_pinned(plain.id, true).expect("pin plain");
+        assert!(!history.reorder_item(plain.id, fav.id).expect("reject cross partition"));
     }
 }

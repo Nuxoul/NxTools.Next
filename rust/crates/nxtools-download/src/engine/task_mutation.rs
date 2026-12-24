@@ -177,6 +177,19 @@ impl DownloadEngine {
         let outcome = self.move_task_directory_inner(task_id, target_directory, correlation_id);
         match outcome {
             Ok(summary) => {
+                if summary.reschedule_after_move
+                    && let Ok(queue_id) = self.inner.store.queue_id_for_task(task_id)
+                    && let Err(error) = self.schedule_queue(&queue_id, correlation_id)
+                {
+                    warn!(
+                        event = "download.task.move_directory.reschedule_deferred",
+                        %correlation_id,
+                        task_id = %task_id.as_uuid(),
+                        queue_id,
+                        error = %error,
+                        "moved space-waiting task remains eligible for queue refill"
+                    );
+                }
                 info!(
                     event = "download.task.move_directory.completed",
                     %correlation_id,
@@ -238,6 +251,7 @@ impl DownloadEngine {
                 same_directory: true,
                 migrated_temp_file: false,
                 cross_device: false,
+                reschedule_after_move: false,
             });
         }
 
@@ -250,6 +264,7 @@ impl DownloadEngine {
                 same_directory: true,
                 migrated_temp_file: false,
                 cross_device: false,
+                reschedule_after_move: false,
             });
         }
 
@@ -290,6 +305,7 @@ impl DownloadEngine {
                 }
                 match std::fs::rename(old_temp, new_temp) {
                     Ok(()) => {
+                        let was_waiting_for_space = state.waiting_for_space_bytes.is_some();
                         let mut committed = state.clone();
                         apply_moved_directory(&mut committed, &target_directory);
                         if let Err(error) = self.inner.persist(&mut committed) {
@@ -304,6 +320,7 @@ impl DownloadEngine {
                             same_directory: false,
                             migrated_temp_file: true,
                             cross_device: false,
+                            reschedule_after_move: was_waiting_for_space,
                         });
                     }
                     Err(error) if is_cross_device_error(&error) => {
@@ -312,6 +329,7 @@ impl DownloadEngine {
                     Err(error) => return Err(error.into()),
                 }
             } else {
+                let was_waiting_for_space = state.waiting_for_space_bytes.is_some();
                 let mut committed = state.clone();
                 apply_moved_directory(&mut committed, &target_directory);
                 self.inner.persist(&mut committed)?;
@@ -323,6 +341,7 @@ impl DownloadEngine {
                     same_directory: false,
                     migrated_temp_file: false,
                     cross_device: false,
+                    reschedule_after_move: was_waiting_for_space,
                 });
             }
         };
@@ -368,6 +387,7 @@ impl DownloadEngine {
                         status,
                     });
                 }
+                let was_waiting_for_space = state.waiting_for_space_bytes.is_some();
                 let mut committed = state.clone();
                 apply_moved_directory(&mut committed, &target_directory);
                 if let Err(error) = self.inner.persist(&mut committed) {
@@ -376,7 +396,7 @@ impl DownloadEngine {
                     return Err(error);
                 }
                 *state = committed;
-                Box::new(state.task.clone())
+                (Box::new(state.task.clone()), was_waiting_for_space)
             };
 
             if let Err(error) = remove_path_if_exists(&old_temp) {
@@ -389,12 +409,13 @@ impl DownloadEngine {
                 );
             }
             self.inner.emit(DownloadEvent::TaskChanged {
-                task: committed_task,
+                task: committed_task.0,
             });
             return Ok(MoveDirectorySummary {
                 same_directory: false,
                 migrated_temp_file: true,
                 cross_device: true,
+                reschedule_after_move: committed_task.1,
             });
         }
 
@@ -402,6 +423,7 @@ impl DownloadEngine {
             same_directory: false,
             migrated_temp_file: false,
             cross_device: false,
+            reschedule_after_move: false,
         })
     }
 
@@ -502,9 +524,11 @@ struct MoveDirectorySummary {
     same_directory: bool,
     migrated_temp_file: bool,
     cross_device: bool,
+    reschedule_after_move: bool,
 }
 
 fn apply_moved_directory(state: &mut EngineTaskState, target_directory: &Path) {
+    state.waiting_for_space_bytes = None;
     state
         .task
         .set_save_directory(target_directory.to_path_buf(), true, now_unix_ms());

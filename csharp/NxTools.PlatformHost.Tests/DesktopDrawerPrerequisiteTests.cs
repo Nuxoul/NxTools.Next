@@ -136,17 +136,23 @@ internal static class DesktopDrawerPrerequisiteTests
         await using var session = new DesktopManagementSession((uint)Environment.ProcessId, moves, log);
 
         // 1. Combined move+resize+HWND_TOPMOST drops Z-order, but dedicated pure Z-order HWND_TOPMOST succeeds.
-        using (var drawer = new OwnedWindow(exStyle: 0x08000080))
+        using (var drawer = new OwnedWindow(exStyle: 0x08000088))
         {
-            _ = ShowWindow(drawer.Handle, 4);
+            var collapsed = await session.Dispatch(Command(Data(drawer.Handle.ToInt64(), new(120, 120, 152, 240)))).WaitAsync(Deadline);
+            Check(collapsed.Success && (GetWindowLongPtrW(drawer.Handle, -20).ToInt64() & 0x00000008L) == 0,
+                "Recovery must start from the collapsed bottom placement.");
             drawer.BlockCombinedTopmost = true;
             var target = new DesktopRect(120, 120, 520, 440);
             var recovered = await session.Dispatch(Command(Data(drawer.Handle.ToInt64(), target, topmost: true))).WaitAsync(Deadline);
             Check(recovered.Success, "Expanded bounds apply did not recover topmost via dedicated Z-order pass: " + recovered.Error);
             var reply = JsonSerializer.Deserialize<DesktopClientBoundsReply>(recovered.Data!, JsonDefaults.Options)!;
             Check(reply.ActualBounds == target, "Recovered apply returned mismatched client bounds.");
+            Check(drawer.ReceivedZOrderRetry, "Expanded placement did not retry Z-order separately.");
             Check((GetWindowLongPtrW(drawer.Handle, -20).ToInt64() & 0x00000008L) != 0,
                 "Dedicated Z-order retry did not acquire WS_EX_TOPMOST.");
+            _ = ShowWindow(drawer.Handle, 4);
+            Check((GetWindowLongPtrW(drawer.Handle, -20).ToInt64() & 0x00000008L) != 0,
+                "Passive reveal must retain the recovered topmost style.");
         }
 
         // 2. When Windows persistently blocks WS_EX_TOPMOST on an expanded drawer whose client bounds match,
@@ -265,7 +271,8 @@ internal static class DesktopDrawerPrerequisiteTests
         await using var session = new DesktopManagementSession((uint)Environment.ProcessId, moves, NullPlatformLog.Instance);
         drawer.Block = true;
         drawer.ShowOnApply = true;
-        var command = Command(Data(drawer.Handle.ToInt64(), new(-350, -150, -120, -110)));
+        var target = new DesktopRect(120, 120, 520, 440);
+        var command = Command(Data(drawer.Handle.ToInt64(), target));
         var apply = session.Dispatch(command);
         try
         {
@@ -276,7 +283,10 @@ internal static class DesktopDrawerPrerequisiteTests
             Check(await session.Dispatch(command) is { Success: false, Error: "desktop_management_session_retired" },
                 "Retired session accepted another apply.");
             drawer.Release.TrySetResult();
-            Check((await apply.WaitAsync(Deadline)).Success, "Delayed native apply did not complete.");
+            var result = await apply.WaitAsync(Deadline);
+            var reply = result.Data is null ? null : JsonSerializer.Deserialize<DesktopClientBoundsReply>(result.Data, JsonDefaults.Options);
+            Check(result.Success && reply is { Visible: true } && reply.ActualBounds == target,
+                $"Delayed native apply: {result.Error}, native={result.NativeErrorCode}, visible={reply?.Visible}, client={reply?.ActualBounds}, outer={reply?.OuterBounds}, dpi={reply?.Dpi}.");
             await draining.WaitAsync(Deadline);
             Check(!IsWindowVisible(drawer.Handle) && IsWindowVisible(unrelated.Handle) && GetForegroundWindow() == foreground,
                 "A late native application escaped the final disconnect hide.");
@@ -396,6 +406,7 @@ internal static class DesktopDrawerPrerequisiteTests
         internal bool ClampWidth;
         internal bool ShowOnApply;
         internal bool BlockCombinedTopmost;
+        internal bool ReceivedZOrderRetry;
         internal bool BlockAllTopmost;
         internal bool BlockStripTopmost;
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -419,15 +430,26 @@ internal static class DesktopDrawerPrerequisiteTests
         {
             if (message.Msg == 0x46)
             {
-                if (Block) { Block = false; Entered.TrySetResult(); Release.Task.WaitAsync(Deadline).GetAwaiter().GetResult(); }
                 var position = Marshal.PtrToStructure<WindowPosition>(message.LParam);
-                if (ShowOnApply) { ShowOnApply = false; position.Flags |= 0x0040; Marshal.StructureToPtr(position, message.LParam, false); }
-                inset = position.X < 0 ? 17 : 9;
+                // Only the bounds service's move/size pass owns the barrier, not a show or Z-order message.
+                if ((position.Flags & 0x0023u) == 0x0020u) // SWP_FRAMECHANGED without NOSIZE or NOMOVE
+                {
+                    if (Block) { Block = false; Entered.TrySetResult(); Release.Task.WaitAsync(Deadline).GetAwaiter().GetResult(); }
+                    if (ShowOnApply) { ShowOnApply = false; position.Flags |= 0x0040; Marshal.StructureToPtr(position, message.LParam, false); }
+                    inset = position.X < 0 ? 17 : 9;
+                }
                 if (ClampWidth) { position.Width = 180; Marshal.StructureToPtr(position, message.LParam, false); }
                 var isPureZOrder = (position.Flags & 0x0003u) == 0x0003u; // SWP_NOSIZE | SWP_NOMOVE
-                if ((BlockAllTopmost && (position.Flags & 0x0004u) == 0) ||
-                    (BlockCombinedTopmost && !isPureZOrder && (position.Flags & 0x0004u) == 0) ||
-                    (BlockStripTopmost && (position.Flags & 0x0004u) == 0))
+                if (BlockCombinedTopmost && (position.Flags & 0x0004u) == 0)
+                {
+                    if (isPureZOrder) ReceivedZOrderRetry = true;
+                    else
+                    {
+                        position.After = new nint(1); // Keep the collapsed HWND_BOTTOM placement.
+                        Marshal.StructureToPtr(position, message.LParam, false);
+                    }
+                }
+                if ((BlockAllTopmost || BlockStripTopmost) && (position.Flags & 0x0004u) == 0)
                 {
                     position.Flags |= 0x0004u; // SWP_NOZORDER
                     Marshal.StructureToPtr(position, message.LParam, false);

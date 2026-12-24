@@ -33,6 +33,9 @@ internal sealed partial class WindowsPlatformAdapter
 
         public PasteShortcutResult SendPasteShortcut() => NativeMethods.SendPasteShortcut();
 
+        public PasteShortcutResult SendPasteShortcut(ClipboardPasteKey pasteKey) =>
+            NativeMethods.SendPasteShortcut(pasteKey);
+
         public PostPasteResult PostPaste(long targetWindowHandle) =>
             NativeMethods.PostPaste(new IntPtr(targetWindowHandle));
 

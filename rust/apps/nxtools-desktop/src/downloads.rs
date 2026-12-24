@@ -30,7 +30,6 @@ use nxtools_core::{
     DownloadTaskbarProgressMode, DownloadTaskbarProgressOverlaySettings, MIN_ARIA2_RPC_PORT,
     NetworkProxyMode, generate_aria2_rpc_secret,
 };
-use nxtools_download_ipc::{Aria2RpcRuntimeStatus, Aria2RpcServerHandle};
 use nxtools_download::{
     BrowserBlob, BrowserDownloadDialogRequest, BrowserDownloadDialogSource, BrowserHandoffState,
     DOWNLOAD_COMMAND_PROTOCOL_VERSION, DownloadBatchAction, DownloadCommand,
@@ -45,6 +44,7 @@ use nxtools_download::{
 };
 #[cfg(test)]
 use nxtools_download::{DownloadCertificatePolicy, FfmpegInstallSource};
+use nxtools_download_ipc::{Aria2RpcRuntimeStatus, Aria2RpcServerHandle};
 use nxtools_ipc::{PlatformBridge, PlatformBridgeError, PlatformNotification};
 use nxtools_protocol::{
     ActivateWindowCommand, BeginFileDragCommand, EnsureBrowserNativeMessagingCommand,
@@ -117,6 +117,13 @@ pub(crate) fn protocol_restart_summary(
 pub(crate) mod archive_handoff;
 mod artifact_actions;
 mod batch;
+mod batch_export;
+#[cfg(test)]
+pub(crate) use batch_export::collect_task_source_urls;
+#[cfg(test)]
+mod batch_import_export_tests;
+mod batch_import_view;
+mod batch_submission;
 #[cfg(test)]
 mod batch_tests;
 mod browser_handoff_impl;
@@ -495,6 +502,17 @@ fn submit_presentation_plan(
     }
 }
 
+pub(crate) fn tasks_in_request_order<'a>(
+    tasks: &'a [DownloadEngineTask],
+    ids: &[DownloadTaskId],
+) -> Vec<&'a DownloadEngineTask> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let index: HashMap<_, _> = tasks.iter().map(|task| (task.task.id(), task)).collect();
+    ids.iter().filter_map(|id| index.get(id).copied()).collect()
+}
+
 fn should_open_admitted_progress_window(
     known_to_desktop: bool,
     awaiting_delayed_progress: bool,
@@ -554,6 +572,7 @@ fn merge_confirmed_download_request(
     confirmed.category_id = current.category_id;
     confirmed.category_name = current.category_name;
     confirmed.duplicate_strategy = current.duplicate_strategy;
+    confirmed.route_override = current.route_override;
     Some(confirmed)
 }
 
@@ -737,7 +756,8 @@ pub(crate) struct DownloadApplication {
     new_download_window: Option<AnyWindowHandle>,
     #[cfg(test)]
     new_download_view: Option<Entity<NewDownloadView>>,
-    queued_browser_dialogs: std::collections::VecDeque<browser_handoff_impl::QueuedBrowserDownloadDialog>,
+    queued_browser_dialogs:
+        std::collections::VecDeque<browser_handoff_impl::QueuedBrowserDownloadDialog>,
     pending_new_download_handoff: Option<browser_handoff_impl::PendingNewDownloadHandoff>,
     pending_new_download_clipboard: Option<clipboard_prefill::PendingDownloadClipboard>,
     active_url_refresh: Option<paused_url::ActiveUrlRefreshTarget>,
@@ -750,6 +770,12 @@ pub(crate) struct DownloadApplication {
     settings_window: Option<AnyWindowHandle>,
     #[cfg(test)]
     settings_view: Option<Entity<DownloadSettingsView>>,
+    batch_import_window: Option<AnyWindowHandle>,
+    batch_import_view: Option<gpui_kit::WeakEntity<batch_import_view::BatchImportDialogView>>,
+    active_batch_import: Option<batch_submission::ActiveBatchImport>,
+    pending_batch_import_file_picker: Option<batch_import_view::PendingBatchImportFilePicker>,
+    pending_batch_import_dir_picker: Option<batch_import_view::PendingBatchImportDirPicker>,
+    pending_links_export: Option<batch_export::PendingLinksExport>,
     taskbar_overlay_window: Option<AnyWindowHandle>,
     taskbar_overlay_native_window_handle: i64,
     taskbar_overlay_material_ready: bool,
@@ -802,6 +828,7 @@ pub(crate) struct DownloadApplication {
     last_event_sequence: u64,
     _event_task: Task<()>,
     _browser_dialog_task: Task<()>,
+    _archive_verify_task: Task<()>,
 }
 
 impl Drop for DownloadApplication {
@@ -940,6 +967,20 @@ impl DownloadApplication {
                 });
             }
         });
+        let (archive_verify_tx, archive_verify_rx) =
+            archive_handoff::WorkerArchiveVerifier::channel();
+        if let Err(error) = engine.set_archive_verifier(std::sync::Arc::new(
+            archive_handoff::WorkerArchiveVerifier::new(archive_verify_tx),
+        )) {
+            warn!(%error, "could not attach the worker archive verifier to download engine");
+        }
+        let archive_verify_task = cx.spawn(async move |_, cx| {
+            while let Ok(request) = archive_verify_rx.recv().await {
+                cx.update(|cx| {
+                    archive_handoff::dispatch_worker_archive_verify(request, cx);
+                });
+            }
+        });
         let completion_actions = engine
             .completion_snapshot()
             .map(|snapshot| CompletionActionCoordinator::from_snapshot(&snapshot))
@@ -1022,6 +1063,12 @@ impl DownloadApplication {
             settings_window: None,
             #[cfg(test)]
             settings_view: None,
+            batch_import_window: None,
+            batch_import_view: None,
+            active_batch_import: None,
+            pending_batch_import_file_picker: None,
+            pending_batch_import_dir_picker: None,
+            pending_links_export: None,
             taskbar_overlay_window: None,
             taskbar_overlay_native_window_handle: 0,
             taskbar_overlay_material_ready: false,
@@ -1074,6 +1121,7 @@ impl DownloadApplication {
             last_event_sequence: event_sequence,
             _event_task: event_task,
             _browser_dialog_task: browser_dialog_task,
+            _archive_verify_task: archive_verify_task,
         };
         if !application.tasks.is_empty() && application.should_keep_taskbar_overlay_open() {
             let entity = cx.entity().downgrade();
@@ -1394,6 +1442,7 @@ impl DownloadApplication {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(self.default_connection_limit()),
             speed_limit_bytes_per_second: None,
             expected_total_bytes,
@@ -1710,39 +1759,101 @@ impl DownloadApplication {
     /// Copies the source URLs of the given tasks to the clipboard (one per
     /// line) through the platform paste channel with paste disabled.
     pub(crate) fn copy_task_urls(&mut self, task_ids: &[DownloadTaskId], cx: &mut Context<Self>) {
-        let mut urls = Vec::new();
-        for task_id in task_ids {
-            if let Some(task) = self.task(*task_id) {
-                urls.push(task.task.request().source_url.clone());
-            }
-        }
-        if urls.is_empty() {
+        self.copy_selected_task_urls(task_ids, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_queue_completion_intention(
+        &self,
+    ) -> nxtools_download::DownloadCompletionIntention {
+        self.engine
+            .completion_snapshot()
+            .ok()
+            .and_then(|snapshot| {
+                snapshot
+                    .queues
+                    .into_iter()
+                    .find(|queue| queue.id == "default")
+                    .map(|queue| queue.completion_intention)
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_default_queue_completion_action(
+        &mut self,
+        action: Option<nxtools_download::DownloadCompletionAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let baseline = self.default_queue_completion_intention();
+        let mut next = baseline;
+        next.action = action;
+        if next == baseline {
             return;
         }
-        let payload = urls.join(
-            "
-",
+        let correlation_id = uuid::Uuid::new_v4();
+        let started_at = Instant::now();
+        let outcome = self.execute_correlated(
+            DownloadCommand::Queue {
+                action: DownloadQueueAction::SetCompletionIntention {
+                    queue_id: "default".into(),
+                    intention: next,
+                    baseline: Some(baseline),
+                },
+            },
+            correlation_id,
         );
-        match self
-            .platform
-            .send_command(PlatformCommand::PasteText(PasteTextCommand {
-                text: payload,
-                paste_after_write: false,
-                target_window_handle: 0,
-                target_focus_window_handle: 0,
-            })) {
-            Ok(_) => {
+        match outcome {
+            DownloadCommandOutcome::QueueChanged { queue } => {
+                self.refresh(cx);
+                let saved = queue.completion_intention;
+                let elapsed_ms = started_at.elapsed().as_millis();
+                if saved.action == Some(nxtools_download::DownloadCompletionAction::ExitApplication)
+                    && baseline.action
+                        != Some(nxtools_download::DownloadCompletionAction::ExitApplication)
+                {
+                    info!(
+                        event = "download.completion.exit_armed",
+                        %correlation_id,
+                        queue_id = "default",
+                        open_directory = saved.open_directory,
+                        elapsed_ms,
+                        "auto-exit on default queue completion armed"
+                    );
+                } else if baseline.action
+                    == Some(nxtools_download::DownloadCompletionAction::ExitApplication)
+                    && saved.action
+                        != Some(nxtools_download::DownloadCompletionAction::ExitApplication)
+                {
+                    info!(
+                        event = "download.completion.exit_cancelled",
+                        %correlation_id,
+                        queue_id = "default",
+                        next_action = ?saved.action,
+                        elapsed_ms,
+                        "auto-exit on default queue completion cancelled"
+                    );
+                }
+            }
+            DownloadCommandOutcome::Rejected { fault } => {
                 self.notifications.update(cx, |notifications, cx| {
-                    notifications.show_success(
-                        format!("download-urls-copied-{}", uuid::Uuid::new_v4()),
-                        "链接已复制",
-                        format!("已复制 {} 条下载链接", urls.len()),
+                    notifications.show_error(
+                        format!("download-queue-completion-{correlation_id}"),
+                        "未能保存队列完成动作",
+                        fault.message,
                         cx,
                     );
                 });
             }
-            Err(error) => {
-                warn!(event = "download.urls.copy_failed", %error, "could not copy download urls");
+            _ => {
+                self.notifications.update(cx, |notifications, cx| {
+                    notifications.show_error(
+                        format!("download-queue-completion-{correlation_id}"),
+                        "未能保存队列完成动作",
+                        "下载引擎未确认队列完成动作",
+                        cx,
+                    );
+                });
             }
         }
     }
@@ -1866,7 +1977,10 @@ impl DownloadApplication {
                 use_custom_context_menu: true,
             },
         );
-        match self.platform.send_command_correlated(command, correlation_id) {
+        match self
+            .platform
+            .send_command_correlated(command, correlation_id)
+        {
             Ok(_) => {
                 self.last_synced_tray_download_state = Some(next);
             }
@@ -1975,7 +2089,9 @@ impl DownloadApplication {
                 );
                 self.sync_tray_download_menu_state(cx);
                 let message = match next {
-                    Some(limit) => format!("全局下载限速已开启（{}/s）", format_download_size(limit)),
+                    Some(limit) => {
+                        format!("全局下载限速已开启（{}/s）", format_download_size(limit))
+                    }
                     None => "全局下载限速已关闭".into(),
                 };
                 self.notifications.update(cx, |notifications, cx| {
@@ -3539,7 +3655,10 @@ impl DownloadApplication {
         }
         if aria2_rpc_changed
             || (self.config.download.aria2_rpc.enabled
-                && !matches!(self.aria2_rpc_status, Aria2RpcRuntimeStatus::Listening { .. }))
+                && !matches!(
+                    self.aria2_rpc_status,
+                    Aria2RpcRuntimeStatus::Listening { .. }
+                ))
         {
             self.sync_aria2_rpc(cx);
         }
@@ -3823,6 +3942,9 @@ impl DownloadApplication {
                 );
             }
             self.pending_extension_export = None;
+            self.pending_batch_import_file_picker = None;
+            self.pending_batch_import_dir_picker = None;
+            self.pending_links_export = None;
             self.pending_ffmpeg_operations.clear();
             self.completion_feedback_commands.clear();
             self.disconnect_completion_action(cx);
@@ -4021,6 +4143,15 @@ impl DownloadApplication {
         if self.handle_browser_extension_export_result(correlation_id, &result, cx) {
             return;
         }
+        if self.handle_batch_import_file_picker_result(correlation_id, &result, cx) {
+            return;
+        }
+        if self.handle_batch_import_dir_picker_result(correlation_id, &result, cx) {
+            return;
+        }
+        if self.handle_links_export_picker_result(correlation_id, &result, cx) {
+            return;
+        }
         if let Some(pending) = self.pending_ffmpeg_operations.remove(&correlation_id) {
             if !result.success {
                 let reason = result
@@ -4202,9 +4333,13 @@ impl DownloadApplication {
             {
                 self.task_icons.remove(&task_id);
             }
-            if let Some(path) = self.task_icon_resources.get(&resource_key) {
-                self.task_icons.insert(task_id, path.clone());
-                continue;
+            if let Some(path) = self.task_icon_resources.get(&resource_key).cloned() {
+                if shell_icon_path_is_renderable(&path) {
+                    self.task_icons.insert(task_id, path);
+                    continue;
+                }
+                self.task_icon_resources.remove(&resource_key);
+                self.task_icons.remove(&task_id);
             }
             if let Some(command_id) = self.pending_task_icon_resources.get(&resource_key).copied() {
                 if let Some(pending) = self.pending_task_icons.get_mut(&command_id) {
@@ -4472,6 +4607,15 @@ impl DownloadApplication {
             if sequence_gap {
                 self.refresh_snapshot(false, cx);
             }
+            return;
+        }
+        // Consume the sequence now; the batch terminal refresh projects admissions together.
+        if !sequence_gap
+            && self
+                .active_batch_import
+                .as_mut()
+                .is_some_and(|batch| batch.owns_event(&envelope.event))
+        {
             return;
         }
         let progress_event = matches!(&envelope.event, DownloadEvent::TaskProgress { .. });

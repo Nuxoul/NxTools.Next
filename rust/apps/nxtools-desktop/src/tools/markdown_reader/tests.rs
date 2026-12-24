@@ -367,19 +367,51 @@ fn markdown_reader_install_layout_keeps_chapters_beside_centered_prose_without_l
     let article = surface
         .debug_bounds("markdown-prose-viewport")
         .expect("actual article column");
+    let scroll_surface = surface
+        .debug_bounds("markdown-prose-scroll-surface")
+        .expect("prose scroll container anchored to right edge");
     assert!(
         (article.center().x - px(1280.)).abs() <= px(1.),
         "collapsed outline must not push the article off center: {article:?}"
     );
     assert_eq!(article.size.width, px(880.));
+    assert!(
+        scroll_surface.right() >= px(2559.) && scroll_surface.right() - article.right() >= px(800.),
+        "right scrollbar must sit at pane edge away from body text: scroll={scroll_surface:?} article={article:?}"
+    );
     let rail = surface
         .debug_bounds("markdown-outline-rail")
         .expect("collapsed outline by default");
     assert!(
-        article.left() - rail.right() < px(100.),
-        "not a screen-edge rail"
+        article.left() - rail.right() < px(100.) && article.left() - rail.right() >= px(40.),
+        "rail sits near article with comfortable breathing room: rail={rail:?} article={article:?}"
     );
     assert!(surface.debug_bounds("markdown-outline-pinned").is_none());
+    // Pinning the TOC must preserve >= 24 DIP separation from the body text.
+    surface.update(|_, cx| {
+        reader.update(cx, |reader, cx| {
+            reader.outline_visible = true;
+            cx.notify();
+        });
+    });
+    surface.refresh().expect("render pinned outline");
+    let pinned = surface
+        .debug_bounds("markdown-outline-pinned")
+        .expect("pinned outline");
+    let pinned_article = surface
+        .debug_bounds("markdown-prose-viewport")
+        .expect("article beside pinned outline");
+    assert!(
+        pinned_article.left() - pinned.right() >= px(24.),
+        "pinned TOC must keep clear space from body text: pinned={pinned:?} article={pinned_article:?}"
+    );
+    surface.update(|_, cx| {
+        reader.update(cx, |reader, cx| {
+            reader.outline_visible = false;
+            cx.notify();
+        });
+    });
+    surface.refresh().expect("restore collapsed outline");
     assert!(surface.debug_bounds("markdown-source-gutter").is_none());
     let caption = surface
         .debug_bounds("markdown-reader-caption")
@@ -964,7 +996,11 @@ fn markdown_reader_find_case_insensitive_in_code_mode_and_conflict_resolution_ac
     let (first_range, second_range) = surface.read(|cx| {
         let r = reader.read(cx);
         let find = r.find.as_ref().expect("code mode find matches");
-        assert_eq!(find.ranges.len(), 2, "case-insensitive finds Alpha and ALPHA");
+        assert_eq!(
+            find.ranges.len(),
+            2,
+            "case-insensitive finds Alpha and ALPHA"
+        );
         assert_eq!(&find.text.as_str()[find.ranges[0].clone()], "Alpha");
         assert_eq!(&find.text.as_str()[find.ranges[1].clone()], "ALPHA");
         let editor = r
@@ -1029,7 +1065,11 @@ fn markdown_reader_find_case_insensitive_in_code_mode_and_conflict_resolution_ac
         "conflict action bar must appear on dirty external modification"
     );
     assert!(surface.debug_bounds("markdown-conflict-reload").is_some());
-    assert!(surface.debug_bounds("markdown-conflict-overwrite").is_some());
+    assert!(
+        surface
+            .debug_bounds("markdown-conflict-overwrite")
+            .is_some()
+    );
     assert!(surface.debug_bounds("markdown-conflict-save-as").is_some());
 
     // 3. Test "另存为…" via save_as_tab preserves external file and saves draft to new file.

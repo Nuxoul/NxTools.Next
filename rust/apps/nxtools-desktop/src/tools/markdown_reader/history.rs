@@ -117,7 +117,8 @@ impl Store {
                 to_delete
             };
             for victim_id in victims {
-                evicted_global += tx.execute("DELETE FROM markdown_version WHERE id=?1", [victim_id])?;
+                evicted_global +=
+                    tx.execute("DELETE FROM markdown_version WHERE id=?1", [victim_id])?;
             }
         }
         tx.commit()?;
@@ -477,6 +478,7 @@ impl Reader {
                         });
                         tab.outline.update(cx, |tree, cx| tree.set_items(outline_items(&restored.headings), cx));
                         tab.watch_stamp = restored.stamp;
+                        tab.media = media::Media::new(restored.images.clone());
                         tab.document = restored;
                         tab.external_conflict = false;
                         tab.problem = None;

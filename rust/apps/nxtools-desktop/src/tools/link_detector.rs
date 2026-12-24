@@ -35,8 +35,7 @@ const MAX_CANDIDATES: usize = 128;
 const UNC_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
 const MAX_INFLIGHT_UNC_PROBES: usize = 4;
 
-static INFLIGHT_UNC_PROBES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static INFLIGHT_UNC_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Copy)]
 enum TargetSource {
@@ -582,11 +581,11 @@ fn parse_http_url(candidate: &str) -> Option<url::Url> {
 const KNOWN_TLDS: &[&str] = &[
     "com", "net", "org", "io", "dev", "app", "cn", "me", "tv", "cc", "xyz", "info", "ai", "rs",
     "co", "so", "gg", "sh", "edu", "gov", "jp", "uk", "de", "fr", "ca", "au", "kr", "hk", "tw",
-    "sg", "in", "ru", "nl", "se", "ch", "it", "es", "br", "top", "cloud", "tech", "site",
-    "online", "store", "shop", "pro", "pub", "run", "one", "vip", "fun", "art", "blog", "news",
-    "wiki", "live", "page", "link", "tools", "codes", "space", "world", "today", "works",
-    "studio", "design", "digital", "network", "systems", "software", "finance", "im", "to", "ly",
-    "fm", "is", "ac", "id", "be", "cz", "eu", "us", "biz", "name", "mobi", "asia", "club", "icu",
+    "sg", "in", "ru", "nl", "se", "ch", "it", "es", "br", "top", "cloud", "tech", "site", "online",
+    "store", "shop", "pro", "pub", "run", "one", "vip", "fun", "art", "blog", "news", "wiki",
+    "live", "page", "link", "tools", "codes", "space", "world", "today", "works", "studio",
+    "design", "digital", "network", "systems", "software", "finance", "im", "to", "ly", "fm", "is",
+    "ac", "id", "be", "cz", "eu", "us", "biz", "name", "mobi", "asia", "club", "icu",
 ];
 
 const BARE_RS_SOURCE_STEMS: &[&str] = &[
@@ -778,9 +777,9 @@ const BARE_RS_SOURCE_STEMS: &[&str] = &[
 const BARE_CC_SOURCE_STEMS: &[&str] = &[
     "main", "lib", "mod", "test", "tests", "foo", "bar", "baz", "util", "utils", "app", "core",
     "base", "client", "server", "parser", "lexer", "helper", "common", "init", "config", "types",
-    "error", "engine", "worker", "handler", "impl", "hello", "bench", "driver", "module",
-    "plugin", "node", "graph", "tree", "list", "map", "set", "hash", "sort", "math", "io", "net",
-    "fs", "os", "sys", "win", "linux", "unix",
+    "error", "engine", "worker", "handler", "impl", "hello", "bench", "driver", "module", "plugin",
+    "node", "graph", "tree", "list", "map", "set", "hash", "sort", "math", "io", "net", "fs", "os",
+    "sys", "win", "linux", "unix",
 ];
 
 const BARE_SH_SCRIPT_STEMS: &[&str] = &[

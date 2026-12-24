@@ -6,6 +6,8 @@ Current framework lookup follows [Kit0.10.0/defaultpre0.3.12](gpui-kit-0100.md):
 
 Additional references inspected2026-10-19: [ClipKeep and TieZ source index](clipboard-clipkeep-tiez.md), with [current comparison and proposed candidates](../audits/2026-10-19-clipboard-reference-comparison.md). These supplement legacy behavior; no UI/feature/lifecycle change or phase reorder is approved by the research.
 
+Additional reference inspected 2026-12-23: [QcClip source and UI index](clipboard-qcclip.md) (`D:\Code\QcClip-main`, v1.0.0-beta.10, Apache-2.0), with phased planning artifacts under [`.trellis/tasks/12-23-clipboard-qcclip-enhancements/`](../../.trellis/tasks/12-23-clipboard-qcclip-enhancements/prd.md). Preserves legacy/Next popup, passive preview, C# PlatformHost, worker, and deferred-callback invariants.
+
 Image memory reference comparison2026-11-27: [CopyQ, Ditto and EcoPaste](clipboard-image-memory.md) records fixed-revision local clones and capture/storage/paste ownership. Next reuses validated captured PNG bytes and fills canonical DIBV5/DIB without a third full-size pixel array; the same note records allocation measurements and isolated regressions. The capture-time compatibility contract remains unchanged.
 
 ## Behavioral contract
@@ -509,6 +511,39 @@ Verified old NxTools behavior in `ClipboardHistoryService.ExportJson` / `ImportJ
 
 NxTools.Next separately provides a portable archive format with managed assets and native-format files;
 that is a Next behavior, not an old NxTools reference behavior.
+
+### Portable backup and restore boundary (2026-12-12)
+
+`D:\Code\NxTools\Services\ClipboardHistoryService.cs:21–41,339–379` constructs and configures
+`ClipboardRepository`, exports `LoadRecent(100000)` plus `LoadFormats(item.Hash)` via
+`File.WriteAllText`, and clears imported IDs before `Save`. `ClipboardRepository.cs:26–44,271–357`
+filters deleted rows, orders pinned rows first, and commits duplicate revival, source replacement,
+current use time and formats together by content hash. `MarkUsed` (370) increments usage;
+`Cleanup` (522–565) uses creation time for age, protects pins/favorites and purges after at least
+seven days. `ClipboardHistoryService.SaveImageFile` (237–267) keeps the managed image, not raw
+bitmap formats. Next also references external originals; a thumbnail is not backup data.
+
+Next keeps the existing picker, cancellation, focus and notification owners in Desktop `clipboard.rs`.
+Only an accepted path reaches `clipboard_worker.rs::export_archive` / `import_archive` on the
+serialized history connection. Export visits every active full row in descending pin/use/capture/ID
+pages with ordered native formats grouped by page. Version 1 limits apply to serialized JSON and
+unique uncompressed resources. Missing images or native payloads block publication; absent optional
+source icons are reported by affected record. Sync and close a new sibling before rename; on failure
+remove only that sibling. Never move or delete an original.
+
+Unlike live recapture, `archive.rs` restore uses the exact payload and ordered format identity in
+`lib.rs`, revives matches without incrementing counters, unions flags, retains the newer capture's
+source and takes the later use time (capture time for older manifests). Next retention ages by last
+use. Keep row-transaction partial counts and remove only proven unreferenced newly extracted files.
+
+### Optional clipboard capacity (2026-12-12)
+
+Legacy `ClipboardHistoryService.cs:393–397` runs `ClipboardRepository.Cleanup` before
+`CleanupOrphanedImageFiles` and the history notification. `ClipboardRepository.cs:522–565`
+protects favorites and pins and separates soft deletion from physical purge. The Next-only
+opt-in ceiling counts active payload bytes plus distinct managed assets, never external image
+originals. The serialized worker previews the impact before soft deletion; existing grace and
+shared-reference checks still govern physical reclamation.
 
 ## Database maintenance and storage migration
 
@@ -1157,3 +1192,38 @@ focus on a deferred turn. The 20-second material deadline, retirement on hide/di
 disconnect, stale-result rejection, and passive preview ownership remain unchanged.
 `primary_hidden_first_show_draws_and_reveals_without_a_platform_frame` drives the in-memory IPC
 receipts, checks the hidden scene, and requires Show without a simulated frame or clock advance.
+
+## 2026-12-11 user-approved capture reliability and disk-backed image reference
+
+User explicitly approves two behavioral refinements over legacy `ClipboardHistoryService.SaveImageFile`:
+
+1. **Disk-backed image zero-copy reference:** single disk image files (`CF_HDROP` or single-line image
+   path text) validated by `ClipboardImagePromotion.TryPromote` publish `ClipboardImageData.SourcePath`
+   with an empty `StagingPath`, avoiding GDI+ PNG re-encoding, staging copies, `clipboard-paste-fallback`
+   duplication, and live clipboard `CF_HDROP` rewrites. `clipboard_worker.rs::persist_capture` stores
+   `source_path` directly in SQLite without copying into `clipboard-images/`. Retention cleanup never
+   deletes paths outside the managed asset directory. `clipboard_worker/thumbnails.rs::ensure_thumbnail`
+   generates bounded disposable `list-thumbnails-v1/ext-<hash>.png` derivatives for regular external
+   images (reparse-rejected, size/pixel/alloc bounded) without copying the full original. Missing or
+   moved external images show the existing invalid-image placeholder and fail paste cleanly before
+   touching the live clipboard.
+2. **No persistent uncompressed image native formats:** matching legacy `ClipboardHistoryService.cs:211-256`,
+   `clipboard_worker.rs::persist_capture` does not persist `native_formats` for `ClipboardKind::Image`
+   items, and startup/compaction runs `ClipboardHistory::prune_redundant_image_native_formats` to
+   reclaim unreferenced legacy DIB/DIBV5 `.bin` blobs safely while preserving text/files formats and
+   shared assets. History image paste rebuilds canonical `CF_DIBV5` + `CF_DIB` + `PNG` (+ conditional
+   `CF_HDROP`) on demand in `NativeClipboardFormats.TryWriteImageFile` via native buffers.
+3. **Capture/writeback reliability:**
+   - `NativeClipboardFormats.CaptureWithPrivacyCheck` extracts `CF_HDROP` and `CF_UNICODETEXT`/`CF_TEXT`
+     inside the single Win32 `OpenClipboard` snapshot (bounded by `MaxTextBytes`), eliminating redundant
+     WinForms `OleGetClipboard` opens on ordinary text/file captures; `no_content` skips emit
+     payload-free `sequence_before`, process names, and numeric `format_ids`.
+   - `EventWindow.WriteClipboard` uses pure Win32 `NativeClipboardFormats.TryWriteUnicodeText` /
+     `TryWriteFileDrop` / `TryWriteImageFile` / `TryWrite` with pre-allocated global memory before
+     `EmptyClipboard()`.
+   - C# echo suppression tracks the exact written `GetClipboardSequenceNumber()` instead of a blind
+     boolean (suppressing duplicate notifications for the same sequence while never swallowing a
+     newer user copy), and mid-read `sequence_changed` discards the torn snapshot and arms a bounded
+     50ms retry with fresh source/owner sampling.
+   - Rust `ClipboardCaptureSuppression` validates the captured payload (`SuppressedWritePayload`) before
+     consuming an echo inside the post-action grace window so rapid user copies are never dropped.

@@ -56,11 +56,13 @@ The preflight fails before Cargo when required tools or publisher material are a
 
 The Windows wrappers also own the repository's low-peak Rust policy. They force one Cargo build job,
 disable incremental compilation for verification/package runs and apply the required 256 codegen
-units even when the caller did not set environment variables. Release verification runs formatter,
-Clippy and tests without optimizing every test target, then builds only the packaged binaries with
-the Release profile. The wrapper also disables development/test debug information and Release LTO
-for these verification processes, avoiding large GPUI test PDB/link peaks without changing product
-source behavior.
+units even when the caller did not set environment variables. The checked-in `.cargo/config.toml`
+also configures `rust-lld` as the `x86_64-pc-windows-msvc` linker (bundled with the pinned Rust
+toolchain and unaffected by `RUSTFLAGS`), shortening link times and lowering linker peak memory.
+Release verification runs formatter, Clippy and tests without optimizing every test target, then
+builds only the packaged binaries with the Release profile. The wrapper also disables
+development/test debug information and Release LTO for these verification processes, avoiding large
+GPUI test PDB/link peaks without changing product source behavior.
 
 Before a Release build starts Cargo, the wrapper reads Windows committed-memory counters and requires
 6 GiB of free commit headroom. This prevents the known OS 1455/LNK1102/`0xc0000409` failure mode from

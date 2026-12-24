@@ -8,6 +8,8 @@ const css = fs.readFileSync(path.join(root, "popup.css"), "utf8");
 const popupScripts = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map(m => m[1]);
 const script = popupScripts.map(f => fs.readFileSync(path.join(root, f), "utf8")).join("\n");
 const contentScript = fs.readFileSync(path.join(root, "content-script.js"), "utf8");
+const overlayUiScript = fs.readFileSync(path.join(root, "content/overlay-ui.js"), "utf8");
+const overlayMediaScript = fs.readFileSync(path.join(root, "content/overlay-media.js"), "utf8");
 const shadowStyles = require(path.join(root, "shadow-styles.js"));
 function cssRule(selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -121,13 +123,20 @@ test("media entry retains real glyph and original28px placement", () => {
   assert.match(shadowStyles.mediaEntry,/\.status\s*{[^}]*position:\s*fixed/);
   assert.doesNotMatch(shadowStyles.mediaEntry.split('.status {')[1].split('}')[0],/height:\s*1px/);
 });
-test("media chooser remains two-level and bounded", () => {
-  assert.match(shadowStyles.mediaEntry,/\.panel\s*{[^}]*max-height:\s*min\(386px/);
+test("media chooser remains two-level, bounded, and supports cover preview and audio playback", () => {
+  assert.match(shadowStyles.mediaEntry,/\.panel\s*{[^}]*max-height:\s*min\(456px/);
   assert.match(shadowStyles.mediaEntry,/\.choice-file\s*{[^}]*white-space:\s*nowrap/);
   assert.match(shadowStyles.mediaEntry,/\.choice-meta\s*{[^}]*font-size:\s*12px/);
-  const builder=contentScript.split("function showResourceChoices")[1].split("panel.replaceChildren")[0];
-  assert.match(builder,/className = "choice-file"/);assert.match(builder,/className = "choice-meta"/);
-  assert.match(builder,/choice\.setAttribute\([\s\S]*"aria-label"/);
+  assert.match(shadowStyles.mediaEntry,/\.choice-thumb\s*{[^}]*width:\s*72px;\s*height:\s*42px/);
+  assert.match(shadowStyles.mediaEntry,/\.audio-dock\s*{/);
+  assert.match(shadowStyles.mediaEntry,/\.video-preview\s*{/);
+  assert.match(overlayUiScript,/makeEl\("span", "choice-file"/);
+  assert.match(overlayUiScript,/makeEl\("span", "choice-meta"/);
+  assert.match(overlayUiScript,/"aria-label"/);
+  assert.match(overlayUiScript,/choice-play/);
+  assert.match(overlayUiScript,/choice-preview/);
+  assert.match(overlayMediaScript,/overlayThumbnailCandidates/);
+  assert.match(overlayMediaScript,/captureVideoFrameDataUrl/);
 });
 test("drop target retains declared pointer boundary and configured minimum", () => {
   assert.match(contentScript,/dropTargetHost\.setAttribute\("aria-hidden", "true"\)/);

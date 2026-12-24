@@ -221,7 +221,12 @@ async fn product_auto_encoding_reports_actual_candidate_and_uncertain_fallback()
     for (file, name, provenance, cp) in [
         ("auto-gbk.zip", Some("中文文件资料.txt"), "Heuristic", 936),
         ("ambiguous.zip", Some("中文.txt"), "Heuristic", 936),
-        ("ambiguous-long.zip", Some("日本語のファイル.txt"), "Heuristic", 932),
+        (
+            "ambiguous-long.zip",
+            Some("日本語のファイル.txt"),
+            "Heuristic",
+            932,
+        ),
         ("cp1252.zip", None, "UncertainCp437", 437),
     ] {
         let mut request = fixture.request(ArchiveReadAction::Open);

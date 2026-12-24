@@ -2849,7 +2849,9 @@ fn step4_drop_add_uses_format_neutral_dialog_and_cancel_has_no_edit(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn drop_add_utf8_overflow_shows_limit_reason_not_stale_connection(cx: &mut gpui_kit::TestAppContext) {
+fn drop_add_utf8_overflow_shows_limit_reason_not_stale_connection(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     let (owner, _endpoint, id, snapshot) = preview_fixture(cx);
     let archive_path_len = owner.update(cx, |app, cx| {
         let slot = app.windows.get_mut(&id).expect("browser");
@@ -2865,7 +2867,11 @@ fn drop_add_utf8_overflow_shows_limit_reason_not_stale_connection(cx: &mut gpui_
                     let entries = view.model.as_ref().expect("model").entries.clone();
                     view.install(snapshot, entries, "Tar".into(), window, cx);
                     view.bind_edit_context(&browser, cx);
-                    assert_eq!(view.edit_reason(), None, "browser must be edit-eligible before drop");
+                    assert_eq!(
+                        view.edit_reason(),
+                        None,
+                        "browser must be edit-eligible before drop"
+                    );
                 })
             })
             .expect("window");

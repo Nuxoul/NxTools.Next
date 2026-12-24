@@ -138,6 +138,16 @@ internal static class ShellIconExtractor
         {
             return new WindowsCommandResult(false, "shell_icon_size_unsupported", NativeErrorCode: 87);
         }
+        var activeCache = cache ?? IconCache.Shared;
+        var expandedRawTarget = Environment.ExpandEnvironmentVariables(command.Target.Trim());
+        if (IsPerFileIconPath(expandedRawTarget) && !File.Exists(expandedRawTarget))
+        {
+            var preservedKey = LastKnownFileIconKey(expandedRawTarget, command.Size);
+            if (activeCache.TryGetExisting(preservedKey, out var preservedPath, IsCachedPngValid))
+            {
+                return new WindowsCommandResult(true, Data: preservedPath);
+            }
+        }
         var target = ResolveIconTarget(command.Target);
         cancellationToken.ThrowIfCancellationRequested();
         if (target is null)
@@ -152,15 +162,31 @@ internal static class ShellIconExtractor
         var lastWriteTicks = !target.IsNamespace && !target.UseFileAttributes && (File.Exists(target.Path) || Directory.Exists(target.Path))
             ? File.GetLastWriteTimeUtc(target.Path).Ticks
             : 0;
+        int? resolvedSysIconIndex = null;
+        string? selectorOverride = null;
+        if (!target.IsNamespace && target.IconIndex is null)
+        {
+            if (TryQuerySystemIconIndex(target, out var sysIndex))
+            {
+                resolvedSysIconIndex = sysIndex;
+                selectorOverride = $"sys:{sysIndex}";
+            }
+        }
+        var cacheTargetType = target.IsNamespace
+            ? targetType
+            : target.IconIndex is null
+                ? (command.Size > 32 ? targetType + "/image-list-v3" : targetType + "/shell-v3")
+                : targetType;
         var key = IconCacheKey.Create(
             target.Path,
             target.IconIndex,
             command.Size,
             lastWriteTicks,
-            !target.IsNamespace && target.IconIndex is null && command.Size > 32 ? targetType + "/image-list-v2" : targetType);
+            cacheTargetType,
+            selectorOverride);
         string? extractionError = null;
         int? nativeErrorCode = null;
-        var cacheHitOrCreated = (cache ?? IconCache.Shared).TryGetOrCreate(key, destination =>
+        var cacheHitOrCreated = activeCache.TryGetOrCreate(key, destination =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (target.IsNamespace)
@@ -186,7 +212,7 @@ internal static class ShellIconExtractor
             }
             var iconHandle = target.IconIndex is { } iconIndex
                 ? ExtractIndexedIcon(target.Path, iconIndex, command.Size)
-                : ExtractShellIcon(target, command.Size);
+                : ExtractShellIcon(target, command.Size, resolvedSysIconIndex);
             if (iconHandle == IntPtr.Zero && !target.UseFileAttributes)
             {
                 var extension = Path.GetExtension(target.Path);
@@ -194,7 +220,8 @@ internal static class ShellIconExtractor
                 {
                     iconHandle = ExtractShellIcon(
                         new ShellIconTarget(extension, null, true, FileAttributeNormal),
-                        command.Size);
+                        command.Size,
+                        null);
                 }
             }
             if (iconHandle == IntPtr.Zero)
@@ -224,10 +251,36 @@ internal static class ShellIconExtractor
         cancellationToken.ThrowIfCancellationRequested();
         if (cacheHitOrCreated)
         {
+            if (!target.IsNamespace && !target.UseFileAttributes && IsPerFileIconPath(target.Path) && File.Exists(target.Path))
+            {
+                activeCache.StoreCopy(LastKnownFileIconKey(target.Path, command.Size), destinationPath);
+            }
             return new WindowsCommandResult(true, Data: destinationPath);
         }
         return new WindowsCommandResult(false, extractionError ??
             "shell_icon_cache_failed", NativeErrorCode: nativeErrorCode);
+    }
+
+    private static IconCacheKey LastKnownFileIconKey(string path, uint size) =>
+        IconCacheKey.Create(path, null, size, 0, "file-last-known-v1");
+
+    internal static bool IsPerFileIconPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+        {
+            return false;
+        }
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".msi", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ico", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".cur", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ani", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".scr", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".cpl", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".url", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool WritePng(System.Drawing.Bitmap bitmap,
@@ -265,11 +318,25 @@ internal static class ShellIconExtractor
 
     internal static int ImageListSizeFor(uint size) => size <= 48 ? ShilExtraLarge : ShilJumbo;
 
-    private static IntPtr ExtractShellIcon(ShellIconTarget target, uint size)
+    private static bool TryQuerySystemIconIndex(ShellIconTarget target, out int iconIndex)
+    {
+        _ = ShellImageListWarmup.Value;
+        var flags = ShgfiSystemIconIndex | (target.UseFileAttributes ? ShgfiUseFileAttributes : 0);
+        if (SHGetFileInfo(target.Path, target.FileAttributes, out var info,
+                (uint)Marshal.SizeOf<ShFileInfo>(), flags) == IntPtr.Zero)
+        {
+            iconIndex = 0;
+            return false;
+        }
+        iconIndex = info.IconIndex;
+        return true;
+    }
+
+    private static IntPtr ExtractShellIcon(ShellIconTarget target, uint size, int? precomputedSysIndex = null)
     {
         if (size > 32)
         {
-            var highResolution = ExtractHighResolutionShellIcon(target, size);
+            var highResolution = ExtractHighResolutionShellIcon(target, size, precomputedSysIndex);
             if (highResolution != IntPtr.Zero) return highResolution;
         }
         var flags = ShellIconFlags(target, size);
@@ -302,14 +369,19 @@ internal static class ShellIconExtractor
         return right >= 0 && right - left + 1 <= 48 && bottom - top + 1 <= 48;
     }
 
-    private static IntPtr ExtractHighResolutionShellIcon(ShellIconTarget target, uint size)
+    private static IntPtr ExtractHighResolutionShellIcon(ShellIconTarget target, uint size, int? precomputedSysIndex = null)
     {
         _ = ShellImageListWarmup.Value;
-        var flags = ShgfiSystemIconIndex | (target.UseFileAttributes ? ShgfiUseFileAttributes : 0);
-        if (SHGetFileInfo(target.Path, target.FileAttributes, out var info,
-                (uint)Marshal.SizeOf<ShFileInfo>(), flags) == IntPtr.Zero)
+        int iconIndex;
+        if (precomputedSysIndex.HasValue)
+        {
+            iconIndex = precomputedSysIndex.Value;
+        }
+        else if (!TryQuerySystemIconIndex(target, out iconIndex))
+        {
             return IntPtr.Zero;
-        return SelectImageListIcon(info.IconIndex, size, ExtractImageListIcon,
+        }
+        return SelectImageListIcon(iconIndex, size, ExtractImageListIcon,
             HasSmallArtwork, icon => _ = DestroyIcon(icon));
     }
 

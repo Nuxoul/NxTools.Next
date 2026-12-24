@@ -153,3 +153,35 @@ candidate budget; `tools/polish_tests.rs` checks actual fixed clients and scroll
 Copy; `clipboard/link_placement_tests.rs` drives the production expander and native
 bounds/result boundary at 144DPI on a negative-origin work area. These synthetic tests
 do not certify installed Windows pointer/DPI or user visual acceptance.
+
+## Hover and expiry of the reusable panel
+
+The link panel is Next-only. In `D:\Code\NxTools\Views`, the Avalonia `Window`
+subclasses `ClipboardHistoryPopupWindow.axaml.cs:61-167,749-905` and
+`ClipboardPreviewWindow.cs:29-95,210-237` cancel superseded work, verify the current
+item, place and `Show(this)` a single preview, apply `WS_EX_NOACTIVATE` and topmost
+`SetWindowPos`, then `Hide()` for reuse. They do not define a link-panel dwell.
+
+`clipboard/link_placement.rs::prepare_link_placement` calls
+`clipboard.rs::show_link_panel` to construct the hidden Root or `swap_links` in place.
+Each capture replaces the window's timer with the configured dwell (default 6000ms).
+Keep the correlated passive staging, final bounds and reveal, the separate
+`ExpandedBounds` result, and timeout/failure retirement. Expansion and collapse change
+layout, not lifetime. A pointer over the panel pauses expiry; leaving starts a full
+dwell in either layout. Only the owning window is removed on expiry. Row focus and
+close-before-deferred Copy, Download and ordinary activation stay independent.
+
+In `vendor/gpui-pre-windows-0315/src/events.rs::handle_mouse_leave_msg`, Windows
+clears hover and calls the status callback without a final mouse move. In
+`vendor/gpui-pre-0315/src/window.rs`, that callback refreshes `is_window_hovered()`,
+but `mouse_position()` can still be the last in-client point. `elements/div.rs`
+also computes `on_hover` during paint from hitboxes. Reconcile window ownership and
+client coordinates on refresh and hover changes, not a retained element flag. While
+paused, a slow recheck via `Window::bounds_changed` samples the platform position
+(`gpui-pre-windows-0315/src/window.rs::mouse_position`, GetCursorPos/ScreenToClient)
+if native tracking itself missed a leave. No frame loop or additional IPC owner.
+
+Kit 0.12.0 `vendor/gpui-component-0120/src` keeps `list/list_item.rs::ListItem`
+as the 28-DIP row, `button/button.rs::Button` XSmall ghost actions and Small ghost
+expander, and `status_bar.rs::StatusBar` left count/right XSmall ghost collapse.
+No Toolbar adaptation, focus change or second resize owner.

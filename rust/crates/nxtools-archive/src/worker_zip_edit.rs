@@ -453,7 +453,8 @@ mod tests {
             .expect("decrypt with archive password");
         assert!(file.encrypted(), "added file must be AES-256 encrypted");
         assert_eq!(
-            file.last_modified().map(|dt| (dt.datepart(), dt.timepart())),
+            file.last_modified()
+                .map(|dt| (dt.datepart(), dt.timepart())),
             Some(dos)
         );
         let mut plain = Vec::new();

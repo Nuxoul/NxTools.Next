@@ -6,15 +6,24 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 pub const MIN_AUTO_HIDE_SECONDS: u8 = 2;
-pub const MAX_AUTO_HIDE_SECONDS: u8 = 15;
-pub const DEFAULT_AUTO_HIDE_SECONDS: u8 = 4;
+pub const MAX_AUTO_HIDE_SECONDS: u8 = 120;
+pub const DEFAULT_AUTO_HIDE_SECONDS: u8 = 64;
+pub const MIN_DOT_SIZE_PX: u8 = 16;
+pub const MAX_DOT_SIZE_PX: u8 = 36;
+pub const DEFAULT_DOT_SIZE_PX: u8 = 22;
 pub const MAX_SEARCH_ENGINES: usize = 32;
+pub const MAX_CUSTOM_ACTIONS: usize = 16;
 pub const MAX_EXCLUDED_PROCESSES: usize = 256;
 pub const MAX_ENGINE_NAME_CHARS: usize = 32;
+pub const MAX_CUSTOM_ACTION_NAME_CHARS: usize = 16;
 pub const MAX_URL_TEMPLATE_LEN: usize = 2048;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_dot_size_px() -> u8 {
+    DEFAULT_DOT_SIZE_PX
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -35,24 +44,135 @@ pub enum SelectionDotButtonStyle {
     IconOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionDotClickAction {
+    #[default]
+    Expand,
+    SmartOpenOrExpand,
+    Search,
+    Translate,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionDotTriggerModifier {
+    #[default]
+    None,
+    Alt,
+    Ctrl,
+    Shift,
+}
+
+impl SelectionDotTriggerModifier {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Alt => "alt",
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionDotProcessFilterMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
+impl SelectionDotProcessFilterMode {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::Blacklist => "blacklist",
+            Self::Whitelist => "whitelist",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionDotTranslateEngine {
+    #[default]
+    Auto,
+    Edge,
+    Google,
+    MyMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionDotTranslateTarget {
+    #[default]
+    AutoZhEn,
+    ZhHans,
+    En,
+    Ja,
+    Ko,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionDotActionKind {
     Search,
+    Translate,
     Copy,
     QuickLaunch,
 }
 
 impl SelectionDotActionKind {
-    pub const ALL: [Self; 3] = [Self::Search, Self::Copy, Self::QuickLaunch];
+    pub const ALL: [Self; 4] = [Self::Search, Self::Translate, Self::Copy, Self::QuickLaunch];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Search => "浏览器搜索",
+            Self::Translate => "划词翻译",
             Self::Copy => "复制文本",
             Self::QuickLaunch => "快找搜索",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomQuickActionEntry {
+    pub id: String,
+    pub name: String,
+    pub url_template: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl CustomQuickActionEntry {
+    pub fn build_url(&self, query: &str) -> String {
+        let encoded = percent_encode_query(query);
+        self.url_template.replace("%s", &encoded)
+    }
+}
+
+pub fn default_custom_action_presets() -> Vec<CustomQuickActionEntry> {
+    vec![
+        CustomQuickActionEntry {
+            id: "preset-deepl".into(),
+            name: "DeepL".into(),
+            url_template: "https://www.deepl.com/translator#auto/zh/%s".into(),
+            enabled: true,
+        },
+        CustomQuickActionEntry {
+            id: "preset-baidu-fanyi".into(),
+            name: "百度翻译".into(),
+            url_template: "https://fanyi.baidu.com/#auto/zh/%s".into(),
+            enabled: true,
+        },
+        CustomQuickActionEntry {
+            id: "preset-wikipedia".into(),
+            name: "维基百科".into(),
+            url_template: "https://zh.wikipedia.org/w/index.php?search=%s".into(),
+            enabled: true,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +307,8 @@ pub struct SmartRecognitionToggles {
     pub color: bool,
     #[serde(default = "default_true")]
     pub timestamp: bool,
+    #[serde(default = "default_true")]
+    pub encoding_decode: bool,
     #[serde(default)]
     pub courier: bool,
     #[serde(default)]
@@ -211,6 +333,7 @@ impl Default for SmartRecognitionToggles {
             currency: true,
             color: true,
             timestamp: true,
+            encoding_decode: true,
             courier: false,
             qq_number: false,
             safe_commands: false,
@@ -224,19 +347,35 @@ pub struct SelectionDotSettings {
     pub enabled: bool,
     pub trigger_on_drag: bool,
     pub trigger_on_double_click: bool,
+    #[serde(default)]
+    pub trigger_modifier: SelectionDotTriggerModifier,
+    #[serde(default)]
+    pub dot_click_action: SelectionDotClickAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summon_hotkey: Option<crate::ClipboardHotKey>,
     pub clipboard_fallback_enabled: bool,
     pub suppress_in_fullscreen: bool,
     pub dot_auto_hide_seconds: u8,
+    #[serde(default = "default_dot_size_px")]
+    pub dot_size_px: u8,
     pub direction: SelectionDotDirection,
     pub button_style: SelectionDotButtonStyle,
     pub show_smart_actions: bool,
     pub show_download_action: bool,
     pub show_inline_results: bool,
     pub persistent_actions: Vec<SelectionDotActionItem>,
+    #[serde(default)]
+    pub custom_actions: Vec<CustomQuickActionEntry>,
+    #[serde(default)]
+    pub translate_engine: SelectionDotTranslateEngine,
+    #[serde(default)]
+    pub translate_target: SelectionDotTranslateTarget,
     pub default_search_engine_id: String,
     pub search_engines: Vec<SearchEngineEntry>,
     pub browser_mode: SelectionDotBrowserMode,
     pub recognition: SmartRecognitionToggles,
+    #[serde(default)]
+    pub process_filter_mode: SelectionDotProcessFilterMode,
     pub excluded_processes: Vec<String>,
 }
 
@@ -246,19 +385,27 @@ impl Default for SelectionDotSettings {
             enabled: false,
             trigger_on_drag: true,
             trigger_on_double_click: true,
+            trigger_modifier: SelectionDotTriggerModifier::None,
+            dot_click_action: SelectionDotClickAction::Expand,
+            summon_hotkey: None,
             clipboard_fallback_enabled: true,
             suppress_in_fullscreen: true,
             dot_auto_hide_seconds: DEFAULT_AUTO_HIDE_SECONDS,
+            dot_size_px: DEFAULT_DOT_SIZE_PX,
             direction: SelectionDotDirection::AutoHorizontal,
             button_style: SelectionDotButtonStyle::IconAndLabel,
             show_smart_actions: true,
             show_download_action: true,
             show_inline_results: true,
             persistent_actions: default_persistent_actions(),
+            custom_actions: Vec::new(),
+            translate_engine: SelectionDotTranslateEngine::Auto,
+            translate_target: SelectionDotTranslateTarget::AutoZhEn,
             default_search_engine_id: "bing".into(),
             search_engines: default_search_engines(),
             browser_mode: SelectionDotBrowserMode::SystemDefault,
             recognition: SmartRecognitionToggles::default(),
+            process_filter_mode: SelectionDotProcessFilterMode::Blacklist,
             excluded_processes: Vec::new(),
         }
     }
@@ -277,6 +424,13 @@ impl SelectionDotSettings {
                     enabled: true,
                 });
             }
+        }
+
+        // Normalize custom quick actions: trim fields.
+        for action in &mut self.custom_actions {
+            action.id = action.id.trim().to_owned();
+            action.name = action.name.trim().to_owned();
+            action.url_template = action.url_template.trim().to_owned();
         }
 
         // Normalize search engines: trim fields.
@@ -322,6 +476,11 @@ impl SelectionDotSettings {
                 "小点自动隐藏时间必须在 {MIN_AUTO_HIDE_SECONDS} 到 {MAX_AUTO_HIDE_SECONDS} 秒之间"
             ));
         }
+        if !(MIN_DOT_SIZE_PX..=MAX_DOT_SIZE_PX).contains(&self.dot_size_px) {
+            return Err(format!(
+                "小圆点大小必须在 {MIN_DOT_SIZE_PX} 到 {MAX_DOT_SIZE_PX} px 之间"
+            ));
+        }
 
         if self.search_engines.is_empty() {
             return Err("至少需要保留一个搜索引擎".into());
@@ -358,6 +517,40 @@ impl SelectionDotSettings {
             return Err("至少需要启用一个搜索引擎".into());
         }
 
+        if self.custom_actions.len() > MAX_CUSTOM_ACTIONS {
+            return Err(format!(
+                "自定义快捷动作数量不能超过 {MAX_CUSTOM_ACTIONS} 个"
+            ));
+        }
+        let mut seen_custom_ids = HashSet::new();
+        for action in &self.custom_actions {
+            let id = action.id.trim();
+            if id.is_empty() || id.chars().any(char::is_control) {
+                return Err("自定义快捷动作标识不能为空或包含控制字符".into());
+            }
+            if !seen_custom_ids.insert(id.to_owned()) {
+                return Err(format!("存在重复的自定义快捷动作标识：{id}"));
+            }
+            let name = action.name.trim();
+            if name.is_empty()
+                || name.chars().count() > MAX_CUSTOM_ACTION_NAME_CHARS
+                || name.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "自定义快捷动作名称不能为空且不能超过 {MAX_CUSTOM_ACTION_NAME_CHARS} 个字符"
+                ));
+            }
+            validate_search_url_template(&action.url_template)?;
+        }
+
+        if let Some(hotkey) = &self.summon_hotkey
+            && (hotkey.modifiers.is_empty()
+                || hotkey.key.trim().is_empty()
+                || hotkey.display.trim().is_empty())
+        {
+            return Err("键盘选词呼出快捷键必须包含至少一个修饰键和主键".into());
+        }
+
         if let SelectionDotBrowserMode::CustomExecutable { path } = &self.browser_mode {
             validate_custom_browser_path(path)?;
         }
@@ -392,6 +585,13 @@ impl SelectionDotSettings {
         self.search_engines
             .iter()
             .filter(|engine| engine.enabled)
+            .collect()
+    }
+
+    pub fn enabled_custom_actions(&self) -> Vec<&CustomQuickActionEntry> {
+        self.custom_actions
+            .iter()
+            .filter(|action| action.enabled)
             .collect()
     }
 }
@@ -447,6 +647,7 @@ mod tests {
         assert!(settings.clipboard_fallback_enabled);
         assert!(settings.suppress_in_fullscreen);
         assert_eq!(settings.dot_auto_hide_seconds, DEFAULT_AUTO_HIDE_SECONDS);
+        assert_eq!(settings.dot_size_px, DEFAULT_DOT_SIZE_PX);
         assert_eq!(settings.direction, SelectionDotDirection::AutoHorizontal);
         assert_eq!(settings.button_style, SelectionDotButtonStyle::IconAndLabel);
         assert_eq!(settings.default_search_engine_id, "bing");
@@ -466,8 +667,18 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_dwell.validate().is_err());
-        bad_dwell.dot_auto_hide_seconds = 16;
+        bad_dwell.dot_auto_hide_seconds = MAX_AUTO_HIDE_SECONDS + 1;
         assert!(bad_dwell.validate().is_err());
+
+        let mut bad_size = SelectionDotSettings {
+            dot_size_px: MIN_DOT_SIZE_PX - 1,
+            ..Default::default()
+        };
+        assert!(bad_size.validate().is_err());
+        bad_size.dot_size_px = MAX_DOT_SIZE_PX + 1;
+        assert!(bad_size.validate().is_err());
+        bad_size.dot_size_px = 28;
+        assert!(bad_size.validate().is_ok());
 
         let mut bad_template = SelectionDotSettings::default();
         bad_template.search_engines[0].url_template = "https://example.com/search".into();
@@ -525,12 +736,18 @@ mod tests {
         assert!(settings.validate().is_ok());
         assert_eq!(settings.default_search_engine_id, "bing");
         assert_eq!(settings.excluded_processes, vec!["notepad", "code"]);
-        assert_eq!(settings.persistent_actions.len(), 3);
+        assert_eq!(settings.persistent_actions.len(), 4);
         assert_eq!(
             settings.persistent_actions[0].kind,
             SelectionDotActionKind::Copy
         );
         assert!(!settings.persistent_actions[0].enabled);
+        assert!(
+            settings
+                .persistent_actions
+                .iter()
+                .any(|a| a.kind == SelectionDotActionKind::Translate && a.enabled)
+        );
     }
 
     #[test]

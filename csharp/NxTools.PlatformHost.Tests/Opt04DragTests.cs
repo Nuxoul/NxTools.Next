@@ -37,10 +37,9 @@ internal static partial class Opt04DragTests
     private static byte[] Payload(int index) => Enumerable.Range(0, index == Selected ? 16 << 20 : MemberSize)
         .Select(i => (byte)((i * 31 + index * 17) % 251)).ToArray();
     private static string Name(int index) => $"member-{index:D2}.bin";
-    private static string Root(bool retained)
+    private static string Root(bool retained, string? configured = null)
     {
         var scratch = Environment.GetEnvironmentVariable("PI_SCRATCH_DIR") ?? throw new InvalidOperationException("PI_SCRATCH_DIR required");
-        var configured = Environment.GetEnvironmentVariable("NXTOOLS_ARCHIVE_OPT04_ROOT");
         if (retained && string.IsNullOrWhiteSpace(configured)) throw new InvalidOperationException("Set NXTOOLS_ARCHIVE_OPT04_ROOT to the completed baseline root");
         var root = string.IsNullOrWhiteSpace(configured)
             ? Path.Combine(scratch, "archive-product-opt04-" + Guid.NewGuid().ToString("D")) : Path.GetFullPath(configured);
@@ -250,7 +249,8 @@ internal static partial class Opt04DragTests
     internal static Task RetainedContextLifecycle() => Measure(true);
     private static async Task Measure(bool retained)
     {
-        var root = Root(retained); var observations = new List<Observation>();
+        var root = Root(retained, Environment.GetEnvironmentVariable("NXTOOLS_ARCHIVE_OPT04_ROOT"));
+        var observations = new List<Observation>();
         var worker = Environment.GetEnvironmentVariable("NXTOOLS_ARCHIVE_WORKER_FIXTURE");
         if (string.IsNullOrWhiteSpace(worker) || !Path.IsPathFullyQualified(worker) || !File.Exists(worker))
             throw new TestSkippedException("Explicit freshly built matching NXTOOLS_ARCHIVE_WORKER_FIXTURE required");

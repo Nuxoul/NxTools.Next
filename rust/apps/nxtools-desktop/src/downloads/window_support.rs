@@ -335,6 +335,7 @@ pub(crate) fn finishing_stage_label(
     match progress.stage {
         nxtools_download::DownloadFinishingStage::Concatenating => "正在拼接",
         nxtools_download::DownloadFinishingStage::Muxing => "正在合成",
+        nxtools_download::DownloadFinishingStage::Verifying => "正在校验",
         nxtools_download::DownloadFinishingStage::Publishing => "正在发布",
     }
 }

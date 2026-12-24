@@ -63,7 +63,10 @@ internal static class ArchiveWorkerTests
             var request = Request(mode);
             Assert(runner.Start(request), "terminal fixture rejected");
             await Until(() => events.Any(e => e.OperationId == request.OperationId && e.Kind == "exited"));
-            Assert(events.Last(e => e.OperationId == request.OperationId).Category == reason, "wrong terminal: " + mode);
+            var terminal = events.Single(e => e.OperationId == request.OperationId && e.Kind == "exited");
+            Assert(terminal.Category == reason && terminal.CleanupComplete, "wrong terminal: " + mode + "/" + terminal.Category);
+            if (mode == "failure") Assert(events.Single(e => e.OperationId == request.OperationId && e.Kind == "frame").Frame is { } failure &&
+                failure.GetProperty("op").GetString() == "failure" && failure.GetProperty("error_code").GetString() == "CorruptArchive", "typed failure frame lost");
         }
         var secret = "DO_NOT_LOG_PASSWORD_" + Guid.NewGuid();
         var stderr = Request("stderr") with { Password = secret };

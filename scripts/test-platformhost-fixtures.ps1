@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][ValidateSet('Debug', 'Release')][string]$Configuration,
-    [Parameter(Mandatory = $true)][string]$HostBuildRoot
+    [Parameter(Mandatory = $true)][string]$HostBuildRoot,
+    [string]$FixtureRoot = $HostBuildRoot,
+    [string]$ArchiveOracle = $env:NXTOOLS_TAR_STREAM_ORACLE
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -12,6 +14,14 @@ function Assert-NativeSuccess([string]$Step) {
 $originalWorkerFixture = $env:NXTOOLS_ARCHIVE_WORKER_FIXTURE
 $originalLifecycleEvidence = $env:NXTOOLS_ARCHIVE_CLI_LIFECYCLE_EVIDENCE_ROOT
 $originalVolumeEvidence = $env:NXTOOLS_ARCHIVE_VOLUME_FIXTURE_ROOT
+$originalArchiveInputs = @{}
+foreach ($name in @('PI_SCRATCH_DIR', 'TEMP', 'TMP', 'NXTOOLS_ARCHIVE_7ZIP_ORACLE', 'NXTOOLS_ARCHIVE_SFX_STUB_FIXTURE',
+    'NXTOOLS_TAR_STREAM_EVIDENCE_ROOT', 'NXTOOLS_TAR_STREAM_FIXTURES', 'NXTOOLS_EDIT_INTERACTION_WORKER_SHA256',
+    'NXTOOLS_ARCHIVE_OPT_ROOT', 'NXTOOLS_ARCHIVE_OPT_FORMAT_ROOT', 'NXTOOLS_ARCHIVE_OPT04_RAR4_ROOT', 'NXTOOLS_ARCHIVE_OPT04_ROOT',
+    'NXTOOLS_OPT05_NATIVE_ROOT', 'NXTOOLS_OPT06_ROOT', 'NXTOOLS_OPT05_FORMAT_REPORT', 'NXTOOLS_OPT06_REPORT',
+    'NXTOOLS_OPT05_NATIVE_BASELINE', 'NXTOOLS_OPT06_BASELINE', 'NXTOOLS_HZ3_NATIVE_EVIDENCE')) {
+    $originalArchiveInputs[$name] = [Environment]::GetEnvironmentVariable($name)
+}
 $fixtureBuildRoot = $null
 Push-Location $root
 try {
@@ -42,6 +52,10 @@ try {
     if (-not $env:NXTOOLS_ARCHIVE_VOLUME_FIXTURE_ROOT) { $env:NXTOOLS_ARCHIVE_VOLUME_FIXTURE_ROOT = $fixtureEvidence }
     Write-Host "Fixture evidence retained: $env:NXTOOLS_ARCHIVE_CLI_LIFECYCLE_EVIDENCE_ROOT; $env:NXTOOLS_ARCHIVE_VOLUME_FIXTURE_ROOT"
     $env:NXTOOLS_ARCHIVE_WORKER_FIXTURE = Join-Path $root 'target\debug\nxtools-archive-worker.exe'
+    $env:PI_SCRATCH_DIR = $FixtureRoot
+    $env:TEMP = $FixtureRoot
+    $env:TMP = $FixtureRoot
+    & (Join-Path $PSScriptRoot 'prepare-archive-host-fixtures.ps1') -FixtureRoot $FixtureRoot -ArchiveOracle $ArchiveOracle
     dotnet run `
         --project '.\csharp\NxTools.PlatformHost.Tests\NxTools.PlatformHost.Tests.csproj' `
         -c Debug `
@@ -52,6 +66,9 @@ finally {
     $env:NXTOOLS_ARCHIVE_WORKER_FIXTURE = $originalWorkerFixture
     $env:NXTOOLS_ARCHIVE_CLI_LIFECYCLE_EVIDENCE_ROOT = $originalLifecycleEvidence
     $env:NXTOOLS_ARCHIVE_VOLUME_FIXTURE_ROOT = $originalVolumeEvidence
+    foreach ($name in $originalArchiveInputs.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $originalArchiveInputs[$name])
+    }
     try {
         if ($fixtureBuildRoot -and (Test-Path -LiteralPath $fixtureBuildRoot)) {
             Remove-Item -LiteralPath $fixtureBuildRoot -Recurse -Force

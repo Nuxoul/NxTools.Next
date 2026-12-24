@@ -449,38 +449,59 @@ fn opt05_zip_plan_and_encrypted_codec_share_working_budget() {
 #[test]
 fn opt05_zip_edit_reserves_source_snapshot_during_candidate_admission() {
     let root = tempfile::tempdir().expect("owned root");
-    let path = root.path().join("source.zip");
-    seed(&path, &raw_zip(128, 8, 0));
-    let snapshot = ArchiveEngine::default()
-        .open(OpenRequest::new(&path), &OperationControl::default())
-        .expect("source catalog");
-    for (metadata, admitted) in [(400_000, false), (1 << 20, true)] {
-        let engine = ArchiveEngine::with_limits(nxtools_archive::ResourceLimits {
-            max_metadata_bytes: metadata,
-            ..Default::default()
-        });
-        let mut added = tempfile::tempfile().expect("anonymous additions");
-        added.write_all(&raw_zip(128, 8, 512)).expect("additions");
-        added.rewind().expect("rewind");
-        let result = engine.zip_edit_candidate(
-            &snapshot,
-            &[],
-            Some(&mut added),
-            &OperationControl::default(),
-        );
-        if admitted {
-            assert!(
-                result.is_ok(),
-                "source snapshot and candidate plan fit together"
+    // Both edits produce the same candidate. Only the still-live source snapshot
+    // retains the old comment after the original directory has been copied.
+    let mut expected = None;
+    for comment_len in [0_u16, 30_000] {
+        let path = root.path().join(format!("source-{comment_len:05}.zip"));
+        let mut original = raw_zip(128, 8, 0);
+        original.truncate(original.len() - 2);
+        original.extend_from_slice(&comment_len.to_le_bytes());
+        original.extend(std::iter::repeat_n(b'x', usize::from(comment_len)));
+        seed(&path, &original);
+        let snapshot = ArchiveEngine::default()
+            .open(OpenRequest::new(&path), &OperationControl::default())
+            .expect("source catalog");
+        assert_eq!(snapshot.comment().len(), usize::from(comment_len));
+        for metadata in [400_000, 1 << 20] {
+            let engine = ArchiveEngine::with_limits(nxtools_archive::ResourceLimits {
+                max_metadata_bytes: metadata,
+                ..Default::default()
+            });
+            let mut added = tempfile::tempfile().expect("anonymous additions");
+            added.write_all(&raw_zip(128, 8, 512)).expect("additions");
+            added.rewind().expect("rewind");
+            let control = OperationControl::default();
+            let result = engine.zip_edit_candidate(
+                &snapshot,
+                &[ZipEdit::Comment {
+                    text: String::new(),
+                }],
+                Some(&mut added),
+                &control,
             );
-        } else {
-            assert!(
-                matches!(result, Err(ArchiveError::ResourceLimit)),
-                "simultaneously retained source metadata must be reserved"
-            );
+            if metadata == 400_000 && comment_len != 0 {
+                assert!(
+                    matches!(result, Err(ArchiveError::ResourceLimit)),
+                    "simultaneously retained source metadata must be reserved: {result:?}"
+                );
+                assert!(
+                    control.work_observation().catalog_loads > 0,
+                    "additions reached"
+                );
+            } else {
+                let mut candidate = result.expect("source snapshot and candidate fit together");
+                let mut bytes = Vec::new();
+                candidate.read_to_end(&mut bytes).expect("read candidate");
+                if let Some(reference) = &expected {
+                    assert_eq!(reference, &bytes);
+                } else {
+                    expected = Some(bytes);
+                }
+            }
+            assert_eq!(fs::read(&path).expect("unchanged source"), original);
         }
     }
-    assert_eq!(fs::read(&path).expect("source"), raw_zip(128, 8, 0));
 }
 
 #[test]

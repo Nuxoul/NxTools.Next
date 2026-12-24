@@ -1,5 +1,116 @@
 use super::*;
-use nxtools_protocol::system_proxy::SystemProxySnapshot;
+use nxtools_network::{
+    ResolvedSystemProxy as NetworkResolvedSystemProxy, SystemPacFuture, SystemPacResolver,
+    SystemProxyRouteDecision as NetworkProxyDecision,
+};
+use nxtools_protocol::system_proxy::{
+    ResolveSystemProxyForUrlCommand, ResolvedSystemProxy as ProtocolResolvedSystemProxy,
+    SystemProxyRouteDecision as ProtocolProxyDecision, SystemProxySnapshot,
+};
+use std::sync::Arc;
+use std::time::Duration;
+
+const PAC_RESOLVE_IPC_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_PAC_RESULT_JSON_BYTES: usize = 16 * 1024;
+
+pub(crate) struct PlatformPacResolver {
+    platform: Arc<PlatformBridge>,
+}
+
+impl PlatformPacResolver {
+    #[allow(dead_code)]
+    pub(crate) fn new(platform: Arc<PlatformBridge>) -> Self {
+        Self { platform }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_bridge(platform: &PlatformBridge) -> Self {
+        Self {
+            platform: platform.archive_client_bridge(),
+        }
+    }
+}
+
+impl SystemPacResolver for PlatformPacResolver {
+    fn resolve_for_url<'a>(&'a self, target_url: &'a str) -> SystemPacFuture<'a> {
+        let command = ResolveSystemProxyForUrlCommand {
+            target_url: target_url.to_owned(),
+        };
+        Box::pin(async move {
+            if !command.is_valid() || !self.platform.is_connected() {
+                return None;
+            }
+            let correlation_id = uuid::Uuid::new_v4();
+            let started = Instant::now();
+            let result = match self
+                .platform
+                .request_command_correlated(
+                    PlatformCommand::ResolveSystemProxyForUrl(command),
+                    correlation_id,
+                    PAC_RESOLVE_IPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!(
+                        event = "system.proxy.pac_resolve",
+                        %correlation_id,
+                        success = false,
+                        error = %error,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "platform PAC resolution transport failed"
+                    );
+                    return None;
+                }
+            };
+            let parsed = result
+                .success
+                .then(|| {
+                    result
+                        .data
+                        .as_deref()
+                        .filter(|data| data.len() <= MAX_PAC_RESULT_JSON_BYTES)
+                        .and_then(|data| {
+                            serde_json::from_str::<ProtocolResolvedSystemProxy>(data).ok()
+                        })
+                        .filter(ProtocolResolvedSystemProxy::is_bounded)
+                })
+                .flatten();
+            let Some(resolved) = parsed else {
+                warn!(
+                    event = "system.proxy.pac_resolve",
+                    %correlation_id,
+                    success = false,
+                    native_error_code = ?result.native_error_code,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "platform PAC resolution failed or returned invalid payload"
+                );
+                return None;
+            };
+            let decision = match resolved.decision {
+                ProtocolProxyDecision::Direct => NetworkProxyDecision::Direct,
+                ProtocolProxyDecision::Proxy => NetworkProxyDecision::Proxy,
+            };
+            tracing::debug!(
+                event = "system.proxy.pac_resolve",
+                %correlation_id,
+                success = true,
+                source = %resolved.source,
+                endpoint_count = resolved.endpoints.len(),
+                fallback_direct = resolved.fallback_direct,
+                elapsed_ms = started.elapsed().as_millis(),
+                "platform PAC resolution completed"
+            );
+            Some(NetworkResolvedSystemProxy {
+                decision,
+                endpoints: resolved.endpoints,
+                fallback_direct: resolved.fallback_direct,
+                source: resolved.source,
+            })
+        })
+    }
+}
 
 pub(super) struct PendingProxySnapshot {
     pub(super) id: uuid::Uuid,
@@ -142,7 +253,14 @@ impl NetworkSettingsView {
         } else if self.proxy_read_failed {
             "无法读取系统代理，请点击重试或检查系统网络配置。"
         } else if let Some(snapshot) = &self.proxy_snapshot {
-            if snapshot.pac_configured || snapshot.auto_detect {
+            let has_pac = snapshot.pac_configured || snapshot.auto_config_url.is_some();
+            if snapshot.auto_detect && snapshot.auto_config_url.is_some() {
+                "系统启用了自动代理（WPAD 自动检测 + PAC 脚本），实际代理将按目标地址自动求值。"
+            } else if snapshot.auto_config_url.is_some() {
+                "系统启用了 PAC 自动代理脚本，实际代理将按目标地址自动求值。"
+            } else if snapshot.auto_detect {
+                "系统启用了 WPAD 自动检测代理，实际代理将按目标地址自动求值。"
+            } else if has_pac {
                 "系统启用了自动代理配置（PAC / 自动检测），实际地址可能随目标变化。"
             } else if snapshot.endpoints.is_empty() {
                 "系统未设置静态代理。"
@@ -183,6 +301,39 @@ impl NetworkSettingsView {
                     }),
             );
         }
+        if !self.proxy_loading
+            && let Some(snapshot) = &self.proxy_snapshot
+        {
+            let has_pac = snapshot.pac_configured || snapshot.auto_config_url.is_some();
+            if snapshot.auto_detect || has_pac {
+                let mut meta = div()
+                    .debug_selector(|| "network-settings-system-pac-meta".into())
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2();
+                if snapshot.auto_detect {
+                    meta = meta.child(Tag::info().small().child("WPAD 自动检测"));
+                }
+                if has_pac {
+                    meta = meta.child(Tag::info().small().child("PAC 脚本"));
+                }
+                if let Some(pac_url) = snapshot.auto_config_url.as_deref() {
+                    meta = meta.child(
+                        div()
+                            .debug_selector(|| "network-settings-system-pac-url".into())
+                            .child(
+                                gpui_kit::component::label::Label::new(format!(
+                                    "脚本地址：{pac_url}"
+                                ))
+                                .text_xs()
+                                .text_color(self.theme.text_secondary),
+                            ),
+                    );
+                }
+                body = body.child(meta);
+            }
+        }
         for (protocol, host, port) in &self.proxy_rows {
             body = body.child(
                 Form::vertical()
@@ -202,5 +353,59 @@ impl NetworkSettingsView {
             );
         }
         body.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxtools_ipc::platform_bridge;
+    use nxtools_protocol::PlatformCommandResult;
+
+    #[tokio::test]
+    async fn platform_pac_resolver_roundtrips_correlated_result_and_handles_disconnect() {
+        let (bridge, server) = platform_bridge(4);
+        let resolver = PlatformPacResolver::from_bridge(&bridge);
+
+        // Disconnected bridge returns None cleanly without blocking.
+        assert!(
+            resolver
+                .resolve_for_url("https://example.com/archive.zip")
+                .await
+                .is_none()
+        );
+
+        server.set_connected_for_contract_test(true);
+        let fut = resolver.resolve_for_url("https://example.com/archive.zip");
+        let server_task = std::thread::spawn(move || {
+            let envelope = loop {
+                if let Ok(env) = server.try_receive_command_for_contract_test() {
+                    break env;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(envelope.correlation_id.is_some());
+            server
+                .route_command_result_for_contract_test(
+                    envelope.id,
+                    PlatformCommandResult {
+                        success: true,
+                        error: None,
+                        native_error_code: None,
+                        data: Some(
+                            r#"{"decision":"proxy","endpoints":["socks5h://127.0.0.1:1080"],"fallback_direct":true,"source":"pac_url"}"#
+                                .into(),
+                        ),
+                    },
+                )
+                .expect("route pac result");
+        });
+
+        let resolved = fut.await.expect("resolved pac result");
+        server_task.join().expect("join server task");
+        assert_eq!(resolved.decision, NetworkProxyDecision::Proxy);
+        assert_eq!(resolved.endpoints, vec!["socks5h://127.0.0.1:1080"]);
+        assert!(resolved.fallback_direct);
+        assert_eq!(resolved.source, "pac_url");
     }
 }

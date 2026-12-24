@@ -2,9 +2,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, ensure};
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use sha2::{Digest, Sha256};
 
 pub(super) const THUMBNAIL_WIDTH: u32 = 640;
 pub(super) const THUMBNAIL_HEIGHT: u32 = 288;
@@ -40,6 +42,33 @@ fn managed_file_name(original: &Path) -> Option<&std::ffi::OsStr> {
     .then(|| original.file_name())
     .flatten()
 }
+
+fn cache_entry_file_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    let stem = path.file_stem()?.to_str()?;
+    let hex = stem.strip_prefix("ext-").unwrap_or(stem);
+    (path.extension()? == "png"
+        && hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| path.file_name())
+    .flatten()
+}
+
+fn external_thumbnail_name(canonical: &Path, metadata: &fs::Metadata) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(metadata.len().to_le_bytes());
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    hasher.update(modified_nanos.to_le_bytes());
+    format!("ext-{:x}.png", hasher.finalize())
+}
 fn valid_cached_image(path: &Path) -> bool {
     if !regular_metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 2 * 1024 * 1024)
@@ -65,17 +94,23 @@ fn valid_cached_image(path: &Path) -> bool {
 }
 
 pub(super) fn ensure_thumbnail(asset_root: &Path, original: &Path) -> Result<PathBuf> {
-    let name = managed_file_name(original).context("thumbnail source is not content addressed")?;
     let root = asset_root.canonicalize()?;
     let metadata = regular_metadata(original)?;
     ensure!(
         metadata.is_file() && metadata.len() <= MAX_SOURCE_BYTES,
         "thumbnail source budget"
     );
-    ensure!(
-        original.canonicalize()?.parent() == Some(root.as_path()),
-        "thumbnail source outside managed root"
-    );
+    let canonical_original = original.canonicalize()?;
+    let is_managed = canonical_original.parent() == Some(root.as_path());
+    let cache_name: std::ffi::OsString = if is_managed {
+        managed_file_name(original)
+            .context("thumbnail source is not content addressed")?
+            .to_os_string()
+    } else {
+        // Disk-referenced user images stay outside asset_root; generate only a bounded
+        // disposable derivative keyed by canonical path, byte length and mtime.
+        external_thumbnail_name(&canonical_original, &metadata).into()
+    };
     let cache = root.join(CACHE_DIRECTORY);
     if cache.exists() {
         ensure!(
@@ -83,14 +118,19 @@ pub(super) fn ensure_thumbnail(asset_root: &Path, original: &Path) -> Result<Pat
             "thumbnail cache is not a directory"
         );
     }
-    let destination = cache.join(name);
+    let destination = cache.join(&cache_name);
     if valid_cached_image(&destination) {
         return Ok(destination);
     }
 
     let input = File::open(original)?;
-    let mut decoder =
-        ImageReader::with_format(BufReader::new(input), ImageFormat::Png).into_decoder()?;
+    let mut decoder = if is_managed {
+        ImageReader::with_format(BufReader::new(input), ImageFormat::Png).into_decoder()?
+    } else {
+        ImageReader::new(BufReader::new(input))
+            .with_guessed_format()?
+            .into_decoder()?
+    };
     let (width, height) = decoder.dimensions();
     ensure!(
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_PIXELS,
@@ -147,7 +187,7 @@ fn prune_cache(cache: &Path) -> Result<()> {
     for entry in fs::read_dir(cache)? {
         let entry = entry?;
         let path = entry.path();
-        if managed_file_name(&path).is_none() {
+        if cache_entry_file_name(&path).is_none() {
             continue;
         }
         let Ok(metadata) = regular_metadata(&path) else {
@@ -263,15 +303,40 @@ mod tests {
         );
     }
     #[test]
-    fn thumbnail_rejects_unmanaged_paths_and_bad_encoded_images_without_writes() {
+    fn thumbnail_supports_external_disk_images_and_rejects_bad_encoded_images() {
         let directory = tempfile::tempdir().expect("managed root");
         let external = tempfile::tempdir().expect("outside root");
-        let path = original(external.path(), 8, 8);
-        assert!(ensure_thumbnail(directory.path(), &path).is_err());
+        let external_jpg = external.path().join("photo.jpg");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([40, 90, 150]))
+            .save_with_format(&external_jpg, ImageFormat::Jpeg)
+            .expect("save external jpeg");
+        let thumb = ensure_thumbnail(directory.path(), &external_jpg)
+            .expect("external disk image must generate a bounded derivative");
+        assert!(
+            thumb
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("ext-") && name.ends_with(".png")),
+            "external derivative uses ext-<hash>.png key inside cache directory"
+        );
+        assert!(
+            !directory
+                .path()
+                .read_dir()
+                .expect("read managed root")
+                .any(|entry| entry.expect("entry").path().is_file()),
+            "external image must never copy its full original into managed root"
+        );
+        assert_eq!(
+            image::image_dimensions(&thumb).expect("external thumbnail dimensions"),
+            (32, 24)
+        );
         let bad = directory.path().join(format!("{}.png", "b".repeat(64)));
         fs::write(&bad, b"not a PNG").expect("bad synthetic image");
         assert!(ensure_thumbnail(directory.path(), &bad).is_err());
-        assert!(!directory.path().join(CACHE_DIRECTORY).exists());
+        let bad_external = external.path().join("corrupt.png");
+        fs::write(&bad_external, b"not an image").expect("bad external image");
+        assert!(ensure_thumbnail(directory.path(), &bad_external).is_err());
     }
     #[test]
     fn thumbnail_pruning_and_managed_deletion_never_remove_originals() {

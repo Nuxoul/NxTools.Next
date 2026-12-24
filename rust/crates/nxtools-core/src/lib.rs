@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod archive;
 pub mod blue_light_filter;
+pub mod clipboard_prefs;
 pub use blue_light_filter::{
     ALLOWED_TRANSITION_MINUTES as BLUE_LIGHT_ALLOWED_TRANSITION_MINUTES, BlueLightFilterMode,
     BlueLightFilterSettings, COLOR_TEMPERATURE_PRESETS, ColorTemperaturePreset,
@@ -21,6 +22,17 @@ pub use blue_light_filter::{
     DEFAULT_TRANSITION_MINUTES as BLUE_LIGHT_DEFAULT_TRANSITION_MINUTES,
     MAX_KELVIN as BLUE_LIGHT_MAX_KELVIN, MIN_KELVIN as BLUE_LIGHT_MIN_KELVIN,
     STEP_KELVIN as BLUE_LIGHT_STEP_KELVIN, kelvin_to_rgb_multipliers,
+};
+pub use clipboard_prefs::{
+    CleanupCondition, CleanupField, CleanupOp, CleanupTimeUnit, ClipboardAppRule,
+    ClipboardCleanupRule, ClipboardDoubleTapConfig, ClipboardDoubleTapKey,
+    ClipboardImagePasteFallbackMode, ClipboardItemDisplayConfig, ClipboardItemDisplayPreset,
+    ClipboardItemRegionVisibility, ClipboardListLayout, ClipboardMiddleMouseConfig,
+    ClipboardNumberKeyScope, ClipboardPasteKeyMode, ClipboardPreviewTrigger,
+    ClipboardQuickPasteSettings, ClipboardResolvedPasteKey, ClipboardUiPreferences,
+    format_image_path_for_target, hotkey_is_ctrl_v, hotkey_is_shift_insert,
+    is_text_only_terminal_process, normalize_process_stem, resolve_paste_key,
+    terminal_prefers_shift_insert,
 };
 pub mod desktop_management;
 pub use desktop_management::{
@@ -38,12 +50,20 @@ pub use mouse_gestures::{
 };
 pub mod selection_dot;
 pub use selection_dot::{
-    DEFAULT_AUTO_HIDE_SECONDS as SELECTION_DOT_DEFAULT_AUTO_HIDE_SECONDS,
+    CustomQuickActionEntry, DEFAULT_AUTO_HIDE_SECONDS as SELECTION_DOT_DEFAULT_AUTO_HIDE_SECONDS,
+    DEFAULT_DOT_SIZE_PX as SELECTION_DOT_DEFAULT_SIZE_PX,
     MAX_AUTO_HIDE_SECONDS as SELECTION_DOT_MAX_AUTO_HIDE_SECONDS,
+    MAX_CUSTOM_ACTION_NAME_CHARS as SELECTION_DOT_MAX_CUSTOM_ACTION_NAME_CHARS,
+    MAX_CUSTOM_ACTIONS as SELECTION_DOT_MAX_CUSTOM_ACTIONS,
+    MAX_DOT_SIZE_PX as SELECTION_DOT_MAX_SIZE_PX,
     MAX_SEARCH_ENGINES as SELECTION_DOT_MAX_SEARCH_ENGINES,
-    MIN_AUTO_HIDE_SECONDS as SELECTION_DOT_MIN_AUTO_HIDE_SECONDS, SearchEngineEntry,
-    SelectionDotActionItem, SelectionDotActionKind, SelectionDotBrowserMode,
-    SelectionDotButtonStyle, SelectionDotDirection, SelectionDotSettings, SmartRecognitionToggles,
+    MIN_AUTO_HIDE_SECONDS as SELECTION_DOT_MIN_AUTO_HIDE_SECONDS,
+    MIN_DOT_SIZE_PX as SELECTION_DOT_MIN_SIZE_PX, SearchEngineEntry, SelectionDotActionItem,
+    SelectionDotActionKind, SelectionDotBrowserMode, SelectionDotButtonStyle,
+    SelectionDotClickAction, SelectionDotDirection, SelectionDotProcessFilterMode,
+    SelectionDotSettings, SelectionDotTranslateEngine, SelectionDotTranslateTarget,
+    SelectionDotTriggerModifier, SmartRecognitionToggles,
+    default_custom_action_presets as default_selection_dot_custom_actions,
     default_persistent_actions as default_selection_dot_actions,
     default_search_engines as default_selection_dot_search_engines,
     percent_encode_query as selection_dot_percent_encode_query,
@@ -1547,6 +1567,44 @@ impl ClipboardImageViewMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardPasteQueueSettings {
+    #[serde(default = "default_true")]
+    pub capsule_enabled: bool,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default)]
+    pub loop_paste: bool,
+    #[serde(default)]
+    pub keep_completed: bool,
+    #[serde(default = "default_true")]
+    pub allow_duplicates: bool,
+    #[serde(default)]
+    pub record_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_hotkey: Option<ClipboardHotKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_next_hotkey: Option<ClipboardHotKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_previous_hotkey: Option<ClipboardHotKey>,
+}
+
+impl Default for ClipboardPasteQueueSettings {
+    fn default() -> Self {
+        Self {
+            capsule_enabled: true,
+            reverse: false,
+            loop_paste: false,
+            keep_completed: false,
+            allow_duplicates: true,
+            record_history: false,
+            collect_hotkey: None,
+            paste_next_hotkey: None,
+            paste_previous_hotkey: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClipboardSettings {
     pub enabled: bool,
     pub capture_images: bool,
@@ -1588,6 +1646,28 @@ pub struct ClipboardSettings {
     pub modifier_actions: ClipboardModifierActions,
     #[serde(default)]
     pub storage_directory: String,
+    #[serde(default)]
+    pub paste_queue: ClipboardPasteQueueSettings,
+    #[serde(default)]
+    pub preview_trigger: ClipboardPreviewTrigger,
+    #[serde(default)]
+    pub paste_key_mode: ClipboardPasteKeyMode,
+    #[serde(default)]
+    pub image_paste_fallback: ClipboardImagePasteFallbackMode,
+    #[serde(default)]
+    pub double_tap: ClipboardDoubleTapConfig,
+    #[serde(default)]
+    pub middle_mouse: ClipboardMiddleMouseConfig,
+    #[serde(default)]
+    pub number_key_scope: ClipboardNumberKeyScope,
+    #[serde(default)]
+    pub app_rules: Vec<ClipboardAppRule>,
+    #[serde(default)]
+    pub cleanup_rules: Vec<ClipboardCleanupRule>,
+    #[serde(default)]
+    pub quick_paste: ClipboardQuickPasteSettings,
+    #[serde(default)]
+    pub ui_prefs: ClipboardUiPreferences,
 }
 
 impl Default for ClipboardSettings {
@@ -1614,6 +1694,17 @@ impl Default for ClipboardSettings {
             max_image_pixels: default_clipboard_max_image_pixels(),
             modifier_actions: ClipboardModifierActions::default(),
             storage_directory: String::new(),
+            paste_queue: ClipboardPasteQueueSettings::default(),
+            preview_trigger: ClipboardPreviewTrigger::default(),
+            paste_key_mode: ClipboardPasteKeyMode::default(),
+            image_paste_fallback: ClipboardImagePasteFallbackMode::default(),
+            double_tap: ClipboardDoubleTapConfig::default(),
+            middle_mouse: ClipboardMiddleMouseConfig::default(),
+            number_key_scope: ClipboardNumberKeyScope::default(),
+            app_rules: Vec::new(),
+            cleanup_rules: Vec::new(),
+            quick_paste: ClipboardQuickPasteSettings::default(),
+            ui_prefs: ClipboardUiPreferences::default(),
         }
     }
 }
@@ -1654,7 +1745,8 @@ impl Default for ClipboardModifierActions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ClipboardClickModifier {
     Control,
     Alt,
@@ -1784,6 +1876,27 @@ impl ClipboardSettings {
             *process = process.trim().to_owned();
             !process.is_empty() && seen.insert(process.to_ascii_lowercase())
         });
+        self.double_tap.normalize();
+        self.middle_mouse.normalize();
+        ClipboardAppRule::normalize_list(&mut self.app_rules);
+        ClipboardCleanupRule::normalize_list(&mut self.cleanup_rules);
+        self.quick_paste.normalize();
+        self.ui_prefs.normalize();
+    }
+
+    pub fn app_rule_for(&self, process_name: &str) -> Option<&ClipboardAppRule> {
+        let stem = normalize_process_stem(process_name);
+        if stem.is_empty() {
+            return None;
+        }
+        self.app_rules
+            .iter()
+            .find(|rule| normalize_process_stem(&rule.process) == stem)
+    }
+
+    pub fn is_edge_hide_disabled_for(&self, process_name: &str) -> bool {
+        self.app_rule_for(process_name)
+            .is_some_and(|rule| rule.disable_edge_hide)
     }
 }
 
@@ -3637,6 +3750,10 @@ mod tests {
             settings.modifier_actions,
             ClipboardModifierActions::default()
         );
+        assert_eq!(settings.paste_queue, ClipboardPasteQueueSettings::default());
+        assert!(settings.paste_queue.capsule_enabled);
+        assert!(!settings.paste_queue.record_history);
+        assert!(settings.paste_queue.collect_hotkey.is_none());
     }
 
     #[test]

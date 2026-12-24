@@ -18,6 +18,7 @@ fn request(directory: &std::path::Path, name: &str) -> DownloadRequest {
         referrer: None,
         source_page: None,
         certificate_policy: DownloadCertificatePolicy::Strict,
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,

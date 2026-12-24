@@ -134,14 +134,18 @@ impl SourceSet {
         &self.paths
     }
     pub(crate) fn verify(&self, control: &OperationControl) -> Result<()> {
-        if self.paths.len() == 1 && control.source_protected(&self.paths[0]) {
-            control.checkpoint()?;
-            let metadata = std::fs::metadata(&self.paths[0])?;
-            if !metadata.is_file()
-                || metadata.len() != self.revisions[0].1
-                || metadata.modified().ok() != self.modified[0]
+        if !self.paths.is_empty() && self.paths.iter().all(|path| control.source_protected(path)) {
+            for ((path, revision), expected_mtime) in
+                self.paths.iter().zip(&self.revisions).zip(&self.modified)
             {
-                return Err(ArchiveError::SourceChanged);
+                control.checkpoint()?;
+                let metadata = std::fs::metadata(path)?;
+                if !metadata.is_file()
+                    || metadata.len() != revision.1
+                    || metadata.modified().ok() != *expected_mtime
+                {
+                    return Err(ArchiveError::SourceChanged);
+                }
             }
             return Ok(());
         }
@@ -258,9 +262,8 @@ impl Seek for ConcatVolumeReader {
                 "negative seek",
             ));
         }
-        self.pos = u64::try_from(next).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
-        })?;
+        self.pos = u64::try_from(next)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow"))?;
         Ok(self.pos)
     }
 }

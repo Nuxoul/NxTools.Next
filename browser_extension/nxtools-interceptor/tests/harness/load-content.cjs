@@ -17,7 +17,7 @@ function loadContent(options = {}) {
     removeAttribute(name) { delete this.attributes[name]; }
     addEventListener() {}
     attachShadow() {
-      const nodes = { ".trigger": new Element("button"), ".dismiss": new Element("button"), ".label": new Element("span"), ".status": new Element("span"), ".panel": Object.assign(new Element("div"), { hidden: true }) };
+      const nodes = { ".trigger": new Element("button"), ".dismiss": new Element("button"), ".quality-badge": new Element("span"), ".label": new Element("span"), ".status": new Element("span"), ".panel": Object.assign(new Element("div"), { hidden: true }) };
       this.shadowRoot = { adoptedStyleSheets: [], activeElement: null, querySelector: (sel) => nodes[sel] || null, querySelectorAll: () => [] };
       return this.shadowRoot;
     }

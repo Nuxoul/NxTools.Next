@@ -7,12 +7,22 @@ use std::{
     path::Path,
 };
 
-const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+mod media;
 const MAX_EMBEDDED_BYTES: u64 = 32 * 1024 * 1024;
 
+#[cfg(test)]
 pub(super) fn standalone(path: &Path, text: &str) -> io::Result<String> {
-    let body = render_markdown_html(text)?;
-    let (headings, _) = document::project(path, text);
+    standalone_snapshot(path, text, &media::Snapshot::default()).map(|(html, _)| html)
+}
+
+fn standalone_snapshot(
+    path: &Path,
+    text: &str,
+    snapshot: &media::Snapshot,
+) -> io::Result<(String, bool)> {
+    let root = document::media_ast(text).ok_or_else(|| io::Error::other("invalid Markdown"))?;
+    let (headings, images) = document::project_root(path, &root);
+    let (body, missing) = media::render(text, &root, images, snapshot)?;
     let mut outline = String::new();
     let mut content = String::new();
     if !headings.is_empty() {
@@ -38,17 +48,19 @@ pub(super) fn standalone(path: &Path, text: &str) -> io::Result<String> {
     if !outline.is_empty() {
         outline.push_str("</ul></nav>");
     }
-    let content = inline_images(path, &content)?;
     let title = path
         .file_stem()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    Ok(format!(
-        r#"<!doctype html>
+    Ok((
+        format!(
+            r#"<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{}</title><style>{STYLES}</style><main>{outline}<article>{content}</article></main></html>"#,
-        escape(&title)
+            escape(&title)
+        ),
+        missing,
     ))
 }
 
@@ -146,10 +158,12 @@ fn render_cell_html(cell: &str, inline_opts: &markdown::Options) -> String {
     if cell.is_empty() {
         return String::new();
     }
-    let needs_markdown = cell
-        .bytes()
-        .any(|b| matches!(b, b'*' | b'_' | b'`' | b'[' | b'!' | b'~' | b'<' | b'\\' | b'&'))
-        || cell.contains("http://")
+    let needs_markdown = cell.bytes().any(|b| {
+        matches!(
+            b,
+            b'*' | b'_' | b'`' | b'[' | b'!' | b'~' | b'<' | b'\\' | b'&'
+        )
+    }) || cell.contains("http://")
         || cell.contains("https://");
     if !needs_markdown {
         return escape(cell);
@@ -336,86 +350,6 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn inline_images(document: &Path, html: &str) -> io::Result<String> {
-    // The Markdown compiler, not document-supplied HTML, is the only producer of these tags.
-    let mut html = html;
-    let mut output = String::new();
-    let mut remaining = MAX_EMBEDDED_BYTES;
-    while let Some((prefix, after)) = html.split_once("<img src=\"") {
-        output.push_str(prefix);
-        let Some((source, attributes)) = after.split_once('"') else {
-            break;
-        };
-        let Some((attributes, suffix)) = attributes.split_once('>') else {
-            break;
-        };
-        html = suffix;
-        let decoded = source.replace("&amp;", "&").replace("&quot;", "\"");
-        let data = document::relative_path(document, &decoded)
-            .and_then(|path| image_data(&path, &mut remaining).transpose())
-            .transpose()?;
-        if let Some(data) = data {
-            output.push_str(&format!("<img src=\"{data}\"{attributes}>"));
-        } else {
-            let alt = attributes
-                .split_once(" alt=\"")
-                .and_then(|(_, alt)| alt.split_once('"'))
-                .map_or("图片", |(alt, _)| alt);
-            output.push_str(&format!(
-                "<span class=\"unavailable\">[{alt}：未嵌入]</span>"
-            ));
-        }
-    }
-    output.push_str(html);
-    Ok(output)
-}
-
-fn image_data(path: &Path, remaining: &mut u64) -> io::Result<Option<String>> {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Ok(None);
-    };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let mime = match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
-        Some("svg") => "image/svg+xml",
-        _ => return Ok(None),
-    };
-    let limit = (*remaining).min(MAX_IMAGE_BYTES);
-    if metadata.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "embedded image budget exceeded",
-        ));
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "embedded image budget exceeded",
-        ));
-    }
-    *remaining -= bytes.len() as u64;
-    Ok(Some(format!(
-        "data:{mime};base64,{}",
-        STANDARD.encode(bytes)
-    )))
-}
-
 const STYLES: &str = r#"
 :root{color-scheme:light dark} body{margin:0;font:16px/1.65 system-ui,sans-serif}
 main{width:min(90%,52rem);margin:2.5rem auto} nav{border-bottom:1px solid #8886;padding-bottom:1rem} nav ul{padding-left:1.2rem}
@@ -432,6 +366,8 @@ pub(super) struct ExportSelection {
     format: MarkdownExportFormat,
     document: PathBuf,
     text: String,
+    media: media::Snapshot,
+    missing_images: bool,
 }
 
 pub(super) struct Print {
@@ -611,6 +547,16 @@ impl Reader {
             format,
             document: tab.document.path.clone(),
             text: tab.draft.text(&tab.document.text).to_owned(),
+            media: media::Snapshot {
+                cache: tab.media.cache.clone(),
+                network: if tab.media.allow_remote {
+                    cx.try_global::<super::media::ImageNetwork>()
+                        .map(|network| network.0.clone())
+                } else {
+                    None
+                },
+            },
+            missing_images: false,
         };
         let suggested_name = selection
             .document
@@ -719,7 +665,7 @@ impl Reader {
 
     fn prepare_export(
         &mut self,
-        request: ExportSelection,
+        mut request: ExportSelection,
         target: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -727,6 +673,7 @@ impl Reader {
         let path = request.document.clone();
         let text = request.text.clone();
         let format = request.format;
+        let snapshot = std::mem::take(&mut request.media);
         let worker = cx.background_spawn(async move {
             let ext = if format == MarkdownExportFormat::Pdf {
                 "pdf"
@@ -744,7 +691,7 @@ impl Reader {
                     "unsupported output",
                 ));
             }
-            let html = standalone(&path, &text)?;
+            let (html, missing) = standalone_snapshot(&path, &text, &snapshot)?;
             let stage = StagedOutput::new(target, format)?;
             let mut file = std::fs::File::options()
                 .create_new(true)
@@ -752,7 +699,7 @@ impl Reader {
                 .open(stage.html())?;
             file.write_all(html.as_bytes())?;
             file.sync_all()?;
-            Ok::<_, io::Error>(stage)
+            Ok::<_, io::Error>((stage, missing))
         });
         self.export_worker = Some(cx.spawn_in(window, async move |owner, cx| {
             let result = worker.await;
@@ -762,10 +709,12 @@ impl Reader {
                     Err(error) => {
                         this.finish_export(&request, "prepare_failed", error.raw_os_error(), cx)
                     }
-                    Ok(stage) if request.format == MarkdownExportFormat::Html => {
+                    Ok((stage, missing)) if request.format == MarkdownExportFormat::Html => {
+                        request.missing_images = missing;
                         this.publish_export(request, stage, window, cx)
                     }
-                    Ok(stage) => {
+                    Ok((stage, missing)) => {
+                        request.missing_images = missing;
                         let id = Uuid::new_v4();
                         let sent = this.platform.as_ref().is_some_and(|platform| {
                             platform
@@ -827,7 +776,11 @@ impl Reader {
         tracing::info!(event = "markdown.export.finished", correlation_id = %request.id, outcome, ?native_error, elapsed_ms = request.started.elapsed().as_millis());
         self.problem = match outcome {
             "exported" => {
-                self.notice = Some("导出完成。");
+                self.notice = Some(if request.missing_images {
+                    "导出完成。部分图片未启用或无法读取，已保留占位提示。"
+                } else {
+                    "导出完成。"
+                });
                 None
             }
             "cancelled" => None,

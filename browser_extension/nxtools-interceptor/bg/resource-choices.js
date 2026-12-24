@@ -28,7 +28,7 @@ function canSendOneClickResource(resource) {
   }
 
   const info = describeResource(resource);
-  return info.kind === "streaming" || info.kind === "video" || info.kind === "audio" || info.kind === "image" || resource.size > 0 || resource.supportsRange;
+  return info.kind === "streaming" || info.kind === "video" || info.kind === "audio" || info.kind === "subtitle" || info.kind === "image" || resource.size > 0 || resource.supportsRange;
 }
 
 function mediaSelectionRank(resource) {
@@ -39,7 +39,9 @@ function mediaSelectionRank(resource) {
       ? 40_000_000
       : info.kind === "audio"
         ? 30_000_000
-        : 0;
+        : info.kind === "subtitle"
+          ? 10_000_000
+          : 0;
   const sizeScore = Math.min(Number(resource.size || 0), 25_000_000);
   return kindScore + sizeScore + Number(resource.capturedAt || 0) / 100000;
 }
@@ -63,22 +65,32 @@ function resourceChoicePayload(resource, index, context = {}) {
   const width = Number(resource.width || 0) > 0 ? Number(resource.width || 0) : selectedWidth;
   const height = Number(resource.height || 0) > 0 ? Number(resource.height || 0) : selectedHeight;
   const resolution = info.resolution || (width > 0 && height > 0 ? `${width}x${height}` : fallbackResolution);
-  const kindText = info.kind === "audio" ? "音频" : info.kind === "video" ? "视频" : info.kind === "streaming" ? "流媒体" : "媒体";
+  const kindText = info.kind === "audio" ? "音频" : info.kind === "video" ? "视频" : info.kind === "streaming" ? "流媒体" : info.kind === "subtitle" ? "字幕" : "媒体";
   const extension = info.extension || extensionForResource(resource);
   const format = extension ? extension.toUpperCase() : info.badge || "";
   const size = Number(resource.size || 0);
+  const trackKind = String(resource.trackKind || "");
+  const trackLang = String(resource.trackLang || "");
+  const trackLabel = String(resource.trackLabel || "");
   const filename = buildResourceFileName({
     ...resource,
     width,
     height
   });
-  const labelPrefix = resolution || `资源 ${index + 1}`;
+  const subtitleHint = [trackLabel, trackLang].filter(Boolean).join(" · ");
+  const labelPrefix = info.kind === "subtitle"
+    ? (subtitleHint || filename || `字幕 ${index + 1}`)
+    : (resolution || `资源 ${index + 1}`);
   const label = [labelPrefix, kindText, format].filter(Boolean).join(" · ");
   const meta = [
     size > 0 ? formatBytesCompact(size) : "",
     filename && !/^videoplayback(?:\.\w+)?$/i.test(filename) ? filename : "",
     resource.source ? String(resource.source).replace(/^webRequest-/, "") : ""
   ].filter(Boolean).join(" · ");
+
+  const poster = String(resource.poster || "");
+  const thumbnail = poster || String(pageThumbnailByTab.get(resource.tabId) || "");
+  const duration = Number(resource.mediaElement?.duration || 0);
 
   return {
     resourceId: resource.id,
@@ -94,6 +106,12 @@ function resourceChoicePayload(resource, index, context = {}) {
     format,
     label,
     meta,
+    trackKind,
+    trackLang,
+    trackLabel,
+    poster,
+    thumbnail,
+    duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
     source: resource.source || "",
     capturedAt: Number(resource.capturedAt || 0)
   };
@@ -128,7 +146,7 @@ function buildContentResourceChoices(tabId, payload = {}) {
 
   const seenIds = new Set();
   const seenUrls = new Set();
-  const choices = [];
+  const allChoices = [];
   for (const resource of resources) {
     const id = String(resource.id || "");
     const urlKey = normalizeResourceUrlKey(resource.url || "");
@@ -139,13 +157,23 @@ function buildContentResourceChoices(tabId, payload = {}) {
     if (urlKey) {
       seenUrls.add(urlKey);
     }
-    choices.push(resourceChoicePayload(resource, choices.length, context));
-    if (choices.length >= 12) {
+    allChoices.push(resourceChoicePayload(resource, allChoices.length, context));
+    if (allChoices.length >= 48) {
       break;
     }
   }
 
-  return choices;
+  // Keep up to 16 media entries (reserving audio slots) plus up to 8 captured
+  // subtitles so neither subtitles nor multi-bitrate videos crowd out each other.
+  const subtitleChoices = allChoices.filter((choice) => choice.kind === "subtitle");
+  const audioChoices = allChoices.filter((choice) => choice.kind === "audio");
+  const otherChoices = allChoices.filter((choice) => choice.kind !== "audio" && choice.kind !== "subtitle");
+  const reservedAudio = Math.min(audioChoices.length, 6);
+  const maxOther = Math.max(0, 16 - reservedAudio);
+  const pickedOther = otherChoices.slice(0, maxOther);
+  const pickedAudio = audioChoices.slice(0, 16 - pickedOther.length);
+  const pickedSubtitles = subtitleChoices.slice(0, 8);
+  return [...pickedOther, ...pickedAudio, ...pickedSubtitles];
 }
 
 function excludedLocalResourceUrls(tabId, candidates) {

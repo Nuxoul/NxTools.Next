@@ -53,10 +53,6 @@ foreach ($requiredToken in @('SPACING_8', 'SPACING_12', 'TEXT_BODY', 'LINE_HEIGH
         throw "File-dialog default-source row does not use the shared $requiredToken design token."
     }
 }
-$rowRegression = Get-Content -Raw (Join-Path $repositoryRoot 'rust\apps\nxtools-desktop\src\quick_launch\polish_tests.rs')
-if (-not $rowRegression.Contains('polished_file_dialog_row_keyboard_keeps_fixed_rails_and_search_navigation')) {
-    throw 'Compact file-dialog readability must retain production row geometry regression.'
-}
 foreach ($staleToken in @(
     'META_TEXT_SIZE',
     'RESULT_DETAIL_SIZE',

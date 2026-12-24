@@ -1,11 +1,7 @@
 //! Dedicated Remote ZIP HTTP Range preview window launched from `NewDownloadView`.
 
 use gpui_kit::component::{
-    alert::Alert,
-    checkbox::Checkbox,
-    scroll::Scrollbar,
-    spinner::Spinner,
-    tag::Tag,
+    alert::Alert, checkbox::Checkbox, scroll::Scrollbar, spinner::Spinner, tag::Tag,
 };
 use gpui_kit::{UniformListScrollHandle, uniform_list};
 use nxtools_download::{RemoteZipEntry, RemoteZipPreview};
@@ -26,12 +22,7 @@ fn has_zip_extension(candidate: &str) -> bool {
 fn url_looks_like_zip(url: &str) -> bool {
     url::Url::parse(url)
         .ok()
-        .and_then(|parsed| {
-            parsed
-                .path_segments()?
-                .next_back()
-                .map(has_zip_extension)
-        })
+        .and_then(|parsed| parsed.path_segments()?.next_back().map(has_zip_extension))
         .unwrap_or(false)
 }
 
@@ -92,7 +83,10 @@ fn split_entry_dir_and_name(path: &str) -> (&str, &str) {
     }
 }
 
-fn selected_entry_stats(preview: &RemoteZipPreview, selected: &HashSet<String>) -> (usize, u64, u64) {
+fn selected_entry_stats(
+    preview: &RemoteZipPreview,
+    selected: &HashSet<String>,
+) -> (usize, u64, u64) {
     let mut count = 0usize;
     let mut compressed = 0u64;
     let mut uncompressed = 0u64;
@@ -144,15 +138,12 @@ impl RemoteZipPreviewWindow {
         let search_subscription = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.rebuild_visible_indices(cx);
-                this.list_scroll.scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+                this.list_scroll
+                    .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
                 cx.notify();
             }
         });
-        let selected: HashSet<String> = initial_selection
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let selected: HashSet<String> = initial_selection.into_iter().flatten().cloned().collect();
         let had_existing_selection = !selected.is_empty();
         let mut view = Self {
             theme: Theme::active(cx),
@@ -350,10 +341,10 @@ impl Render for RemoteZipPreviewWindow {
         let query_all = query.clone();
         let query_invert = query.clone();
 
-        let (selected_count, selected_compressed, selected_uncompressed) = self
-            .preview
-            .as_ref()
-            .map_or((0, 0, 0), |preview| selected_entry_stats(preview, &self.selected));
+        let (selected_count, selected_compressed, selected_uncompressed) =
+            self.preview.as_ref().map_or((0, 0, 0), |preview| {
+                selected_entry_stats(preview, &self.selected)
+            });
 
         let total_files = self.preview.as_ref().map_or(0, |preview| {
             preview
@@ -452,8 +443,7 @@ impl Render for RemoteZipPreviewWindow {
                                         let supported = entry.supported;
                                         let size_label =
                                             format_download_size(entry.uncompressed_size);
-                                        let unsupported_reason =
-                                            entry.unsupported_reason.clone();
+                                        let unsupported_reason = entry.unsupported_reason.clone();
                                         let toggle_path = path.clone();
                                         let view_weak = view_weak.clone();
                                         Some(
@@ -547,7 +537,8 @@ impl Render for RemoteZipPreviewWindow {
                                                                                     TEXT_LABEL,
                                                                                 ))
                                                                                 .text_color(
-                                                                                    theme.text_muted,
+                                                                                    theme
+                                                                                        .text_muted,
                                                                                 )
                                                                                 .child(dir_prefix),
                                                                         )
@@ -615,7 +606,9 @@ impl Render for RemoteZipPreviewWindow {
                                 .debug_selector(|| "download-remote-zip-search".into())
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.search).small().aria_label("筛选 ZIP 成员")),
+                                .child(
+                                    Input::new(&self.search).small().aria_label("筛选 ZIP 成员"),
+                                ),
                         )
                         .child(
                             Button::new("download-remote-zip-select-all")
@@ -642,7 +635,9 @@ impl Render for RemoteZipPreviewWindow {
                                 .xsmall()
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
                         )
-                        .when(zip64, |bar| bar.child(Tag::secondary().xsmall().child("ZIP64"))),
+                        .when(zip64, |bar| {
+                            bar.child(Tag::secondary().xsmall().child("ZIP64"))
+                        }),
                 )
                 .child(list_content)
                 .into_any_element()
@@ -765,29 +760,55 @@ pub(crate) fn open_remote_zip_preview_dialog(
     let initial_selection = view.selected_remote_zip_entries.clone();
     let owner_probe_generation = view.probe_generation;
     view.close_remote_zip_preview_window(cx);
-    let engine = view.application.read(cx).engine.clone();
+    let application = view.application.clone();
+    let engine = application.read(cx).engine.clone();
     let owner = cx.entity().downgrade();
 
     cx.defer(move |cx| {
         let still_current = owner
-            .read_with(cx, |view, _| view.probe_generation == owner_probe_generation)
+            .read_with(cx, |view, _| {
+                view.probe_generation == owner_probe_generation
+            })
             .unwrap_or(false);
         if !still_current {
             return;
         }
         let window_size = size(px(REMOTE_ZIP_WINDOW_WIDTH), px(REMOTE_ZIP_WINDOW_HEIGHT));
-        let bounds = WindowBounds::centered(None, window_size, cx);
+        let placement = crate::ui::monitor_placement::active_monitor_placement(cx);
+        let bounds = WindowBounds::Windowed(placement.centered(window_size));
         let options = WindowOptions {
             window_bounds: Some(bounds),
+            display_id: placement.display_id,
             titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             window_min_size: Some(size(px(480.0), px(340.0))),
-            is_resizable: true,
+            app_id: Some("NxTools.RemoteZipPreview".into()),
+            tabbing_identifier: None,
             ..Default::default()
         };
         let owner_for_window = owner.clone();
+        let owner_for_close = owner.clone();
         match cx.open_window(options, move |window, cx| {
             window.set_window_title("远程 ZIP 成员预览");
+            let closing_window = window.window_handle();
+            window.on_window_should_close(cx, move |_, cx| {
+                let owner_for_close = owner_for_close.clone();
+                cx.defer(move |cx| {
+                    let _ = owner_for_close.update(cx, |view, _| {
+                        if view.remote_zip_preview_window == Some(closing_window) {
+                            view.remote_zip_preview_window = None;
+                        }
+                    });
+                });
+                true
+            });
             let preview_view = cx.new(|cx| {
                 RemoteZipPreviewWindow::new(
                     engine,
@@ -814,6 +835,15 @@ pub(crate) fn open_remote_zip_preview_dialog(
                 });
                 if !keep {
                     let _ = opened_any.update(cx, |_, window, _| window.remove_window());
+                } else {
+                    application.update(cx, |app, cx| {
+                        app.prepare_remote_zip_material(
+                            opened_any,
+                            owner.clone(),
+                            owner_probe_generation,
+                            cx,
+                        );
+                    });
                 }
             }
             Err(error) => {
@@ -853,8 +883,11 @@ mod tests {
         assert!(can_preview_remote_zip(&zip_range, "archive.zip", false));
         assert!(!can_preview_remote_zip(&zip_range, "archive.zip", true));
 
-        let zip_no_range =
-            sample_probe("https://example.com/archive.zip", Some("archive.zip"), false);
+        let zip_no_range = sample_probe(
+            "https://example.com/archive.zip",
+            Some("archive.zip"),
+            false,
+        );
         assert!(!can_preview_remote_zip(&zip_no_range, "archive.zip", false));
 
         let non_zip_range = sample_probe("https://example.com/setup.bin", Some("setup.bin"), true);
@@ -969,7 +1002,9 @@ mod tests {
         });
         let handle = surface.update(|window, _| window.window_handle());
         let mut surface = VisualTestContext::from_window(handle, surface);
-        surface.simulate_resize(super::super::new_download_view::new_download_window_size(true));
+        surface.simulate_resize(super::super::new_download_view::new_download_window_size(
+            true,
+        ));
         let view = retained.borrow().clone().expect("view");
 
         // 1. Range-capable .zip -> shows preview button
@@ -978,9 +1013,8 @@ mod tests {
                 view.url.update(cx, |input, cx| {
                     input.set_value("https://synthetic.invalid/bundle.zip", window, cx)
                 });
-                view.file_name.update(cx, |input, cx| {
-                    input.set_value("bundle.zip", window, cx)
-                });
+                view.file_name
+                    .update(cx, |input, cx| input.set_value("bundle.zip", window, cx));
                 view.confirmed_request = Some(view.request(cx).expect("zip request"));
                 view.probe = Some(sample_probe(
                     "https://synthetic.invalid/bundle.zip",
@@ -1019,9 +1053,8 @@ mod tests {
                 view.url.update(cx, |input, cx| {
                     input.set_value("https://synthetic.invalid/installer.bin", window, cx)
                 });
-                view.file_name.update(cx, |input, cx| {
-                    input.set_value("installer.bin", window, cx)
-                });
+                view.file_name
+                    .update(cx, |input, cx| input.set_value("installer.bin", window, cx));
                 view.probe = Some(sample_probe(
                     "https://synthetic.invalid/installer.bin",
                     Some("installer.bin"),
@@ -1038,9 +1071,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn p1_remote_zip_large_entry_list_virtualizes_and_toggles_selection(
-        cx: &mut TestAppContext,
-    ) {
+    fn p1_remote_zip_large_entry_list_virtualizes_and_toggles_selection(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(crate::theme::apply_component_theme);
         let directory = tempfile::tempdir().expect("isolated virtualized zip fixture");
@@ -1056,6 +1087,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -1066,7 +1098,11 @@ mod tests {
             category_name: None,
             duplicate_strategy: nxtools_download::DownloadDuplicateStrategy::UseDefault,
         };
-        let probe = sample_probe("https://synthetic.invalid/large.zip", Some("large.zip"), true);
+        let probe = sample_probe(
+            "https://synthetic.invalid/large.zip",
+            Some("large.zip"),
+            true,
+        );
         let entries: Vec<RemoteZipEntry> = (0..2_500)
             .map(|idx| RemoteZipEntry {
                 path: format!("pkg/dir_{:02}/file_{idx:04}.bin", idx % 20),
@@ -1116,8 +1152,13 @@ mod tests {
         });
         let handle = surface.update(|window, _| window.window_handle());
         let mut surface = VisualTestContext::from_window(handle, surface);
-        surface.simulate_resize(size(px(REMOTE_ZIP_WINDOW_WIDTH), px(REMOTE_ZIP_WINDOW_HEIGHT)));
-        surface.refresh().expect("render virtualized 2500-entry remote zip list");
+        surface.simulate_resize(size(
+            px(REMOTE_ZIP_WINDOW_WIDTH),
+            px(REMOTE_ZIP_WINDOW_HEIGHT),
+        ));
+        surface
+            .refresh()
+            .expect("render virtualized 2500-entry remote zip list");
         surface.run_until_parked();
 
         assert!(
@@ -1125,7 +1166,9 @@ mod tests {
             "top virtualized row must be painted"
         );
         assert!(
-            surface.debug_bounds("download-remote-zip-row-2499").is_none(),
+            surface
+                .debug_bounds("download-remote-zip-row-2499")
+                .is_none(),
             "off-screen tail row must not be mounted in virtualized uniform_list"
         );
 
@@ -1144,7 +1187,9 @@ mod tests {
             "filtering must narrow visible_indices to the matching tail row"
         );
         assert!(
-            surface.debug_bounds("download-remote-zip-row-2499").is_some(),
+            surface
+                .debug_bounds("download-remote-zip-row-2499")
+                .is_some(),
             "filtering must reveal matching tail row"
         );
         surface.update(|_, cx| {
@@ -1293,7 +1338,8 @@ mod tests {
                     window,
                     cx,
                 );
-                preview_view.probe_generation = preview_view.probe_generation.wrapping_add(1).max(1);
+                preview_view.probe_generation =
+                    preview_view.probe_generation.wrapping_add(1).max(1);
                 preview_view.loading = false;
                 preview_view.preview = Some(RemoteZipPreview {
                     final_url: "https://synthetic.invalid/archive-a.zip".into(),

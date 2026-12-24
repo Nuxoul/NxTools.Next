@@ -85,9 +85,9 @@ impl NetworkSettingsView {
                     action_button("global-data-directory-pick", "选择目录并迁移…")
                         .outline()
                         .with_size(gpui_kit::component::Size::Medium)
-                        .disabled(self.saving || paths.is_none())
+                        .disabled(self.saving || self.storage.busy() || paths.is_none())
                         .on_click(cx.listener(|view, _, window, cx| {
-                            if view.saving {
+                            if view.saving || view.storage.busy() {
                                 return;
                             }
                             let source_window_handle =

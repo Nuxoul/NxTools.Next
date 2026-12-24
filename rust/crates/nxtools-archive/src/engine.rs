@@ -106,6 +106,34 @@ impl<'password> ArchiveEngine<'password> {
         control.checkpoint()?;
         Ok(snapshot)
     }
+    /// Browser worker open skips discarded ZIP local-header edit scans; Desktop evaluates ZIP edit
+    /// eligibility asynchronously while TAR formats keep their single-pass open qualification.
+    pub(crate) fn open_browser(
+        &self,
+        request: OpenRequest,
+        control: &OperationControl,
+    ) -> Result<ArchiveSnapshot> {
+        let mut retained = RetainedCatalog::default();
+        let mut snapshot = self.open_impl(request, control, false, false, Some(&mut retained))?;
+        if snapshot.format == ArchiveFormat::Zip {
+            return Ok(snapshot);
+        }
+        let refusal = if matches!(
+            snapshot.format,
+            ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz
+        ) {
+            self.tar_eligibility_from_open(&snapshot, &mut retained, control)
+                .err()
+        } else {
+            Some(crate::ArchiveModificationRefusal::BackendMissing)
+        };
+        snapshot.capabilities = ArchiveCapabilities {
+            split_read: snapshot.capabilities.split_read,
+            ..ArchiveCapabilities::opened(snapshot.format, refusal)
+        };
+        control.checkpoint()?;
+        Ok(snapshot)
+    }
     /// Fresh read-only admission against this immutable revision, not a creation-format claim.
     pub fn modification_eligibility(
         &self,
@@ -645,6 +673,27 @@ impl<'password> ArchiveEngine<'password> {
         Ok(projected)
     }
 
+    pub fn verify_archive(
+        &self,
+        path: &Path,
+        control: &OperationControl,
+    ) -> Result<crate::ArchiveVerifyResult> {
+        control.source_delete_begin();
+        control.checkpoint()?;
+        let mut file = File::open(path)?;
+        let mut signature = [0u8; 8];
+        let size = file.read(&mut signature)?;
+        file.rewind()?;
+        if size >= 4 && matches!(&signature[..4], b"PK\x03\x04" | b"PK\x05\x06")
+            || !is_known_non_zip_magic(&signature, size)
+                && has_zip_eocd_tail(&mut file, &self.limits)?
+        {
+            zip::verify(&mut file, &self.limits, control)
+        } else {
+            Err(ArchiveError::UnsupportedFormat)
+        }
+    }
+
     pub fn execute(
         &self,
         request: ArchiveRequest,
@@ -1115,33 +1164,12 @@ impl<'password> ArchiveEngine<'password> {
 }
 
 fn revision(file: &mut File, path: &Path, control: &OperationControl) -> Result<SourceRevision> {
-    let mut observation = control.observe_revision();
-    let before = file.metadata()?;
-    if !before.is_file() {
-        return Err(ArchiveError::UnsupportedFormat);
-    }
-    file.rewind()?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        control.checkpoint()?;
-        let count = file.read(&mut buffer)?;
-        observation.bytes += count as u64;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    let after = file.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ArchiveError::SourceChanged);
-    }
-    file.seek(SeekFrom::Start(0))?;
+    let (digest, size, modified) = crate::source_digest::compute_file_digest(file, control)?;
     Ok(SourceRevision {
         path: path.to_owned(),
-        size: before.len(),
-        modified: before.modified()?,
-        digest: digest.finalize().into(),
+        size,
+        modified,
+        digest,
         volumes: Vec::new(),
     })
 }
@@ -1164,6 +1192,24 @@ pub(crate) fn ensure_revision(
         return Ok(());
     }
     if !expected.volumes.is_empty() {
+        if expected
+            .volumes
+            .iter()
+            .all(|volume| control.source_protected(&volume.path))
+        {
+            for volume in &expected.volumes {
+                control.checkpoint()?;
+                let metadata =
+                    std::fs::metadata(&volume.path).map_err(|_| ArchiveError::SourceChanged)?;
+                if !metadata.is_file()
+                    || metadata.len() != volume.size
+                    || metadata.modified()? != volume.modified
+                {
+                    return Err(ArchiveError::SourceChanged);
+                }
+            }
+            return Ok(());
+        }
         for volume in &expected.volumes {
             let mut source = File::open(&volume.path).map_err(|_| ArchiveError::SourceChanged)?;
             if revision(&mut source, &volume.path, control)? != *volume {
@@ -1236,6 +1282,46 @@ pub(crate) fn open_snapshot(
         return Err(ArchiveError::SourceChanged);
     }
     crate::zip_container::normalize(&mut set, &source_limits, control)
+}
+
+fn is_known_non_zip_magic(signature: &[u8], size: usize) -> bool {
+    size >= 6 && &signature[..6] == b"7z\xbc\xaf\x27\x1c"
+        || size >= 7 && &signature[..7] == b"Rar!\x1a\x07\x00"
+        || size == 8 && &signature[..8] == b"Rar!\x1a\x07\x01\0"
+        || size >= 3 && signature[..3] == [0x1f, 0x8b, 8]
+        || size >= 3 && &signature[..3] == b"BZh"
+        || size >= 6 && &signature[..6] == b"\xfd7zXZ\0"
+        || size >= 4
+            && (signature[..4] == [0x28, 0xb5, 0x2f, 0xfd]
+                || u32::from_le_bytes(signature[..4].try_into().expect("four signature bytes"))
+                    & 0xfffffff0
+                    == 0x184d2a50)
+}
+
+fn has_zip_eocd_tail(file: &mut File, limits: &ResourceLimits) -> Result<bool> {
+    let length = file.metadata()?.len();
+    let tail_size = usize::try_from(length.min(65_557)).map_err(|_| ArchiveError::ResourceLimit)?;
+    if tail_size < 22 {
+        return Ok(false);
+    }
+    if tail_size as u64 > limits.max_working_bytes {
+        return Err(ArchiveError::ResourceLimit);
+    }
+    file.seek(SeekFrom::End(-(tail_size as i64)))?;
+    let mut tail = vec![0u8; tail_size];
+    file.read_exact(&mut tail)?;
+    file.rewind()?;
+    let found = (0..=tail.len() - 22).rev().any(|position| {
+        &tail[position..position + 4] == b"PK\x05\x06"
+            && position
+                + 22
+                + usize::from(u16::from_le_bytes([
+                    tail[position + 20],
+                    tail[position + 21],
+                ]))
+                == tail.len()
+    });
+    Ok(found)
 }
 
 fn is_tar(file: &mut File, path: &Path) -> Result<bool> {

@@ -191,6 +191,10 @@ fn download_failure_summary_covers_every_typed_category() {
         (DownloadFaultCode::Permission, "没有权限写入保存位置"),
         (DownloadFaultCode::DiskFull, "磁盘空间不足"),
         (DownloadFaultCode::FileInUse, "目标文件正在被其他程序使用"),
+        (
+            DownloadFaultCode::StorageDisconnected,
+            "存储设备或网络驱动器已断开，请重新连接后重试",
+        ),
         (DownloadFaultCode::Cancelled, "下载已取消"),
         (
             DownloadFaultCode::Unavailable,
@@ -4259,6 +4263,7 @@ fn download_search_sort_and_context_selection_follow_reference_semantics() {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -4284,6 +4289,7 @@ fn download_search_sort_and_context_selection_follow_reference_semantics() {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -4613,6 +4619,7 @@ fn completed_download_context_menu_renders_only_terminal_actions(cx: &mut TestAp
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -5066,6 +5073,7 @@ fn production_download_row_renders_resolved_shell_icon_without_generic_tile(
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -5223,6 +5231,7 @@ fn production_download_rows_and_detail_remain_coherent_at_compact_width(cx: &mut
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(4),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -5248,6 +5257,7 @@ fn production_download_rows_and_detail_remain_coherent_at_compact_width(cx: &mut
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(4),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -5773,6 +5783,7 @@ async fn production_download_batch_toolbar_appears_for_multi_select_and_dispatch
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(2),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -5935,17 +5946,10 @@ async fn production_download_batch_toolbar_appears_for_multi_select_and_dispatch
     let summary = window
         .debug_bounds("download-batch-summary")
         .expect("selection summary");
-    let actions_right = [
-        "download-batch-resume",
-        "download-batch-retry",
-        "download-batch-pause",
-        "download-batch-cancel",
-    ]
-    .into_iter()
-    .filter_map(|id| window.debug_bounds(id))
-    .map(|bounds| bounds.right())
-    .max()
-    .expect("eligible actions");
+    let copy = window
+        .debug_bounds("download-batch-copy-urls")
+        .expect("copy selected links action");
+    assert_eq!(copy.size.width, px(24.0));
     let group = window
         .debug_bounds("download-batch-centered-group")
         .expect("centered content container");
@@ -5955,10 +5959,16 @@ async fn production_download_batch_toolbar_appears_for_multi_select_and_dispatch
         "download-batch-redownload",
         "download-batch-pause",
         "download-batch-cancel",
+        "download-batch-copy-urls",
     ]
     .into_iter()
     .filter_map(|id| window.debug_bounds(id).map(|bounds| (id, bounds)))
     .collect::<Vec<_>>();
+    let actions_right = command_bounds
+        .iter()
+        .map(|(_, bounds)| bounds.right())
+        .max()
+        .expect("eligible actions");
     assert!(
         ((summary.left() + actions_right) / 2.0 - toolbar.center().x).abs() <= px(1.0),
         "selected-download content must be horizontally centered: {summary:?} right={actions_right:?} container={group:?} commands={command_bounds:?} {toolbar:?}"
@@ -6023,6 +6033,7 @@ fn double_clicking_a_download_row_reuses_one_deferred_task_window(cx: &mut TestA
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -6791,6 +6802,7 @@ fn desktop_snapshot_projection_benchmark_uses_1000_and_10000_task_fixtures() {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: Some(1024),
@@ -6815,6 +6827,7 @@ fn desktop_snapshot_projection_benchmark_uses_1000_and_10000_task_fixtures() {
                 queue_eligible: false,
                 has_final_artifact: false,
                 scheduled: false,
+                waiting_for_space_bytes: None,
             });
         }
 
@@ -7401,6 +7414,7 @@ fn p0_completed_download_rows_dispatch_native_file_drag_directly_from_pointer_mo
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -7653,6 +7667,7 @@ fn p1_download_verification_computes_hash_compares_expected_and_discards_stale_s
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -7885,6 +7900,7 @@ fn audit3_main_window_throttles_download_progress_redraws_off_page_and_when_hidd
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: Some(1024),

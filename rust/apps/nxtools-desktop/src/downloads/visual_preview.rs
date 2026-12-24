@@ -169,6 +169,7 @@ pub(crate) fn gallery_owner(
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(4),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: Some(64 * 1024 * 1024),

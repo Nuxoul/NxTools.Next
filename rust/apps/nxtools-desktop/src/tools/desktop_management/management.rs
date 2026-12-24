@@ -372,9 +372,8 @@ impl DesktopManagementManager {
                             move |_, window, cx| {
                                 let view = view.clone();
                                 window.defer(cx, move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.choose_directory(window, cx)
-                                    });
+                                    let _ = view
+                                        .update(cx, |this, cx| this.choose_directory(window, cx));
                                 });
                             }
                         }),

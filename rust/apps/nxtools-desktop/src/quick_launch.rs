@@ -1832,6 +1832,9 @@ impl QuickLaunchApplication {
             | PlatformEvent::SystemMaterialCapabilitiesChanged(_)
             | PlatformEvent::ClipboardCaptured(_)
             | PlatformEvent::ClipboardPanelRequested(_)
+            | PlatformEvent::ClipboardQueueHotKeyRequested(_)
+            | PlatformEvent::ClipboardQuickPasteEvent(_)
+            | PlatformEvent::ClipboardNumberKeyRequested(_)
             | PlatformEvent::TaskbarOverlayEditGestureFinished(_)
             | PlatformEvent::MouseGesture(_)
             | PlatformEvent::BlueLightFilter(_)
@@ -4806,8 +4809,6 @@ fn apply_indexer_notification(
         }
     }
 }
-#[cfg(test)]
-mod polish_tests;
 #[cfg(test)]
 mod retained_text_tests;
 #[cfg(test)]

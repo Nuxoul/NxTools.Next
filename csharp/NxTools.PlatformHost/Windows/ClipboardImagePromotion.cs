@@ -19,7 +19,6 @@ internal static class ClipboardImagePromotion
             return null;
         }
 
-        using var files = new ClipboardCaptureFiles();
         try
         {
             using var stream = new FileStream(
@@ -28,23 +27,30 @@ internal static class ClipboardImagePromotion
             {
                 return null;
             }
-            stream.Position = 0;
             var budget = limits ?? ClipboardCaptureLimits.Default;
+            var fileBytes = checked((ulong)stream.Length);
+            if (fileBytes > budget.MaxImageBytes)
+            {
+                throw new ClipboardImageBudgetExceededException(
+                    "max_image_bytes", fileBytes, budget.MaxImageBytes);
+            }
+            stream.Position = 0;
             var size = ClipboardImageEncoding.ReadDimensions(stream);
             ClipboardImageEncoding.CheckPixels(size.Width, size.Height, budget.MaxImagePixels);
             using var source = Image.FromStream(
                 stream, useEmbeddedColorManagement: false, validateImageData: true);
-            var stagedPath = files.CreatePath(stagingDirectory, ".png");
-            (save ?? ClipboardImageEncoding.SavePng)(source, stagedPath, budget.MaxImageBytes);
-            var result = new PromotedClipboardImage(
+            // Disk-backed images are referenced in place instead of re-encoding a duplicate into
+            // NxTools staging/user directories. Borrowed paths are never owned by ClipboardCaptureFiles.
+            _ = stagingDirectory;
+            _ = save;
+            _ = ownership;
+            return new PromotedClipboardImage(
                 new ClipboardImageData(
-                    stagedPath,
+                    string.Empty,
                     checked((uint)source.Width),
-                    checked((uint)source.Height)),
+                    checked((uint)source.Height),
+                    Path.GetFullPath(candidate)),
                 []);
-            ownership?.Own(stagedPath);
-            files.Transfer();
-            return result;
         }
         catch (ClipboardImageBudgetExceededException) { throw; }
         catch (Exception error) when (

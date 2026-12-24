@@ -66,3 +66,4 @@ Do not run:
 - Do not revert unrelated user or concurrent changes.
 - Fix root causes rather than masking symptoms.
 - Prefer existing local helpers and platform patterns over new abstractions.
+- Test retention: only write and keep tests for new feature behavior and real bug debugging/regressions; do not add redundant, one-off migration/audit/polish tests, and prune obsolete or temporary debugging tests.

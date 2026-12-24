@@ -237,7 +237,6 @@ fn render_tool_card_with_extra_action(
     });
     focused_action(id, focus, theme, false, window, cx, on_open_card)
         .debug_selector(move || format!("{id}-card"))
-        .tooltip(move |window, cx| Tooltip::new(card.description).build(window, cx))
         .w(px(TOOL_CARD_WIDTH))
         .h(px(TOOL_CARD_HEIGHT))
         .flex_none()
@@ -561,41 +560,6 @@ pub(crate) struct ToolSettingsWindowBody {
 }
 
 impl ToolSettingsWindowBody {
-    #[cfg(test)]
-    pub(super) fn foundation_fixture() -> Self {
-        Self {
-            title: "链接识别",
-            description: "复制内容后识别网页链接及现有文件路径；点击打开，也可单独复制链接或路径",
-            enabled: false,
-            auto_hide_seconds: 6,
-            position: LinkPanelPosition::Center,
-            inputs: None,
-            clipboard: gpui_kit::WeakEntity::new_invalid(),
-        }
-    }
-    #[cfg(test)]
-    pub(super) fn dwell_input(&self) -> Entity<InputState> {
-        self.inputs
-            .as_ref()
-            .expect("initialized controls")
-            .dwell
-            .clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn position_input(&self) -> Entity<SelectState<Vec<PositionChoice>>> {
-        self.inputs
-            .as_ref()
-            .expect("initialized controls")
-            .position
-            .clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn foundation_values(&self) -> (bool, u64, LinkPanelPosition) {
-        (self.enabled, self.auto_hide_seconds, self.position)
-    }
-
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inputs.is_some() {
             return;

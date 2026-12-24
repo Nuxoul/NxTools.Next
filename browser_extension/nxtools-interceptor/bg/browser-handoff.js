@@ -11,11 +11,16 @@ const BROWSER_CONFIRMATION_WAIT_MS = 10 * 60 * 1000;
 const BROWSER_HANDOFF_LIMIT = 32;
 
 function browserDownloadIsPaused(item) {
-  return item?.paused === true && ["in_progress", "interrupted"].includes(item.state);
+  if (item?.paused !== true) return false;
+  if (item.state === "in_progress") return true;
+  // Firefox paused items report interrupted/USER_CANCELED with paused:true and canResume:true;
+  // Chromium cancelled-after-pause items keep paused:true but set canResume:false.
+  return item.state === "interrupted" && item.canResume !== false;
 }
 
 function browserDownloadIsCancelled(item) {
-  return item?.state === "interrupted" && item.error === "USER_CANCELED" && item.paused !== true;
+  return item?.state === "interrupted" && item.error === "USER_CANCELED" &&
+    (item.paused !== true || item.canResume === false);
 }
 
 function persistBrowserHandoffs() {
@@ -87,6 +92,7 @@ async function abortControlledHandoff(record, reason) {
     try { await chrome.downloads.resume(record.downloadId); }
     catch {
       controlledHandoffStatus(record, "failed", "browser_resume_failed");
+      if (ended || !record.prepared) await forgetBrowserHandoff(record);
       return;
     }
   }

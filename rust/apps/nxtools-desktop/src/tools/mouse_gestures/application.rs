@@ -59,6 +59,9 @@ pub(crate) struct MouseGesturesApplication {
     hud: Option<HudSurface>,
     hud_opening: bool,
     hud_generation: u64,
+    overlay_sequence: u64,
+    hud_deadline: Option<gpui_kit::Task<()>>,
+    failed_hud_session: Option<Uuid>,
     pending_hud: Option<(Uuid, HudContent, HudPlacement)>,
     _quit_subscription: Option<Subscription>,
     clipboard: WeakEntity<ClipboardApplication>,
@@ -91,6 +94,9 @@ impl MouseGesturesApplication {
             hud: None,
             hud_opening: false,
             hud_generation: 0,
+            overlay_sequence: 0,
+            hud_deadline: None,
+            failed_hud_session: None,
             pending_hud: None,
             _quit_subscription: None,
             clipboard,
@@ -168,7 +174,7 @@ impl MouseGesturesApplication {
         if self.paused {
             self.active_session = None;
             self.active_trail.clear();
-            self.hide_hud(cx);
+            self.destroy_hud(cx);
         }
         self.sync_native_configuration(cx);
         cx.notify();
@@ -268,6 +274,10 @@ impl MouseGesturesApplication {
                             owner.paused = false;
                             owner.active_session = None;
                             owner.active_trail.clear();
+                        }
+                        if !owner.settings.enabled
+                            || !(owner.settings.show_track || owner.settings.show_hint)
+                        {
                             owner.destroy_hud(cx);
                         }
                         owner.sync_native_configuration(cx);
@@ -385,6 +395,27 @@ impl MouseGesturesApplication {
                 }
                 cx.notify();
             }
+            PlatformNotification::CommandResult {
+                correlation_id,
+                result,
+            } => {
+                let Some(hud) = self.hud.as_mut() else { return };
+                if hud.pending_command != Some(correlation_id) {
+                    return;
+                }
+                hud.pending_command = None;
+                if !result.success {
+                    tracing::warn!(event = "mouse_gestures.overlay.failed", %correlation_id,
+                        native_error_code = ?result.native_error_code, generation = self.overlay_sequence);
+                    self.failed_hud_session = self.active_session;
+                    self.destroy_hud(cx);
+                } else {
+                    hud.confirmed_visible = hud.visible;
+                    if hud.confirmed_visible {
+                        self.hud_deadline = None;
+                    }
+                }
+            }
             PlatformNotification::Event(PlatformEvent::MouseGesture(event)) => {
                 self.handle_gesture_event(event, cx);
             }
@@ -434,7 +465,7 @@ impl MouseGesturesApplication {
                 }
                 if self.paused {
                     self.active_trail.clear();
-                    self.hide_hud(cx);
+                    self.destroy_hud(cx);
                     return;
                 }
                 if event.phase == MouseGesturePhase::Started
@@ -499,7 +530,11 @@ impl MouseGesturesApplication {
                         dpi: event.cursor_monitor_dpi.max(96),
                         cursor_x: event.cursor_x,
                         cursor_y: event.cursor_y,
-                        trail: self.active_trail.clone(),
+                        trail: if self.settings.show_track {
+                            self.active_trail.clone()
+                        } else {
+                            Vec::new()
+                        },
                     };
                     self.present_hud(
                         content,
@@ -511,6 +546,11 @@ impl MouseGesturesApplication {
                 }
             }
             MouseGesturePhase::Cancelled => {
+                if !event.session_id.is_nil()
+                    && self.active_session.is_some_and(|id| id != event.session_id)
+                {
+                    return;
+                }
                 if self.active_session == Some(event.session_id) || event.session_id.is_nil() {
                     self.active_session = None;
                     self.active_trail.clear();
@@ -518,6 +558,9 @@ impl MouseGesturesApplication {
                 self.hide_hud(cx);
             }
             MouseGesturePhase::Committed => {
+                if self.active_session.is_some_and(|id| id != event.session_id) {
+                    return;
+                }
                 // Always hide the overlay surface BEFORE dispatching the target action.
                 self.active_session = None;
                 let mut trail = std::mem::take(&mut self.active_trail);
@@ -545,6 +588,9 @@ impl MouseGesturesApplication {
                 self.dispatch_binding(&binding.action, &event, cx);
             }
             MouseGesturePhase::HookHealth => {
+                self.active_session = None;
+                self.active_trail.clear();
+                self.destroy_hud(cx);
                 let message = match event.reason.as_deref() {
                     Some("hook_install_failed") => {
                         "鼠标手势钩子安装失败，请重新开启或检查系统权限。"
@@ -788,16 +834,10 @@ impl MouseGesturesApplication {
         let Some(session_id) = self.active_session else {
             return;
         };
-        if !self.settings.enabled || self.paused {
+        if !self.settings.enabled || self.paused || self.failed_hud_session == Some(session_id) {
             return;
         }
-        if let Some(hud) = self.hud.as_mut() {
-            self.pending_hud = None;
-            let platform = Rc::clone(&self.platform);
-            hud.show_or_update(Some(session_id), content, placement, &platform, cx);
-            return;
-        }
-        // Always retain the freshest trail & pattern bound to its owning session while opening.
+        // Keep only the last update in this application turn, including pointer-relative moves.
         self.pending_hud = Some((session_id, content, placement));
         if self.hud_opening {
             return;
@@ -806,61 +846,126 @@ impl MouseGesturesApplication {
         let generation = self.hud_generation;
         let owner = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let opened = HudSurface::open(cx);
-            let _ = owner.update(cx, |owner, cx| {
-                if owner.hud_generation != generation {
-                    if let Ok(surface) = opened {
-                        surface.destroy(&owner.platform, cx);
-                    }
+            let needs_window = owner.upgrade().is_some_and(|entity| {
+                let app = entity.read(cx);
+                app.hud_generation == generation && app.hud.is_none() && app.pending_hud.is_some()
+            });
+            let mut opened = needs_window.then(|| HudSurface::open(cx).ok()).flatten();
+            let _ = owner.update(cx, |app, cx| {
+                if app.hud_generation != generation {
                     return;
                 }
-                owner.hud_opening = false;
-                let Ok(mut surface) = opened else {
-                    owner.pending_hud = None;
+                app.hud_opening = false;
+                if app.hud.is_none() {
+                    app.hud = opened.take();
+                }
+                let Some((session, content, placement)) = app.pending_hud.take() else {
+                    app.retire_idle_hud(cx);
                     return;
                 };
-                if owner.settings.enabled
-                    && !owner.paused
-                    && let Some((pending_session, latest_content, latest_placement)) =
-                        owner.pending_hud.take()
-                    && owner.active_session == Some(pending_session)
-                {
-                    let platform = Rc::clone(&owner.platform);
-                    surface.show_or_update(
-                        Some(pending_session),
-                        latest_content,
-                        latest_placement,
-                        &platform,
+                if app.active_session != Some(session) || !app.settings.enabled || app.paused {
+                    app.destroy_hud(cx);
+                    return;
+                }
+                if let Some(hud) = app.hud.as_mut()
+                    && let Some(command) = hud.show_or_update(
+                        Some(session),
+                        content,
+                        placement,
+                        &mut app.overlay_sequence,
                         cx,
-                    );
-                    owner.hud = Some(surface);
-                } else {
-                    owner.pending_hud = None;
-                    if owner.settings.enabled {
-                        owner.hud = Some(surface);
-                    } else {
-                        surface.destroy(&owner.platform, cx);
-                    }
+                    )
+                {
+                    app.dispatch_overlay(command, cx);
                 }
             });
+            if let Some(unclaimed) = opened {
+                unclaimed.destroy(cx);
+            }
         });
+    }
+
+    fn dispatch_overlay(&mut self, command: MouseGestureCommand, cx: &mut Context<Self>) {
+        let Some(hud) = self.hud.as_mut() else { return };
+        let command_id = Uuid::new_v4();
+        hud.pending_command = Some(command_id);
+        if self
+            .platform
+            .send_command_with_id_correlated(
+                PlatformCommand::MouseGestures(command),
+                command_id,
+                command_id,
+            )
+            .is_err()
+        {
+            tracing::warn!(event = "mouse_gestures.overlay.rejected", %command_id,
+                generation = self.overlay_sequence);
+            self.failed_hud_session = self.active_session;
+            self.destroy_hud(cx);
+            return;
+        }
+        if hud.visible {
+            self.hud_deadline = Some(cx.spawn(async move |owner, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                let _ = owner.update(cx, |app, cx| {
+                    if app.hud.as_ref().and_then(|hud| hud.pending_command) == Some(command_id) {
+                        tracing::warn!(event = "mouse_gestures.overlay.show_timeout", %command_id);
+                        app.failed_hud_session = app.active_session;
+                        app.destroy_hud(cx);
+                    }
+                });
+            }));
+        }
+    }
+
+    fn retire_idle_hud(&mut self, cx: &mut Context<Self>) {
+        let Some(hud) = self.hud.as_ref() else { return };
+        let window = hud.window;
+        let sequence = self.overlay_sequence;
+        self.hud_deadline = Some(cx.spawn(async move |owner, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = owner.update(cx, |app, cx| {
+                let Some(hud) = &app.hud else { return };
+                if app.overlay_sequence != sequence
+                    || app.pending_hud.is_some()
+                    || hud.window != window
+                    || hud.visible
+                {
+                    return;
+                }
+                if let Some(command_id) = hud.pending_command {
+                    tracing::warn!(event = "mouse_gestures.overlay.hide_timeout", %command_id);
+                }
+                app.destroy_hud(cx);
+            });
+        }));
     }
 
     fn hide_hud(&mut self, cx: &mut Context<Self>) {
         self.pending_hud = None;
-        if let Some(hud) = self.hud.as_mut() {
-            let platform = Rc::clone(&self.platform);
-            hud.hide(&platform, cx);
+        if let Some(hud) = self.hud.as_mut()
+            && let Some(command) = hud.hide(&mut self.overlay_sequence, cx)
+        {
+            self.dispatch_overlay(command, cx);
+            self.retire_idle_hud(cx);
         }
     }
 
     fn destroy_hud(&mut self, cx: &mut Context<Self>) {
         self.hud_generation = self.hud_generation.wrapping_add(1);
         self.hud_opening = false;
+        self.hud_deadline = None;
         self.pending_hud = None;
         if let Some(hud) = self.hud.take() {
-            let platform = Rc::clone(&self.platform);
-            hud.destroy(&platform, cx);
+            tracing::debug!(
+                event = "mouse_gestures.overlay.retired",
+                generation = self.overlay_sequence
+            );
+            hud.destroy(cx);
         }
     }
 

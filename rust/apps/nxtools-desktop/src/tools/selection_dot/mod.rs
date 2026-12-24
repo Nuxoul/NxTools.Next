@@ -5,6 +5,7 @@ pub(crate) mod placement;
 pub(crate) mod settings_view;
 #[cfg(test)]
 mod tests;
+pub(crate) mod translate;
 pub(crate) mod view;
 
 pub(crate) use application::SelectionDotApplication;

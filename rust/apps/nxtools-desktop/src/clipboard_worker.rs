@@ -153,6 +153,7 @@ struct ClipboardWorkerState {
     history: ClipboardHistory,
     asset_directory: PathBuf,
     retention: ClipboardRetentionPolicy,
+    capacity_mib: u32,
     last_cleanup_at_unix_ms: i64,
     icon_colors: icon_colors::IconColorCache,
 }
@@ -225,11 +226,59 @@ pub(crate) struct ClipboardCaptureWorkerHandle {
 }
 
 impl ClipboardCaptureWorkerHandle {
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn spawn(
         database_path: impl AsRef<Path>,
         asset_directory: impl AsRef<Path>,
         retention: ClipboardRetentionPolicy,
         now_unix_ms: i64,
+    ) -> Result<Self> {
+        Self::spawn_with_capacity(database_path, asset_directory, retention, now_unix_ms, 0)
+    }
+
+    pub(crate) fn spawn_with_capacity(
+        database_path: impl AsRef<Path>,
+        asset_directory: impl AsRef<Path>,
+        retention: ClipboardRetentionPolicy,
+        now_unix_ms: i64,
+        capacity_mib: u32,
+    ) -> Result<Self> {
+        Self::spawn_inner(
+            database_path,
+            asset_directory,
+            retention,
+            now_unix_ms,
+            capacity_mib,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_with_maintenance_hook_for_test(
+        database_path: impl AsRef<Path>,
+        asset_directory: impl AsRef<Path>,
+        retention: ClipboardRetentionPolicy,
+        now_unix_ms: i64,
+        before_maintenance: Box<dyn FnOnce() + Send>,
+    ) -> Result<Self> {
+        Self::spawn_inner(
+            database_path,
+            asset_directory,
+            retention,
+            now_unix_ms,
+            0,
+            Some(before_maintenance),
+        )
+    }
+
+    fn spawn_inner(
+        database_path: impl AsRef<Path>,
+        asset_directory: impl AsRef<Path>,
+        retention: ClipboardRetentionPolicy,
+        now_unix_ms: i64,
+        capacity_mib: u32,
+        #[cfg(test)] before_maintenance: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Self> {
         let database_path = database_path.as_ref().to_owned();
         let asset_directory = asset_directory.as_ref().to_owned();
@@ -260,25 +309,78 @@ impl ClipboardCaptureWorkerHandle {
                 })();
                 match startup {
                     Ok(mut history) => {
+                        // Unblock DesktopRuntime::initialize and GPUI window creation as soon as
+                        // the SQLite store is open; run retention cleanup and legacy image blob
+                        // compaction off the startup critical path before draining worker commands.
+                        let _ = startup_sender.send(Ok(()));
+                        #[cfg(test)]
+                        if let Some(hook) = before_maintenance {
+                            hook();
+                        }
+                        let cleanup_started = std::time::Instant::now();
                         match history.cleanup(retention, now_unix_ms) {
                             Ok(report) => {
-                                purge_managed_assets(
-                                    &worker_asset_directory,
-                                    &report.purged_asset_paths,
-                                    "startup_cleanup",
+                                if !report.purged_asset_paths.is_empty() {
+                                    purge_managed_assets(
+                                        &worker_asset_directory,
+                                        &report.purged_asset_paths,
+                                        "startup_cleanup",
+                                    );
+                                }
+                                if report.soft_deleted > 0 || report.purged > 0 {
+                                    info!(
+                                        event = "clipboard.startup_cleanup.completed",
+                                        soft_deleted = report.soft_deleted,
+                                        purged = report.purged,
+                                        purged_assets = report.purged_asset_paths.len(),
+                                        elapsed_ms = cleanup_started.elapsed().as_millis() as u64,
+                                        "completed deferred clipboard startup retention cleanup"
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                warn!(
+                                    event = "clipboard.startup_cleanup.failed",
+                                    "failed to run deferred clipboard retention cleanup on startup"
                                 );
                             }
-                            Err(error) => {
-                                let _ = startup_sender.send(Err(error.to_string()));
-                                return;
+                        }
+                        let compaction_started = std::time::Instant::now();
+                        match history.prune_redundant_image_native_formats() {
+                            Ok(purged) if !purged.is_empty() => {
+                                let reclaimed = purged.len();
+                                purge_managed_assets(
+                                    &worker_asset_directory,
+                                    &purged,
+                                    "startup_image_native_format_compaction",
+                                );
+                                info!(
+                                    event = "clipboard.image_native_formats.compacted",
+                                    reclaimed_count = reclaimed,
+                                    elapsed_ms = compaction_started.elapsed().as_millis() as u64,
+                                    "reclaimed redundant image native format assets on startup"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                warn!(
+                                    event = "clipboard.image_native_formats.compaction_failed",
+                                    "failed to prune redundant image native format rows on startup"
+                                );
                             }
                         }
-                        let _ = startup_sender.send(Ok(()));
+                        enforce_capacity(
+                            &mut history,
+                            &worker_asset_directory,
+                            capacity_mib,
+                            now_unix_ms,
+                        );
                         run_worker(
                             ClipboardWorkerState {
                                 history,
                                 asset_directory: worker_asset_directory,
                                 retention,
+                                capacity_mib,
                                 last_cleanup_at_unix_ms: now_unix_ms,
                                 icon_colors: icon_colors::IconColorCache::default(),
                             },
@@ -704,11 +806,207 @@ impl ClipboardCaptureWorkerHandle {
         .await
     }
 
+    pub(crate) async fn set_edited_text_async(
+        &self,
+        item_id: i64,
+        text: &str,
+    ) -> Result<nxtools_clipboard::ClipboardItem, ClipboardHistoryError> {
+        let text = text.to_owned();
+        self.async_request(move |history| history.set_edited_text(item_id, &text))
+            .await
+    }
+
+    pub(crate) async fn restore_original_text_async(
+        &self,
+        item_id: i64,
+    ) -> Result<nxtools_clipboard::ClipboardItem, ClipboardHistoryError> {
+        self.async_request(move |history| history.restore_original_text(item_id))
+            .await
+    }
+
+    pub(crate) async fn preview_cleanup_rule_async(
+        &self,
+        spec: nxtools_clipboard::CleanupRuleSpec,
+        now_unix_ms: i64,
+    ) -> Result<nxtools_clipboard::CleanupPreviewReport, ClipboardHistoryError> {
+        self.async_request_inner(None, move |history| {
+            history.preview_cleanup_rule(&spec, now_unix_ms)
+        })
+        .await
+    }
+
+    pub(crate) async fn apply_cleanup_rule_async(
+        &self,
+        spec: nxtools_clipboard::CleanupRuleSpec,
+        expected_ids: Vec<i64>,
+        now_unix_ms: i64,
+    ) -> Result<nxtools_clipboard::CustomCleanupApplyReport, ClipboardHistoryError> {
+        self.async_request(move |history| {
+            history.apply_cleanup_rule(&spec, &expected_ids, now_unix_ms)
+        })
+        .await
+    }
+
+    pub(crate) async fn preview_invalid_file_items_async(
+        &self,
+        keep_pinned: bool,
+        keep_favorites: bool,
+    ) -> Result<nxtools_clipboard::InvalidFileItemsPreview, ClipboardHistoryError> {
+        self.async_request_inner(None, move |history| {
+            history.preview_invalid_file_items(keep_pinned, keep_favorites)
+        })
+        .await
+    }
+
+    pub(crate) async fn cleanup_invalid_file_items_async(
+        &self,
+        expected_ids: Vec<i64>,
+        keep_pinned: bool,
+        keep_favorites: bool,
+        now_unix_ms: i64,
+    ) -> Result<nxtools_clipboard::CustomCleanupApplyReport, ClipboardHistoryError> {
+        self.async_request(move |history| {
+            history.cleanup_invalid_file_items(
+                &expected_ids,
+                keep_pinned,
+                keep_favorites,
+                now_unix_ms,
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn quick_paste_items_async(
+        &self,
+        favorites_only: bool,
+        limit: usize,
+    ) -> Result<Vec<nxtools_clipboard::ClipboardItem>, ClipboardHistoryError> {
+        let category_id = if favorites_only {
+            nxtools_clipboard::BUILTIN_FAVORITE_CATEGORY_ID
+        } else {
+            nxtools_clipboard::BUILTIN_ALL_CATEGORY_ID
+        };
+        self.async_request_inner(None, move |history| {
+            history.query_category("", category_id, limit.clamp(1, 32))
+        })
+        .await
+    }
+
     pub(crate) async fn native_formats_async(
         &self,
         item_id: i64,
     ) -> Result<Vec<ClipboardNativeFormat>, ClipboardHistoryError> {
-        self.async_request(move |history| history.native_formats(item_id))
+        self.async_request_inner(None, move |history| history.native_formats(item_id))
+            .await
+    }
+
+    pub(crate) async fn html_format_payload_async(
+        &self,
+        item_id: i64,
+        max_bytes: usize,
+    ) -> Result<Option<String>, ClipboardHistoryError> {
+        self.async_request_inner(None, move |history| {
+            history.html_format_payload(item_id, max_bytes)
+        })
+        .await
+    }
+
+    /// Queries the split-pane Favorites summary page without bumping `query_generation`,
+    /// so dual-pane refreshes never supersede the History pane's active summary query.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn query_favorites_summary_page_async(
+        &self,
+        query: &str,
+        scope: ClipboardSearchScope,
+        limit: usize,
+        filters: nxtools_clipboard::ClipboardHistoryFilter,
+    ) -> Result<nxtools_clipboard::ClipboardSummaryPage, ClipboardHistoryError> {
+        let query = query.to_owned();
+        self.async_request_inner(None, move |history| {
+            history.filtered_summary_page(
+                &query,
+                nxtools_clipboard::BUILTIN_FAVORITE_CATEGORY_ID,
+                scope,
+                0,
+                limit,
+                None,
+                None,
+                &filters,
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn reorder_item_async(
+        &self,
+        source_id: i64,
+        target_id: i64,
+    ) -> Result<bool, ClipboardHistoryError> {
+        self.async_request(move |history| history.reorder_item(source_id, target_id))
+            .await
+    }
+
+    pub(crate) async fn create_manual_favorite_async(
+        &self,
+        text: String,
+        note: String,
+        now_unix_ms: i64,
+    ) -> Result<nxtools_clipboard::ClipboardItem, ClipboardHistoryError> {
+        self.async_request(move |history| history.create_manual_favorite(&text, &note, now_unix_ms))
+            .await
+    }
+
+    pub(crate) async fn tags_async(
+        &self,
+    ) -> Result<Vec<nxtools_clipboard::ClipboardTag>, ClipboardHistoryError> {
+        self.async_request_inner(None, |history| history.tags())
+            .await
+    }
+
+    pub(crate) async fn create_tag_async(
+        &self,
+        name: String,
+        color: String,
+        now_unix_ms: i64,
+    ) -> Result<nxtools_clipboard::ClipboardTag, ClipboardHistoryError> {
+        self.async_request(move |history| history.create_tag(&name, &color, now_unix_ms))
+            .await
+    }
+
+    pub(crate) async fn delete_tag_async(
+        &self,
+        tag_id: String,
+    ) -> Result<bool, ClipboardHistoryError> {
+        self.async_request(move |history| history.delete_tag(&tag_id))
+            .await
+    }
+
+    pub(crate) async fn toggle_item_tag_async(
+        &self,
+        item_id: i64,
+        tag_id: String,
+        now_unix_ms: i64,
+    ) -> Result<bool, ClipboardHistoryError> {
+        self.async_request(move |history| history.toggle_item_tag(item_id, &tag_id, now_unix_ms))
+            .await
+    }
+
+    pub(crate) async fn batch_add_tag_async(
+        &self,
+        item_ids: Vec<i64>,
+        tag_id: String,
+        now_unix_ms: i64,
+    ) -> Result<usize, ClipboardHistoryError> {
+        self.async_request(move |history| history.batch_add_tag(&item_ids, &tag_id, now_unix_ms))
+            .await
+    }
+
+    pub(crate) async fn set_item_note_async(
+        &self,
+        item_id: i64,
+        note: String,
+    ) -> Result<String, ClipboardHistoryError> {
+        self.async_request(move |history| history.set_item_note(item_id, &note))
             .await
     }
 
@@ -978,20 +1276,42 @@ impl ClipboardCaptureWorkerHandle {
             .map_err(|_| "clipboard history worker reply type mismatch".to_owned())?
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_at_presentation_test_barrier(
+    pub(crate) async fn preview_capacity(
         &self,
-        entered: mpsc::SyncSender<()>,
-        release: mpsc::Receiver<()>,
-    ) -> Result<(), String> {
-        self.request_state_message(move |_| {
-            entered
-                .send(())
-                .map_err(|_| "test barrier observer closed".to_owned())?;
-            release
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .map_err(|_| "test barrier release timed out".to_owned())?;
-            Ok(())
+        capacity_mib: u32,
+    ) -> Result<nxtools_clipboard::ClipboardCapacityPreview, ClipboardHistoryError> {
+        self.async_state_request_inner(None, move |state| {
+            state
+                .history
+                .preview_capacity(&state.asset_directory, u64::from(capacity_mib) << 20)
+        })
+        .await
+    }
+
+    /// Returns whether the saved policy's initial cleanup succeeded.
+    pub(crate) fn save_capacity(
+        &self,
+        config_path: PathBuf,
+        preview: nxtools_clipboard::ClipboardCapacityPreview,
+    ) -> Result<bool, String> {
+        self.request_state_message(move |state| {
+            if !state
+                .history
+                .capacity_preview_is_current(&preview)
+                .unwrap_or(false)
+            {
+                return Err("历史已变化，请重新预览。".into());
+            }
+            let capacity_mib = (preview.limit_bytes >> 20) as u32;
+            AppConfig::update_section(&config_path, |config| {
+                config.clipboard.capacity_mib = capacity_mib;
+            })
+            .map_err(|_| "容量上限保存失败，原设置和记录已保留。".to_owned())?;
+            state.capacity_mib = capacity_mib;
+            Ok(state
+                .history
+                .apply_capacity(&preview, nxtools_ipc::unix_time_ms())
+                .is_ok())
         })
     }
 
@@ -1034,8 +1354,18 @@ impl ClipboardCaptureWorkerHandle {
         &self,
         backup_directory: PathBuf,
     ) -> Result<ClipboardDatabaseCompactionReport, String> {
-        self.request_message(move |history| {
-            history
+        self.request_state_message(move |state| {
+            if let Ok(purged) = state.history.prune_redundant_image_native_formats()
+                && !purged.is_empty()
+            {
+                purge_managed_assets(
+                    &state.asset_directory,
+                    &purged,
+                    "database_compaction_image_native_formats",
+                );
+            }
+            state
+                .history
                 .compact_database(&backup_directory)
                 .map_err(|error| error.to_string())
         })
@@ -1262,9 +1592,15 @@ fn run_worker(
 }
 
 fn purge_managed_assets(asset_directory: &Path, paths: &[String], context: &'static str) {
+    if paths.is_empty() {
+        return;
+    }
+    let Ok(canonical_asset_directory) = asset_directory.canonicalize() else {
+        return;
+    };
     let mut failed = 0usize;
     for path in paths {
-        if !remove_managed_asset(asset_directory, path) {
+        if !purge_managed_asset_if_owned(&canonical_asset_directory, path) {
             failed += 1;
         }
     }
@@ -1279,6 +1615,48 @@ fn purge_managed_assets(asset_directory: &Path, paths: &[String], context: &'sta
     }
 }
 
+fn purge_managed_asset_if_owned(canonical_asset_directory: &Path, candidate: &str) -> bool {
+    let Ok(canonical) = Path::new(candidate).canonicalize() else {
+        return true;
+    };
+    if !canonical.starts_with(canonical_asset_directory) || !canonical.is_file() {
+        // Borrowed external disk images live outside asset_directory and are never deleted.
+        return true;
+    }
+    if fs::remove_file(&canonical).is_ok() {
+        thumbnails::remove_thumbnail(canonical_asset_directory, &canonical);
+        true
+    } else {
+        false
+    }
+}
+
+fn enforce_capacity(
+    history: &mut ClipboardHistory,
+    asset_directory: &Path,
+    capacity_mib: u32,
+    now_unix_ms: i64,
+) {
+    if capacity_mib == 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let correlation_id = uuid::Uuid::new_v4();
+    let result = history
+        .preview_capacity(asset_directory, u64::from(capacity_mib) << 20)
+        .and_then(|plan| {
+            history.apply_capacity(&plan, now_unix_ms)?;
+            Ok(plan.affected)
+        });
+    match result {
+        Ok(0) => {}
+        Ok(count) => info!(event = "clipboard.capacity.applied", %correlation_id, count,
+            elapsed_ms = started.elapsed().as_millis() as u64),
+        Err(_) => warn!(event = "clipboard.capacity.failed", %correlation_id,
+            elapsed_ms = started.elapsed().as_millis() as u64),
+    }
+}
+
 fn apply_cleanup(
     state: &mut ClipboardWorkerState,
     policy: ClipboardRetentionPolicy,
@@ -1290,6 +1668,12 @@ fn apply_cleanup(
                 &state.asset_directory,
                 &report.purged_asset_paths,
                 "retention_cleanup",
+            );
+            enforce_capacity(
+                &mut state.history,
+                &state.asset_directory,
+                state.capacity_mib,
+                now_unix_ms,
             );
             state.last_cleanup_at_unix_ms = now_unix_ms;
         }
@@ -1326,10 +1710,21 @@ fn persist_capture(
             fs::create_dir_all(asset_directory.join("native-formats"))
                 .with_context(|| "failed to create native format asset directory")?;
 
+            let is_image_capture = capture.paths.is_empty() && capture.image.is_some();
             let image_path = capture
                 .image
                 .as_ref()
                 .map(|image| -> Result<String> {
+                    if let Some(source_path) = image
+                        .source_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                    {
+                        // Disk-backed images reference their original file directly instead of
+                        // duplicating bytes into clipboard-images/.
+                        return Ok(source_path.to_owned());
+                    }
                     let digest = content_digest(Path::new(&image.staging_path))?;
                     promote_asset(
                         Path::new(&image.staging_path),
@@ -1352,24 +1747,29 @@ fn persist_capture(
                 })
                 .transpose()?;
 
-            let mut native_formats = Vec::with_capacity(capture.native_formats.len());
-            for format in &capture.native_formats {
-                let digest = content_digest(Path::new(&format.data_path))?;
-                let destination = asset_directory
-                    .join("native-formats")
-                    .join(format!("{digest}.bin"));
-                let data_path = promote_asset(
-                    Path::new(&format.data_path),
-                    destination,
-                    &mut created_assets,
-                )?;
-                native_formats.push(nxtools_clipboard::ClipboardNativeFormat {
-                    format_id: format.format_id,
-                    format_name: format.format_name.clone(),
-                    data_path,
-                    size_bytes: format.size_bytes,
-                    sort_order: format.sort_order,
-                });
+            // Image items rebuild canonical PNG/DIBV5/DIB (+ conditional CF_HDROP) on demand
+            // from image_path at paste time, avoiding multi-megabyte uncompressed bitmap bloat.
+            let mut native_formats = Vec::new();
+            if !is_image_capture {
+                native_formats.reserve(capture.native_formats.len());
+                for format in &capture.native_formats {
+                    let digest = content_digest(Path::new(&format.data_path))?;
+                    let destination = asset_directory
+                        .join("native-formats")
+                        .join(format!("{digest}.bin"));
+                    let data_path = promote_asset(
+                        Path::new(&format.data_path),
+                        destination,
+                        &mut created_assets,
+                    )?;
+                    native_formats.push(nxtools_clipboard::ClipboardNativeFormat {
+                        format_id: format.format_id,
+                        format_name: format.format_name.clone(),
+                        data_path,
+                        size_bytes: format.size_bytes,
+                        sort_order: format.sort_order,
+                    });
+                }
             }
 
             let source = CaptureSource {
@@ -1387,32 +1787,41 @@ fn persist_capture(
                 let _ = remove_managed_asset(asset_directory, image_path);
                 created_assets.retain(|asset| asset != image_path);
             }
-            let outcome = if !capture.paths.is_empty() {
-                history.capture_files(FilesCapture {
-                    paths: capture.paths,
-                    native_formats,
-                    source,
-                    captured_at_unix_ms: capture.captured_at_unix_ms,
-                })?
+            let (outcome, reclaimed_assets) = if !capture.paths.is_empty() {
+                (
+                    history.capture_files(FilesCapture {
+                        paths: capture.paths,
+                        native_formats,
+                        source,
+                        captured_at_unix_ms: capture.captured_at_unix_ms,
+                    })?,
+                    Vec::new(),
+                )
             } else if let Some(image) = capture.image
                 && let Some(image_path) = image_path
             {
-                history.capture_image(ImageCapture {
-                    image_path,
-                    width: image.width,
-                    height: image.height,
-                    native_formats,
-                    source,
-                    captured_at_unix_ms: capture.captured_at_unix_ms,
-                })?
+                (
+                    history.capture_image(ImageCapture {
+                        image_path,
+                        width: image.width,
+                        height: image.height,
+                        native_formats,
+                        source,
+                        captured_at_unix_ms: capture.captured_at_unix_ms,
+                    })?,
+                    Vec::new(),
+                )
             } else {
-                history.capture(TextCapture {
+                history.capture_with_reclaimed_assets(TextCapture {
                     text,
                     native_formats,
                     source,
                     captured_at_unix_ms: capture.captured_at_unix_ms,
                 })?
             };
+            for obsolete_asset in reclaimed_assets {
+                let _ = remove_managed_asset(asset_directory, &obsolete_asset);
+            }
             Ok(match outcome {
                 CaptureOutcome::Inserted(item) => {
                     Some((item.id, item.kind, ClipboardCommitChange::Inserted))
@@ -1446,6 +1855,7 @@ impl StagingFiles {
             image: capture
                 .image
                 .as_ref()
+                .filter(|image| !image.staging_path.is_empty())
                 .map(|image| PathBuf::from(&image.staging_path)),
             native_formats: capture
                 .native_formats
@@ -1654,6 +2064,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capacity_requires_a_current_preview_and_a_successful_settings_commit() {
+        let dir = tempfile::tempdir().expect("owned capacity fixture");
+        let config = dir.path().join("config.json");
+        AppConfig::default().save_to(&config).expect("seed");
+        let worker = ClipboardCaptureWorkerHandle::spawn(
+            dir.path().join("clipboard.db"),
+            dir.path().join("assets"),
+            retention(),
+            1000,
+        )
+        .expect("worker");
+        let stale = worker.preview_capacity(256).await.expect("preview");
+        worker
+            .enqueue_capture(fixture_capture("new item"))
+            .expect("enqueue");
+        assert!(worker.save_capacity(config.clone(), stale).is_err());
+        let current = worker.preview_capacity(256).await.expect("preview");
+        assert!(
+            worker
+                .save_capacity(dir.path().join("absent.json"), current)
+                .is_err()
+        );
+        assert_eq!(worker.counts_async().await.expect("unchanged").total, 1);
+        assert_eq!(
+            AppConfig::load_from(&config)
+                .expect("old")
+                .clipboard
+                .capacity_mib,
+            0
+        );
+        let current = worker.preview_capacity(256).await.expect("preview");
+        assert!(
+            worker
+                .save_capacity(config.clone(), current)
+                .expect("commit")
+        );
+        assert_eq!(
+            AppConfig::load_from(&config)
+                .expect("saved")
+                .clipboard
+                .capacity_mib,
+            256
+        );
+        worker.shutdown().expect("shutdown");
+    }
+
+    #[tokio::test]
     async fn icon_palette_worker_bounds_batches_without_superseding_history_queries() {
         let directory = tempfile::tempdir().expect("owned icon palette fixture");
         let root = directory.path().join("assets");
@@ -1742,6 +2199,7 @@ mod tests {
             staging_path: staged.to_string_lossy().into_owned(),
             width: 2,
             height: 3,
+            source_path: None,
         });
         let committed_image = worker
             .capture_committed_async(image, ClipboardCommitCausality::capture())
@@ -1901,6 +2359,7 @@ mod tests {
                 .into_owned(),
             width: 1,
             height: 1,
+            source_path: None,
         });
         assert!(
             worker
@@ -2423,6 +2882,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spawn_returns_before_startup_maintenance_finishes_and_shutdown_drains_purge() {
+        let directory = tempfile::tempdir().expect("deferred startup maintenance dir");
+        let db_path = directory.path().join("clipboard.db");
+        let asset_dir = directory.path().join("clipboard-images");
+        let native_dir = asset_dir.join("native-formats");
+        fs::create_dir_all(&native_dir).expect("create native formats dir");
+        fs::write(directory.path().join(LEGACY_RESET_MARKER_FILE), b"1").expect("reset marker");
+
+        let redundant_dib = native_dir.join("legacy-dib.bin");
+        fs::write(&redundant_dib, b"legacy-uncompressed-dib").expect("seed legacy dib");
+        let kept_image = asset_dir.join("kept.png");
+        fs::write(&kept_image, b"kept-png").expect("seed kept image");
+
+        {
+            let mut history = ClipboardHistory::open(&db_path).expect("seed history");
+            history
+                .capture_image(nxtools_clipboard::ImageCapture {
+                    image_path: kept_image.to_string_lossy().into_owned(),
+                    width: 10,
+                    height: 10,
+                    native_formats: vec![nxtools_clipboard::ClipboardNativeFormat {
+                        format_id: 17,
+                        format_name: "CF_DIBV5".into(),
+                        data_path: redundant_dib.to_string_lossy().into_owned(),
+                        size_bytes: 23,
+                        sort_order: 0,
+                    }],
+                    source: nxtools_clipboard::CaptureSource {
+                        window_handle: 1,
+                        process_id: 1,
+                        process_name: "fixture.exe".into(),
+                        window_title: "fixture".into(),
+                        process_icon_path: String::new(),
+                    },
+                    captured_at_unix_ms: 1_000,
+                })
+                .expect("capture legacy image with dib");
+        }
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let spawn_started = std::time::Instant::now();
+        let worker = ClipboardCaptureWorkerHandle::spawn_with_maintenance_hook_for_test(
+            db_path,
+            asset_dir,
+            ClipboardRetentionPolicy {
+                max_items: 100,
+                retention_days: 7,
+            },
+            2_000,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }),
+        )
+        .expect("spawn must return before blocked startup maintenance finishes");
+        assert!(
+            spawn_started.elapsed() < Duration::from_millis(500),
+            "spawn blocked on startup maintenance: {:?}",
+            spawn_started.elapsed()
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker thread enters deferred startup maintenance");
+        let _ = release_tx.send(());
+        worker.shutdown().expect("shutdown drains maintenance");
+
+        assert!(
+            !redundant_dib.exists(),
+            "deferred startup compaction must delete redundant image native format file"
+        );
+        assert!(
+            kept_image.exists(),
+            "deferred startup compaction must preserve active image file"
+        );
+    }
+
     #[tokio::test]
     async fn update_text_async_deletes_unreferenced_native_bin_and_keeps_shared_bin() {
         let directory = tempfile::tempdir().expect("text edit asset cleanup directory");
@@ -2589,5 +3126,181 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(entries.len(), 1, "no temporary files may be left behind");
+    }
+
+    #[tokio::test]
+    async fn disk_referenced_image_does_not_copy_into_assets_and_cleanup_preserves_original() {
+        let directory = tempfile::tempdir().expect("disk image fixture directory");
+        let external_dir = directory.path().join("external");
+        let asset_dir = directory.path().join("clipboard-images");
+        fs::create_dir_all(&external_dir).expect("create external dir");
+        let external_png = external_dir.join("photo.png");
+        fs::write(&external_png, b"user-disk-image-bytes").expect("write external image");
+        let staged_dib = directory.path().join("staged-dib.bin");
+        fs::write(&staged_dib, b"transient-dib-bytes").expect("write staged dib");
+
+        let db_path = directory.path().join("clipboard.db");
+        let worker = ClipboardCaptureWorkerHandle::spawn(
+            db_path.clone(),
+            asset_dir.clone(),
+            ClipboardRetentionPolicy {
+                max_items: 100,
+                retention_days: 7,
+            },
+            1_000,
+        )
+        .expect("spawn worker");
+
+        let mut capture = fixture_capture("");
+        capture.image = Some(nxtools_protocol::ClipboardImageData {
+            staging_path: String::new(),
+            width: 640,
+            height: 480,
+            source_path: Some(external_png.to_string_lossy().into_owned()),
+        });
+        capture
+            .native_formats
+            .push(nxtools_protocol::ClipboardNativeFormat {
+                format_id: 17,
+                format_name: String::new(),
+                data_path: staged_dib.to_string_lossy().into_owned(),
+                size_bytes: 19,
+                sort_order: 0,
+            });
+
+        let committed = worker
+            .capture_committed_async(capture, ClipboardCommitCausality::capture())
+            .await
+            .expect("commit disk image")
+            .expect("committed item");
+        let item = worker
+            .active_item_async(committed.item_id)
+            .await
+            .expect("read committed item");
+        assert_eq!(item.image_path, external_png.to_string_lossy());
+        assert!(
+            worker
+                .native_formats_async(committed.item_id)
+                .await
+                .expect("read image formats")
+                .is_empty(),
+            "image captures must not persist native format blobs"
+        );
+        assert!(
+            !staged_dib.exists(),
+            "staging format files must still be cleaned up"
+        );
+        assert!(
+            !fs::read_dir(&asset_dir)
+                .expect("read asset dir")
+                .any(|entry| entry.expect("entry").path().is_file()),
+            "disk image must not be copied into clipboard-images/"
+        );
+        assert_eq!(
+            fs::read_dir(asset_dir.join("native-formats"))
+                .expect("read native-formats dir")
+                .count(),
+            0,
+            "image capture must not write files into native-formats/"
+        );
+
+        // Permanently purge the soft-deleted item and verify the external disk file survives.
+        let day_ms = 24 * 60 * 60 * 1_000_i64;
+        worker
+            .soft_delete_async(committed.item_id, 2_000)
+            .await
+            .expect("soft delete disk image");
+        worker
+            .enqueue_cleanup(
+                ClipboardRetentionPolicy {
+                    max_items: 100,
+                    retention_days: 7,
+                },
+                10 * day_ms,
+            )
+            .expect("enqueue cleanup");
+        worker.shutdown().expect("shutdown worker");
+
+        assert!(
+            external_png.is_file(),
+            "retention purge must never delete user external disk image"
+        );
+    }
+
+    #[test]
+    fn startup_compaction_reclaims_legacy_image_native_format_bins() {
+        let directory = tempfile::tempdir().expect("startup compaction dir");
+        let db_path = directory.path().join("clipboard.db");
+        let asset_dir = directory.path().join("clipboard-images");
+        let native_dir = asset_dir.join("native-formats");
+        fs::create_dir_all(&native_dir).expect("create native dir");
+        fs::write(directory.path().join(LEGACY_RESET_MARKER_FILE), b"1").expect("reset marker");
+
+        let image_png = asset_dir.join("shot.png");
+        fs::write(&image_png, b"png-bytes").expect("seed png");
+        let legacy_dib = native_dir.join("legacy-dib.bin");
+        fs::write(&legacy_dib, vec![0_u8; 4096]).expect("seed legacy dib");
+        let text_html = native_dir.join("text-html.bin");
+        fs::write(&text_html, b"<b>keep</b>").expect("seed text html");
+
+        {
+            let mut history = ClipboardHistory::open(&db_path).expect("seed history");
+            history
+                .capture_image(nxtools_clipboard::ImageCapture {
+                    image_path: image_png.to_string_lossy().into_owned(),
+                    width: 100,
+                    height: 100,
+                    native_formats: vec![ClipboardNativeFormat {
+                        format_id: 17,
+                        format_name: String::new(),
+                        data_path: legacy_dib.to_string_lossy().into_owned(),
+                        size_bytes: 4096,
+                        sort_order: 0,
+                    }],
+                    source: CaptureSource {
+                        window_handle: 1,
+                        process_id: 1,
+                        process_name: "shot.exe".into(),
+                        process_icon_path: String::new(),
+                        window_title: String::new(),
+                    },
+                    captured_at_unix_ms: 1_000,
+                })
+                .expect("seed image");
+            history
+                .capture(TextCapture {
+                    text: "keep html".into(),
+                    native_formats: vec![ClipboardNativeFormat {
+                        format_id: 49_200,
+                        format_name: "HTML Format".into(),
+                        data_path: text_html.to_string_lossy().into_owned(),
+                        size_bytes: 11,
+                        sort_order: 0,
+                    }],
+                    source: CaptureSource {
+                        window_handle: 1,
+                        process_id: 1,
+                        process_name: "editor.exe".into(),
+                        process_icon_path: String::new(),
+                        window_title: String::new(),
+                    },
+                    captured_at_unix_ms: 2_000,
+                })
+                .expect("seed text");
+        }
+
+        let worker = ClipboardCaptureWorkerHandle::spawn(db_path, asset_dir, retention(), 3_000)
+            .expect("spawn worker with startup compaction");
+        worker.shutdown().expect("shutdown worker");
+
+        assert!(
+            !legacy_dib.exists(),
+            "startup compaction must remove unreferenced legacy image DIB blobs"
+        );
+        assert!(image_png.is_file(), "image PNG itself must remain intact");
+        assert!(
+            text_html.is_file(),
+            "text native format blobs must remain intact"
+        );
     }
 }

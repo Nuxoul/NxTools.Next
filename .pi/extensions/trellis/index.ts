@@ -103,6 +103,9 @@ const MAX_PARALLEL_PROMPTS = 6;
 const ABORT_KILL_GRACE_MS = 1500;
 const SESSION_OVERVIEW_TIMEOUT_MS = 1500;
 const THROTTLE_MS = 500;
+const TEST_RETENTION_POLICY = `<test-retention-policy>
+Only write and retain tests for new feature behavior and real bug debugging/regressions. Do not accumulate one-off migration, phase/audit, visual-polish, or redundant duplicate tests; delete temporary debugging tests and obsolete tests once settled. After every verified Release packaging run, automatically publish the release assets to GitHub Releases via scripts/publish-github-release.ps1 (or package-local.ps1 -PublishGitHub) unless the user requests local-only.
+</test-retention-policy>`;
 const FIRST_REPLY_NOTICE = `<first-reply-notice>
 On the first visible assistant reply in this session, briefly acknowledge that Trellis SessionStart context loaded.
 Choose the acknowledgment language in this order:
@@ -1195,6 +1198,7 @@ function buildStartupContext(
   const workflow = workflowOverview(root, key);
   return [
     "<session-context>\nTrellis compact SessionStart context. Use it to orient the session; load details on demand.\n</session-context>",
+    TEST_RETENTION_POLICY,
     FIRST_REPLY_NOTICE,
     overview,
     workflow,

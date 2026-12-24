@@ -1381,6 +1381,7 @@ fn build_browser_paired_download_request(
             }
         }),
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(config.download.default_connection_limit),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: combined_expected,
@@ -1427,6 +1428,7 @@ fn build_browser_download_request(
             }
         }),
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(config.download.default_connection_limit),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: (payload.size > 0).then_some(payload.size),
@@ -2624,6 +2626,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,

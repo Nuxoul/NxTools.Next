@@ -132,28 +132,36 @@ internal static class ArchiveVirtualPasswordTests
     internal static async Task AuthorizeWireAndNoOutputAdmission()
     {
         var root = Root();
-        // JSON shape deliberately compiled and failed before authorize/revoke production changes.
-        var command = Authorize(Path.Combine(root, "source.zip"));
-        Check(ArchiveEntryWire.Parse(Wire(command)).Action == "authorize", "authorize parses on original entry contract");
-        foreach (var bad in new[] { command with { PasswordInteraction = false }, command with { Ordinal = 0 }, command with { LeaseId = Guid.NewGuid() }, Revoke(command) with { LeaseId = Guid.NewGuid() } }) {
-            try { ArchiveEntryWire.Parse(Wire(bad)); throw new InvalidOperationException("invalid authorization shape accepted"); } catch (InvalidDataException) { }
-        }
-        Check(ArchiveEntryWire.Parse(Wire(Revoke(command))).Action == "revoke", "opaque ID reuses lease slot only for revoke");
-        await using var entries = ArchiveEntrySession.ForOwnedTestPackage(root);
-        var terminal = Result(await entries.Dispatch(Wire(command)).WaitAsync(TimeSpan.FromSeconds(10)));
-        Check(!terminal.Success && terminal.Code == "helper_missing" && terminal.CleanupComplete && terminal.LeaseId is null && terminal.Path is null, "authorize reaches original runner, not invalid_request");
-        NoOutputs(root);
-        var items = new[] { new ArchiveVirtualDragItem("one.txt", 1, command with { OperationId = Guid.NewGuid(), Action = "materialize", Ordinal = 0, PasswordInteraction = false }) };
-        var drag = Drag(command, items, Guid.NewGuid());
-        Check(ArchiveVirtualDragWire.Parse(DragWire(drag)).AuthorizationId == drag.AuthorizationId, "wire accepts opaque structural ID without pretending lifecycle validity");
-        Check(!JsonSerializer.Serialize(Drag(command, items, null), JsonDefaults.Options).Contains("authorization_id", StringComparison.Ordinal), "old plaintext DTO default remains omitted");
-        foreach (var bad in new[] { drag with { AuthorizationId = Guid.Empty }, drag with { Action = "cancel", SourceWindowHandle = 0, Items = null } }) {
-            try { ArchiveVirtualDragWire.Parse(DragWire(bad)); throw new InvalidOperationException("invalid drag authorization accepted"); } catch (InvalidDataException) { }
-        }
-        var prepared = 0;
-        await using var native = new ArchiveVirtualDragSession(entries, validSource: (_, _) => true, prepare: _ => { prepared++; return null; }, pressed: () => true, loop: (_, _) => throw new InvalidOperationException("OLE must not be reached"));
-        Check(!(await native.Dispatch(DragWire(drag), 1)).Success && prepared == 0, "unregistered grant rejected before STA/OLE admission");
-        Check(!ArchiveWorkerRunner.ValidPasswordBytes(new byte[] { 0xff }) && !ArchiveWorkerRunner.ValidPasswordBytes(new byte[] { 0 }) && !ArchiveWorkerRunner.ValidPasswordBytes(new byte[4097]), "strict UTF8/NUL/4096-byte validation");
+        try {
+            var path = Path.Combine(root, "source.zip");
+            using (var zip = ZipFile.Open(path, ZipArchiveMode.Create)) {
+                using var file = zip.CreateEntry("one.txt").Open();
+                file.WriteByte(1);
+            }
+            var command = Authorize(path);
+            Check(ArchiveEntryWire.Parse(Wire(command)).Action == "authorize", "authorize parses on original entry contract");
+            foreach (var bad in new[] { command with { PasswordInteraction = false }, command with { Ordinal = 0 }, command with { LeaseId = Guid.NewGuid() }, Revoke(command) with { LeaseId = Guid.NewGuid() } }) {
+                try { ArchiveEntryWire.Parse(Wire(bad)); throw new InvalidOperationException("invalid authorization shape accepted"); } catch (InvalidDataException) { }
+            }
+            Check(ArchiveEntryWire.Parse(Wire(Revoke(command))).Action == "revoke", "opaque ID reuses lease slot only for revoke");
+            await using var entries = ArchiveEntrySession.ForOwnedTestPackage(root);
+            var terminal = Result(await entries.Dispatch(Wire(command)).WaitAsync(TimeSpan.FromSeconds(10)));
+            Check(!terminal.Success && terminal.Code == "helper_missing" && terminal.NativeErrorCode is 2 or 3 && terminal.CleanupComplete && terminal.LeaseId is null && terminal.Path is null,
+                "authorize reaches original runner after source reservation: " + terminal.Code);
+            Check(entries.ActiveWorkerCountForFixture == 0 && entries.AuthorizationCountForFixture == 0, "failed authorize leaves no worker or grant");
+            NoOutputs(root);
+            var items = new[] { new ArchiveVirtualDragItem("one.txt", 1, command with { OperationId = Guid.NewGuid(), Action = "materialize", Ordinal = 0, PasswordInteraction = false }) };
+            var drag = Drag(command, items, Guid.NewGuid());
+            Check(ArchiveVirtualDragWire.Parse(DragWire(drag)).AuthorizationId == drag.AuthorizationId, "wire accepts opaque structural ID without pretending lifecycle validity");
+            Check(!JsonSerializer.Serialize(Drag(command, items, null), JsonDefaults.Options).Contains("authorization_id", StringComparison.Ordinal), "old plaintext DTO default remains omitted");
+            foreach (var bad in new[] { drag with { AuthorizationId = Guid.Empty }, drag with { Action = "cancel", SourceWindowHandle = 0, Items = null } }) {
+                try { ArchiveVirtualDragWire.Parse(DragWire(bad)); throw new InvalidOperationException("invalid drag authorization accepted"); } catch (InvalidDataException) { }
+            }
+            var prepared = 0;
+            await using var native = new ArchiveVirtualDragSession(entries, validSource: (_, _) => true, prepare: _ => { prepared++; return null; }, pressed: () => true, loop: (_, _) => throw new InvalidOperationException("OLE must not be reached"));
+            Check(!(await native.Dispatch(DragWire(drag), 1)).Success && prepared == 0, "unregistered grant rejected before STA/OLE admission");
+            Check(!ArchiveWorkerRunner.ValidPasswordBytes(new byte[] { 0xff }) && !ArchiveWorkerRunner.ValidPasswordBytes(new byte[] { 0 }) && !ArchiveWorkerRunner.ValidPasswordBytes(new byte[4097]), "strict UTF8/NUL/4096-byte validation");
+        } finally { Directory.Delete(root, true); }
     }
     // Append one ordinary ZIP entry without decoding/re-encoding independent encrypted fixtures.
     // This bounded fixture-only merger copies local records verbatim and relocates central offsets.

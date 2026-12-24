@@ -1,0 +1,6 @@
+{"file":".trellis/spec/shared/engineering.md","reason":"Pending state and diagnostic outcomes"}
+{"file":".trellis/spec/nxtools-clipboard/backend/quality-guidelines.md","reason":"Restore and retention boundaries"}
+{"file":".trellis/spec/nxtools-download/backend/quality-guidelines.md","reason":"Submission and task identity"}
+{"file":".trellis/spec/nxtools-desktop/backend/quality-guidelines.md","reason":"UI lifecycle and regression boundaries"}
+{"file":".trellis/spec/platformhost/index.md","reason":"Native hide and paste confirmation"}
+{"file":".trellis/spec/shared/verification.md","reason":"Static versus native acceptance"}

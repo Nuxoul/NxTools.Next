@@ -1,8 +1,16 @@
 mod archive;
+mod capacity;
 mod categories;
+pub mod cleanup;
+pub mod color;
+pub mod html_contrast;
 mod query;
 pub mod quick_actions;
+pub mod search_snippet;
 mod storage;
+pub mod tags;
+mod text_merge;
+pub mod word_split;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -14,15 +22,38 @@ use thiserror::Error;
 pub use archive::{
     ClipboardArchiveError, ClipboardArchiveExportReport, ClipboardArchiveImportReport,
 };
+pub use capacity::ClipboardCapacityPreview;
+pub use cleanup::{
+    CleanupPreviewReport, CleanupRuleCondition, CleanupRuleField, CleanupRuleOp, CleanupRuleSpec,
+    CleanupRuleTimeUnit, CustomCleanupApplyReport, InvalidFileItemsPreview,
+};
+pub use color::{ParsedColor, parse_color_literal};
+pub use html_contrast::{
+    AdaptedHtmlRun, HslaColor, MIN_CONTRAST_RATIO, ParsedHtmlPreview, RgbaColor, StyledHtmlRun,
+    adapt_runs_for_surface, contrast_ratio, extract_cf_html_fragment, parse_html_preview,
+    readable_foreground_color,
+};
 pub use query::ClipboardHistoryFilter;
 pub use quick_actions::{
     ClipboardQuickAction, ClipboardQuickActionMenuItem, DetectedClipboardQuickAction,
     MAX_QUICK_ACTION_TEXT_BYTES, apply_text_quick_action, detect_text_quick_action_menu_items,
     detect_text_quick_actions,
 };
+pub use search_snippet::{
+    SEARCH_SNIPPET_LEAD_CHARS, SEARCH_SNIPPET_MAX_CHARS, SEARCH_SNIPPET_MAX_HIGHLIGHTS,
+    SearchSnippet, SearchSnippetSource, extract_search_snippet, find_highlight_ranges,
+};
 pub use storage::{
     ClipboardDatabaseBackupReport, ClipboardDatabaseCompactionReport, ClipboardStorageError,
     ClipboardStorageMigrationReport,
+};
+pub use tags::{
+    ClipboardTag, DEFAULT_TAG_COLOR, MAX_NOTE_CHARS, MAX_TAG_NAME_CHARS,
+    ParsedClipboardSearchQuery, TAG_COLOR_PALETTE, parse_clipboard_search_query,
+};
+pub use word_split::{
+    JoinSeparator, MAX_WORD_SPLIT_TOKENS, SplitGranularity, TokenKind, WordSplitToken,
+    join_selected_tokens, split_words,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +162,12 @@ pub const CLIPBOARD_SUMMARY_CHARACTERS: usize = 400;
 pub struct ClipboardItemSummary {
     pub item: ClipboardItem,
     pub text_character_count: usize,
+    pub search_match: Option<SearchSnippet>,
+    pub note: String,
+    pub tags: Vec<ClipboardTag>,
+    pub has_edited_overlay: bool,
+    pub use_count: u32,
+    pub has_html_format: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +532,22 @@ pub struct ClipboardHistory {
     read_session: uuid::Uuid,
 }
 
+enum HistoryPayload {
+    Text(String),
+    Image {
+        path: String,
+        width: u32,
+        height: u32,
+    },
+    Files(Vec<String>),
+}
+
+struct RestoreMetadata {
+    last_used_at_unix_ms: i64,
+    is_favorite: bool,
+    is_pinned: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardItemFlag {
     Favorite,
@@ -560,8 +613,28 @@ impl ClipboardHistory {
             CREATE TABLE IF NOT EXISTS clipboard_metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS clipboard_tags (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at_unix_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_clipboard_tags_name
+                ON clipboard_tags(name COLLATE NOCASE);
+            CREATE TABLE IF NOT EXISTS clipboard_item_tags (
+                item_id INTEGER NOT NULL,
+                tag_id TEXT NOT NULL,
+                created_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (item_id, tag_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_clipboard_item_tags_tag
+                ON clipboard_item_tags(tag_id, item_id);",
         )?;
+        ensure_column(&connection, "note", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&connection, "original_text", "TEXT")?;
+        ensure_column(&connection, "has_edited_overlay", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&connection, "content_type", "TEXT NOT NULL DEFAULT 'text'")?;
         ensure_column(&connection, "image_path", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&connection, "image_width", "INTEGER NOT NULL DEFAULT 0")?;
@@ -604,6 +677,7 @@ impl ClipboardHistory {
              WHERE deleted_at_unix_ms = 0",
             [],
         )?;
+        text_merge::install_capture_indexes(&connection)?;
         categories::seed_builtin_categories(&connection)?;
         promote_legacy_single_image_rows(&connection)?;
         Ok(Self {
@@ -643,16 +717,23 @@ impl ClipboardHistory {
         &mut self,
         capture: TextCapture,
     ) -> Result<CaptureOutcome, ClipboardHistoryError> {
-        self.capture_payload(
-            ClipboardKind::Text,
-            capture.text,
-            String::new(),
-            0,
-            0,
-            Vec::new(),
+        self.capture_with_reclaimed_assets(capture)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Captures text with 128-char prefix indexed lookup and cross-app native format merging,
+    /// returning both the capture outcome and any previously referenced native-format asset
+    /// paths that became unreferenced after format replacement.
+    pub fn capture_with_reclaimed_assets(
+        &mut self,
+        capture: TextCapture,
+    ) -> Result<(CaptureOutcome, Vec<String>), ClipboardHistoryError> {
+        self.persist_payload_with_reclaimed(
+            HistoryPayload::Text(capture.text),
             capture.native_formats,
             capture.source,
             capture.captured_at_unix_ms,
+            None,
         )
     }
 
@@ -660,16 +741,16 @@ impl ClipboardHistory {
         &mut self,
         capture: ImageCapture,
     ) -> Result<CaptureOutcome, ClipboardHistoryError> {
-        self.capture_payload(
-            ClipboardKind::Image,
-            String::new(),
-            capture.image_path,
-            capture.width,
-            capture.height,
-            Vec::new(),
+        self.persist_payload(
+            HistoryPayload::Image {
+                path: capture.image_path,
+                width: capture.width,
+                height: capture.height,
+            },
             capture.native_formats,
             capture.source,
             capture.captured_at_unix_ms,
+            None,
         )
     }
 
@@ -677,99 +758,254 @@ impl ClipboardHistory {
         &mut self,
         capture: FilesCapture,
     ) -> Result<CaptureOutcome, ClipboardHistoryError> {
-        self.capture_payload(
-            ClipboardKind::Files,
-            String::new(),
-            String::new(),
-            0,
-            0,
-            capture.paths,
+        self.persist_payload(
+            HistoryPayload::Files(capture.paths),
             capture.native_formats,
             capture.source,
             capture.captured_at_unix_ms,
+            None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn capture_payload(
+    fn persist_payload(
         &mut self,
-        kind: ClipboardKind,
-        text: String,
-        image_path: String,
-        image_width: u32,
-        image_height: u32,
-        file_paths: Vec<String>,
+        payload: HistoryPayload,
         native_formats: Vec<ClipboardNativeFormat>,
         source: CaptureSource,
         captured_at_unix_ms: i64,
+        restore: Option<RestoreMetadata>,
     ) -> Result<CaptureOutcome, ClipboardHistoryError> {
+        self.persist_payload_with_reclaimed(
+            payload,
+            native_formats,
+            source,
+            captured_at_unix_ms,
+            restore,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    fn persist_payload_with_reclaimed(
+        &mut self,
+        payload: HistoryPayload,
+        native_formats: Vec<ClipboardNativeFormat>,
+        source: CaptureSource,
+        captured_at_unix_ms: i64,
+        restore: Option<RestoreMetadata>,
+    ) -> Result<(CaptureOutcome, Vec<String>), ClipboardHistoryError> {
+        let (kind, text, image_path, image_width, image_height, file_paths) = match payload {
+            HistoryPayload::Text(text) => {
+                (ClipboardKind::Text, text, String::new(), 0, 0, Vec::new())
+            }
+            HistoryPayload::Image {
+                path,
+                width,
+                height,
+            } => (
+                ClipboardKind::Image,
+                String::new(),
+                path,
+                width,
+                height,
+                Vec::new(),
+            ),
+            HistoryPayload::Files(paths) => (
+                ClipboardKind::Files,
+                String::new(),
+                String::new(),
+                0,
+                0,
+                paths,
+            ),
+        };
         if text.trim().is_empty() && image_path.is_empty() && file_paths.is_empty() {
-            return Ok(CaptureOutcome::IgnoredEmpty);
+            return Ok((CaptureOutcome::IgnoredEmpty, Vec::new()));
         }
         let file_paths_json = serde_json::to_string(&file_paths)?;
-        let transaction = self.connection.transaction()?;
-        let matching_payload_ids = {
-            let mut statement = transaction.prepare(
-                "SELECT id FROM clipboard_items
-                 WHERE content_type = ?1 AND text = ?2 AND image_path = ?3
-                   AND file_paths_json = ?4
-                 ORDER BY CASE WHEN deleted_at_unix_ms = 0 THEN 0 ELSE 1 END,
-                          captured_at_unix_ms DESC, id DESC",
-            )?;
-            statement
-                .query_map(
-                    params![kind.as_str(), text, image_path, file_paths_json],
-                    |row| row.get::<_, i64>(0),
-                )?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut matching_id = None;
-        for id in matching_payload_ids {
-            if native_formats_match(&transaction, id, &native_formats)? {
-                matching_id = Some(id);
-                break;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let matched = match kind {
+            ClipboardKind::Text => text_merge::find_text_match_for_capture(
+                &transaction,
+                &text,
+                &native_formats,
+                restore.is_none(),
+            )?,
+            ClipboardKind::Image => {
+                let candidate_ids: Vec<i64> = {
+                    let mut statement = transaction.prepare(text_merge::IMAGE_CANDIDATE_QUERY)?;
+                    statement
+                        .query_map(params![image_path], |row| row.get::<_, i64>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut found = None;
+                for id in candidate_ids {
+                    let stored = read_native_formats(&transaction, id)?;
+                    if text_merge::formats_payload_equal(&stored, &native_formats) {
+                        found = Some(text_merge::TextMergeMatch {
+                            item_id: id,
+                            merged_formats: stored,
+                            formats_changed: false,
+                            replaced_asset_paths: HashSet::new(),
+                            canonical_text: None,
+                        });
+                        break;
+                    }
+                }
+                found
             }
-        }
+            ClipboardKind::Files => {
+                let prefix = text_merge::prefix_128(&file_paths_json);
+                let candidate_ids: Vec<i64> = {
+                    let mut statement = transaction.prepare(text_merge::FILES_CANDIDATE_QUERY)?;
+                    statement
+                        .query_map(params![file_paths_json, prefix], |row| row.get::<_, i64>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut found = None;
+                for id in candidate_ids {
+                    let stored = read_native_formats(&transaction, id)?;
+                    if text_merge::formats_payload_equal(&stored, &native_formats) {
+                        found = Some(text_merge::TextMergeMatch {
+                            item_id: id,
+                            merged_formats: stored,
+                            formats_changed: false,
+                            replaced_asset_paths: HashSet::new(),
+                            canonical_text: None,
+                        });
+                        break;
+                    }
+                }
+                found
+            }
+        };
 
-        if let Some(id) = matching_id {
-            transaction.execute(
-                "UPDATE clipboard_items
-                 SET image_width = ?1,
-                     image_height = ?2,
-                     source_window_handle = ?3,
-                     source_process_id = ?4,
-                     source_process_name = ?5,
-                     source_process_icon_path = ?6,
-                     source_window_title = ?7,
-                     captured_at_unix_ms = ?8,
-                     last_used_at_unix_ms = ?8,
-                     copy_count = copy_count + 1,
-                     deleted_at_unix_ms = 0
-                 WHERE id = ?9",
-                params![
-                    image_width,
-                    image_height,
-                    source.window_handle,
-                    source.process_id,
-                    source.process_name,
-                    source.process_icon_path,
-                    source.window_title,
-                    captured_at_unix_ms,
-                    id,
-                ],
-            )?;
-            replace_native_formats(&transaction, id, &native_formats)?;
+        if let Some(matched) = matched {
+            let id = matched.item_id;
+            if let Some(metadata) = restore {
+                // Capture provenance and use have independent clocks. Equal capture
+                // times keep the local source, including its existing icon.
+                transaction.execute(
+                    "UPDATE clipboard_items
+                     SET image_width = ?1, image_height = ?2,
+                         source_window_handle = ?3, source_process_id = ?4,
+                         source_process_name = ?5, source_process_icon_path = ?6,
+                         source_window_title = ?7, captured_at_unix_ms = ?8
+                     WHERE id = ?9 AND captured_at_unix_ms < ?8",
+                    params![
+                        image_width,
+                        image_height,
+                        source.window_handle,
+                        source.process_id,
+                        source.process_name,
+                        source.process_icon_path,
+                        source.window_title,
+                        captured_at_unix_ms,
+                        id,
+                    ],
+                )?;
+                transaction.execute(
+                    "UPDATE clipboard_items
+                     SET last_used_at_unix_ms = MAX(last_used_at_unix_ms, ?1),
+                         is_favorite = MAX(is_favorite, ?2),
+                         is_pinned = MAX(is_pinned, ?3),
+                         deleted_at_unix_ms = 0
+                     WHERE id = ?4",
+                    params![
+                        metadata.last_used_at_unix_ms,
+                        metadata.is_favorite,
+                        metadata.is_pinned,
+                        id,
+                    ],
+                )?;
+                transaction.commit()?;
+                return Ok((CaptureOutcome::Updated(self.item_by_id(id)?), Vec::new()));
+            }
+            if let Some(canonical_text) = matched.canonical_text.as_deref() {
+                transaction.execute(
+                    "UPDATE clipboard_items
+                     SET text = ?1,
+                         image_width = ?2,
+                         image_height = ?3,
+                         source_window_handle = ?4,
+                         source_process_id = ?5,
+                         source_process_name = ?6,
+                         source_process_icon_path = ?7,
+                         source_window_title = ?8,
+                         captured_at_unix_ms = ?9,
+                         last_used_at_unix_ms = ?9,
+                         copy_count = copy_count + 1,
+                         deleted_at_unix_ms = 0
+                     WHERE id = ?10",
+                    params![
+                        canonical_text,
+                        image_width,
+                        image_height,
+                        source.window_handle,
+                        source.process_id,
+                        source.process_name,
+                        source.process_icon_path,
+                        source.window_title,
+                        captured_at_unix_ms,
+                        id,
+                    ],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE clipboard_items
+                     SET image_width = ?1,
+                         image_height = ?2,
+                         source_window_handle = ?3,
+                         source_process_id = ?4,
+                         source_process_name = ?5,
+                         source_process_icon_path = ?6,
+                         source_window_title = ?7,
+                         captured_at_unix_ms = ?8,
+                         last_used_at_unix_ms = ?8,
+                         copy_count = copy_count + 1,
+                         deleted_at_unix_ms = 0
+                     WHERE id = ?9",
+                    params![
+                        image_width,
+                        image_height,
+                        source.window_handle,
+                        source.process_id,
+                        source.process_name,
+                        source.process_icon_path,
+                        source.window_title,
+                        captured_at_unix_ms,
+                        id,
+                    ],
+                )?;
+            }
+            let reclaimed = if matched.formats_changed {
+                replace_native_formats(&transaction, id, &matched.merged_formats)?;
+                if matched.replaced_asset_paths.is_empty() {
+                    Vec::new()
+                } else {
+                    filter_unreferenced_assets(&transaction, matched.replaced_asset_paths)?
+                }
+            } else {
+                Vec::new()
+            };
             transaction.commit()?;
-            return Ok(CaptureOutcome::Updated(self.item_by_id(id)?));
+            return Ok((CaptureOutcome::Updated(self.item_by_id(id)?), reclaimed));
         }
 
+        let metadata = restore.unwrap_or(RestoreMetadata {
+            last_used_at_unix_ms: captured_at_unix_ms,
+            is_favorite: false,
+            is_pinned: false,
+        });
         transaction.execute(
             "INSERT INTO clipboard_items (
                 content_type, text, image_path, image_width, image_height, file_paths_json,
                 source_window_handle, source_process_id, source_process_name,
                 source_process_icon_path, source_window_title, captured_at_unix_ms, copy_count,
-                last_used_at_unix_ms, use_count
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?12, 0)",
+                last_used_at_unix_ms, use_count, is_favorite, is_pinned
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, 0, ?14, ?15)",
             params![
                 kind.as_str(),
                 text,
@@ -783,13 +1019,16 @@ impl ClipboardHistory {
                 source.process_icon_path,
                 source.window_title,
                 captured_at_unix_ms,
+                metadata.last_used_at_unix_ms,
+                metadata.is_favorite,
+                metadata.is_pinned,
             ],
         )?;
         let id = transaction.last_insert_rowid();
         replace_native_formats(&transaction, id, &native_formats)?;
         transaction.commit()?;
         let item = self.item_by_id(id)?;
-        Ok(CaptureOutcome::Inserted(item))
+        Ok((CaptureOutcome::Inserted(item), Vec::new()))
     }
 
     pub fn export_archive(
@@ -839,14 +1078,20 @@ impl ClipboardHistory {
             .ok_or(ClipboardHistoryError::ItemNotFound(item_id))
     }
 
-    /// Read the full active row and its native formats from one SQLite snapshot.
+    /// Read the full active row and its effective native formats from one SQLite snapshot.
+    /// When the row carries a non-destructive plain-text edit overlay, pre-edit native formats
+    /// remain preserved on disk for restoration but are suppressed on paste/copy.
     pub fn active_item_with_native_formats(
         &mut self,
         item_id: i64,
     ) -> Result<(ClipboardItem, Vec<ClipboardNativeFormat>), ClipboardHistoryError> {
         let transaction = self.connection.unchecked_transaction()?;
         let item = self.active_item(item_id)?;
-        let formats = read_native_formats(&self.connection, item_id)?;
+        let formats = if self.has_edited_overlay(item_id)? {
+            Vec::new()
+        } else {
+            read_native_formats(&self.connection, item_id)?
+        };
         transaction.commit()?;
         Ok((item, formats))
     }
@@ -958,7 +1203,9 @@ impl ClipboardHistory {
         let cutoff = now_unix_ms.saturating_sub(i64::from(retention_days) * DAY_MS);
         let purge_days = retention_days.max(7);
         let purge_cutoff = now_unix_ms.saturating_sub(i64::from(purge_days) * DAY_MS);
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let expired = transaction.execute(
             "UPDATE clipboard_items
@@ -999,44 +1246,52 @@ impl ClipboardHistory {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut candidate_assets = HashSet::new();
-        for (id, image_path, source_icon_path) in &purged {
+        for (_, image_path, source_icon_path) in &purged {
             if !image_path.is_empty() {
                 candidate_assets.insert(image_path.clone());
             }
             if !source_icon_path.is_empty() {
                 candidate_assets.insert(source_icon_path.clone());
             }
-            let mut statement = transaction.prepare(
-                "SELECT data_path FROM clipboard_item_formats
-                 WHERE clipboard_item_id = ?1 AND data_path != ''",
-            )?;
-            let paths = statement
-                .query_map([id], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            candidate_assets.extend(paths);
         }
-        for (id, _, _) in &purged {
-            transaction.execute(
-                "DELETE FROM clipboard_item_formats WHERE clipboard_item_id = ?1",
-                [id],
-            )?;
-            transaction.execute("DELETE FROM clipboard_items WHERE id = ?1", [id])?;
-        }
-        let mut purged_asset_paths = Vec::new();
-        for path in candidate_assets {
-            let still_referenced = transaction.query_row(
-                "SELECT
-                    EXISTS(SELECT 1 FROM clipboard_items
-                           WHERE image_path = ?1 OR source_process_icon_path = ?1)
-                    OR EXISTS(SELECT 1 FROM clipboard_item_formats WHERE data_path = ?1)",
-                [&path],
-                |row| row.get::<_, i64>(0),
-            )? != 0;
-            if !still_referenced {
-                purged_asset_paths.push(path);
+        if !purged.is_empty() {
+            {
+                let mut statement = transaction.prepare(
+                    "SELECT DISTINCT f.data_path
+                     FROM clipboard_item_formats f
+                     INNER JOIN clipboard_items i ON i.id = f.clipboard_item_id
+                     WHERE i.deleted_at_unix_ms > 0
+                       AND i.deleted_at_unix_ms < ?1
+                       AND f.data_path != ''",
+                )?;
+                let paths = statement
+                    .query_map([purge_cutoff], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                candidate_assets.extend(paths);
             }
+            transaction.execute(
+                "DELETE FROM clipboard_item_formats
+                 WHERE clipboard_item_id IN (
+                     SELECT id FROM clipboard_items
+                     WHERE deleted_at_unix_ms > 0 AND deleted_at_unix_ms < ?1
+                 )",
+                [purge_cutoff],
+            )?;
+            transaction.execute(
+                "DELETE FROM clipboard_item_tags
+                 WHERE item_id IN (
+                     SELECT id FROM clipboard_items
+                     WHERE deleted_at_unix_ms > 0 AND deleted_at_unix_ms < ?1
+                 )",
+                [purge_cutoff],
+            )?;
+            transaction.execute(
+                "DELETE FROM clipboard_items
+                 WHERE deleted_at_unix_ms > 0 AND deleted_at_unix_ms < ?1",
+                [purge_cutoff],
+            )?;
         }
-        purged_asset_paths.sort();
+        let purged_asset_paths = filter_unreferenced_assets(&transaction, candidate_assets)?;
         transaction.commit()?;
         Ok(ClipboardCleanupReport {
             soft_deleted: expired + overflow,
@@ -1062,7 +1317,9 @@ impl ClipboardHistory {
         if text.trim().is_empty() {
             return Err(ClipboardHistoryError::EmptyTextEdit);
         }
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let state = transaction
             .query_row(
                 "SELECT content_type, deleted_at_unix_ms FROM clipboard_items WHERE id = ?1",
@@ -1087,28 +1344,14 @@ impl ClipboardHistory {
             paths.into_iter().collect()
         };
         transaction.execute(
-            "UPDATE clipboard_items SET text = ?1 WHERE id = ?2",
+            "UPDATE clipboard_items SET text = ?1, original_text = NULL, has_edited_overlay = 0 WHERE id = ?2",
             params![text, item_id],
         )?;
         transaction.execute(
             "DELETE FROM clipboard_item_formats WHERE clipboard_item_id = ?1",
             [item_id],
         )?;
-        let mut purged_asset_paths = Vec::new();
-        for path in candidate_assets {
-            let still_referenced = transaction.query_row(
-                "SELECT
-                    EXISTS(SELECT 1 FROM clipboard_items
-                           WHERE image_path = ?1 OR source_process_icon_path = ?1)
-                    OR EXISTS(SELECT 1 FROM clipboard_item_formats WHERE data_path = ?1)",
-                [&path],
-                |row| row.get::<_, i64>(0),
-            )? != 0;
-            if !still_referenced {
-                purged_asset_paths.push(path);
-            }
-        }
-        purged_asset_paths.sort();
+        let purged_asset_paths = filter_unreferenced_assets(&transaction, candidate_assets)?;
         transaction.commit()?;
         let item = self.item_by_id(item_id)?;
         Ok(ClipboardTextUpdateReport {
@@ -1117,19 +1360,365 @@ impl ClipboardHistory {
         })
     }
 
+    /// Non-destructive text edit overlay: stores edited text while preserving the original
+    /// captured `text` and all `clipboard_item_formats` so `restore_original_text` can
+    /// losslessly revert to the original text and native formats at any time.
+    pub fn set_edited_text(
+        &mut self,
+        item_id: i64,
+        text: &str,
+    ) -> Result<ClipboardItem, ClipboardHistoryError> {
+        if text.trim().is_empty() {
+            return Err(ClipboardHistoryError::EmptyTextEdit);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state = transaction
+            .query_row(
+                "SELECT content_type, deleted_at_unix_ms FROM clipboard_items WHERE id = ?1",
+                [item_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((kind, deleted_at)) = state else {
+            return Err(ClipboardHistoryError::ItemNotFound(item_id));
+        };
+        if kind != ClipboardKind::Text.as_str() || deleted_at != 0 {
+            return Err(ClipboardHistoryError::UnsupportedEdit(item_id));
+        }
+        transaction.execute(
+            "UPDATE clipboard_items
+             SET original_text = COALESCE(original_text, text),
+                 text = ?1,
+                 has_edited_overlay = 1
+             WHERE id = ?2",
+            params![text, item_id],
+        )?;
+        transaction.commit()?;
+        self.item_by_id(item_id)
+    }
+
+    /// Reverts a non-destructive text edit overlay, restoring the original captured text and
+    /// immediately re-enabling the untouched `clipboard_item_formats`.
+    pub fn restore_original_text(
+        &mut self,
+        item_id: i64,
+    ) -> Result<ClipboardItem, ClipboardHistoryError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state = transaction
+            .query_row(
+                "SELECT content_type, deleted_at_unix_ms, has_edited_overlay, original_text
+                 FROM clipboard_items
+                 WHERE id = ?1",
+                [item_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((kind, deleted_at, has_overlay, original_text)) = state else {
+            return Err(ClipboardHistoryError::ItemNotFound(item_id));
+        };
+        if kind != ClipboardKind::Text.as_str() || deleted_at != 0 {
+            return Err(ClipboardHistoryError::UnsupportedEdit(item_id));
+        }
+        let Some(original_text) = original_text.filter(|_| has_overlay) else {
+            return Err(ClipboardHistoryError::NoOriginalTextToRestore(item_id));
+        };
+        transaction.execute(
+            "UPDATE clipboard_items
+             SET text = ?1,
+                 original_text = NULL,
+                 has_edited_overlay = 0
+             WHERE id = ?2",
+            params![original_text, item_id],
+        )?;
+        transaction.commit()?;
+        self.item_by_id(item_id)
+    }
+
+    pub fn has_edited_overlay(&self, item_id: i64) -> Result<bool, ClipboardHistoryError> {
+        let value: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT has_edited_overlay FROM clipboard_items WHERE id = ?1 AND deleted_at_unix_ms = 0",
+                [item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.unwrap_or(0) != 0)
+    }
+
+    /// Returns native formats for active pasting. When a text item has a non-destructive edit
+    /// overlay (`has_edited_overlay = 1`), returns empty so default paste writes the edited
+    /// plain text rather than stale pre-edit rich formats; preserved formats immediately return
+    /// again after `restore_original_text`.
     pub fn native_formats(
+        &self,
+        item_id: i64,
+    ) -> Result<Vec<ClipboardNativeFormat>, ClipboardHistoryError> {
+        if self.has_edited_overlay(item_id)? {
+            return Ok(Vec::new());
+        }
+        read_native_formats(&self.connection, item_id).map_err(Into::into)
+    }
+
+    pub fn stored_native_formats(
         &self,
         item_id: i64,
     ) -> Result<Vec<ClipboardNativeFormat>, ClipboardHistoryError> {
         read_native_formats(&self.connection, item_id).map_err(Into::into)
     }
 
+    /// Reads the local `HTML Format` / `text/html` payload for an active item (returns `None` when
+    /// overlaid by a non-destructive plain-text edit or when no local HTML blob exists).
+    pub fn html_format_payload(
+        &self,
+        item_id: i64,
+        max_bytes: usize,
+    ) -> Result<Option<String>, ClipboardHistoryError> {
+        let formats = self.native_formats(item_id)?;
+        let Some(html_fmt) = formats.iter().find(|fmt| {
+            let name = fmt.format_name.to_ascii_lowercase();
+            name == "html format" || name == "text/html"
+        }) else {
+            return Ok(None);
+        };
+        if html_fmt.data_path.trim().is_empty() {
+            return Ok(None);
+        }
+        let path = Path::new(&html_fmt.data_path);
+        let Ok(file) = std::fs::File::open(path) else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, max_bytes as u64),
+            &mut bytes,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Creates a manual favorite text entry (with optional note) directly in the history store.
+    pub fn create_manual_favorite(
+        &mut self,
+        text: &str,
+        note: &str,
+        now_unix_ms: i64,
+    ) -> Result<ClipboardItem, ClipboardHistoryError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(ClipboardHistoryError::EmptyTextEdit);
+        }
+        let outcome = self.capture(TextCapture {
+            text: text.to_owned(),
+            native_formats: Vec::new(),
+            source: CaptureSource {
+                window_handle: 0,
+                process_id: 0,
+                process_name: "NxTools".into(),
+                process_icon_path: String::new(),
+                window_title: "手动收藏".into(),
+            },
+            captured_at_unix_ms: now_unix_ms,
+        })?;
+        let item = match outcome {
+            CaptureOutcome::Inserted(item) | CaptureOutcome::Updated(item) => item,
+            CaptureOutcome::IgnoredEmpty => {
+                return Err(ClipboardHistoryError::EmptyTextEdit);
+            }
+        };
+        let item = self.set_favorite(item.id, true)?;
+        let note_trimmed = note.trim();
+        if !note_trimmed.is_empty() {
+            let _ = self.set_item_note(item.id, note_trimmed)?;
+        }
+        Ok(item)
+    }
+
+    /// Reorders `source_id` to `target_id`'s visual slot within the same `is_pinned` partition
+    /// by adjusting `source_id`'s `last_used_at_unix_ms` (falling back to a minimal contiguous
+    /// tie-break nudge only when adjacent rows share the exact same millisecond). Never collapses
+    /// intermediate recent rows down to an older item's timestamp.
+    pub fn reorder_item(
+        &mut self,
+        source_id: i64,
+        target_id: i64,
+    ) -> Result<bool, ClipboardHistoryError> {
+        if source_id == target_id {
+            return Ok(false);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row_meta = |id: i64| -> rusqlite::Result<Option<(i64, i64, i64, i64)>> {
+            transaction
+                .query_row(
+                    "SELECT is_pinned, last_used_at_unix_ms, captured_at_unix_ms, id
+                     FROM clipboard_items
+                     WHERE id = ?1 AND deleted_at_unix_ms = 0",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+        };
+        let Some((src_pinned, src_used, src_cap, _)) = row_meta(source_id)? else {
+            return Ok(false);
+        };
+        let Some((tgt_pinned, tgt_used, tgt_cap, _)) = row_meta(target_id)? else {
+            return Ok(false);
+        };
+        if src_pinned != tgt_pinned {
+            return Ok(false);
+        }
+        let src_key = (src_used, src_cap, source_id);
+        let tgt_key = (tgt_used, tgt_cap, target_id);
+        let moving_up = src_key < tgt_key;
+
+        if moving_up {
+            // Place `source_id` strictly ABOVE `target_id` (and below whatever row currently sits
+            // immediately above `target_id`, if any).
+            let above_row: Option<(i64, i64, i64)> = transaction
+                .query_row(
+                    "SELECT last_used_at_unix_ms, captured_at_unix_ms, id
+                     FROM clipboard_items
+                     WHERE deleted_at_unix_ms = 0
+                       AND is_pinned = ?1
+                       AND id != ?2
+                       AND (last_used_at_unix_ms, captured_at_unix_ms, id) > (?3, ?4, ?5)
+                     ORDER BY last_used_at_unix_ms ASC, captured_at_unix_ms ASC, id ASC
+                     LIMIT 1",
+                    params![src_pinned, source_id, tgt_used, tgt_cap, target_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+
+            let new_ts = match above_row {
+                None => tgt_used.saturating_add(1),
+                Some((above_ts, _, _)) if above_ts > tgt_used.saturating_add(1) => {
+                    tgt_used + (above_ts - tgt_used) / 2
+                }
+                Some(_) => {
+                    // Tight 0/1 ms tie at target boundary: nudge only rows strictly above target
+                    // by +1 ms so target + 1 sits strictly between target and above_row.
+                    transaction.execute(
+                        "UPDATE clipboard_items
+                         SET last_used_at_unix_ms = last_used_at_unix_ms + 1
+                         WHERE deleted_at_unix_ms = 0
+                           AND is_pinned = ?1
+                           AND id != ?2
+                           AND (last_used_at_unix_ms, captured_at_unix_ms, id) > (?3, ?4, ?5)",
+                        params![src_pinned, source_id, tgt_used, tgt_cap, target_id],
+                    )?;
+                    tgt_used.saturating_add(1)
+                }
+            };
+            transaction.execute(
+                "UPDATE clipboard_items SET last_used_at_unix_ms = ?1 WHERE id = ?2",
+                params![new_ts, source_id],
+            )?;
+        } else {
+            // Moving DOWN: place `source_id` strictly BELOW `target_id` (and above whatever row
+            // currently sits immediately below `target_id`, if any).
+            let below_row: Option<(i64, i64, i64)> = transaction
+                .query_row(
+                    "SELECT last_used_at_unix_ms, captured_at_unix_ms, id
+                     FROM clipboard_items
+                     WHERE deleted_at_unix_ms = 0
+                       AND is_pinned = ?1
+                       AND id != ?2
+                       AND (last_used_at_unix_ms, captured_at_unix_ms, id) < (?3, ?4, ?5)
+                     ORDER BY last_used_at_unix_ms DESC, captured_at_unix_ms DESC, id DESC
+                     LIMIT 1",
+                    params![src_pinned, source_id, tgt_used, tgt_cap, target_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+
+            let new_ts = match below_row {
+                None => tgt_used.saturating_sub(1),
+                Some((below_ts, _, _)) if tgt_used > below_ts.saturating_add(1) => {
+                    below_ts + (tgt_used - below_ts) / 2
+                }
+                Some(_) => {
+                    // Tight 0/1 ms tie: nudge only rows strictly below target by -1 ms.
+                    transaction.execute(
+                        "UPDATE clipboard_items
+                         SET last_used_at_unix_ms = last_used_at_unix_ms - 1
+                         WHERE deleted_at_unix_ms = 0
+                           AND is_pinned = ?1
+                           AND id != ?2
+                           AND (last_used_at_unix_ms, captured_at_unix_ms, id) < (?3, ?4, ?5)",
+                        params![src_pinned, source_id, tgt_used, tgt_cap, target_id],
+                    )?;
+                    tgt_used.saturating_sub(1)
+                }
+            };
+            transaction.execute(
+                "UPDATE clipboard_items SET last_used_at_unix_ms = ?1 WHERE id = ?2",
+                params![new_ts, source_id],
+            )?;
+        }
+
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Removes persisted native-format rows owned by `image` history entries (such as legacy
+    /// uncompressed DIB/DIBV5 blobs) and returns only the managed data paths that no remaining
+    /// item or format row references.
+    pub fn prune_redundant_image_native_formats(
+        &mut self,
+    ) -> Result<Vec<String>, ClipboardHistoryError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let candidate_assets: HashSet<String> = {
+            let mut statement = transaction.prepare(
+                "SELECT DISTINCT f.data_path
+                 FROM clipboard_item_formats f
+                 INNER JOIN clipboard_items i ON i.id = f.clipboard_item_id
+                 WHERE i.content_type = 'image' AND f.data_path != ''",
+            )?;
+            let paths = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            paths.into_iter().collect()
+        };
+        if candidate_assets.is_empty() {
+            transaction.commit()?;
+            return Ok(Vec::new());
+        }
+        transaction.execute(
+            "DELETE FROM clipboard_item_formats
+             WHERE clipboard_item_id IN (
+                 SELECT id FROM clipboard_items WHERE content_type = 'image'
+             )",
+            [],
+        )?;
+        let purged_asset_paths = filter_unreferenced_assets(&transaction, candidate_assets)?;
+        transaction.commit()?;
+        Ok(purged_asset_paths)
+    }
+
+    /// Include soft-deleted rows: restore remains available until physical purge.
     pub fn referenced_asset_paths(&self) -> Result<HashSet<String>, ClipboardHistoryError> {
         let mut paths = HashSet::new();
         let mut statement = self.connection.prepare(
             "SELECT image_path, source_process_icon_path
-             FROM clipboard_items
-             WHERE deleted_at_unix_ms = 0",
+             FROM clipboard_items",
         )?;
         for row in statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1150,6 +1739,52 @@ impl ClipboardHistory {
         }
         Ok(paths)
     }
+}
+
+fn filter_unreferenced_assets(
+    transaction: &rusqlite::Transaction<'_>,
+    mut candidates: HashSet<String>,
+) -> Result<Vec<String>, rusqlite::Error> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Single linear scan over remaining rows instead of one unindexed EXISTS scan per candidate.
+    {
+        let mut statement = transaction.prepare(
+            "SELECT image_path, source_process_icon_path
+             FROM clipboard_items
+             WHERE image_path != '' OR source_process_icon_path != ''",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let image_path: String = row.get(0)?;
+            if !image_path.is_empty() {
+                candidates.remove(&image_path);
+            }
+            let icon_path: String = row.get(1)?;
+            if !icon_path.is_empty() {
+                candidates.remove(&icon_path);
+            }
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    {
+        let mut statement = transaction
+            .prepare("SELECT data_path FROM clipboard_item_formats WHERE data_path != ''")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let data_path: String = row.get(0)?;
+            candidates.remove(&data_path);
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    let mut purged: Vec<String> = candidates.into_iter().collect();
+    purged.sort();
+    Ok(purged)
 }
 
 fn replace_native_formats(
@@ -1179,14 +1814,6 @@ fn replace_native_formats(
     Ok(())
 }
 
-fn native_formats_match(
-    transaction: &rusqlite::Transaction<'_>,
-    item_id: i64,
-    incoming: &[ClipboardNativeFormat],
-) -> Result<bool, rusqlite::Error> {
-    Ok(read_native_formats(transaction, item_id)? == incoming)
-}
-
 fn read_native_formats(
     connection: &Connection,
     item_id: i64,
@@ -1197,25 +1824,25 @@ fn read_native_formats(
          WHERE clipboard_item_id = ?1
          ORDER BY sort_order, format_id, format_name",
     )?;
-    statement
-        .query_map([item_id], |row| {
-            let size_bytes = row.get::<_, i64>(3)?;
-            let size_bytes = u64::try_from(size_bytes).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    3,
-                    rusqlite::types::Type::Integer,
-                    Box::new(error),
-                )
-            })?;
-            Ok(ClipboardNativeFormat {
-                format_id: row.get(0)?,
-                format_name: row.get(1)?,
-                data_path: row.get(2)?,
-                size_bytes,
-                sort_order: row.get(4)?,
-            })
-        })?
-        .collect()
+    statement.query_map([item_id], map_native_format)?.collect()
+}
+
+fn map_native_format(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardNativeFormat> {
+    let size_bytes = row.get::<_, i64>(3)?;
+    let size_bytes = u64::try_from(size_bytes).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })?;
+    Ok(ClipboardNativeFormat {
+        format_id: row.get(0)?,
+        format_name: row.get(1)?,
+        data_path: row.get(2)?,
+        size_bytes,
+        sort_order: row.get(4)?,
+    })
 }
 
 fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {
@@ -1344,6 +1971,10 @@ pub enum ClipboardHistoryError {
     UnsupportedEdit(i64),
     #[error("clipboard text edit cannot be empty")]
     EmptyTextEdit,
+    #[error("clipboard item {0} has no original text to restore")]
+    NoOriginalTextToRestore(i64),
+    #[error("invalid clipboard cleanup rule: {0}")]
+    InvalidCleanupRule(String),
     #[error("clipboard category {0} was not found")]
     CategoryNotFound(String),
     #[error("built-in clipboard category {0} cannot be changed")]
@@ -1720,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_visible_text_with_different_native_formats_stays_distinct() {
+    fn equal_visible_text_merges_cross_app_formats_and_reclaims_replaced_paths() {
         let directory = tempfile::tempdir().expect("temp directory");
         let database = directory.path().join("clipboard.db");
         let mut history = ClipboardHistory::open(&database).expect("open history");
@@ -1740,18 +2371,30 @@ mod tests {
                 captured_at_unix_ms: 100,
             })
             .expect("capture first native representation");
-        let second = history
-            .capture(TextCapture {
+        let CaptureOutcome::Inserted(first_item) = first else {
+            panic!("first capture should insert");
+        };
+        let (second, reclaimed) = history
+            .capture_with_reclaimed_assets(TextCapture {
                 text: "same visible text".into(),
                 native_formats: vec![native("C:/formats/second.bin")],
                 source: fixture_source(),
                 captured_at_unix_ms: 200,
             })
-            .expect("capture second native representation");
+            .expect("capture updated native representation");
 
-        assert!(matches!(first, CaptureOutcome::Inserted(_)));
-        assert!(matches!(second, CaptureOutcome::Inserted(_)));
-        assert_eq!(history.recent(10).expect("recent").len(), 2);
+        let CaptureOutcome::Updated(second_item) = second else {
+            panic!("same text should merge into existing item");
+        };
+        assert_eq!(second_item.id, first_item.id);
+        assert_eq!(second_item.copy_count, 2);
+        assert_eq!(reclaimed, vec!["C:/formats/first.bin".to_owned()]);
+        assert_eq!(history.recent(10).expect("recent").len(), 1);
+        let formats = history
+            .native_formats(first_item.id)
+            .expect("merged formats");
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].data_path, "C:/formats/second.bin");
     }
 
     #[test]
@@ -2627,6 +3270,86 @@ mod tests {
     }
 
     #[test]
+    fn archive_merge_preserves_recency_counts_and_flags_without_changing_live_capture() {
+        const DAY: i64 = 86_400_000;
+        let dir = tempfile::tempdir().expect("archive merge directory");
+        let root = dir.path();
+        let mut local = ClipboardHistory::open(root.join("local.db")).expect("local");
+        let mut remote = ClipboardHistory::open(root.join("remote.db")).expect("remote");
+        let capture = |process: &str, time| TextCapture {
+            text: "duplicate".into(),
+            native_formats: Vec::new(),
+            source: fixture_source_for(process),
+            captured_at_unix_ms: time,
+        };
+        local.capture(capture("local", DAY)).expect("capture");
+        local.capture(capture("local", 2 * DAY)).expect("recapture");
+        let id = local.recent(1).expect("local row")[0].id;
+        local.mark_used(id, 9 * DAY).expect("recent use");
+        let before = local.active_item(id).expect("before restore");
+        let mut old = capture("old", DAY);
+        let icon = root.join("old.png");
+        std::fs::write(&icon, b"old source").expect("older icon");
+        old.source.process_icon_path = icon.to_string_lossy().into_owned();
+        remote.capture(old).expect("older duplicate");
+        let remote_id = remote.recent(1).expect("remote row")[0].id;
+        let path = root.join("portable.nxtclip");
+        let assets = root.join("assets");
+        remote.export_archive(&path).expect("export older history");
+        for _ in 0..2 {
+            let report = local.import_archive(&path, &assets).expect("merge older");
+            assert_eq!(
+                (report.inserted, report.updated, report.assets_written),
+                (0, 1, 0)
+            );
+            assert_eq!(local.active_item(id).expect("merged"), before);
+            assert_eq!(std::fs::read_dir(&assets).expect("assets").count(), 1);
+        }
+        let cleanup = local
+            .cleanup(
+                ClipboardRetentionPolicy {
+                    max_items: 100,
+                    retention_days: 2,
+                },
+                10 * DAY,
+            )
+            .expect("expire old unprotected rows");
+        assert_eq!(cleanup.soft_deleted, 0);
+        assert_eq!(
+            local.mark_used(id, 10 * DAY).expect("local use").use_count,
+            2
+        );
+        local.set_favorite(id, true).expect("local favorite");
+        local
+            .soft_delete(id, 10 * DAY)
+            .expect("delete before revival");
+        remote.set_pinned(remote_id, true).expect("remote pin");
+        remote.mark_used(remote_id, 11 * DAY).expect("newer use");
+        remote.export_archive(&path).expect("export usage time");
+        local.import_archive(&path, &assets).expect("revive");
+        let revived = local.active_item(id).expect("revived");
+        assert!(revived.is_favorite && revived.is_pinned);
+        assert_eq!(revived.source, before.source);
+        assert_eq!(revived.last_used_at_unix_ms, 11 * DAY);
+        remote
+            .capture(capture("new", 12 * DAY))
+            .expect("newest source");
+        remote.mark_used(remote_id, 13 * DAY).expect("later use");
+        remote.export_archive(&path).expect("export newer capture");
+        local.import_archive(&path, &assets).expect("merge newer");
+        let merged = local.active_item(id).expect("newer");
+        assert_eq!(merged.source, fixture_source_for("new"));
+        assert_eq!(merged.captured_at_unix_ms, 12 * DAY);
+        assert_eq!(merged.last_used_at_unix_ms, 13 * DAY);
+        assert_eq!(merged.copy_count, 2);
+        local.capture(capture("live", 14 * DAY)).expect("real copy");
+        let live = local.active_item(id).expect("live recapture");
+        assert_eq!(live.copy_count, 3);
+        assert_eq!(live.source.process_name, "live");
+        assert_eq!(live.last_used_at_unix_ms, 14 * DAY);
+    }
+
+    #[test]
     fn portable_archive_moves_images_icons_and_native_formats_between_storage_roots() {
         let directory = tempfile::tempdir().expect("temp directory");
         let source_root = directory.path().join("source-assets");
@@ -2872,6 +3595,8 @@ mod tests {
                 .total,
             1
         );
+        let legacy = history.recent(1).expect("legacy v1 row").remove(0);
+        assert_eq!(legacy.last_used_at_unix_ms, legacy.captured_at_unix_ms);
         let references = history
             .referenced_asset_paths()
             .expect("query committed asset references");
@@ -3833,5 +4558,274 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prune_redundant_image_native_formats_drops_only_unreferenced_image_blobs() {
+        let directory = tempfile::tempdir().expect("temp db dir");
+        let mut history =
+            ClipboardHistory::open(directory.path().join("clipboard.db")).expect("open history");
+        let shared_bin = "C:/assets/native-formats/shared.bin".to_owned();
+        let image_only_dib = "C:/assets/native-formats/image-dib.bin".to_owned();
+        let text_only_html = "C:/assets/native-formats/text-html.bin".to_owned();
+
+        let CaptureOutcome::Inserted(image_item) = history
+            .capture_image(ImageCapture {
+                image_path: "C:/assets/img.png".into(),
+                width: 64,
+                height: 32,
+                native_formats: vec![
+                    ClipboardNativeFormat {
+                        format_id: 17,
+                        format_name: String::new(),
+                        data_path: image_only_dib.clone(),
+                        size_bytes: 8192,
+                        sort_order: 0,
+                    },
+                    ClipboardNativeFormat {
+                        format_id: 49_201,
+                        format_name: "Shared".into(),
+                        data_path: shared_bin.clone(),
+                        size_bytes: 64,
+                        sort_order: 1,
+                    },
+                ],
+                source: CaptureSource {
+                    window_handle: 1,
+                    process_id: 2,
+                    process_name: "app.exe".into(),
+                    process_icon_path: String::new(),
+                    window_title: String::new(),
+                },
+                captured_at_unix_ms: 1_000,
+            })
+            .expect("capture image")
+        else {
+            panic!("expected image insert");
+        };
+
+        let CaptureOutcome::Inserted(text_item) = history
+            .capture(TextCapture {
+                text: "hello".into(),
+                native_formats: vec![
+                    ClipboardNativeFormat {
+                        format_id: 49_200,
+                        format_name: "HTML Format".into(),
+                        data_path: text_only_html.clone(),
+                        size_bytes: 128,
+                        sort_order: 0,
+                    },
+                    ClipboardNativeFormat {
+                        format_id: 49_201,
+                        format_name: "Shared".into(),
+                        data_path: shared_bin.clone(),
+                        size_bytes: 64,
+                        sort_order: 1,
+                    },
+                ],
+                source: CaptureSource {
+                    window_handle: 1,
+                    process_id: 2,
+                    process_name: "app.exe".into(),
+                    process_icon_path: String::new(),
+                    window_title: String::new(),
+                },
+                captured_at_unix_ms: 2_000,
+            })
+            .expect("capture text")
+        else {
+            panic!("expected text insert");
+        };
+
+        let purged = history
+            .prune_redundant_image_native_formats()
+            .expect("prune redundant image native formats");
+        assert_eq!(purged, vec![image_only_dib]);
+        assert!(
+            history
+                .native_formats(image_item.id)
+                .expect("read image formats")
+                .is_empty(),
+            "image native format rows must be removed"
+        );
+        assert_eq!(
+            history
+                .native_formats(text_item.id)
+                .expect("read text formats")
+                .len(),
+            2,
+            "text native formats including shared blobs must remain intact"
+        );
+        assert_eq!(
+            history
+                .active_item(image_item.id)
+                .expect("image row survives")
+                .image_path,
+            "C:/assets/img.png"
+        );
+        assert!(
+            history
+                .prune_redundant_image_native_formats()
+                .expect("second prune is idempotent")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn prune_redundant_image_native_formats_scales_linearly_on_large_history() {
+        let directory = tempfile::tempdir().expect("temp db dir");
+        let mut history =
+            ClipboardHistory::open(directory.path().join("clipboard.db")).expect("open history");
+
+        // Seed 1,500 legacy image items with redundant native-format blobs plus 500 text items
+        // inside one transaction to mimic an upgraded user's clipboard.db.
+        {
+            let tx = history.connection.transaction().expect("seed tx");
+            for idx in 0..2_000_i64 {
+                tx.execute(
+                    "INSERT INTO clipboard_items (
+                        content_type, text, image_path, image_width, image_height,
+                        file_paths_json, source_window_handle, source_process_id,
+                        source_process_name, source_process_icon_path, source_window_title,
+                        captured_at_unix_ms, last_used_at_unix_ms, deleted_at_unix_ms
+                    ) VALUES (
+                        'image', '', ?1, 100, 100, '[]', 1, 2, 'app.exe', '', 'win', ?2, ?2, 0
+                    )",
+                    params![format!("C:/assets/img-{idx}.png"), 1_000 + idx],
+                )
+                .expect("insert image item");
+                let item_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO clipboard_item_formats (
+                        clipboard_item_id, format_id, format_name, data_path, size_bytes, sort_order
+                    ) VALUES (?1, 17, 'CF_DIBV5', ?2, 4096, 0)",
+                    params![item_id, format!("C:/assets/native-formats/dib-{idx}.bin")],
+                )
+                .expect("insert image native format");
+            }
+            for idx in 0..500_i64 {
+                tx.execute(
+                    "INSERT INTO clipboard_items (
+                        content_type, text, image_path, image_width, image_height,
+                        file_paths_json, source_window_handle, source_process_id,
+                        source_process_name, source_process_icon_path, source_window_title,
+                        captured_at_unix_ms, last_used_at_unix_ms, deleted_at_unix_ms
+                    ) VALUES (
+                        'text', 'hello', '', 0, 0, '[]', 1, 2, 'app.exe', '', 'win', ?1, ?1, 0
+                    )",
+                    params![10_000 + idx],
+                )
+                .expect("insert text item");
+                let item_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO clipboard_item_formats (
+                        clipboard_item_id, format_id, format_name, data_path, size_bytes, sort_order
+                    ) VALUES (?1, 49152, 'HTML Format', ?2, 256, 0)",
+                    params![item_id, format!("C:/assets/native-formats/html-{idx}.bin")],
+                )
+                .expect("insert text native format");
+            }
+            tx.commit().expect("commit seed");
+        }
+
+        let started = std::time::Instant::now();
+        let purged = history
+            .prune_redundant_image_native_formats()
+            .expect("prune redundant image native formats");
+        let elapsed = started.elapsed();
+
+        assert_eq!(purged.len(), 2_000);
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "prune_redundant_image_native_formats must scale linearly (not O(N*M) full scans), took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn non_destructive_edit_overlay_preserves_original_text_and_formats_until_restored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut history = ClipboardHistory::open(dir.path().join("clip.db")).expect("open");
+        let CaptureOutcome::Inserted(item) = history
+            .capture(TextCapture {
+                text: "Original Rich Text".into(),
+                native_formats: vec![
+                    ClipboardNativeFormat {
+                        format_id: 13,
+                        format_name: "CF_UNICODETEXT".into(),
+                        data_path: "C:/assets/orig-text.bin".into(),
+                        size_bytes: 36,
+                        sort_order: 0,
+                    },
+                    ClipboardNativeFormat {
+                        format_id: 49312,
+                        format_name: "HTML Format".into(),
+                        data_path: "C:/assets/orig-html.bin".into(),
+                        size_bytes: 128,
+                        sort_order: 1,
+                    },
+                ],
+                source: CaptureSource {
+                    window_handle: 1,
+                    process_id: 100,
+                    process_name: "winword.exe".into(),
+                    process_icon_path: String::new(),
+                    window_title: "Doc".into(),
+                },
+                captured_at_unix_ms: 1_000,
+            })
+            .expect("capture")
+        else {
+            panic!("expected insert");
+        };
+
+        assert!(!history.has_edited_overlay(item.id).expect("overlay check"));
+        assert_eq!(history.native_formats(item.id).expect("formats").len(), 2);
+
+        // First edit overlays text, suppresses stale native formats for active paste,
+        // yet retains the underlying native format rows & asset references.
+        let edited1 = history
+            .set_edited_text(item.id, "First Edit")
+            .expect("first edit");
+        assert_eq!(edited1.text, "First Edit");
+        assert!(history.has_edited_overlay(item.id).expect("overlay true"));
+        assert!(history.native_formats(item.id).expect("active formats").is_empty());
+        assert_eq!(
+            history
+                .stored_native_formats(item.id)
+                .expect("stored formats")
+                .len(),
+            2
+        );
+        let refs = history.referenced_asset_paths().expect("refs");
+        assert!(refs.contains("C:/assets/orig-html.bin"));
+
+        // Second edit preserves the true original text (not the first edit).
+        let edited2 = history
+            .set_edited_text(item.id, "Second Edit")
+            .expect("second edit");
+        assert_eq!(edited2.text, "Second Edit");
+
+        // Summary query surfaces `has_edited_overlay = true`.
+        let summary = history
+            .summary_category_page_with_total(
+                "",
+                BUILTIN_ALL_CATEGORY_ID,
+                ClipboardSearchScope::Content,
+                0,
+                10,
+                None,
+            )
+            .expect("summary");
+        assert!(summary.items[0].has_edited_overlay);
+
+        // Restoring reverts text to the true original and re-enables untouched native formats.
+        let restored = history
+            .restore_original_text(item.id)
+            .expect("restore original");
+        assert_eq!(restored.text, "Original Rich Text");
+        assert!(!history.has_edited_overlay(item.id).expect("overlay cleared"));
+        assert_eq!(history.native_formats(item.id).expect("restored formats").len(), 2);
+        assert!(history.restore_original_text(item.id).is_err());
     }
 }

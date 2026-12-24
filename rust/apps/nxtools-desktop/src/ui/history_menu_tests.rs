@@ -44,6 +44,7 @@ impl Render for HistoryMenuFixture {
                 list_image: None,
                 source_icon_color: None,
                 text_character_count: None,
+                search_snippet: None,
                 text_card_max_height: nxtools_core::default_clipboard_text_card_max_height(),
                 open_targets: None,
                 extension_feedback: None,
@@ -54,6 +55,13 @@ impl Render for HistoryMenuFixture {
                 }],
                 ocr_available: self.ocr_available,
                 paste_queue_position: None,
+                multi_select_active: false,
+                multi_select_position: None,
+                all_tags: Vec::new(),
+                item_tags: Vec::new(),
+                item_note: None,
+                has_edited_overlay: false,
+                display: Default::default(),
                 suppressed_summon_modifiers: Rc::new(std::cell::Cell::new(
                     gpui_kit::Modifiers::default(),
                 )),
@@ -289,7 +297,9 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
 
     // Pack not installed: image menu and hover toolbar must omit OCR item completely.
     assert!(
-        surface.debug_bounds("clipboard-item-action-0-ocr").is_none(),
+        surface
+            .debug_bounds("clipboard-item-action-0-ocr")
+            .is_none(),
         "OCR hover toolbar action must stay hidden while the optional pack is not installed"
     );
     open(surface);
@@ -310,7 +320,9 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
         .debug_bounds("history-row-slot-0")
         .expect("image history row");
     surface.simulate_mouse_move(row.center(), None, Default::default());
-    surface.refresh().expect("hover image row to reveal toolbar");
+    surface
+        .refresh()
+        .expect("hover image row to reveal toolbar");
     let toolbar_ocr_bounds = surface
         .debug_bounds("clipboard-item-action-0-ocr")
         .expect("installed pack must expose OCR action on image card hover toolbar");
@@ -341,7 +353,9 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
         });
         surface.refresh().expect("refresh non-image kind");
         assert!(
-            surface.debug_bounds("clipboard-item-action-0-ocr").is_none(),
+            surface
+                .debug_bounds("clipboard-item-action-0-ocr")
+                .is_none(),
             "OCR hover toolbar action must never appear on non-image kind {kind:?}"
         );
         open(surface);
@@ -355,9 +369,7 @@ fn ocr_menu_item_appears_only_for_images_when_pack_is_installed(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn history_menu_exposes_quick_actions_save_image_and_paste_queue_actions(
-    cx: &mut TestAppContext,
-) {
+fn history_menu_exposes_quick_actions_save_image_and_paste_queue_actions(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(crate::theme::apply_component_theme);
     let actions = Rc::new(RefCell::new(Vec::new()));
@@ -397,6 +409,21 @@ fn history_menu_exposes_quick_actions_save_image_and_paste_queue_actions(
         );
         surface.refresh().expect("open context menu");
     };
+
+    open(surface);
+    let smart = surface
+        .debug_bounds("clipboard-menu-smart-paste")
+        .expect("smart paste");
+    surface.simulate_click(smart.center(), Default::default());
+    assert_eq!(
+        management.borrow().as_slice(),
+        &[ClipboardItemAction::SmartPaste]
+    );
+    assert!(
+        actions.borrow().is_empty(),
+        "opening a preview never pastes"
+    );
+    management.borrow_mut().clear();
 
     // Toggle paste queue action.
     open(surface);

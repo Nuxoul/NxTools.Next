@@ -25,6 +25,7 @@ async fn b4_ref10_real_parallel_rebalance_progress_carries_true_range_offsets() 
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(2),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,

@@ -405,6 +405,7 @@ fn finishing_taskbar_uses_phase_units_and_unknown_totals_are_indeterminate() {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: None,
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,

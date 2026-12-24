@@ -5,17 +5,32 @@ use nxtools_clipboard::ClipboardOpenTarget;
 impl ClipboardPanel {
     pub(super) fn prune_list_metadata(&mut self) {
         let entries = self.entries.borrow();
-        let ids = entries.iter().map(|item| item.id).collect::<HashSet<_>>();
+        let fav_entries = self.favorites_entries.borrow();
+        let ids = entries
+            .iter()
+            .chain(fav_entries.iter())
+            .map(|item| item.id)
+            .collect::<HashSet<_>>();
         let images = entries
             .iter()
+            .chain(fav_entries.iter())
             .map(|item| item.image_path.as_str())
             .collect::<HashSet<_>>();
         self.summary_counts.retain(|id, _| ids.contains(id));
+        self.search_snippets.retain(|id, _| ids.contains(id));
+        self.item_tags.retain(|id, _| ids.contains(id));
+        self.item_notes.retain(|id, _| ids.contains(id));
+        self.edited_overlay_items.retain(|id| ids.contains(id));
+        self.use_counts.retain(|id, _| ids.contains(id));
+        self.html_format_ids.retain(|id| ids.contains(id));
+        self.html_previews.retain(|id, _| ids.contains(id));
+        self.html_preview_pending.retain(|id| ids.contains(id));
         self.open_targets.retain(|id, _| ids.contains(id));
         self.list_thumbnails
             .retain(|path, _| images.contains(path.as_str()));
         let icons = entries
             .iter()
+            .chain(fav_entries.iter())
             .map(|item| item.source.process_icon_path.as_str())
             .collect::<HashSet<_>>();
         self.source_icon_colors

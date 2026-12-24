@@ -18,12 +18,9 @@ fn assert_completed_size(engine: &DownloadEngine, task_id: DownloadTaskId) {
         .expect("task query")
         .expect("same task");
     assert_eq!(task.task.status(), DownloadStatus::Completed);
-    assert_eq!(task.downloaded_bytes, GZIP_BODY.len() as u64);
-    assert_eq!(task.total_bytes, Some(GZIP_BODY.len() as u64));
-    assert_eq!(
-        task.probe.expect("original probe").total_bytes,
-        Some(GZIP_BODY.len() as u64 + 1)
-    );
+    assert_eq!(task.downloaded_bytes, DECODED_GZIP_BODY.len() as u64);
+    assert_eq!(task.total_bytes, Some(DECODED_GZIP_BODY.len() as u64));
+    assert_eq!(task.probe.expect("original probe").total_bytes, None);
     for compact in [false, true] {
         let result = engine.handle_command(DownloadCommandEnvelope {
             protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
@@ -44,7 +41,7 @@ fn assert_completed_size(engine: &DownloadEngine, task_id: DownloadTaskId) {
         } else {
             snapshot.task_details[0].total_bytes
         };
-        assert_eq!(total, Some(GZIP_BODY.len() as u64));
+        assert_eq!(total, Some(DECODED_GZIP_BODY.len() as u64));
     }
 }
 
@@ -75,7 +72,7 @@ async fn single_stream_engine_persists_actual_completed_size_without_rewriting_p
     engine.shutdown_and_wait().expect("drain");
     assert_eq!(
         std::fs::read(directory.path().join("engine-response.bin")).expect("actual output"),
-        GZIP_BODY
+        DECODED_GZIP_BODY
     );
     assert_completed_size(&engine, id);
     drop(engine);
@@ -84,6 +81,7 @@ async fn single_stream_engine_persists_actual_completed_size_without_rewriting_p
     restored.shutdown_and_wait().expect("restored drain");
 }
 
+const DECODED_GZIP_BODY: &[u8] = b"gzipped response\n";
 const GZIP_BODY: &[u8] = &[
     31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 175, 202, 44, 40, 72, 77, 81, 40, 74, 45, 46, 200, 207,
     43, 78, 229, 2, 0, 80, 241, 180, 52, 17, 0, 0, 0,
@@ -212,7 +210,11 @@ async fn transfer(body: &'static [u8], gzip: bool, framing: Framing, succeeds: b
     .expect("request");
     let client = HttpDownloadClient::new().expect("HTTP client");
     let probe = client.probe(&request).await.expect("dynamic probe");
-    assert_eq!(probe.total_bytes, Some(body.len() as u64 + 1));
+    if gzip {
+        assert_eq!(probe.total_bytes, None);
+    } else {
+        assert_eq!(probe.total_bytes, Some(body.len() as u64 + 1));
+    }
     assert!(!probe.supports_ranges);
     let mut totals = Vec::new();
     let result = client
@@ -225,18 +227,22 @@ async fn transfer(body: &'static [u8], gzip: bool, framing: Framing, succeeds: b
         )
         .await;
     let final_path = directory.path().join("response.bin");
+    let expected_output = if gzip { DECODED_GZIP_BODY } else { body };
     if succeeds {
         let outcome =
             result.expect("complete current response must not be compared with probe length");
         assert!(
-            matches!(outcome, DownloadTransferOutcome::Completed { downloaded_bytes, .. } if downloaded_bytes == body.len() as u64)
+            matches!(outcome, DownloadTransferOutcome::Completed { downloaded_bytes, .. } if downloaded_bytes == expected_output.len() as u64)
         );
-        assert_eq!(std::fs::read(&final_path).expect("completed output"), body);
+        assert_eq!(
+            std::fs::read(&final_path).expect("completed output"),
+            expected_output
+        );
         assert!(!totals.is_empty());
-        let expected = if matches!(framing, Framing::Chunked) {
+        let expected = if gzip || matches!(framing, Framing::Chunked) {
             None
         } else {
-            Some(body.len() as u64)
+            Some(expected_output.len() as u64)
         };
         assert!(
             totals.iter().all(|total| *total == expected),

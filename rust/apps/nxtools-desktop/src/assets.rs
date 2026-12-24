@@ -4,17 +4,46 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use gpui_kit::{AssetSource, SharedString};
 
+// Official Lucide icons embedded beyond gpui_kit::assets::Assets's default bundle.
 gpui_kit::assets::icon_assets!(
-    DownloadIconAssets,
+    AppIconAssets,
     [
-        Link,
-        Play,
-        Pause,
-        RefreshCw,
-        ArrowUp,
-        ArrowDown,
+        ArrowDownToLine,
+        ArrowUpDown,
         ArrowUpToLine,
-        ArrowDownToLine
+        Braces,
+        Calculator,
+        ClipboardCheck,
+        ClipboardClock,
+        ClipboardList,
+        ClipboardPaste,
+        ClipboardType,
+        ClipboardX,
+        Columns2,
+        Download,
+        FolderArchive,
+        Image,
+        LayoutGrid,
+        Link,
+        Maximize2,
+        Minimize2,
+        Pencil,
+        Pin,
+        Repeat,
+        RotateCcw,
+        RotateCcwClock,
+        Rows2,
+        ScanSearch,
+        ScanText,
+        Scissors,
+        Sparkles,
+        SquareSplitHorizontal,
+        Sticker,
+        StickyNote,
+        Tag,
+        Terminal,
+        Trash,
+        X
     ]
 );
 
@@ -137,114 +166,6 @@ impl AssetSource for NxToolsAssets {
             _ => {}
         }
         let bytes: Option<&'static [u8]> = match path {
-            "material-symbols/calculate.svg" => {
-                Some(include_bytes!("../assets/material-symbols/calculate.svg"))
-            }
-            "material-symbols/data-object.svg" => {
-                Some(include_bytes!("../assets/material-symbols/data-object.svg"))
-            }
-            "material-symbols/language.svg" => {
-                Some(include_bytes!("../assets/material-symbols/language.svg"))
-            }
-            "material-symbols/terminal.svg" => {
-                Some(include_bytes!("../assets/material-symbols/terminal.svg"))
-            }
-            "material-symbols/dashboard.svg" => {
-                Some(include_bytes!("../assets/material-symbols/dashboard.svg"))
-            }
-            "material-symbols/star.svg" => {
-                Some(include_bytes!("../assets/material-symbols/star.svg"))
-            }
-            "material-symbols/text-fields.svg" => {
-                Some(include_bytes!("../assets/material-symbols/text-fields.svg"))
-            }
-            "material-symbols/image.svg" => {
-                Some(include_bytes!("../assets/material-symbols/image.svg"))
-            }
-            "material-symbols/folder.svg" => {
-                Some(include_bytes!("../assets/material-symbols/folder.svg"))
-            }
-            "material-symbols/folder-filled.svg" => Some(include_bytes!(
-                "../assets/material-symbols/folder-filled.svg"
-            )),
-            "material-symbols/folder-zip.svg" => {
-                Some(include_bytes!("../assets/material-symbols/folder-zip.svg"))
-            }
-            "material-symbols/add.svg" => {
-                Some(include_bytes!("../assets/material-symbols/add.svg"))
-            }
-            "material-symbols/edit.svg" => {
-                Some(include_bytes!("../assets/material-symbols/edit.svg"))
-            }
-            "material-symbols/keep.svg" => {
-                Some(include_bytes!("../assets/material-symbols/keep.svg"))
-            }
-            "material-symbols/delete.svg" => {
-                Some(include_bytes!("../assets/material-symbols/delete.svg"))
-            }
-            "material-symbols/arrow-upward.svg" => Some(include_bytes!(
-                "../assets/material-symbols/arrow-upward.svg"
-            )),
-            "material-symbols/undo.svg" => {
-                Some(include_bytes!("../assets/material-symbols/undo.svg"))
-            }
-            "material-symbols/open-in-full.svg" => Some(include_bytes!(
-                "../assets/material-symbols/open-in-full.svg"
-            )),
-            "material-symbols/open-in-new.svg" => {
-                Some(include_bytes!("../assets/material-symbols/open-in-new.svg"))
-            }
-            "material-symbols/search.svg" => {
-                Some(include_bytes!("../assets/material-symbols/search.svg"))
-            }
-            "material-symbols/settings.svg" => {
-                Some(include_bytes!("../assets/material-symbols/settings.svg"))
-            }
-            "material-symbols/history.svg" => {
-                Some(include_bytes!("../assets/material-symbols/history.svg"))
-            }
-            "material-symbols/manage-search.svg" => Some(include_bytes!(
-                "../assets/material-symbols/manage-search.svg"
-            )),
-            "material-symbols/download.svg" => {
-                Some(include_bytes!("../assets/material-symbols/download.svg"))
-            }
-            "material-symbols/content-copy.svg" => Some(include_bytes!(
-                "../assets/material-symbols/content-copy.svg"
-            )),
-            "material-symbols/content-paste.svg" => Some(include_bytes!(
-                "../assets/material-symbols/content-paste.svg"
-            )),
-            "material-symbols/close.svg" => {
-                Some(include_bytes!("../assets/material-symbols/close.svg"))
-            }
-            "material-symbols/info.svg" => {
-                Some(include_bytes!("../assets/material-symbols/info.svg"))
-            }
-            "material-symbols/progress-activity.svg" => Some(include_bytes!(
-                "../assets/material-symbols/progress-activity.svg"
-            )),
-            "material-symbols/calendar-month.svg" => Some(include_bytes!(
-                "../assets/material-symbols/calendar-month.svg"
-            )),
-            "material-symbols/expand-more.svg" => {
-                Some(include_bytes!("../assets/material-symbols/expand-more.svg"))
-            }
-            "material-symbols/expand-less.svg" => {
-                Some(include_bytes!("../assets/material-symbols/expand-less.svg"))
-            }
-            "material-symbols/chevron-left.svg" => Some(include_bytes!(
-                "../assets/material-symbols/chevron-left.svg"
-            )),
-            "material-symbols/check.svg" | "icons/check.svg" => {
-                Some(include_bytes!("../assets/material-symbols/check.svg"))
-            }
-            "material-symbols/chevron-right.svg" | "icons/chevron-right.svg" => Some(
-                include_bytes!("../assets/material-symbols/chevron-right.svg"),
-            ),
-            "material-symbols/cancel.svg" | "icons/circle-x.svg" => {
-                Some(include_bytes!("../assets/material-symbols/cancel.svg"))
-            }
             "caption/minimize.svg" => Some(include_bytes!("../assets/caption/minimize.svg")),
             "caption/maximize.svg" => Some(include_bytes!("../assets/caption/maximize.svg")),
             "caption/restore.svg" => Some(include_bytes!("../assets/caption/restore.svg")),
@@ -262,7 +183,7 @@ impl AssetSource for NxToolsAssets {
         };
         match bytes {
             Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
-            None => match DownloadIconAssets.load(path)? {
+            None => match AppIconAssets.load(path)? {
                 Some(bytes) => Ok(Some(bytes)),
                 None => gpui_kit::assets::Assets.load(path),
             },
@@ -271,16 +192,11 @@ impl AssetSource for NxToolsAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(DownloadIconAssets.list(path)?);
+        paths.extend(AppIconAssets.list(path)?);
         use gpui_kit::assets::IconNamed;
-        for icon_path in crate::icons::MaterialIcon::ALL
+        for icon_path in crate::icons::CaptionIcon::ALL
             .iter()
             .map(|icon| icon.path())
-            .chain(
-                crate::icons::CaptionIcon::ALL
-                    .iter()
-                    .map(|icon| icon.path()),
-            )
             .chain(
                 [
                     "brand/nxtools.png",
@@ -289,9 +205,6 @@ impl AssetSource for NxToolsAssets {
                     "brand/archive.png",
                     "brand/nxtools-40.png",
                     "brand/archive-40.png",
-                    "icons/check.svg",
-                    "icons/chevron-right.svg",
-                    "icons/circle-x.svg",
                     "fonts/SarasaUiSC-Regular.ttf",
                     "fonts/OFL-Sarasa-Gothic.txt",
                 ]
@@ -387,26 +300,28 @@ mod tests {
     }
 
     #[test]
-    fn kit_assets_are_available_without_replacing_product_aliases() {
+    fn kit_assets_are_available_and_unified_on_lucide() {
         for path in [
             "icons/search.svg",
             "icons/chevron-down.svg",
             "icons/close.svg",
+            "icons/check.svg",
+            "icons/chevron-right.svg",
+            "icons/circle-x.svg",
         ] {
             assert!(
                 NxToolsAssets.load(path).expect("Kit asset load").is_some(),
-                "missing Kit asset {path}"
+                "missing Kit Lucide asset {path}"
             );
         }
-        let paths = NxToolsAssets
-            .list("material-symbols/")
-            .expect("product catalog");
-        assert!(paths.contains(&SharedString::from("material-symbols/search.svg")));
+        let paths = NxToolsAssets.list("icons/").expect("Lucide icon catalog");
+        assert!(paths.contains(&SharedString::from("icons/search.svg")));
+        assert!(paths.contains(&SharedString::from("icons/sticker.svg")));
         assert_eq!(
-            NxToolsAssets.load("icons/check.svg").expect("alias"),
-            NxToolsAssets
-                .load("material-symbols/check.svg")
-                .expect("product icon")
+            NxToolsAssets.load("icons/check.svg").expect("lucide check"),
+            gpui_kit::assets::Assets
+                .load("icons/check.svg")
+                .expect("official kit check")
         );
     }
     #[test]
@@ -440,15 +355,61 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_toolbar_and_navigation_icons_are_embedded() {
+        for icon in [
+            gpui_kit::assets::IconName::Search,
+            gpui_kit::assets::IconName::ClipboardClock,
+            gpui_kit::assets::IconName::Star,
+            gpui_kit::assets::IconName::Sticker,
+            gpui_kit::assets::IconName::SquareSplitHorizontal,
+            gpui_kit::assets::IconName::Columns2,
+            gpui_kit::assets::IconName::Rows2,
+            gpui_kit::assets::IconName::Pin,
+            gpui_kit::assets::IconName::Ellipsis,
+            gpui_kit::assets::IconName::FileText,
+            gpui_kit::assets::IconName::Image,
+            gpui_kit::assets::IconName::Folder,
+            gpui_kit::assets::IconName::Link,
+            gpui_kit::assets::IconName::ClipboardX,
+            gpui_kit::assets::IconName::ClipboardCheck,
+            gpui_kit::assets::IconName::ClipboardType,
+            gpui_kit::assets::IconName::Tag,
+            gpui_kit::assets::IconName::StickyNote,
+            gpui_kit::assets::IconName::Scissors,
+            gpui_kit::assets::IconName::Minimize2,
+            gpui_kit::assets::IconName::Maximize2,
+            gpui_kit::assets::IconName::ScanText,
+            gpui_kit::assets::IconName::ClipboardList,
+            gpui_kit::assets::IconName::Sparkles,
+            gpui_kit::assets::IconName::ArrowUpDown,
+            gpui_kit::assets::IconName::Repeat,
+            gpui_kit::assets::IconName::RotateCcw,
+        ] {
+            let path = icon.path();
+            let bytes = NxToolsAssets
+                .load(path.as_ref())
+                .expect("load clipboard icon")
+                .unwrap_or_else(|| panic!("missing embedded clipboard icon: {path}"));
+            assert!(!bytes.is_empty(), "empty embedded clipboard icon: {path}");
+        }
+    }
+
+    #[test]
     fn all_registered_icons_are_embedded() {
         for &icon in MaterialIcon::ALL {
             let path = icon.path();
             assert!(
-                NxToolsAssets
-                    .load(path.as_ref())
-                    .expect("load embedded icon")
-                    .is_some(),
-                "missing embedded Material Symbol: {path}"
+                path.starts_with("icons/"),
+                "all UI icons must resolve to bundled Lucide assets: {path}"
+            );
+            let bytes = NxToolsAssets
+                .load(path.as_ref())
+                .expect("load embedded Lucide icon")
+                .unwrap_or_else(|| panic!("missing embedded Lucide icon: {path}"));
+            let svg = std::str::from_utf8(bytes.as_ref()).expect("Lucide icon is UTF-8 SVG");
+            assert!(
+                svg.contains("stroke=\"currentColor\""),
+                "Lucide icon must inherit semantic stroke color: {path}"
             );
         }
 

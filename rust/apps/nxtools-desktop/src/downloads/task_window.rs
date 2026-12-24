@@ -53,7 +53,10 @@ pub(crate) fn download_task_window_size_for_details(
 ) -> gpui_kit::Size<gpui_kit::Pixels> {
     if phase == DownloadWindowPhase::Progress {
         if details_expanded {
-            size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT))
+            size(
+                px(TASK_WINDOW_WIDTH),
+                px(TASK_WINDOW_PROGRESS_EXPANDED_HEIGHT),
+            )
         } else {
             size(px(TASK_WINDOW_WIDTH), px(TASK_WINDOW_PROGRESS_HEIGHT))
         }
@@ -379,9 +382,10 @@ impl Render for DownloadTaskWindowView {
             let archive_format_badge = is_archive_artifact
                 .then(|| archive_format_badge_label(&name))
                 .flatten();
-            let completed_size_label = task.total_bytes.map(format_download_size).unwrap_or_else(
-                || format_download_size(task.downloaded_bytes),
-            );
+            let completed_size_label = task
+                .total_bytes
+                .map(format_download_size)
+                .unwrap_or_else(|| format_download_size(task.downloaded_bytes));
             let copy_path_value = final_path.clone();
             let drag_spec = CompletedTaskWindowAction::Drag.spec();
             return download_task_window_shell(
@@ -681,7 +685,16 @@ impl Render for DownloadTaskWindowView {
                     Recovery::Browser
                 }
                 Some(fault) if protocol_restart_summary(fault).is_some() => Recovery::Restart,
-                Some(fault) if fault.retryable => Recovery::Retry,
+                Some(fault)
+                    if fault.retryable
+                        || (matches!(
+                            fault.code,
+                            DownloadFaultCode::DiskFull | DownloadFaultCode::FileInUse
+                        ) && task.temporary_path.is_some()
+                            && task.downloaded_bytes > 0) =>
+                {
+                    Recovery::Retry
+                }
                 _ => Recovery::Redownload,
             };
             let conflict = recovery == Recovery::Rename;
@@ -699,6 +712,9 @@ impl Render for DownloadTaskWindowView {
                 }
                 Some(fault) if fault.code == DownloadFaultCode::DiskFull => {
                     "磁盘空间不足，请释放保存位置的空间"
+                }
+                Some(fault) if fault.code == DownloadFaultCode::StorageDisconnected => {
+                    "存储设备或网络驱动器已断开，请重新连接后重试"
                 }
                 Some(fault) if fault.code == DownloadFaultCode::UnexpectedWebPage => {
                     "网站返回了网页，请在浏览器中完成登录或验证"
@@ -788,7 +804,9 @@ impl Render for DownloadTaskWindowView {
                             })
                             .w_full()
                             .flex_none()
-                            .child(Alert::error("download-window-failure-alert", status_text).small()),
+                            .child(
+                                Alert::error("download-window-failure-alert", status_text).small(),
+                            ),
                     ),
                 DialogFooter::new()
                     .size_full()
@@ -928,9 +946,21 @@ impl Render for DownloadTaskWindowView {
             .remaining_seconds
             .map(format_download_eta)
             .unwrap_or_else(|| "—".into());
-        let (default_label, status_color) = download_task_status(status, theme);
-        let status_label = finishing.map_or(default_label, finishing_stage_label);
-        let progress_badge = if let Some(finishing) = finishing {
+        let (default_label, default_color) = download_task_status(status, theme);
+        let waiting_for_space = (status == DownloadStatus::Waiting)
+            .then_some(task.waiting_for_space_bytes)
+            .flatten();
+        let (status_label, status_color) = if waiting_for_space.is_some() {
+            ("等待空间", theme.warning)
+        } else {
+            (
+                finishing.map_or(default_label, finishing_stage_label),
+                default_color,
+            )
+        };
+        let progress_badge = if let Some(shortfall_bytes) = waiting_for_space {
+            format!("等待空间 · 还差 {}", format_download_size(shortfall_bytes))
+        } else if let Some(finishing) = finishing {
             finishing_ratio(finishing)
                 .map(|ratio| format!("{} · {:.0}%", status_label, ratio * 100.0))
                 .unwrap_or_else(|| status_label.to_owned())

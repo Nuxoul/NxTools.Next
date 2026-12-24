@@ -12,6 +12,7 @@ internal sealed class LowLevelKeyboardMonitor : IDisposable
     internal static readonly UIntPtr OwnSyntheticKeyboardMarker = new(0x4E58_4B42);
     private static readonly TimeSpan ThreadWaitBudget = TimeSpan.FromSeconds(2);
     private readonly Action<int, uint> _keyDown;
+    private readonly Func<int, uint, bool>? _keyDownSwallow;
     private readonly Action<int> _keyUp;
     private readonly IKeyboardHookPlatform _platform;
     private readonly KeyboardHookProcedure _procedure;
@@ -43,9 +44,11 @@ internal sealed class LowLevelKeyboardMonitor : IDisposable
         IKeyboardHookPlatform? platform = null,
         Action<QuickLaunchKeyboardHealthChangedEvent>? healthChanged = null,
         IPlatformLog? log = null,
-        Guid? correlationId = null)
+        Guid? correlationId = null,
+        Func<int, uint, bool>? keyDownSwallow = null)
     {
         _keyDown = keyDown;
+        _keyDownSwallow = keyDownSwallow;
         _keyUp = keyUp;
         _platform = platform ?? new WindowsKeyboardHookPlatform();
         _healthChanged = healthChanged;
@@ -182,7 +185,12 @@ internal sealed class LowLevelKeyboardMonitor : IDisposable
                 {
                     case 0x0100:
                     case 0x0104:
-                        _keyDown(unchecked((int)key.VirtualKey), key.Timestamp);
+                        var vk = unchecked((int)key.VirtualKey);
+                        if (_keyDownSwallow is not null && _keyDownSwallow(vk, key.Timestamp))
+                        {
+                            return (IntPtr)1;
+                        }
+                        _keyDown(vk, key.Timestamp);
                         break;
                     case 0x0101:
                     case 0x0105:

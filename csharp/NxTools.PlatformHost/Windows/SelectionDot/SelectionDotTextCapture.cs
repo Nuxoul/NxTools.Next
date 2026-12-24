@@ -11,6 +11,7 @@ internal enum UiaProbeStatus
     Success,
     Empty,
     Password,
+    NonTextControl,
     Unsupported,
     TimedOut
 }
@@ -27,7 +28,11 @@ internal readonly record struct SelectionCaptureContext(
     uint TargetProcessId,
     string ProcessName,
     int ReleaseX,
-    int ReleaseY);
+    int ReleaseY,
+    bool HasTextSelectionCursor = true,
+    string WindowClass = "",
+    string WindowTitle = "",
+    bool WaitForModifierRelease = false);
 
 internal readonly record struct SelectionCaptureResult(
     bool Succeeded,
@@ -43,7 +48,8 @@ internal readonly record struct ClipboardSnapshot(
     bool Captured,
     string? Text,
     string[]? FileDropList,
-    byte[]? DibBytes);
+    byte[]? DibBytes,
+    bool WasEmpty = false);
 
 internal interface ISelectionClipboardFallback
 {
@@ -64,7 +70,13 @@ internal sealed class SelectionDotTextCapture
     internal const int MaximumSnapshotBytes = 8 * 1024 * 1024;
     private static readonly TimeSpan UiaBudget = TimeSpan.FromMilliseconds(400);
     private const int ClipboardPollStepMs = 10;
-    private const int ClipboardPollMaxMs = 150;
+    private const int ClipboardPollMaxMs = 260;
+    private const int MaxPointAncestorWalk = 16;
+    private const long NonTextHwndCooldownMs = 60_000;
+    private const int MaxCooldownEntries = 64;
+    private const int UiaDocumentControlType = 50030;
+    private const int UiaWindowControlType = 50032;
+    private const uint GaRoot = 2;
 
     private static readonly HashSet<string> HardExcludedTerminalProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -86,6 +98,30 @@ internal sealed class SelectionDotTextCapture
         "bash",
         "wsl"
     };
+
+    private static readonly HashSet<string> NonTextFallbackProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "explorer",
+        "qqkit",
+        "photos",
+        "microsoft.photos",
+        "photoviewer",
+        "honeyview",
+        "bandiview",
+        "xnview",
+        "xnviewmp",
+        "irfanview",
+        "i_view64",
+        "i_view32",
+        "faststone",
+        "fsviewer",
+        "mspaint",
+        "photoshop"
+    };
+
+    private readonly object _cooldownGate = new();
+    private readonly Dictionary<long, long> _nonTextHwndCooldownUntil = new();
+    private readonly Func<long> _clockMs = () => Environment.TickCount64;
 
     private readonly Func<SelectionCaptureContext, CancellationToken, UiaProbeOutcome> _uiaProbe;
     private readonly Func<long, (int X, int Y)?> _queryCaretBottomRight;
@@ -112,6 +148,72 @@ internal sealed class SelectionDotTextCapture
         _queryCaretBottomRight = queryCaretBottomRight;
         _clipboardFallback = clipboardFallback;
         _log = log;
+    }
+
+    private static readonly HashSet<int> NonTextUiaControlTypes =
+    [
+        50000, // Button
+        50002, // CheckBox
+        50006, // Image
+        50009, // Menu
+        50010, // MenuBar
+        50011, // MenuItem
+        50012, // ProgressBar
+        50013, // RadioButton
+        50014, // ScrollBar
+        50015, // Slider
+        50016, // Spinner
+        50021, // ToolBar
+        50027, // Thumb
+        50031, // SplitButton
+        50037  // TitleBar
+    ];
+
+    private static readonly HashSet<string> NonTextViewerWindowClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ImagePreviewWnd",
+        "Photo_Lightweight_Viewer",
+        "PictureViewerWnd",
+        "QImageViewer"
+    };
+
+    private static readonly string[] NonTextViewerTitleMarkers =
+    [
+        "图片查看",
+        "查看图片",
+        "图片预览",
+        "查看大图",
+        "Image Viewer"
+    ];
+
+    internal static bool IsNonTextControlType(int controlType) =>
+        NonTextUiaControlTypes.Contains(controlType);
+
+    internal static bool IsNonTextFallbackProcess(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        return NonTextFallbackProcesses.Contains(SelectionDotContract.NormalizeProcessName(processName));
+    }
+
+    internal static bool IsNonTextViewerWindow(string? windowClass, string? windowTitle)
+    {
+        if (!string.IsNullOrWhiteSpace(windowClass) && NonTextViewerWindowClasses.Contains(windowClass.Trim()))
+            return true;
+        if (string.IsNullOrWhiteSpace(windowTitle))
+            return false;
+        var title = windowTitle.Trim();
+        if (title.Equals("照片", StringComparison.OrdinalIgnoreCase) ||
+            title.Equals("图片", StringComparison.OrdinalIgnoreCase) ||
+            title.Equals("Photos", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        foreach (var marker in NonTextViewerTitleMarkers)
+        {
+            if (title.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     internal static bool IsTerminalProcess(string? processName)
@@ -151,6 +253,8 @@ internal sealed class SelectionDotTextCapture
                 return Failed("selection_empty", context, uia.NativeErrorCode);
             case UiaProbeStatus.Password:
                 return Failed("password_control", context);
+            case UiaProbeStatus.NonTextControl:
+                return Failed("non_text_control", context);
             case UiaProbeStatus.Unsupported:
             case UiaProbeStatus.TimedOut:
                 if (!allowClipboardFallback)
@@ -163,6 +267,22 @@ internal sealed class SelectionDotTextCapture
                         ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
                     });
                     return Failed("terminal_excluded", context);
+                }
+                if (IsNonTextFallbackProcess(context.ProcessName))
+                {
+                    return Failed("non_text_process", context);
+                }
+                if (IsNonTextViewerWindow(context.WindowClass, context.WindowTitle))
+                {
+                    return Failed("non_text_viewer_window", context);
+                }
+                if (!context.HasTextSelectionCursor)
+                {
+                    return Failed("non_text_cursor", context);
+                }
+                if (IsHwndInNonTextCooldown(context.TargetWindowHandle))
+                {
+                    return Failed("non_text_hwnd_cooldown", context);
                 }
                 return CaptureViaClipboardFallback(context, correlationId, cancellation, started);
             default:
@@ -179,7 +299,20 @@ internal sealed class SelectionDotTextCapture
         if (cancellation.IsCancellationRequested)
             return Failed("cancelled", context);
         if (_clipboardFallback.HasModifiersHeld())
-            return Failed("modifiers_held", context);
+        {
+            if (!context.WaitForModifierRelease)
+                return Failed("modifiers_held", context);
+            var waitedMod = 0;
+            while (waitedMod < 320 && !cancellation.IsCancellationRequested && _clipboardFallback.HasModifiersHeld())
+            {
+                _clipboardFallback.Sleep(15);
+                waitedMod += 15;
+            }
+            if (cancellation.IsCancellationRequested)
+                return Failed("cancelled", context);
+            if (_clipboardFallback.HasModifiersHeld())
+                return Failed("modifiers_held", context);
+        }
         if (_clipboardFallback.GetForegroundWindowHandle() != context.TargetWindowHandle)
             return Failed("foreground_changed", context);
 
@@ -236,7 +369,13 @@ internal sealed class SelectionDotTextCapture
 
         if (string.IsNullOrWhiteSpace(capturedText))
         {
-            return Failed(changed ? "clipboard_empty" : "clipboard_unchanged", context);
+            if (changed)
+            {
+                // Target app wrote non-text data (e.g. an image or file) on Ctrl+C: cool down this HWND
+                // so subsequent drags never trigger repeated non-text copy side effects.
+                RecordNonTextHwndCooldown(context.TargetWindowHandle);
+            }
+            return Failed(changed ? "clipboard_non_text" : "clipboard_unchanged", context);
         }
 
         var (ax, ay, anchorSource) = ResolveAnchor(context, null);
@@ -296,39 +435,139 @@ internal sealed class SelectionDotTextCapture
                     automation.SetTimeouts(300, disableAutoSetFocus: true);
                     Checkpoint();
 
-                    // Priority 1: Focused UIA element (works across Chromium/Electron/WPF/WinUI).
-                    using (var focused = automation.FocusedElement())
+                    // Priority 1: Focused UIA element (and its TextChildContainer for Chromium/Electron/WebView2).
+                    // Do NOT short-circuit on Empty here: focus often sits in an unrelated input box
+                    // while the user drag-selects read-only text elsewhere in the same window.
+                    try
                     {
-                        if (focused is not null && TryReadFromElement(focused, context.TargetProcessId, Checkpoint, out var outcome))
+                        using var focused = automation.FocusedElement();
+                        if (focused is not null &&
+                            TryReadElementOrTextChild(focused, context, Checkpoint, out var outcome) &&
+                            outcome.Status is UiaProbeStatus.Success or UiaProbeStatus.Password)
                         {
                             result = outcome;
                             return;
                         }
                     }
+                    catch (TimeoutException) { throw; }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (ex.HResult == NativeUiaCom.TimedOut) { throw; }
+                    catch { /* fall through to handle/point probes */ }
 
-                    // Priority 2: Native focus HWND (classic Win32 Edit/RichEdit).
+                    // Priority 2: Native focus HWND (classic Win32 Edit/RichEdit/Console).
                     if (context.FocusWindowHandle != 0)
                     {
                         try
                         {
                             using var byHandle = automation.ElementFromHandle(context.FocusWindowHandle);
-                            if (TryReadFromElement(byHandle, context.TargetProcessId, Checkpoint, out var outcome))
+                            if (TryReadElementOrTextChild(byHandle, context, Checkpoint, out var outcome) &&
+                                outcome.Status is UiaProbeStatus.Success or UiaProbeStatus.Password)
                             {
                                 result = outcome;
                                 return;
                             }
                         }
+                        catch (TimeoutException) { throw; }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex) when (ex.HResult == NativeUiaCom.TimedOut) { throw; }
                         catch { /* fall through to point probe */ }
                     }
 
-                    // Priority 3: Element at pointer release coordinate.
+                    // Priority 3: Element at pointer release coordinate -> NonTextControl guard ->
+                    // O(1) TextChildPattern container (handles 20+ deep Chromium/Electron DOMs) ->
+                    // bounded ancestor walk for providers without TextChildPattern.
                     Checkpoint();
-                    using (var byPoint = automation.ElementFromPoint(context.ReleaseX, context.ReleaseY))
+                    try
                     {
-                        if (byPoint is not null && TryReadFromElement(byPoint, context.TargetProcessId, Checkpoint, out var outcome))
+                        using var byPoint = automation.ElementFromPoint(context.ReleaseX, context.ReleaseY);
+                        if (byPoint is not null)
                         {
-                            result = outcome;
-                            return;
+                            if (TryReadFromElement(byPoint, context, Checkpoint, out var directOutcome))
+                            {
+                                result = directOutcome;
+                                return;
+                            }
+                            try
+                            {
+                                if (IsElementInTargetContext(byPoint, context) &&
+                                    IsNonTextControlType(byPoint.ControlType))
+                                {
+                                    result = new UiaProbeOutcome(UiaProbeStatus.NonTextControl);
+                                    return;
+                                }
+                            }
+                            catch { /* fall through to TextChild / ancestor walk */ }
+
+                            if (TryReadFromTextChildContainer(byPoint, context, Checkpoint, out var containerOutcome))
+                            {
+                                result = containerOutcome;
+                                return;
+                            }
+
+                            using var walker = automation.RawViewWalker();
+                            NativeUiaElement? current = null;
+                            try
+                            {
+                                current = walker.Parent(byPoint);
+                                for (var depth = 0; depth < MaxPointAncestorWalk && current is not null; depth++)
+                                {
+                                    Checkpoint();
+                                    if (TryReadElementOrTextChild(current, context, Checkpoint, out var ancestorOutcome))
+                                    {
+                                        result = ancestorOutcome;
+                                        return;
+                                    }
+                                    try
+                                    {
+                                        if (current.ControlType == UiaWindowControlType)
+                                            break;
+                                    }
+                                    catch { /* keep walking */ }
+                                    var next = walker.Parent(current);
+                                    current.Dispose();
+                                    current = next;
+                                }
+                            }
+                            catch (TimeoutException) { throw; }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex) when (ex.HResult == NativeUiaCom.TimedOut) { throw; }
+                            catch { /* fall through */ }
+                            finally
+                            {
+                                current?.Dispose();
+                            }
+                        }
+                    }
+                    catch (TimeoutException) { throw; }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (ex.HResult == NativeUiaCom.TimedOut) { throw; }
+                    catch { /* fall through to terminal document probe */ }
+
+                    // Priority 4: Known terminal hosts (Windows Terminal TermControl / conhost Text Area)
+                    // have tiny UIA trees where the Document control owns TextPattern.
+                    if (IsTerminalProcess(context.ProcessName))
+                    {
+                        Checkpoint();
+                        var probeHwnd = context.FocusWindowHandle != 0
+                            ? context.FocusWindowHandle
+                            : context.TargetWindowHandle;
+                        if (probeHwnd != 0)
+                        {
+                            try
+                            {
+                                using var rootElement = automation.ElementFromHandle(probeHwnd);
+                                using var docCondition = automation.ControlTypeCondition(UiaDocumentControlType);
+                                using var doc = rootElement.FindFirst(docCondition, treeScope: 4 /* Descendants */);
+                                if (doc is not null && TryReadFromElement(doc, context, Checkpoint, out var termOutcome))
+                                {
+                                    result = termOutcome;
+                                    return;
+                                }
+                            }
+                            catch (TimeoutException) { throw; }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex) when (ex.HResult == NativeUiaCom.TimedOut) { throw; }
+                            catch { /* terminal has no UIA Document TextPattern */ }
                         }
                     }
 
@@ -379,15 +618,42 @@ internal sealed class SelectionDotTextCapture
         }
     }
 
-    private static bool TryReadFromElement(
+    private static bool TryReadElementOrTextChild(
         NativeUiaElement element,
-        uint expectedPid,
+        SelectionCaptureContext context,
+        Action checkpoint,
+        out UiaProbeOutcome outcome)
+    {
+        if (TryReadFromElement(element, context, checkpoint, out outcome))
+            return true;
+        return TryReadFromTextChildContainer(element, context, checkpoint, out outcome);
+    }
+
+    private static bool TryReadFromTextChildContainer(
+        NativeUiaElement element,
+        SelectionCaptureContext context,
         Action checkpoint,
         out UiaProbeOutcome outcome)
     {
         outcome = default;
         checkpoint();
-        if (unchecked((uint)element.ProcessId) != expectedPid)
+        if (!IsElementInTargetContext(element, context))
+            return false;
+        checkpoint();
+        using var container = element.TextChildContainer();
+        if (container is null) return false;
+        return TryReadFromElement(container, context, checkpoint, out outcome);
+    }
+
+    private static bool TryReadFromElement(
+        NativeUiaElement element,
+        SelectionCaptureContext context,
+        Action checkpoint,
+        out UiaProbeOutcome outcome)
+    {
+        outcome = default;
+        checkpoint();
+        if (!IsElementInTargetContext(element, context))
             return false;
         checkpoint();
         if (element.IsPassword)
@@ -399,7 +665,11 @@ internal sealed class SelectionDotTextCapture
         using var pattern = element.TextPattern();
         if (pattern is null) return false;
         checkpoint();
-        var selection = pattern.ReadSelectionWithBounds(MaximumTextChars, checkpoint, includeBounds: true);
+        var selection = pattern.ReadSelectionWithBounds(
+            MaximumTextChars,
+            checkpoint,
+            includeBounds: true,
+            truncateToBudget: true);
         if (selection is null) return false;
         if (string.IsNullOrEmpty(selection.Value.Text))
         {
@@ -408,6 +678,79 @@ internal sealed class SelectionDotTextCapture
         }
         outcome = new UiaProbeOutcome(UiaProbeStatus.Success, selection.Value.Text, selection.Value.LastRect);
         return true;
+    }
+
+    private static bool IsElementInTargetContext(NativeUiaElement element, SelectionCaptureContext context)
+    {
+        var elPid = unchecked((uint)element.ProcessId);
+        if (elPid == 0) return false;
+        if (elPid == context.TargetProcessId) return true;
+
+        // Cross-process hosted surfaces: UWP ApplicationFrameHost, WebView2 child HWNDs,
+        // or conhost/OpenConsole hosted inside a terminal window.
+        if (context.TargetWindowHandle != 0)
+        {
+            try
+            {
+                var elHwnd = element.NativeWindowHandle;
+                if (elHwnd != 0)
+                {
+                    var elRoot = GetAncestor(new IntPtr(elHwnd), GaRoot);
+                    if (elRoot.ToInt64() == context.TargetWindowHandle)
+                        return true;
+                }
+            }
+            catch { /* ignore and fall through */ }
+        }
+
+        if (IsTerminalProcess(context.ProcessName) ||
+            string.Equals(
+                SelectionDotContract.NormalizeProcessName(context.ProcessName),
+                "applicationframehost",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool IsHwndInNonTextCooldown(long hwnd)
+    {
+        if (hwnd == 0) return false;
+        var now = _clockMs();
+        lock (_cooldownGate)
+        {
+            if (!_nonTextHwndCooldownUntil.TryGetValue(hwnd, out var until))
+                return false;
+            if (now >= until)
+            {
+                _nonTextHwndCooldownUntil.Remove(hwnd);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    private void RecordNonTextHwndCooldown(long hwnd)
+    {
+        if (hwnd == 0) return;
+        var now = _clockMs();
+        lock (_cooldownGate)
+        {
+            if (_nonTextHwndCooldownUntil.Count >= MaxCooldownEntries)
+            {
+                var expired = new List<long>();
+                foreach (var kv in _nonTextHwndCooldownUntil)
+                {
+                    if (now >= kv.Value) expired.Add(kv.Key);
+                }
+                foreach (var key in expired) _nonTextHwndCooldownUntil.Remove(key);
+                if (_nonTextHwndCooldownUntil.Count >= MaxCooldownEntries)
+                    _nonTextHwndCooldownUntil.Clear();
+            }
+            _nonTextHwndCooldownUntil[hwnd] = now + NonTextHwndCooldownMs;
+        }
     }
 
     private static string TrimToBudget(string text)
@@ -479,6 +822,8 @@ internal sealed class SelectionDotTextCapture
                 var dib = TryReadDibBytes();
                 if (dib is not null)
                     return new ClipboardSnapshot(true, null, null, dib);
+                if (CountClipboardFormats() == 0)
+                    return new ClipboardSnapshot(true, null, null, null, WasEmpty: true);
                 return new ClipboardSnapshot(false, null, null, null);
             }
             catch
@@ -529,6 +874,10 @@ internal sealed class SelectionDotTextCapture
             else if (snapshot.DibBytes is { Length: > 0 } dib)
             {
                 TryWriteDibBytes(dib);
+            }
+            else if (snapshot.WasEmpty)
+            {
+                Clipboard.Clear();
             }
             return true;
         });
@@ -633,6 +982,8 @@ internal sealed class SelectionDotTextCapture
         [DllImport("user32.dll")]
         private static extern IntPtr GetClipboardData(uint uFormat);
         [DllImport("user32.dll")]
+        private static extern int CountClipboardFormats();
+        [DllImport("user32.dll")]
         private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
         [DllImport("kernel32.dll")]
         private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
@@ -702,6 +1053,8 @@ internal sealed class SelectionDotTextCapture
         public RectStruct rcCaret;
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")]

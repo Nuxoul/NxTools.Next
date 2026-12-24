@@ -1,9 +1,8 @@
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, label::Label};
+use gpui_kit::component::{Icon, IconNamed, label::Label};
 use gpui_kit::{SharedString, div, prelude::*, px};
 
-use crate::icons::MaterialIcon;
 use crate::theme::Theme;
 use crate::ui::metrics::ordinary_rem;
 
@@ -26,7 +25,7 @@ pub(crate) fn context_menu_item(
     theme: Theme,
     selector: &'static str,
     label: impl Into<SharedString>,
-    icon: MaterialIcon,
+    icon: impl IconNamed + 'static,
     tone: MenuTone,
 ) -> PopupMenuItem {
     let label = label.into();

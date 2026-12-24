@@ -371,10 +371,7 @@ fn metadata_worker_is_bounded_cancellable_and_does_not_recurse() {
     );
     assert!(
         source_metadata(
-            vec![
-                paths[1].clone();
-                nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS + 1
-            ],
+            vec![paths[1].clone(); nxtools_protocol::archive_job::MAX_ARCHIVE_SOURCE_PATHS + 1],
             &cancel
         )
         .is_err()

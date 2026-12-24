@@ -155,7 +155,11 @@ impl ClipboardOcrState {
         self.active_workers > 0
     }
 
-    pub(crate) fn begin_worker(&mut self, correlation_id: Uuid, generation: u64) -> OcrWorkerSignal {
+    pub(crate) fn begin_worker(
+        &mut self,
+        correlation_id: Uuid,
+        generation: u64,
+    ) -> OcrWorkerSignal {
         let cancel = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = async_channel::bounded(1);
         self.active_workers = self.active_workers.saturating_add(1);
@@ -210,6 +214,60 @@ impl ClipboardOcrState {
             .iter()
             .map(|worker| worker.done.clone())
             .collect()
+    }
+
+    pub(crate) fn start_smart_recognition(
+        &mut self,
+        id: Uuid,
+        path: &Path,
+    ) -> Result<async_channel::Receiver<OcrWorkerOutcome>, &'static str> {
+        self.refresh_installed_state();
+        if !self.installed() || !path.is_file() {
+            return Err("图片或本地 OCR 扩展包不可用");
+        }
+        if self.has_active_worker() {
+            return Err("正在识别另一张图片，请稍后重试");
+        }
+        let signal = self.begin_worker(id, self.install_generation);
+        Ok(spawn_image_ocr_worker(
+            self.pack_dir.clone(),
+            path.to_owned(),
+            id,
+            signal,
+        ))
+    }
+
+    pub(crate) fn cancel_smart_recognition(&self, id: Uuid) {
+        if let Some(worker) = self
+            .active_worker_tokens
+            .iter()
+            .find(|w| w.correlation_id == id)
+        {
+            worker.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn finish_smart_recognition(
+        &mut self,
+        id: Uuid,
+        outcome: OcrWorkerOutcome,
+    ) -> Result<OcrRecognition, &'static str> {
+        let worker = self
+            .active_worker_tokens
+            .iter()
+            .find(|w| w.correlation_id == id)
+            .ok_or("识别已取消")?;
+        let cancelled = worker.cancel.load(Ordering::SeqCst);
+        self.finish_worker(id);
+        if cancelled || !self.installed() {
+            return Err("识别已取消");
+        }
+        match outcome {
+            OcrWorkerOutcome::Completed(result) if !result.text.trim().is_empty() => Ok(result),
+            OcrWorkerOutcome::Completed(_) => Err("图片中未识别到文字"),
+            OcrWorkerOutcome::Cancelled => Err("识别已取消"),
+            OcrWorkerOutcome::Failed(_) => Err("图片识别失败，请检查本地 OCR 扩展包"),
+        }
     }
 
     pub(crate) fn lookup_cached_recognition(
@@ -803,6 +861,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smart_paste_rejects_missing_pack_and_cancels_only_its_own_worker() {
+        let dir = tempfile::tempdir().expect("isolated OCR directory");
+        let mut state = ClipboardOcrState::new(&dir.path().join("config/config.json"));
+        let id = Uuid::new_v4();
+        assert!(
+            state
+                .start_smart_recognition(id, &dir.path().join("missing.png"))
+                .is_err()
+        );
+        assert!(!state.has_active_worker());
+        let overlay = state.begin_worker(Uuid::new_v4(), 1);
+        let preview = state.begin_worker(id, 2);
+        state.cancel_smart_recognition(id);
+        assert!(preview.cancel_flag().load(Ordering::SeqCst));
+        assert!(!overlay.cancel_flag().load(Ordering::SeqCst));
+        assert!(
+            state
+                .finish_smart_recognition(
+                    id,
+                    OcrWorkerOutcome::Completed(OcrRecognition {
+                        lines: vec![],
+                        text: "late".into(),
+                        image_width: 1,
+                        image_height: 1,
+                        elapsed_ms: 1,
+                    })
+                )
+                .is_err()
+        );
+        assert_eq!(state.active_workers, 1);
+    }
+
+    #[test]
     fn worker_args_parse_pack_dir_and_image() {
         let args = vec![
             OsString::from(WORKER_ARGUMENT),
@@ -1089,7 +1180,8 @@ mod tests {
         let completed_slot = Rc::clone(&completed);
         let executor = cx.background_executor.clone();
         cx.spawn(async move |_| {
-            let drained = wait_for_workers_shutdown(waiters, &executor, OCR_QUIT_WAIT_TIMEOUT).await;
+            let drained =
+                wait_for_workers_shutdown(waiters, &executor, OCR_QUIT_WAIT_TIMEOUT).await;
             *completed_slot.borrow_mut() = Some(drained);
         })
         .detach();

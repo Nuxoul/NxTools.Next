@@ -10,7 +10,7 @@
   }
 
   const { runtimeMessage } = content.runtime;
-  const { filenameFromUrl, mediaDimensions, currentPageKey, candidateMediaInfo, formatBytes } = content.media;
+  const { filenameFromUrl, mediaDimensions, currentPageKey, candidateMediaInfo, formatBytes, isOverlayMediaResourceUrl, isUsableGoogleVideoUrl } = content.media;
 
   function normalizeChoiceKey(url) {
     try {
@@ -24,12 +24,100 @@
 
   function rankResourceChoice(candidate) {
     const info = candidateMediaInfo(candidate);
-    const kindScore = info.kind === "video" ? 2_000_000_000 : info.kind === "audio" ? 1_000_000_000 : 0;
+    const kindScore = info.kind === "video" || info.kind === "streaming"
+      ? 2_000_000_000
+      : info.kind === "audio"
+        ? 1_000_000_000
+        : info.kind === "subtitle"
+          ? 500_000_000
+          : 0;
     const completeScore = info.progressive ? 200_000_000 : 0;
     const heightScore = Math.min(info.height || 0, 4320) * 100_000;
     const sizeScore = Math.min(info.size || 0, 80_000_000) / 10;
     const timeScore = Number(candidate?.capturedAt || 0) / 100000;
     return kindScore + completeScore + heightScore + sizeScore + timeScore;
+  }
+
+  function selectOverlayChoices(ranked) {
+    const subtitles = ranked.filter((candidate) => candidateMediaInfo(candidate).kind === "subtitle");
+    const audioChoices = ranked.filter((candidate) => candidateMediaInfo(candidate).kind === "audio");
+    const otherChoices = ranked.filter((candidate) => {
+      const kind = candidateMediaInfo(candidate).kind;
+      return kind !== "audio" && kind !== "subtitle";
+    });
+    const reservedAudio = Math.min(audioChoices.length, 6);
+    const pickedOther = otherChoices.slice(0, Math.max(0, 16 - reservedAudio));
+    const pickedAudio = audioChoices.slice(0, 16 - pickedOther.length);
+    return [...pickedOther, ...pickedAudio, ...subtitles.slice(0, 8)];
+  }
+
+  function rankAndSelectOverlayChoices(combined) {
+    const seen = new Set();
+    const ranked = combined
+      .filter((candidate) => !String(candidate.url || "").startsWith("blob:") || candidate.sourceUrl)
+      .filter((candidate) => {
+        const idKey = candidate.resourceId ? `id:${candidate.resourceId}` : "";
+        const urlKey = normalizeChoiceKey(candidate.url);
+        const normalizedUrlKey = urlKey ? `url:${urlKey}` : "";
+        if ((!idKey && !normalizedUrlKey) || (idKey && seen.has(idKey)) || (normalizedUrlKey && seen.has(normalizedUrlKey))) return false;
+        if (idKey) seen.add(idKey);
+        if (normalizedUrlKey) seen.add(normalizedUrlKey);
+        return true;
+      })
+      .sort((left, right) => rankResourceChoice(right) - rankResourceChoice(left));
+    return selectOverlayChoices(ranked);
+  }
+
+  function localOverlaySubtitleCandidates(candidates, cutoff, pageKey) {
+    return [...candidates]
+      .filter((candidate) =>
+        candidate?.elementKind === "subtitle" &&
+        Number(candidate.capturedAt || 0) >= cutoff &&
+        (!candidate.pageKey || candidate.pageKey === pageKey) &&
+        /^https?:/i.test(String(candidate.url || "")))
+      .sort((left, right) => Number(right.capturedAt || 0) - Number(left.capturedAt || 0))
+      .slice(0, 16);
+  }
+
+  function localOverlayMediaCandidates(candidates, cutoff, pageKey) {
+    return [...candidates]
+      .filter((candidate) =>
+        !globalThis.NxToolsCapturePolicy.discoveryCandidateReason(candidate) &&
+        Number(candidate.capturedAt || 0) >= cutoff &&
+        (!candidate.pageKey || candidate.pageKey === pageKey) &&
+        isOverlayMediaResourceUrl(candidate.url, candidate) &&
+        isUsableGoogleVideoUrl(candidate.url))
+      .sort((left, right) => Number(right.capturedAt || 0) - Number(left.capturedAt || 0))
+      .slice(0, 80);
+  }
+
+  function formatCompactQuality(height) {
+    const value = Number(height || 0);
+    if (!Number.isFinite(value) || value < 144) return "";
+    if (value >= 2160) return "4K";
+    if (value >= 1440) return "2K";
+    return `${Math.round(value)}P`;
+  }
+
+  function compactQualityBadge(selected, candidates = []) {
+    if (selected?.kind === "audio") return "";
+    const intrinsicHeight = Number(selected?.media?.videoHeight || 0);
+    if (intrinsicHeight >= 144) return formatCompactQuality(intrinsicHeight);
+    let bestHeight = 0;
+    for (const candidate of candidates) {
+      const info = candidateMediaInfo(candidate);
+      if (info.kind === "video" && info.height > bestHeight) bestHeight = info.height;
+    }
+    return formatCompactQuality(bestHeight);
+  }
+
+  function subtitleDisplayLabel(candidate, index = 0) {
+    const label = String(candidate?.trackLabel || "").trim();
+    const lang = String(candidate?.trackLang || "").trim();
+    const joined = label && lang && label.toLowerCase() !== lang.toLowerCase()
+      ? `${label} (${lang})`
+      : (label || lang);
+    return joined || resourceChoiceFileText(candidate, index) || `字幕 ${index + 1}`;
   }
 
   async function backgroundResourceChoiceCandidates(selected, localCandidates = []) {
@@ -57,6 +145,10 @@
 
   function resourceChoiceLabel(candidate, index) {
     const info = candidateMediaInfo(candidate);
+    if (info.kind === "subtitle") {
+      const name = subtitleDisplayLabel(candidate, index);
+      return candidate.label || `${name}${info.format ? ` · ${info.format}` : ""}`;
+    }
     const kind = info.kind === "audio" ? "音频" : info.kind === "video" ? "视频" : "媒体";
     const quality = info.resolution || (info.height > 0 ? `${info.height}p` : info.width > 0 ? `${info.width}px` : `资源 ${index + 1}`);
     const format = info.format ? ` · ${info.format}` : "";
@@ -105,8 +197,22 @@
 
   function resourceChoiceTypeText(candidate) {
     const info = candidateMediaInfo(candidate);
-    const kind = info.kind === "audio" ? "音频" : info.kind === "video" ? "视频" : "媒体";
+    const kind = info.kind === "audio" ? "音频" : info.kind === "video" ? "视频" : info.kind === "streaming" ? "流媒体" : info.kind === "subtitle" ? "字幕" : "媒体";
     return info.format ? `${kind} · ${info.format}` : kind;
+  }
+
+  function formatMediaDuration(value) {
+    const total = Math.floor(Number(value || 0));
+    if (!Number.isFinite(total) || total <= 0) {
+      return "";
+    }
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    if (hours > 0) {
+      return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+    }
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
   }
 
   function resourceChoiceSizeText(candidate) {
@@ -178,12 +284,19 @@
   content.choices = Object.freeze({
     normalizeChoiceKey,
     rankResourceChoice,
+    selectOverlayChoices,
+    rankAndSelectOverlayChoices,
+    localOverlayMediaCandidates,
+    localOverlaySubtitleCandidates,
+    compactQualityBadge,
+    subtitleDisplayLabel,
     backgroundResourceChoiceCandidates,
     resourceChoiceLabel,
     resourceChoiceMeta,
     resourceChoiceQuality,
     resourceChoiceTypeText,
     resourceChoiceSizeText,
+    formatMediaDuration,
     resourceChoiceSourceText,
     resourceChoiceFileText,
     resourceChoiceTrackText,

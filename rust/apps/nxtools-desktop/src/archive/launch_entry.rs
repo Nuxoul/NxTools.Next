@@ -129,7 +129,85 @@ pub(crate) fn dispatch_from_download(
     });
     true
 }
+
+pub(crate) fn dispatch_silent_test_from_download(
+    path: PathBuf,
+    correlation_id: Uuid,
+    reply: async_channel::Sender<nxtools_protocol::archive_job::ArchiveJobTerminal>,
+    cx: &mut App,
+) {
+    let Some(owner) = cx.try_global::<ArchiveGlobal>().map(|g| g.0.downgrade()) else {
+        let _ = reply.try_send(super::jobs::local_terminal("worker_unavailable", true));
+        return;
+    };
+    cx.defer(move |cx| {
+        if owner
+            .update(cx, |app, cx| {
+                app.dispatch_silent_test_archive_job(path, correlation_id, reply.clone(), cx);
+            })
+            .is_err()
+        {
+            let _ = reply.try_send(super::jobs::local_terminal("worker_unavailable", true));
+        }
+    });
+}
+
 impl ArchiveApplication {
+    fn dispatch_silent_test_archive_job(
+        &mut self,
+        path: PathBuf,
+        correlation_id: Uuid,
+        reply: async_channel::Sender<nxtools_protocol::archive_job::ArchiveJobTerminal>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity().downgrade();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |_, cx| {
+            let validated = background
+                .spawn(async move {
+                    let normalized =
+                        std::fs::canonicalize(&path).map_err(|_| "source_unavailable")?;
+                    let metadata =
+                        std::fs::symlink_metadata(&normalized).map_err(|_| "source_unavailable")?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err("source_unavailable");
+                    }
+                    let value = normalized.to_string_lossy();
+                    let clean = value
+                        .strip_prefix(r"\\?\")
+                        .map(PathBuf::from)
+                        .unwrap_or(normalized);
+                    Ok::<PathBuf, &'static str>(clean)
+                })
+                .await;
+            let source_path = match validated {
+                Ok(path) => path,
+                Err(code) => {
+                    let _ = reply.try_send(super::jobs::local_terminal(code, true));
+                    return;
+                }
+            };
+            let dispatched = owner.update(cx, |app, cx| {
+                let source = source_path.to_string_lossy().into_owned();
+                let request = ArchiveJobRequest {
+                    kind: ArchiveJobKind::Test,
+                    paths: vec![source],
+                    destination: None,
+                    codepage: default_codepage(app.settings.filename_encoding),
+                    limits: Default::default(),
+                    extract: None,
+                    create: None,
+                    readmission: None,
+                    modify: None,
+                };
+                app.submit_silent_test_job(correlation_id, request, reply.clone(), cx);
+            });
+            if dispatched.is_err() {
+                let _ = reply.try_send(super::jobs::local_terminal("worker_unavailable", true));
+            }
+        })
+        .detach();
+    }
     fn settings_open_internal(&self) -> bool {
         self.settings.open_in_nxtools
     }

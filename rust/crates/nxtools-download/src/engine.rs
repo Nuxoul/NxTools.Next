@@ -10,11 +10,14 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
 
-use crate::capacity::{StorageCapacityProbe, SystemStorageCapacityProbe};
+use crate::capacity::{
+    StorageCapacityProbe, SystemStorageCapacityProbe, VolumeSpaceCoordinator, VolumeSpaceDecision,
+    VolumeSpaceLease,
+};
 use crate::http::{
     HlsKeyFetchOutcome, HlsSegmentDownloadOutcome, PreparedDownload, PreparedDownloadOutcome,
     TransferDirective, decrypt_hls_aes128_segment, hls_sequence_iv, is_disk_full_error,
-    is_file_in_use_error,
+    is_file_in_use_error, is_storage_disconnected_error,
 };
 use crate::storage::{
     IdempotentSubmissionSave, QueueAdmission, RedownloadOperationSave, StoredTransferState,
@@ -114,6 +117,132 @@ struct RecentProbeEntry {
     recorded_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadArchiveKind {
+    Zip,
+    SevenZ,
+    Rar,
+}
+
+impl DownloadArchiveKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Rar => "rar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadArchiveVerifyOutcome {
+    Verified,
+    SkippedEncrypted,
+    SkippedUnsupported,
+    Corrupt {
+        corrupt_span: Option<(u64, u64)>,
+        message: String,
+    },
+}
+
+pub type ArchiveVerifyFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<DownloadArchiveVerifyOutcome, DownloadEngineError>>
+            + Send
+            + 'a,
+    >,
+>;
+
+pub trait DownloadArchiveVerifier: Send + Sync {
+    fn verify_archive<'a>(
+        &'a self,
+        path: &'a Path,
+        format_hint: DownloadArchiveKind,
+    ) -> ArchiveVerifyFuture<'a>;
+}
+
+struct BuiltinArchiveVerifier;
+
+impl DownloadArchiveVerifier for BuiltinArchiveVerifier {
+    fn verify_archive<'a>(
+        &'a self,
+        path: &'a Path,
+        format_hint: DownloadArchiveKind,
+    ) -> ArchiveVerifyFuture<'a> {
+        let path = path.to_path_buf();
+        Box::pin(async move {
+            match format_hint {
+                DownloadArchiveKind::Zip => {
+                    let result = tokio::task::spawn_blocking(move || {
+                        nxtools_archive::ArchiveEngine::default()
+                            .verify_archive(&path, &nxtools_archive::OperationControl::default())
+                    })
+                    .await
+                    .map_err(|error| DownloadEngineError::Io(std::io::Error::other(error)))?;
+                    match result {
+                        Ok(nxtools_archive::ArchiveVerifyResult::Verified(_)) => {
+                            Ok(DownloadArchiveVerifyOutcome::Verified)
+                        }
+                        Ok(nxtools_archive::ArchiveVerifyResult::SkippedEncrypted) => {
+                            Ok(DownloadArchiveVerifyOutcome::SkippedEncrypted)
+                        }
+                        Ok(nxtools_archive::ArchiveVerifyResult::Corrupt { span, error }) => {
+                            Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                                corrupt_span: span
+                                    .map(|span| (span.start_byte, span.end_byte_inclusive)),
+                                message: error.to_string(),
+                            })
+                        }
+                        Err(nxtools_archive::ArchiveError::UnsupportedFormat) => {
+                            Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                                corrupt_span: None,
+                                message: nxtools_archive::ArchiveError::UnsupportedFormat
+                                    .to_string(),
+                            })
+                        }
+                        Err(nxtools_archive::ArchiveError::IoFailure) => {
+                            Err(DownloadEngineError::Io(std::io::Error::other(
+                                nxtools_archive::ArchiveError::IoFailure.to_string(),
+                            )))
+                        }
+                        Err(error) => Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                            corrupt_span: None,
+                            message: error.to_string(),
+                        }),
+                    }
+                }
+                DownloadArchiveKind::SevenZ | DownloadArchiveKind::Rar => {
+                    let has_magic = tokio::task::spawn_blocking(move || {
+                        let mut file = std::fs::File::open(&path)?;
+                        let mut header = [0_u8; 8];
+                        let read = std::io::Read::read(&mut file, &mut header)?;
+                        let slice = &header[..read];
+                        let valid = match format_hint {
+                            DownloadArchiveKind::SevenZ => slice.starts_with(b"7z\xbc\xaf\x27\x1c"),
+                            DownloadArchiveKind::Rar => {
+                                slice.starts_with(b"Rar!\x1a\x07\x00")
+                                    || slice.starts_with(b"Rar!\x1a\x07\x01\x00")
+                            }
+                            DownloadArchiveKind::Zip => false,
+                        };
+                        Ok::<bool, std::io::Error>(valid)
+                    })
+                    .await
+                    .map_err(|error| DownloadEngineError::Io(std::io::Error::other(error)))??;
+                    if has_magic {
+                        Ok(DownloadArchiveVerifyOutcome::SkippedUnsupported)
+                    } else {
+                        Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                            corrupt_span: None,
+                            message: "archive magic header mismatch".to_owned(),
+                        })
+                    }
+                }
+            }
+        })
+    }
+}
+
 pub(crate) struct DownloadEngineInner {
     http_template: HttpDownloadClient,
     http_clients: Mutex<OperationHttpClients>,
@@ -124,10 +253,12 @@ pub(crate) struct DownloadEngineInner {
     download_organization_policy: DownloadOrganizationPolicy,
     ffmpeg_executable: Mutex<Option<PathBuf>>,
     ffmpeg_install_active: AtomicBool,
+    archive_verifier: Mutex<Arc<dyn DownloadArchiveVerifier>>,
     store: SqliteDownloadStore,
     global_rate_limiter: DownloadRateLimiter,
     global_speed_limits: Mutex<GlobalSpeedLimits>,
     capacity_probe: Arc<dyn StorageCapacityProbe>,
+    volume_space: Arc<VolumeSpaceCoordinator>,
     tasks: Mutex<HashMap<DownloadTaskId, EngineTaskState>>,
     resolution: Mutex<resolution::ResolutionState>,
     scheduler_gate: Mutex<HashMap<String, u64>>,
@@ -194,9 +325,16 @@ struct EngineTaskState {
     paused_url_replacement: Option<paused_url::PausedUrlReplacement>,
     accepted_revision: u64,
     completion_batch_id: Option<uuid::Uuid>,
+    waiting_for_space_bytes: Option<u64>,
 }
 
 impl EngineTaskState {
+    fn occupies_concurrency_slot(&self) -> bool {
+        is_active_download_status(self.task.status())
+            && self.waiting_for_space_bytes.is_none()
+            && !(self.task.status() == DownloadStatus::Waiting && self.control.is_none())
+    }
+
     fn capture_transfer_statistics(&mut self) {
         if let Some(control) = &self.control {
             self.task
@@ -305,6 +443,8 @@ pub struct DownloadEngineTask {
     pub has_final_artifact: bool,
     #[serde(default)]
     pub scheduled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_space_bytes: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadCompletionSnapshot {
@@ -540,6 +680,7 @@ impl DownloadEngine {
                     paused_url_replacement: None,
                     completion_batch_id: None,
                     accepted_revision: 0,
+                    waiting_for_space_bytes: None,
                 },
             );
         }
@@ -558,6 +699,7 @@ impl DownloadEngine {
                 )?,
                 ffmpeg_executable: Mutex::new(ffmpeg_executable),
                 ffmpeg_install_active: AtomicBool::new(false),
+                archive_verifier: Mutex::new(Arc::new(BuiltinArchiveVerifier)),
                 store,
                 global_rate_limiter: DownloadRateLimiter::new(global_speed_limit)?,
                 global_speed_limits: Mutex::new(GlobalSpeedLimits {
@@ -565,6 +707,7 @@ impl DownloadEngine {
                     runtime_cap: None,
                 }),
                 capacity_probe,
+                volume_space: VolumeSpaceCoordinator::new(),
                 tasks: Mutex::new(tasks),
                 resolution: Mutex::new(resolution::ResolutionState::default()),
                 scheduler_gate: Mutex::new(HashMap::new()),
@@ -867,6 +1010,18 @@ impl DownloadEngine {
         Ok(())
     }
 
+    pub fn set_archive_verifier(
+        &self,
+        verifier: Arc<dyn DownloadArchiveVerifier>,
+    ) -> Result<(), DownloadEngineError> {
+        *self
+            .inner
+            .archive_verifier
+            .lock()
+            .map_err(|_| DownloadEngineError::LockPoisoned)? = verifier;
+        Ok(())
+    }
+
     pub fn ffmpeg_resolution(
         &self,
     ) -> Result<Option<crate::FfmpegResolution>, DownloadEngineError> {
@@ -879,6 +1034,16 @@ impl DownloadEngine {
         Ok(crate::media::resolve_ffmpeg_executable(
             configured.as_deref(),
         ))
+    }
+
+    pub fn effective_network_mode(&self, url: Option<&str>) -> nxtools_core::NetworkProxyMode {
+        let Ok(snapshot) = self.inner.network_policy.snapshot() else {
+            return nxtools_core::NetworkProxyMode::Direct;
+        };
+        match url.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(target) => snapshot.resolve_route_for_url_str(target).mode(),
+            None => snapshot.mode(),
+        }
     }
 
     pub fn start_ffmpeg_install(
@@ -1134,6 +1299,7 @@ impl DownloadEngine {
                     envelope.origin,
                     mode,
                     idempotency_key,
+                    None,
                     request_id,
                     resolution,
                     crate::DownloadResolutionControl::default(),
@@ -1200,36 +1366,27 @@ impl DownloadEngine {
                 request,
                 mode,
                 idempotency_key,
-            } => match idempotency_key {
-                None => self
-                    .submit_with_mode_correlated(request, envelope.origin, mode, request_id)
-                    .map(|task_id| DownloadCommandOutcome::Accepted {
-                        task_id: Some(task_id),
-                    }),
-                Some(idempotency_key) => match self.submit_with_mode_idempotent_correlated(
-                    request,
-                    envelope.origin,
-                    mode,
-                    Some(idempotency_key),
-                    request_id,
-                ) {
-                    Ok((task_id, duplicate)) => {
-                        Ok(DownloadCommandOutcome::IdempotentAccepted { task_id, duplicate })
-                    }
-                    Err(error) => {
-                        let fault = error.fault();
-                        warn!(
-                            event = "download.submission.failed",
-                            %request_id,
-                            %idempotency_key,
-                            fault_code = ?fault.code,
-                            retryable = fault.retryable,
-                            "idempotent submission failed"
-                        );
-                        Err(error)
-                    }
-                },
-            },
+            } => self.submit_with_mode_and_batch_correlated(
+                request,
+                envelope.origin,
+                mode,
+                idempotency_key,
+                None,
+                request_id,
+            ),
+            DownloadCommand::SubmitWithBatch {
+                request,
+                mode,
+                idempotency_key,
+                completion_batch_id,
+            } => self.submit_with_mode_and_batch_correlated(
+                request,
+                envelope.origin,
+                mode,
+                idempotency_key,
+                completion_batch_id,
+                request_id,
+            ),
             DownloadCommand::BrowserSubmit {
                 handoff_id,
                 request,
@@ -1398,7 +1555,10 @@ impl DownloadEngine {
     ) -> Result<DownloadCommandOutcome, DownloadEngineError> {
         let started = Instant::now();
         let certificate_policy = request.certificate_policy;
-        let client = self.inner.http_for_operation_traced(certificate_policy);
+        let route_override = request.route_override;
+        let client = self
+            .inner
+            .http_for_operation_traced_for_route(certificate_policy, route_override);
         let (proxy_mode, proxy_source) =
             client
                 .as_ref()
@@ -1506,8 +1666,11 @@ impl DownloadEngine {
     ) -> Result<DownloadProbe, DownloadEngineError> {
         let started = Instant::now();
         let certificate_policy = request.certificate_policy;
+        let route_override = request.route_override;
         let client_started = Instant::now();
-        let client = self.inner.http_for_operation_traced(certificate_policy);
+        let client = self
+            .inner
+            .http_for_operation_traced_for_route(certificate_policy, route_override);
         let client_ms = client_started.elapsed().as_millis() as u64;
         let client_reused = client.as_ref().is_ok_and(|(_, reused)| *reused);
         let (proxy_mode, proxy_source) =
@@ -1683,31 +1846,48 @@ impl DownloadEngine {
         info!(event = "download.batch.started", %correlation_id, ?action,
             target_count = task_ids.len(), "download batch command started");
         let mut seen = HashSet::new();
-        let mut results = Vec::new();
-        for task_id in task_ids.into_iter().filter(|task_id| seen.insert(*task_id)) {
-            let task_action = match action {
-                DownloadBatchAction::Pause => DownloadTaskAction::Pause,
-                DownloadBatchAction::Resume => DownloadTaskAction::Resume,
-                DownloadBatchAction::Retry => DownloadTaskAction::Retry,
-                DownloadBatchAction::Redownload => DownloadTaskAction::Redownload,
-                DownloadBatchAction::Cancel => DownloadTaskAction::Cancel,
-                DownloadBatchAction::Remove => DownloadTaskAction::Remove {
-                    delete_artifact: false,
-                },
-                DownloadBatchAction::RemoveWithArtifact => DownloadTaskAction::Remove {
-                    delete_artifact: true,
-                },
-            };
-            let (result_task_id, fault) =
-                match self.run_task_action(task_id, task_action, correlation_id) {
-                    Ok(result_task_id) => (result_task_id, None),
-                    Err(error) => (task_id, Some(error.fault())),
+        let unique_ids: Vec<DownloadTaskId> = task_ids
+            .into_iter()
+            .filter(|task_id| seen.insert(*task_id))
+            .collect();
+        let results = if matches!(
+            action,
+            DownloadBatchAction::Remove | DownloadBatchAction::RemoveWithArtifact
+        ) && unique_ids.len() > 1
+        {
+            self.remove_batch_correlated(
+                unique_ids,
+                action == DownloadBatchAction::RemoveWithArtifact,
+                correlation_id,
+            )
+        } else {
+            let mut results = Vec::with_capacity(unique_ids.len());
+            for task_id in unique_ids {
+                let task_action = match action {
+                    DownloadBatchAction::Pause => DownloadTaskAction::Pause,
+                    DownloadBatchAction::Resume => DownloadTaskAction::Resume,
+                    DownloadBatchAction::Retry => DownloadTaskAction::Retry,
+                    DownloadBatchAction::Redownload => DownloadTaskAction::Redownload,
+                    DownloadBatchAction::Cancel => DownloadTaskAction::Cancel,
+                    DownloadBatchAction::Remove => DownloadTaskAction::Remove {
+                        delete_artifact: false,
+                    },
+                    DownloadBatchAction::RemoveWithArtifact => DownloadTaskAction::Remove {
+                        delete_artifact: true,
+                    },
                 };
-            results.push(DownloadBatchItemResult {
-                task_id: result_task_id,
-                fault,
-            });
-        }
+                let (result_task_id, fault) =
+                    match self.run_task_action(task_id, task_action, correlation_id) {
+                        Ok(result_task_id) => (result_task_id, None),
+                        Err(error) => (task_id, Some(error.fault())),
+                    };
+                results.push(DownloadBatchItemResult {
+                    task_id: result_task_id,
+                    fault,
+                });
+            }
+            results
+        };
         info!(
             event = "download.batch.completed",
             %correlation_id,
@@ -1779,17 +1959,6 @@ impl DownloadEngine {
         )
     }
 
-    fn submit_with_mode_correlated(
-        &self,
-        request: DownloadRequest,
-        origin: RequestOrigin,
-        mode: DownloadSubmitMode,
-        correlation_id: uuid::Uuid,
-    ) -> Result<DownloadTaskId, DownloadEngineError> {
-        self.submit_with_mode_idempotent_correlated(request, origin, mode, None, correlation_id)
-            .map(|(task_id, _)| task_id)
-    }
-
     fn resolve_existing_idempotent_submission(
         &self,
         origin: RequestOrigin,
@@ -1817,6 +1986,67 @@ impl DownloadEngine {
         Ok(Some(existing.task_id))
     }
 
+    fn submit_with_mode_and_batch_correlated(
+        &self,
+        request: DownloadRequest,
+        origin: RequestOrigin,
+        mode: DownloadSubmitMode,
+        idempotency_key: Option<uuid::Uuid>,
+        completion_batch_id: Option<uuid::Uuid>,
+        request_id: uuid::Uuid,
+    ) -> Result<DownloadCommandOutcome, DownloadEngineError> {
+        match idempotency_key {
+            None => self
+                .submit_resolved_correlated(
+                    request,
+                    origin,
+                    mode,
+                    None,
+                    completion_batch_id,
+                    request_id,
+                    crate::DownloadResolutionOptions {
+                        operation_id: request_id,
+                        mode: crate::DownloadResolutionMode::Resolve,
+                    },
+                    crate::DownloadResolutionControl::default(),
+                    false,
+                )
+                .map(|(task_id, _)| DownloadCommandOutcome::Accepted {
+                    task_id: Some(task_id),
+                }),
+            Some(idempotency_key) => match self.submit_resolved_correlated(
+                request,
+                origin,
+                mode,
+                Some(idempotency_key),
+                completion_batch_id,
+                request_id,
+                crate::DownloadResolutionOptions {
+                    operation_id: request_id,
+                    mode: crate::DownloadResolutionMode::Resolve,
+                },
+                crate::DownloadResolutionControl::default(),
+                false,
+            ) {
+                Ok((task_id, duplicate)) => {
+                    Ok(DownloadCommandOutcome::IdempotentAccepted { task_id, duplicate })
+                }
+                Err(error) => {
+                    let fault = error.fault();
+                    warn!(
+                        event = "download.submission.failed",
+                        %request_id,
+                        %idempotency_key,
+                        fault_code = ?fault.code,
+                        retryable = fault.retryable,
+                        "idempotent submission failed"
+                    );
+                    Err(error)
+                }
+            },
+        }
+    }
+
     fn submit_with_mode_idempotent_correlated(
         &self,
         request: DownloadRequest,
@@ -1830,6 +2060,7 @@ impl DownloadEngine {
             origin,
             mode,
             idempotency_key,
+            None,
             correlation_id,
             crate::DownloadResolutionOptions {
                 operation_id: correlation_id,
@@ -1856,6 +2087,7 @@ impl DownloadEngine {
             origin,
             mode,
             idempotency_key,
+            None,
             correlation_id,
             resolution,
             control,
@@ -1870,6 +2102,7 @@ impl DownloadEngine {
         origin: RequestOrigin,
         mode: DownloadSubmitMode,
         idempotency_key: Option<uuid::Uuid>,
+        completion_batch_id: Option<uuid::Uuid>,
         correlation_id: uuid::Uuid,
         resolution: crate::DownloadResolutionOptions,
         control: crate::DownloadResolutionControl,
@@ -2011,8 +2244,9 @@ impl DownloadEngine {
                 last_progress_event: None,
                 transfer_rate: None,
                 paused_url_replacement: None,
-                completion_batch_id: None,
+                completion_batch_id,
                 accepted_revision,
+                waiting_for_space_bytes: None,
             },
         );
         drop(tasks);
@@ -2069,7 +2303,10 @@ impl DownloadEngine {
         }
         let started_at = Instant::now();
         let certificate_policy = request.certificate_policy;
-        let client = self.inner.http_for_operation(certificate_policy);
+        let route_override = request.route_override;
+        let client = self
+            .inner
+            .http_for_operation_for_route(certificate_policy, route_override);
         let (proxy_mode, proxy_source) =
             client.as_ref().map_or(("unavailable", "policy"), |client| {
                 (
@@ -2243,6 +2480,27 @@ impl DownloadEngine {
             self.refresh_delayed_schedule_wake()?;
             return Ok(());
         }
+        if state.task.status() == DownloadStatus::Waiting
+            && state.waiting_for_space_bytes.is_some()
+            && state.control.is_none()
+        {
+            let mut committed = state.clone();
+            committed
+                .task
+                .transition_to(DownloadStatus::Paused, now_unix_ms())?;
+            committed.waiting_for_space_bytes = None;
+            self.inner.store.save_task_with_transfer_and_admission(
+                &committed.task,
+                &committed.transfer,
+                false,
+                true,
+            )?;
+            *state = committed;
+            let task = Box::new(state.task.clone());
+            drop(tasks);
+            self.inner.emit(DownloadEvent::TaskChanged { task });
+            return Ok(());
+        }
         let media_finalizing = state.task.status() == DownloadStatus::Finalizing
             && matches!(
                 state.task.request().media.as_ref(),
@@ -2391,7 +2649,7 @@ impl DownloadEngine {
                         .error
                         .as_ref()
                         .ok_or(DownloadEngineError::RetryNotAllowed(task_id))?;
-                    if !fault.retryable {
+                    if !fault.retryable && !is_recoverable_io_checkpoint(fault, &state.transfer) {
                         return Err(DownloadEngineError::RetryNotAllowed(task_id));
                     }
                     self.inner.store.is_queue_task_eligible(task_id)?
@@ -2487,6 +2745,7 @@ impl DownloadEngine {
                         paused_url_replacement: None,
                         completion_batch_id: None,
                         accepted_revision: self.inner.next_work_revision()?,
+                        waiting_for_space_bytes: None,
                     },
                 );
                 self.inner.bump_work_revision();
@@ -2699,15 +2958,29 @@ impl DownloadEngine {
                     status: state.task.status(),
                 });
             }
+            let is_waiting_for_space = state.task.status() == DownloadStatus::Waiting
+                && state.waiting_for_space_bytes.is_some()
+                && state.control.is_none();
             if !matches!(
                 state.task.status(),
                 DownloadStatus::Created | DownloadStatus::Paused | DownloadStatus::Failed
-            ) {
+            ) && !is_waiting_for_space
+            {
                 return Err(DownloadEngineError::InvalidAction {
                     task_id,
                     action: "resume",
                     status: state.task.status(),
                 });
+            }
+            if is_waiting_for_space {
+                state.waiting_for_space_bytes = None;
+            }
+            if state.task.status() == DownloadStatus::Failed
+                && !state.transfer.error.as_ref().is_some_and(|fault| {
+                    fault.retryable || is_recoverable_io_checkpoint(fault, &state.transfer)
+                })
+            {
+                return Err(DownloadEngineError::RetryNotAllowed(task_id));
             }
             newly_admitted = !self.inner.store.is_queue_task_eligible(task_id)?;
             let mut committed = state.clone();
@@ -2807,6 +3080,18 @@ impl DownloadEngine {
             .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
         state.cancel_paused_url_candidate();
         let changed = match state.task.status() {
+            DownloadStatus::Waiting
+                if state.waiting_for_space_bytes.is_some() && state.control.is_none() =>
+            {
+                remove_task_temporary_artifact(state);
+                state.transfer.temporary_path = None;
+                state.waiting_for_space_bytes = None;
+                state
+                    .task
+                    .transition_to(DownloadStatus::Cancelled, now_unix_ms())?;
+                self.inner.persist(state)?;
+                true
+            }
             DownloadStatus::Probing | DownloadStatus::Waiting | DownloadStatus::Downloading => {
                 state
                     .control
@@ -3068,6 +3353,204 @@ impl DownloadEngine {
         Ok(())
     }
 
+    fn remove_batch_correlated(
+        &self,
+        task_ids: Vec<DownloadTaskId>,
+        delete_artifact: bool,
+        correlation_id: uuid::Uuid,
+    ) -> Vec<DownloadBatchItemResult> {
+        const COALESCED_REMOVE_EVENT_THRESHOLD: usize = 32;
+        let started_at = Instant::now();
+        let mut scheduler = match self.inner.scheduler_gate.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let fault = DownloadEngineError::LockPoisoned.fault();
+                return task_ids
+                    .into_iter()
+                    .map(|task_id| DownloadBatchItemResult {
+                        task_id,
+                        fault: Some(fault.clone()),
+                    })
+                    .collect();
+            }
+        };
+        let held_tasks = match self
+            .inner
+            .store
+            .load_held_controlled_browser_handoff_tasks()
+        {
+            Ok(held) => held,
+            Err(error) => {
+                let fault = DownloadEngineError::from(error).fault();
+                return task_ids
+                    .into_iter()
+                    .map(|task_id| DownloadBatchItemResult {
+                        task_id,
+                        fault: Some(fault.clone()),
+                    })
+                    .collect();
+            }
+        };
+        let queue_ids = match self.inner.store.load_task_queue_ids(&task_ids) {
+            Ok(map) => map,
+            Err(error) => {
+                let fault = DownloadEngineError::from(error).fault();
+                return task_ids
+                    .into_iter()
+                    .map(|task_id| DownloadBatchItemResult {
+                        task_id,
+                        fault: Some(fault.clone()),
+                    })
+                    .collect();
+            }
+        };
+
+        let mut faults: HashMap<DownloadTaskId, DownloadFault> = HashMap::new();
+        let mut eligible_snapshots: Vec<(DownloadTaskId, String, DownloadEngineTask)> =
+            Vec::with_capacity(task_ids.len());
+        {
+            let tasks = match self.inner.lock_tasks() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let fault = error.fault();
+                    return task_ids
+                        .into_iter()
+                        .map(|task_id| DownloadBatchItemResult {
+                            task_id,
+                            fault: Some(fault.clone()),
+                        })
+                        .collect();
+                }
+            };
+            for &task_id in &task_ids {
+                if held_tasks.contains(&task_id) {
+                    faults.insert(
+                        task_id,
+                        DownloadEngineError::BrowserHandoffHeld(task_id).fault(),
+                    );
+                    continue;
+                }
+                let Some(queue_id) = queue_ids.get(&task_id) else {
+                    faults.insert(task_id, DownloadEngineError::TaskNotFound(task_id).fault());
+                    continue;
+                };
+                let Some(state) = tasks.get(&task_id) else {
+                    faults.insert(task_id, DownloadEngineError::TaskNotFound(task_id).fault());
+                    continue;
+                };
+                if matches!(
+                    state.task.status(),
+                    DownloadStatus::Probing
+                        | DownloadStatus::Waiting
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Finalizing
+                        | DownloadStatus::Verifying
+                ) {
+                    faults.insert(
+                        task_id,
+                        DownloadEngineError::InvalidAction {
+                            task_id,
+                            action: "remove",
+                            status: state.task.status(),
+                        }
+                        .fault(),
+                    );
+                    continue;
+                }
+                state.cancel_paused_url_candidate();
+                eligible_snapshots.push((task_id, queue_id.clone(), snapshot_from_state(state)));
+            }
+        }
+
+        let mut ready_ids: Vec<DownloadTaskId> = Vec::with_capacity(eligible_snapshots.len());
+        let mut ready_queues: HashMap<DownloadTaskId, String> =
+            HashMap::with_capacity(eligible_snapshots.len());
+        for (task_id, queue_id, snapshot) in eligible_snapshots {
+            if let Err(error) =
+                self.cleanup_owned_artifacts(&snapshot, correlation_id, "removed", started_at)
+            {
+                faults.insert(task_id, error.fault());
+                continue;
+            }
+            if delete_artifact
+                && let Some(final_path) = snapshot.final_path.as_deref()
+                && let Err(error) = remove_path_if_exists(final_path)
+            {
+                faults.insert(task_id, DownloadEngineError::from(error).fault());
+                continue;
+            }
+            ready_ids.push(task_id);
+            ready_queues.insert(task_id, queue_id);
+        }
+
+        let mut removed_ids: Vec<DownloadTaskId> = Vec::new();
+        if !ready_ids.is_empty() {
+            if let Err(error) = self.inner.next_work_revision() {
+                let fault = error.fault();
+                for task_id in ready_ids {
+                    faults.insert(task_id, fault.clone());
+                }
+            } else {
+                match self.inner.store.remove_tasks(&ready_ids) {
+                    Ok(removed_set) => {
+                        let revision = self.inner.bump_work_revision();
+                        let mut affected_queues = HashSet::new();
+                        for &task_id in &ready_ids {
+                            if removed_set.contains(&task_id) {
+                                removed_ids.push(task_id);
+                                if let Some(queue_id) = ready_queues.get(&task_id) {
+                                    affected_queues.insert(queue_id.clone());
+                                }
+                            } else {
+                                faults.insert(
+                                    task_id,
+                                    DownloadEngineError::TaskNotFound(task_id).fault(),
+                                );
+                            }
+                        }
+                        for queue_id in affected_queues {
+                            scheduler.insert(queue_id, revision);
+                        }
+                        if let Ok(mut tasks) = self.inner.lock_tasks() {
+                            for &task_id in &removed_ids {
+                                tasks.remove(&task_id);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let fault = DownloadEngineError::from(error).fault();
+                        for task_id in ready_ids {
+                            faults.insert(task_id, fault.clone());
+                        }
+                    }
+                }
+            }
+        }
+        drop(scheduler);
+
+        if removed_ids.len() > COALESCED_REMOVE_EVENT_THRESHOLD {
+            let sequence = self.inner.event_sequencer.current();
+            self.inner.emit(DownloadEvent::SnapshotRequired {
+                expected_sequence: sequence,
+                observed_sequence: sequence,
+                expected_generation: Some(self.inner.session_generation),
+                observed_generation: Some(self.inner.session_generation),
+            });
+        } else {
+            for task_id in removed_ids {
+                self.inner.emit(DownloadEvent::TaskRemoved { task_id });
+            }
+        }
+
+        task_ids
+            .into_iter()
+            .map(|task_id| DownloadBatchItemResult {
+                task_id,
+                fault: faults.remove(&task_id),
+            })
+            .collect()
+    }
+
     pub async fn wait_for_terminal(
         &self,
         task_id: DownloadTaskId,
@@ -3096,6 +3579,14 @@ impl DownloadEngine {
 }
 
 impl DownloadEngineInner {
+    fn archive_verifier(&self) -> Result<Arc<dyn DownloadArchiveVerifier>, DownloadEngineError> {
+        Ok(self
+            .archive_verifier
+            .lock()
+            .map_err(|_| DownloadEngineError::LockPoisoned)?
+            .clone())
+    }
+
     fn record_recent_probe(&self, key: RecentProbeKey, probe: &DownloadProbe) {
         if probe.media.is_some() {
             return;
@@ -3199,32 +3690,47 @@ impl DownloadEngineInner {
         self.work_revision.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn http_for_operation(
         &self,
         certificate_policy: crate::DownloadCertificatePolicy,
     ) -> Result<HttpDownloadClient, DownloadEngineError> {
-        self.http_for_operation_traced(certificate_policy)
+        self.http_for_operation_for_route(
+            certificate_policy,
+            nxtools_core::NetworkRouteOverride::FollowGlobal,
+        )
+    }
+
+    fn http_for_operation_for_route(
+        &self,
+        certificate_policy: crate::DownloadCertificatePolicy,
+        route_override: nxtools_core::NetworkRouteOverride,
+    ) -> Result<HttpDownloadClient, DownloadEngineError> {
+        self.http_for_operation_traced_for_route(certificate_policy, route_override)
             .map(|(client, _)| client)
     }
 
-    /// Returns the operation client and whether it came from the reuse cache.
-    ///
-    /// Building a `reqwest::Client` re-reads the system proxy and TLS roots and
-    /// starts with an empty connection pool, so every probe used to pay a full
-    /// TCP+TLS handshake. Clients are reused per (policy generation, route,
-    /// certificate policy). A policy update bumps the generation, so a changed
-    /// proxy setting takes effect on the next operation; the TTL only bounds
-    /// how long a changed *system* proxy (which raises no signal) can be
-    /// ignored.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn http_for_operation_traced(
         &self,
         certificate_policy: crate::DownloadCertificatePolicy,
+    ) -> Result<(HttpDownloadClient, bool), DownloadEngineError> {
+        self.http_for_operation_traced_for_route(
+            certificate_policy,
+            nxtools_core::NetworkRouteOverride::FollowGlobal,
+        )
+    }
+
+    fn http_for_operation_traced_for_route(
+        &self,
+        certificate_policy: crate::DownloadCertificatePolicy,
+        route_override: nxtools_core::NetworkRouteOverride,
     ) -> Result<(HttpDownloadClient, bool), DownloadEngineError> {
         // Read the generation before the snapshot: if an update lands in
         // between, the client is stored under the older generation and is
         // never served again, instead of an old client masquerading as new.
         let generation = self.network_policy.generation();
-        let snapshot = self.network_policy.snapshot()?;
+        let snapshot = self.network_policy.snapshot_for_route(route_override)?;
         let key = (
             generation,
             snapshot.route_key(),
@@ -3429,13 +3935,140 @@ type DashFragmentTransferResult = (
 
 type HlsKeyCache = Arc<HashMap<u32, Arc<tokio::sync::Mutex<Option<[u8; 16]>>>>>;
 
+pub(super) enum PreflightCapacityOutcome {
+    Proceed(Option<VolumeSpaceLease>),
+    WaitingForSpace { shortfall_bytes: u64 },
+}
+
+pub(super) async fn reserve_volume_capacity(
+    inner: &DownloadEngineInner,
+    task_id: DownloadTaskId,
+    correlation_id: uuid::Uuid,
+    save_directory: &Path,
+    total_bytes: u64,
+    durable_downloaded_bytes: u64,
+    preallocated_full: bool,
+) -> Result<PreflightCapacityOutcome, DownloadEngineError> {
+    let probe_path = save_directory.to_path_buf();
+    let capacity_probe = Arc::clone(&inner.capacity_probe);
+    let volume = tokio::task::spawn_blocking(move || capacity_probe.volume_capacity(&probe_path))
+        .await
+        .map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
+    let Some(volume) = volume else {
+        let requirement =
+            DownloadStorageRequirement::for_transfer(total_bytes, durable_downloaded_bytes)?;
+        warn!(
+            event = "download.storage_preflight.skipped",
+            %correlation_id,
+            ?task_id,
+            reason = "volume_not_found",
+            remaining_bytes = requirement.remaining_bytes(),
+            reserve_bytes = requirement.reserve_bytes(),
+            required_bytes = requirement.required_bytes(),
+            "destination volume was not identified; real writes remain authoritative"
+        );
+        return Ok(PreflightCapacityOutcome::Proceed(None));
+    };
+
+    let (decision, lease) = inner.volume_space.try_reserve(
+        task_id,
+        volume.volume_key,
+        volume.available_bytes,
+        total_bytes,
+        durable_downloaded_bytes,
+        preallocated_full,
+    )?;
+    match decision {
+        VolumeSpaceDecision::Acquired { assessment } => {
+            info!(
+                event = "download.storage_preflight.accepted",
+                %correlation_id,
+                ?task_id,
+                remaining_bytes = assessment.remaining_bytes,
+                other_reserved_bytes = assessment.other_reserved_bytes,
+                reserve_bytes = assessment.reserve_bytes,
+                required_bytes = assessment.required_bytes,
+                available_bytes = volume.available_bytes,
+                preallocated_full,
+                "destination volume has sufficient coordinated free space"
+            );
+            Ok(PreflightCapacityOutcome::Proceed(lease))
+        }
+        VolumeSpaceDecision::WaitingForSpace {
+            assessment,
+            shortfall_bytes,
+        } => {
+            info!(
+                event = "download.storage_preflight.waiting_for_space",
+                %correlation_id,
+                ?task_id,
+                remaining_bytes = assessment.remaining_bytes,
+                other_reserved_bytes = assessment.other_reserved_bytes,
+                reserve_bytes = assessment.reserve_bytes,
+                required_bytes = assessment.required_bytes,
+                available_bytes = volume.available_bytes,
+                shortfall_bytes,
+                "destination volume capacity reserved by active transfers; task deferred waiting for space"
+            );
+            Ok(PreflightCapacityOutcome::WaitingForSpace { shortfall_bytes })
+        }
+        VolumeSpaceDecision::Insufficient { assessment } => {
+            warn!(
+                event = "download.storage_preflight.failed",
+                %correlation_id,
+                ?task_id,
+                remaining_bytes = assessment.remaining_bytes,
+                reserve_bytes = assessment.reserve_bytes,
+                required_bytes = assessment.required_bytes,
+                available_bytes = volume.available_bytes,
+                error_kind = "disk_full",
+                "destination volume does not have the required free space"
+            );
+            Err(HttpDownloadError::InsufficientDiskSpace {
+                available_bytes: volume.available_bytes,
+                required_bytes: assessment.required_bytes,
+            }
+            .into())
+        }
+    }
+}
+
+pub(super) fn defer_task_waiting_for_space(
+    inner: &DownloadEngineInner,
+    task_id: DownloadTaskId,
+    probe: DownloadProbe,
+    shortfall_bytes: u64,
+) -> Result<(), DownloadEngineError> {
+    let mut tasks = inner.lock_tasks()?;
+    let state = tasks
+        .get_mut(&task_id)
+        .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+    state.transfer.probe = Some(probe);
+    state.transfer.error = None;
+    state.waiting_for_space_bytes = Some(shortfall_bytes);
+    if state.task.status() == DownloadStatus::Probing {
+        state
+            .task
+            .transition_to(DownloadStatus::Waiting, now_unix_ms())?;
+    }
+    state.control = None;
+    inner
+        .store
+        .save_task_with_transfer_and_eligibility(&state.task, &state.transfer, true)?;
+    let task = Box::new(state.task.clone());
+    drop(tasks);
+    inner.emit(DownloadEvent::TaskChanged { task });
+    Ok(())
+}
+
 async fn preflight_storage_capacity(
     inner: &DownloadEngineInner,
     task_id: DownloadTaskId,
     correlation_id: uuid::Uuid,
     save_directory: &Path,
+    temporary_path: &Path,
     probe: &DownloadProbe,
-) -> Result<(), DownloadEngineError> {
+) -> Result<PreflightCapacityOutcome, DownloadEngineError> {
     let Some(total_bytes) = probe.total_bytes else {
         info!(
             event = "download.storage_preflight.skipped",
@@ -3444,7 +4077,7 @@ async fn preflight_storage_capacity(
             reason = "unknown_length",
             "storage capacity preflight skipped"
         );
-        return Ok(());
+        return Ok(PreflightCapacityOutcome::Proceed(None));
     };
     let durable_downloaded_bytes = if probe.supports_ranges {
         inner
@@ -3460,76 +4093,27 @@ async fn preflight_storage_capacity(
     } else {
         0
     };
-    let requirement =
-        DownloadStorageRequirement::for_transfer(total_bytes, durable_downloaded_bytes)?;
-    if requirement.required_bytes() == 0 {
-        info!(
-            event = "download.storage_preflight.accepted",
-            %correlation_id,
-            ?task_id,
-            remaining_bytes = 0_u64,
-            reserve_bytes = 0_u64,
-            required_bytes = 0_u64,
-            available_bytes = 0_u64,
-            "completed artifact needs no additional capacity"
-        );
-        return Ok(());
-    }
-
-    let probe_path = save_directory.to_path_buf();
-    let capacity_probe = Arc::clone(&inner.capacity_probe);
-    let available =
-        tokio::task::spawn_blocking(move || capacity_probe.available_space(&probe_path))
+    let preallocated_full = if probe.supports_ranges && total_bytes > 0 {
+        tokio::fs::metadata(temporary_path)
             .await
-            .map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
-    let Some(available_bytes) = available else {
-        warn!(
-            event = "download.storage_preflight.skipped",
-            %correlation_id,
-            ?task_id,
-            reason = "volume_not_found",
-            remaining_bytes = requirement.remaining_bytes(),
-            reserve_bytes = requirement.reserve_bytes(),
-            required_bytes = requirement.required_bytes(),
-            "destination volume was not identified; real writes remain authoritative"
-        );
-        return Ok(());
+            .is_ok_and(|metadata| {
+                metadata.len() == total_bytes
+                    && crate::artifact::artifact_allocation(temporary_path)
+                        == ArtifactAllocation::Normal
+            })
+    } else {
+        false
     };
-
-    if let Err(DownloadStorageCapacityError::Insufficient {
-        available_bytes,
-        required_bytes,
-    }) = requirement.ensure_available(available_bytes)
-    {
-        warn!(
-            event = "download.storage_preflight.failed",
-            %correlation_id,
-            ?task_id,
-            remaining_bytes = requirement.remaining_bytes(),
-            reserve_bytes = requirement.reserve_bytes(),
-            required_bytes,
-            available_bytes,
-            error_kind = "disk_full",
-            "destination volume does not have the required free space"
-        );
-        return Err(HttpDownloadError::InsufficientDiskSpace {
-            available_bytes,
-            required_bytes,
-        }
-        .into());
-    }
-
-    info!(
-        event = "download.storage_preflight.accepted",
-        %correlation_id,
-        ?task_id,
-        remaining_bytes = requirement.remaining_bytes(),
-        reserve_bytes = requirement.reserve_bytes(),
-        required_bytes = requirement.required_bytes(),
-        available_bytes,
-        "destination volume has sufficient free space"
-    );
-    Ok(())
+    reserve_volume_capacity(
+        inner,
+        task_id,
+        correlation_id,
+        save_directory,
+        total_bytes,
+        durable_downloaded_bytes,
+        preallocated_full,
+    )
+    .await
 }
 
 const MIN_INITIAL_SEGMENT_BYTES: u64 = 64 * 1024;
@@ -3592,6 +4176,9 @@ fn publish_transfer_progress(
                 downloaded_bytes
             };
             state.transfer.downloaded_bytes = published_downloaded_bytes;
+            inner
+                .volume_space
+                .update_written(task_id, published_downloaded_bytes);
             let bytes_per_second = state
                 .transfer_rate
                 .get_or_insert_with(|| TransferRateSampler::new(published_downloaded_bytes, now))
@@ -3665,6 +4252,17 @@ fn download_segment_progress_snapshot(
         .collect::<Vec<_>>();
     segments.sort_by_key(|segment| segment.segment_index);
     segments
+}
+
+fn is_recoverable_io_checkpoint(fault: &DownloadFault, transfer: &StoredTransferState) -> bool {
+    matches!(
+        fault.code,
+        DownloadFaultCode::DiskFull | DownloadFaultCode::FileInUse
+    ) && (transfer.prepared_size_bytes.is_some()
+        || transfer
+            .temporary_path
+            .as_ref()
+            .is_some_and(|path| path.exists()))
 }
 
 fn commit_completed_state(
@@ -3957,6 +4555,8 @@ pub enum DownloadEngineError {
     IncompleteSegmentLayout(DownloadTaskId),
     #[error("download resource changed while task {0:?} was paused")]
     ResourceChanged(DownloadTaskId),
+    #[error("archive integrity verification failed: {0}")]
+    ArchiveCorrupt(String),
     #[error("cannot {action} download task {task_id:?} while it is {status:?}")]
     InvalidAction {
         task_id: DownloadTaskId,
@@ -4032,13 +4632,18 @@ impl DownloadEngineError {
                 DownloadFaultCode::DiskFull
             } else if is_file_in_use_error(error) {
                 DownloadFaultCode::FileInUse
+            } else if is_storage_disconnected_error(error) {
+                DownloadFaultCode::StorageDisconnected
             } else {
                 DownloadFaultCode::Storage
             };
             return DownloadFault {
                 code,
                 message: self.to_string(),
-                retryable: code == DownloadFaultCode::Storage,
+                retryable: matches!(
+                    code,
+                    DownloadFaultCode::Storage | DownloadFaultCode::StorageDisconnected
+                ),
             };
         }
         let (code, retryable) = match self {
@@ -4123,7 +4728,9 @@ impl DownloadEngineError {
                 (DownloadFaultCode::Network, true)
             }
             Self::RemoteZip(_) => (DownloadFaultCode::Protocol, false),
-            Self::ResourceChanged(_) => (DownloadFaultCode::Protocol, false),
+            Self::ResourceChanged(_) | Self::ArchiveCorrupt(_) => {
+                (DownloadFaultCode::Protocol, false)
+            }
             Self::Http(_) => (DownloadFaultCode::Protocol, false),
             Self::NetworkPolicy(_) => (DownloadFaultCode::Unavailable, false),
             Self::DownloadHttpPolicy(_) => (DownloadFaultCode::InvalidRequest, false),
@@ -4364,6 +4971,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: Some(12_345),
@@ -4480,6 +5088,7 @@ mod tests {
                         referrer: None,
                         source_page: None,
                         certificate_policy: Default::default(),
+                        route_override: Default::default(),
                         connection_limit: Some(1),
                         speed_limit_bytes_per_second: None,
                         expected_total_bytes: None,
@@ -4573,6 +5182,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(2),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -4647,6 +5257,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(2),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -4704,6 +5315,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(2),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -4866,6 +5478,10 @@ mod tests {
                 InjectedArtifactFault::FileInUse,
                 DownloadFaultCode::FileInUse,
             ),
+            (
+                InjectedArtifactFault::StorageDisconnected,
+                DownloadFaultCode::StorageDisconnected,
+            ),
         ] {
             let (source_url, server) = one_head_response_server();
             let directory = tempfile::tempdir().expect("create fault directory");
@@ -4888,6 +5504,7 @@ mod tests {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -4938,6 +5555,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -4966,6 +5584,214 @@ mod tests {
         server.join().expect("join HTTP fixture");
     }
 
+    #[tokio::test]
+    async fn coordinated_volume_preflight_defers_conflicting_task_and_resumes_when_space_frees() {
+        use std::sync::atomic::AtomicBool;
+
+        const MIB: u64 = 1024 * 1024;
+        const KIB: u64 = 1024;
+        let len_a = (12 * KIB) as usize;
+        let len_b = (10 * KIB) as usize;
+        let len_c = (6 * KIB) as usize;
+        let payload_b = vec![b'B'; len_b];
+        let payload_c = vec![b'C'; len_c];
+
+        let listener =
+            TcpListener::bind(("127.0.0.1", 0)).expect("bind coordinated preflight server");
+        let address = listener.local_addr().expect("coordinated server addr");
+        let hold_a = Arc::new(AtomicBool::new(true));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let hold_a_server = Arc::clone(&hold_a);
+        let stop_server_flag = Arc::clone(&stop_server);
+        let body_b = payload_b.clone();
+        let body_c = payload_c.clone();
+
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking preflight server");
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_server_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let hold_a = Arc::clone(&hold_a_server);
+                        let stop = Arc::clone(&stop_server_flag);
+                        let body_b = body_b.clone();
+                        let body_c = body_c.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut request = [0_u8; 4096];
+                            let Ok(read) = stream.read(&mut request) else {
+                                return;
+                            };
+                            let text = String::from_utf8_lossy(&request[..read]);
+                            let first_line = text.lines().next().unwrap_or_default();
+                            let is_head = first_line.starts_with("HEAD ");
+                            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                            match path {
+                                "/a.bin" => {
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {len_a}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(header.as_bytes());
+                                    let _ = stream.flush();
+                                    if !is_head {
+                                        let _ = stream.write_all(&[b'A'; 64]);
+                                        let _ = stream.flush();
+                                        while hold_a.load(Ordering::Acquire)
+                                            && !stop.load(Ordering::Acquire)
+                                        {
+                                            std::thread::sleep(Duration::from_millis(15));
+                                        }
+                                    }
+                                }
+                                "/b.bin" => {
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {len_b}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(header.as_bytes());
+                                    if !is_head {
+                                        let _ = stream.write_all(&body_b);
+                                    }
+                                    let _ = stream.flush();
+                                }
+                                "/c.bin" => {
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {len_c}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(header.as_bytes());
+                                    if !is_head {
+                                        let _ = stream.write_all(&body_c);
+                                    }
+                                    let _ = stream.flush();
+                                }
+                                _ => {}
+                            }
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let directory = tempfile::tempdir().expect("create coordinated capacity directory");
+        let destination = directory.path().join("downloads");
+        // Volume has 64 MiB (min reserve) + 20 KiB available:
+        // A (12 KiB) fits; B (10 KiB) exceeds remaining (12+10=22 > 20) -> waits;
+        // C (6 KiB) fits alongside A (12+6=18 <= 20) -> completes immediately.
+        let engine = DownloadEngine::from_store_with_http_and_capacity(
+            SqliteDownloadStore::open_in_memory().expect("create store"),
+            HttpDownloadClient::new().expect("create HTTP client"),
+            Arc::new(FixedStorageCapacity(64 * MIB + 20 * KIB)),
+        )
+        .expect("create coordinated capacity engine");
+        let make_request = |name: &str| DownloadRequest {
+            source_url: format!("http://{address}/{name}"),
+            save_directory: destination.clone(),
+            save_directory_explicit: true,
+            file_name: Some(name.into()),
+            headers: Vec::new(),
+            cookie: None,
+            referrer: None,
+            source_page: None,
+            certificate_policy: Default::default(),
+            route_override: Default::default(),
+            connection_limit: Some(1),
+            speed_limit_bytes_per_second: None,
+            expected_total_bytes: None,
+            scheduled_at_unix_ms: None,
+            adaptive_segment_policy: None,
+            media: None,
+            category_id: None,
+            category_name: None,
+            duplicate_strategy: crate::DownloadDuplicateStrategy::UseDefault,
+        };
+
+        let task_a = engine
+            .submit(make_request("a.bin"), RequestOrigin::Internal)
+            .expect("submit A");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = engine.task(task_a).expect("read A").expect("A exists");
+            if state.task.status() == DownloadStatus::Downloading {
+                break;
+            }
+            assert!(Instant::now() < deadline, "A did not start downloading");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let task_b = engine
+            .submit(make_request("b.bin"), RequestOrigin::Internal)
+            .expect("submit B");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = engine.task(task_b).expect("read B").expect("B exists");
+            if state.task.status() == DownloadStatus::Waiting
+                && state.waiting_for_space_bytes.is_some()
+            {
+                assert!(
+                    state.waiting_for_space_bytes.unwrap_or_default() > 0,
+                    "shortfall bytes must be positive"
+                );
+                assert!(state.queue_eligible, "space waiter remains queue-eligible");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "B did not enter WaitingForSpace (status={:?}, shortfall={:?})",
+                state.task.status(),
+                state.waiting_for_space_bytes
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !destination.join("b.bin").exists(),
+            "waiting task B must not publish output"
+        );
+
+        let task_c = engine
+            .submit(make_request("c.bin"), RequestOrigin::Internal)
+            .expect("submit C");
+        let completed_c = engine
+            .wait_for_terminal(task_c, Duration::from_secs(3))
+            .await
+            .expect("wait for C");
+        assert_eq!(completed_c.task.status(), DownloadStatus::Completed);
+        assert_eq!(
+            std::fs::read(destination.join("c.bin")).expect("read C"),
+            payload_c
+        );
+
+        // Cancelling A releases its volume lease and automatically wakes B to finish.
+        engine.cancel(task_a).expect("cancel A");
+        hold_a.store(false, Ordering::Release);
+        let cancelled_a = engine
+            .wait_for_terminal(task_a, Duration::from_secs(3))
+            .await
+            .expect("wait for A cancel");
+        assert_eq!(cancelled_a.task.status(), DownloadStatus::Cancelled);
+
+        let completed_b = engine
+            .wait_for_terminal(task_b, Duration::from_secs(3))
+            .await
+            .expect("wait for B auto-resume");
+        assert_eq!(completed_b.task.status(), DownloadStatus::Completed);
+        assert_eq!(completed_b.waiting_for_space_bytes, None);
+        assert_eq!(
+            std::fs::read(destination.join("b.bin")).expect("read B"),
+            payload_b
+        );
+
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
     #[test]
     fn failed_completion_transaction_never_leaks_completed_into_memory() {
         let engine = DownloadEngine::open_in_memory().expect("open engine");
@@ -4981,6 +5807,7 @@ mod tests {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -5042,6 +5869,7 @@ mod tests {
                 paused_url_replacement: None,
                 accepted_revision: 0,
                 completion_batch_id: None,
+                waiting_for_space_bytes: None,
             },
         );
         engine
@@ -5193,6 +6021,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -5846,10 +6675,40 @@ mod tests {
             if results.len() == 300 && results.iter().all(|result| result.fault.is_none()))
         );
         assert!(engine.tasks().expect("authoritative tasks").is_empty());
+        // Large batch removal coalesces into one SnapshotRequired event rather than overflowing the
+        // bounded primary event queue with hundreds of TaskRemoved frames.
+        let snapshot = events
+            .try_recv()
+            .expect("coalesced snapshot event after large batch removal");
+        assert!(matches!(
+            snapshot.event,
+            DownloadEvent::SnapshotRequired { .. }
+        ));
+        assert!(
+            events.try_recv().is_err(),
+            "large batch removal emits a single coalesced snapshot notification"
+        );
+    }
+
+    #[test]
+    fn primary_event_overflow_requests_snapshot_recovery_before_next_state() {
+        let directory = tempfile::tempdir().expect("event overflow directory");
+        let engine = DownloadEngine::open_in_memory().expect("event overflow engine");
+        let events = engine
+            .take_event_receiver()
+            .expect("primary event receiver");
+        for index in 0..300 {
+            engine
+                .enqueue(
+                    action_request(directory.path(), &format!("overflow-{index}.bin")),
+                    RequestOrigin::Internal,
+                )
+                .expect("enqueue overflow task");
+        }
         while events.try_recv().is_ok() {}
         engine
             .enqueue(
-                action_request(directory.path(), "after-batch.bin"),
+                action_request(directory.path(), "after-overflow.bin"),
                 RequestOrigin::Internal,
             )
             .expect("next state event after consumer frees capacity");
@@ -5864,6 +6723,73 @@ mod tests {
         assert_eq!(next.generation, snapshot.generation);
         assert!(next.sequence > snapshot.sequence);
         assert!(matches!(next.event, DownloadEvent::TaskChanged { .. }));
+    }
+
+    #[test]
+    fn batch_remove_over_one_thousand_tasks_preserves_order_and_partial_faults() {
+        let directory = tempfile::tempdir().expect("thousand batch directory");
+        let engine = DownloadEngine::open_in_memory().expect("thousand batch engine");
+        let events = engine.take_event_receiver().expect("event receiver");
+        let mut requested = Vec::with_capacity(1_205);
+        for index in 0..1_200 {
+            requested.push(
+                engine
+                    .enqueue(
+                        action_request(directory.path(), &format!("bulk-{index}.bin")),
+                        RequestOrigin::Internal,
+                    )
+                    .expect("enqueue bulk task"),
+            );
+            while events.try_recv().is_ok() {}
+        }
+        // Seed one active task that must reject removal and survive in SQLite and memory.
+        let active_id = engine
+            .enqueue(
+                action_request(directory.path(), "active.bin"),
+                RequestOrigin::Internal,
+            )
+            .expect("enqueue active task");
+        {
+            let mut tasks = engine.inner.lock_tasks().expect("lock tasks");
+            let state = tasks.get_mut(&active_id).expect("active state");
+            let now = state.task.created_at_unix_ms() + 1;
+            state
+                .task
+                .transition_to(DownloadStatus::Probing, now)
+                .expect("probing");
+            engine.inner.persist(state).expect("persist probing");
+        }
+        let missing_id = DownloadTaskId::new();
+        while events.try_recv().is_ok() {}
+
+        let mut batch_ids = vec![active_id, missing_id];
+        batch_ids.extend(requested.iter().copied());
+        batch_ids.push(requested[0]); // duplicate should be deduplicated
+
+        let result = engine.handle_command(batch_envelope(batch_ids, DownloadBatchAction::Remove));
+        let DownloadCommandOutcome::Batch { results } = result.outcome else {
+            panic!("expected batch outcome");
+        };
+        assert_eq!(results.len(), 1_202);
+        assert_eq!(results[0].task_id, active_id);
+        assert_eq!(
+            results[0].fault.as_ref().map(|fault| fault.code),
+            Some(DownloadFaultCode::InvalidState)
+        );
+        assert_eq!(results[1].task_id, missing_id);
+        assert_eq!(
+            results[1].fault.as_ref().map(|fault| fault.code),
+            Some(DownloadFaultCode::InvalidState)
+        );
+        assert!(results[2..].iter().all(|item| item.fault.is_none()));
+        let remaining = engine.tasks().expect("load remaining tasks");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].task.id(), active_id);
+        let coalesced = events.try_recv().expect("coalesced snapshot event");
+        assert!(matches!(
+            coalesced.event,
+            DownloadEvent::SnapshotRequired { .. }
+        ));
     }
 
     #[test]
@@ -6295,6 +7221,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: Some(1024),
@@ -6338,6 +7265,7 @@ mod tests {
                     paused_url_replacement: None,
                     accepted_revision: 0,
                     completion_batch_id: None,
+                    waiting_for_space_bytes: None,
                 },
             );
             task_ids.push(task_id);

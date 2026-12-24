@@ -61,6 +61,11 @@ impl HistoryFilters {
 enum HistoryChoice {
     Source(Option<String>),
     Date(CaptureDate),
+    ToggleTag(String),
+    ToggleNoteOnly,
+    OpenTagManager,
+    SelectCategory(String),
+    CreateCustomCategory,
     ClearFilters,
     ClearQuery,
     AllCategories,
@@ -99,6 +104,36 @@ impl ClipboardPanel {
                 self.history_filters.date = date;
                 self.history_filters.query.captured_between_unix_ms = bounds;
             }
+            HistoryChoice::ToggleTag(tag_id) => {
+                if let Some(pos) = self
+                    .history_filters
+                    .query
+                    .tag_ids
+                    .iter()
+                    .position(|id| id == &tag_id)
+                {
+                    self.history_filters.query.tag_ids.remove(pos);
+                } else {
+                    self.history_filters.query.tag_ids.push(tag_id);
+                }
+            }
+            HistoryChoice::ToggleNoteOnly => {
+                self.history_filters.query.note_only = !self.history_filters.query.note_only;
+            }
+            HistoryChoice::OpenTagManager => {
+                self.open_tag_manager(window, cx);
+                return;
+            }
+            HistoryChoice::SelectCategory(category_id) => {
+                self.dismiss_preview_for_input("history_category_changed", cx);
+                self.select_category(category_id, cx);
+                self.focus_search_input(window, cx);
+                return;
+            }
+            HistoryChoice::CreateCustomCategory => {
+                self.begin_category_editor(None, window, cx);
+                return;
+            }
             HistoryChoice::ClearFilters => self.history_filters = HistoryFilters::default(),
         }
         if previous != self.history_filters.query {
@@ -115,6 +150,15 @@ impl ClipboardPanel {
         self.focus_search_input(window, cx);
     }
 
+    pub(super) fn toggle_tag_filter(
+        &mut self,
+        tag_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.perform_history_choice(HistoryChoice::ToggleTag(tag_id), window, cx);
+    }
+
     pub(super) fn render_history_filter_button(&self, cx: &Context<Self>) -> AnyElement {
         let panel = cx.entity().downgrade();
         let session = self.session_id;
@@ -124,18 +168,41 @@ impl ClipboardPanel {
             .outline()
             .selected(self.history_filters.active())
             .dropdown_menu(move |menu, window, cx| {
-                let Ok((sources, selected, date, active)) = panel.read_with(cx, |panel, _| {
+                let Ok((
+                    sources,
+                    selected,
+                    date,
+                    active,
+                    tags,
+                    active_tag_ids,
+                    note_only,
+                    custom_categories,
+                    active_category_id,
+                )) = panel.read_with(cx, |panel, _| {
                     (
                         panel.category_source_choices(),
                         panel.history_filters.query.source_process.clone(),
                         panel.history_filters.date,
                         panel.history_filters.active(),
+                        panel.tags.clone(),
+                        panel.history_filters.query.tag_ids.clone(),
+                        panel.history_filters.query.note_only,
+                        panel
+                            .categories
+                            .iter()
+                            .filter(|c| c.kind == ClipboardCategoryKind::Custom)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        panel.active_category_id.clone(),
                     )
-                }) else {
+                })
+                else {
                     return menu;
                 };
                 let source_panel = panel.clone();
                 let date_panel = panel.clone();
+                let tag_panel = panel.clone();
+                let cat_panel = panel.clone();
                 let mut menu: PopupMenu = menu
                     .submenu("来源应用", window, cx, move |mut submenu, _, _| {
                         submenu = submenu.scrollable(true).max_h(px(176.0)).max_w(px(184.0));
@@ -153,6 +220,32 @@ impl ClipboardPanel {
                         }
                         submenu
                     })
+                    .submenu("来源分类", window, cx, move |mut submenu, _, _| {
+                        submenu = submenu.scrollable(true).max_h(px(176.0)).max_w(px(184.0));
+                        submenu = submenu.item(history_menu_item(
+                            "全部分类",
+                            active_category_id == BUILTIN_ALL_CATEGORY_ID,
+                            &cat_panel,
+                            session,
+                            HistoryChoice::SelectCategory(BUILTIN_ALL_CATEGORY_ID.into()),
+                        ));
+                        for category in &custom_categories {
+                            submenu = submenu.item(history_menu_item(
+                                category.name.clone(),
+                                active_category_id == category.id,
+                                &cat_panel,
+                                session,
+                                HistoryChoice::SelectCategory(category.id.clone()),
+                            ));
+                        }
+                        submenu.separator().item(history_menu_item(
+                            "新建来源分类…",
+                            false,
+                            &cat_panel,
+                            session,
+                            HistoryChoice::CreateCustomCategory,
+                        ))
+                    })
                     .submenu("复制时间", window, cx, move |mut submenu, _, _| {
                         for option in CaptureDate::CHOICES {
                             submenu = submenu.item(history_menu_item(
@@ -164,7 +257,37 @@ impl ClipboardPanel {
                             ));
                         }
                         submenu
-                    });
+                    })
+                    .submenu("按标签", window, cx, move |mut submenu, _, _| {
+                        submenu = submenu.scrollable(true).max_h(px(176.0)).max_w(px(184.0));
+                        for tag in &tags {
+                            let checked = active_tag_ids.iter().any(|id| id == &tag.id);
+                            submenu = submenu.item(history_menu_item(
+                                format!("{} ({})", tag.name, tag.item_count),
+                                checked,
+                                &tag_panel,
+                                session,
+                                HistoryChoice::ToggleTag(tag.id.clone()),
+                            ));
+                        }
+                        if !tags.is_empty() {
+                            submenu = submenu.separator();
+                        }
+                        submenu.item(history_menu_item(
+                            "管理标签…",
+                            false,
+                            &tag_panel,
+                            session,
+                            HistoryChoice::OpenTagManager,
+                        ))
+                    })
+                    .item(history_menu_item(
+                        "仅看有备注",
+                        note_only,
+                        &panel,
+                        session,
+                        HistoryChoice::ToggleNoteOnly,
+                    ));
                 if active {
                     menu = menu.separator().item(history_menu_item(
                         "清除筛选",
@@ -182,18 +305,36 @@ impl ClipboardPanel {
     pub(super) fn render_active_history_filters(&self, cx: &Context<Self>) -> Div {
         let mut strip = div();
         if self.history_filters.active() {
-            let filters = self
-                .history_filters
-                .query
-                .source_process
-                .as_deref()
-                .into_iter()
-                .chain(
-                    (self.history_filters.date != CaptureDate::Any)
-                        .then(|| self.history_filters.date.label()),
-                )
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(kind) = self.history_filters.query.kind {
+                let kind_label = match kind {
+                    ClipboardKind::Text => "文本",
+                    ClipboardKind::Image => "图片",
+                    ClipboardKind::Files => "文件",
+                };
+                parts.push(kind_label.to_owned());
+            }
+            if self.history_filters.query.links_only {
+                parts.push("链接".into());
+            }
+            if let Some(pasted) = self.history_filters.query.pasted_state {
+                parts.push(if pasted { "已粘贴" } else { "未粘贴" }.into());
+            }
+            if let Some(source) = self.history_filters.query.source_process.as_deref() {
+                parts.push(source.to_owned());
+            }
+            if self.history_filters.date != CaptureDate::Any {
+                parts.push(self.history_filters.date.label().to_owned());
+            }
+            for tag_id in &self.history_filters.query.tag_ids {
+                if let Some(tag) = self.tags.iter().find(|t| &t.id == tag_id) {
+                    parts.push(format!("#{}", tag.name));
+                }
+            }
+            if self.history_filters.query.note_only {
+                parts.push("有备注".into());
+            }
+            let filters = parts.join(" · ");
             strip = strip
                 .debug_selector(|| "clipboard-history-active-filters".into())
                 .flex()

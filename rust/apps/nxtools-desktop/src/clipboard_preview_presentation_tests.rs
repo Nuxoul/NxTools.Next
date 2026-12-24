@@ -1086,3 +1086,72 @@ fn failed_preview_presentation_does_not_wedge_same_row_rehover(cx: &mut TestAppC
     });
     fixture.shutdown.shutdown().expect("stop fixture");
 }
+
+#[gpui_kit::test]
+fn hover_preview_survives_bridge_transit_and_late_row_leave(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let fixture = setup(cx);
+    let item = stage().item;
+    fixture.application.update(cx, |owner, cx| {
+        owner.begin_initial_preview_presentation(stage(), cx);
+    });
+    for _ in 0..4 {
+        let envelope = receive(&fixture, cx);
+        confirm(&fixture, &envelope, true, cx);
+    }
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(owner.preview.visible);
+    });
+
+    // Leaving the row starts the 300ms bridge window; crossing the 10px gap within 200ms
+    // must keep the preview visible so the pointer can enter it.
+    fixture.application.update(cx, |owner, cx| {
+        owner.schedule_preview(
+            false,
+            item.clone(),
+            Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(440.0))),
+            point(px(305.0), px(200.0)),
+            1.0,
+            cx,
+        );
+    });
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(
+            owner.preview.visible,
+            "preview must remain visible during the bridge transit grace window"
+        );
+    });
+
+    // Entering the preview cancels dismissal; even a late row-leave must not hide it.
+    fixture.application.update(cx, |owner, cx| {
+        owner.set_preview_pointer_inside(true, cx);
+        owner.preview.hovered_item_id = Some(item.id);
+        owner.schedule_preview(
+            false,
+            item,
+            Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(440.0))),
+            point(px(320.0), px(200.0)),
+            1.0,
+            cx,
+        );
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(owner.preview.visible);
+        assert!(owner.preview.pointer_inside);
+    });
+
+    // Leaving the preview itself still dismisses it after PREVIEW_LEAVE_DELAY.
+    fixture.application.update(cx, |owner, cx| {
+        owner.set_preview_pointer_inside(false, cx);
+    });
+    cx.executor().advance_clock(PREVIEW_LEAVE_DELAY);
+    cx.run_until_parked();
+    fixture.application.read_with(cx, |owner, _| {
+        assert!(!owner.preview.visible);
+    });
+    fixture.shutdown.shutdown().expect("stop fixture");
+}

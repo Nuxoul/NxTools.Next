@@ -362,6 +362,24 @@ function renderCaptureSummary(state) {
   const age = relativeCaptureAge(summary.latestCapturedAt);
   elements.captureAgeText.textContent = enabled && recentCount > 0 ? `${recentCount} 新` : (enabled ? age : "");
   elements.signalRail.dataset.signalState = connected ? (enabled ? (recentCount > 0 ? "capturing" : "ready") : "paused") : "offline";
+
+  const currentList = Array.isArray(state.currentResources) ? state.currentResources : [];
+  const videoCount = currentList.filter((item) => {
+    const kind = resourceKind(item);
+    return kind === "video" || kind === "streaming";
+  }).length;
+  const audioCount = currentList.filter((item) => resourceKind(item) === "audio").length;
+  if (elements.overviewCountAll) elements.overviewCountAll.textContent = String(currentCount);
+  if (elements.overviewCountVideo) elements.overviewCountVideo.textContent = String(videoCount);
+  if (elements.overviewCountAudio) elements.overviewCountAudio.textContent = String(audioCount);
+  if (elements.homeMediaSummaryBadge) {
+    elements.homeMediaSummaryBadge.textContent = enabled ? (recentCount > 0 ? "捕获活跃" : "监听中") : "已暂停";
+    elements.homeMediaSummaryBadge.dataset.active = String(Boolean(enabled));
+  }
+  if (elements.overviewOverlayState) {
+    const overlayOn = state.settings?.mediaOverlayEnabled !== false && state.siteControl?.enabled !== false;
+    elements.overviewOverlayState.textContent = overlayOn ? "已开启 · 支持封面预览与音频试听" : "已关闭 · 可在媒体工具中开启";
+  }
 }
 
 function renderFeatureButton(button, enabled) {
@@ -539,6 +557,7 @@ function renderConnection(status) {
   elements.statusText.removeAttribute("title");
   elements.statusDot.classList.toggle("ok", Boolean(status.ok));
   elements.statusDot.classList.toggle("bad", !status.ok);
+  if (elements.connectionPill) elements.connectionPill.dataset.connected = String(Boolean(status.ok));
   elements.homeConnectionMessage.textContent = presentation.message;
   elements.homeConnectionGuidance.textContent = presentation.guidance;
   elements.homeConnectionPanel.dataset.connected = String(Boolean(status.ok));

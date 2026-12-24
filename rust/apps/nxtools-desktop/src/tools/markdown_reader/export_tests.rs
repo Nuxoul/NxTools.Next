@@ -30,9 +30,7 @@ fn markdown_reader_large_gfm_table_exports_linearly_with_alignments_and_xss_safe
         "# 大表格导出\n\n```markdown\n| Not | Table |\n| --- | --- |\n| raw | code |\n```\n\n| Key | Value | Notes |\n| :--- | :---: | ---: |\n",
     );
     for row in 0..800 {
-        src.push_str(&format!(
-            "| row-{row} | **val-{row}** | note \\| {row} |\n"
-        ));
+        src.push_str(&format!("| row-{row} | **val-{row}** | note \\| {row} |\n"));
     }
     src.push_str("| xss | <script>alert(1)</script> | safe |\n\n## 尾节\n");
     std::fs::write(&path, &src).expect("write large table fixture");
@@ -50,5 +48,56 @@ fn markdown_reader_large_gfm_table_exports_linearly_with_alignments_and_xss_safe
     assert!(html.contains("note | 799"));
     assert!(html.contains("<h2 id=\"尾节\">尾节</h2>"));
     assert!(!html.contains("<script>"));
-    assert!(html.contains("| Not | Table |"), "fenced table code stays inside code block");
+    assert!(
+        html.contains("| Not | Table |"),
+        "fenced table code stays inside code block"
+    );
+}
+
+#[test]
+fn offline_export_preserves_code_while_embedding_references_html_and_math() {
+    let dir = tempfile::tempdir().expect("media root");
+    let path = dir.path().join("demo.md");
+    image::RgbImage::new(6, 3)
+        .save(dir.path().join("示意 图.png"))
+        .expect("image");
+    let src = r#"![ref][r]
+
+[r]: <示意 图.png>
+
+<img src="示意%20图.png" alt="图" onerror="alert(1)">
+
+$x^2$ and $\frac{a}{b}$
+
+$$
+\sqrt{x}
+$$
+
+`$x^2$`
+
+```text
+![no](示意%20图.png)
+$$a$$
+```
+"#;
+    let html = standalone(&path, src).expect("offline media");
+    assert_eq!(html.matches("<img src=\"data:image/png;base64,").count(), 2);
+    assert!(!html.contains("onerror="));
+    assert!(html.contains("<code>$x^2$</code>"));
+    assert!(html.contains("$$a$$"));
+    assert!(!html.contains("\\frac{a}{b}"));
+    assert!(!html.contains("\\sqrt{x}"));
+}
+
+#[test]
+fn prices_and_unsupported_math_remain_literal_in_the_export() {
+    let src = r"Price: $5 $10.
+
+$$
+\unknown{x}
+$$";
+    let output = standalone(std::path::Path::new("example.md"), src).expect("export");
+    assert!(output.contains("$5 $10"));
+    assert!(output.contains(r"\unknown{x}"));
+    assert!(!output.contains("<svg"));
 }

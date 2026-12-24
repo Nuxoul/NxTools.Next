@@ -10,7 +10,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use thiserror::Error;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -30,25 +30,42 @@ use crate::{
 };
 use crate::{NetworkOperationSnapshot, NetworkPolicy, NetworkPolicyError};
 use nxtools_core::{NetworkProxyMode, NetworkSettings};
+use nxtools_network::ResolvedSiteRoute;
+use url::Url;
 
+mod content_encoding;
+mod cookie_jar;
+mod family_fallback;
 pub(crate) mod segmented;
 mod web_page;
 pub(crate) use web_page::probe_returns_unexpected_web_page;
 
 const PROBE_RANGE: &str = "bytes=0-0";
 const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for a single probe request (headers only). The 30 s transfer
-/// stall timeout is far too long for an interactive dialog.
-const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECTS: usize = 20;
+pub(crate) const RESUME_OVERLAP_VERIFY_BYTES: u64 = 4096;
+/// Deadline for a single probe request (headers only). Covers slow overseas/proxied
+/// hosts plus one 403/412 browser-header fallback retry without stalling indefinitely.
+const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A usable response may briefly collect complementary headers, never wait a full stalled request.
 const PROBE_COMPANION_GRACE: Duration = Duration::from_millis(350);
-const BROWSER_FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BROWSER_FALLBACK_USER_AGENT: &str = nxtools_core::DEFAULT_DOWNLOAD_USER_AGENT;
 
 fn request_has_header(request: &DownloadRequest, name: &str) -> bool {
     request
         .headers
         .iter()
         .any(|header| header.name.eq_ignore_ascii_case(name))
+}
+
+fn request_uses_legacy_default_agent(request: &DownloadRequest) -> bool {
+    request.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("user-agent")
+            && header
+                .value
+                .trim()
+                .eq_ignore_ascii_case(nxtools_core::LEGACY_DOWNLOAD_USER_AGENT)
+    })
 }
 
 fn should_retry_with_browser_headers(request: &DownloadRequest, status: StatusCode) -> bool {
@@ -58,15 +75,8 @@ fn should_retry_with_browser_headers(request: &DownloadRequest, status: StatusCo
     ) {
         return false;
     }
-    if request_has_header(request, "sec-fetch-mode")
-        && request_has_header(request, "sec-fetch-dest")
-    {
-        return false;
-    }
-    status == StatusCode::PRECONDITION_FAILED
-        || request.referrer.is_some()
-        || request.source_page.is_some()
-        || !request_has_header(request, "user-agent")
+    !(request_has_header(request, "sec-fetch-mode")
+        && request_has_header(request, "sec-fetch-dest"))
 }
 
 fn infer_sec_fetch_site(target_url: &str, referrer: Option<&str>) -> &'static str {
@@ -139,7 +149,7 @@ fn apply_browser_fallback_headers(
         parsed.set_fragment(None);
         builder = builder.header(REFERER, parsed.as_str());
     }
-    if !request_has_header(request, "user-agent") {
+    if !request_has_header(request, "user-agent") || request_uses_legacy_default_agent(request) {
         builder = builder.header(USER_AGENT, BROWSER_FALLBACK_USER_AGENT);
     }
     if !request_has_header(request, "accept") {
@@ -160,6 +170,9 @@ fn apply_browser_fallback_headers(
             "Sec-Fetch-Site",
             infer_sec_fetch_site(target_url, fallback_referrer),
         );
+    }
+    if mode == "navigate" && !request_has_header(request, "sec-fetch-user") {
+        builder = builder.header("Sec-Fetch-User", "?1");
     }
     builder
 }
@@ -223,6 +236,32 @@ pub(crate) struct HttpConnectionScope {
     pub system_client: Option<uuid::Uuid>,
 }
 
+pub(crate) struct HttpOperationSession {
+    correlation_id: uuid::Uuid,
+    cookie_jar: std::sync::Mutex<cookie_jar::TemporaryCookieJar>,
+    preferred_family: std::sync::Mutex<Option<family_fallback::AddressFamily>>,
+}
+
+impl HttpOperationSession {
+    pub(crate) fn new(correlation_id: uuid::Uuid) -> Self {
+        Self {
+            correlation_id,
+            cookie_jar: std::sync::Mutex::new(cookie_jar::TemporaryCookieJar::default()),
+            preferred_family: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn preferred_family(&self) -> Option<family_fallback::AddressFamily> {
+        self.preferred_family.lock().ok().and_then(|guard| *guard)
+    }
+
+    fn set_preferred_family(&self, family: family_fallback::AddressFamily) {
+        if let Ok(mut guard) = self.preferred_family.lock() {
+            *guard = Some(family);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpDownloadClient {
     client: Client,
@@ -232,6 +271,9 @@ pub struct HttpDownloadClient {
     network_proxy_source: &'static str,
     certificate_policy: DownloadCertificatePolicy,
     connection_scope: HttpConnectionScope,
+    family_clients: std::sync::Arc<family_fallback::FamilyClientPool>,
+    family_observations: std::sync::Arc<family_fallback::FamilyObservation>,
+    operation_session: Option<std::sync::Arc<HttpOperationSession>>,
     #[cfg(test)]
     injected_artifact_fault: Option<InjectedArtifactFault>,
     #[cfg(test)]
@@ -294,29 +336,35 @@ impl HttpDownloadClient {
         // Keep the ordinary client fallback consistent with accepted request defaults.
         // Autoref (`.referer(true)`) must stay off: it rewrites the task's
         // explicit Referer on every redirect and would silently replace the
-        // request context the task was accepted with. Redirect bounds are
-        // enforced by the custom policy below, mirroring `Policy::limited(10)`.
+        // request context the task was accepted with. Redirects are followed
+        // manually (bounded to MAX_REDIRECTS = 20) so host-scoped cookies and
+        // cross-origin stripping remain strictly under our control.
+        let family_observations =
+            std::sync::Arc::new(family_fallback::FamilyObservation::default());
+        #[cfg(test)]
+        let inner_resolver = fixture_resolver.clone();
+        #[cfg(not(test))]
+        let inner_resolver: Option<std::sync::Arc<dyn reqwest::dns::Resolve>> = None;
+        let resolver = std::sync::Arc::new(family_fallback::FamilyAwareResolver::new(
+            inner_resolver,
+            None,
+            std::sync::Arc::clone(&family_observations),
+        ));
         let builder = Client::builder()
             .user_agent(nxtools_core::DEFAULT_DOWNLOAD_USER_AGENT)
-            // Use conventional HTTP/1.1 field names for origin/CDN compatibility.
+            // Use conventional HTTP/1.1 field names and tolerate quirky origin response headers.
             .http1_title_case_headers()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() > 10 {
-                    return attempt.error(HttpDownloadError::RedirectLimitExceeded);
-                }
-                attempt.follow()
-            }))
+            .http1_ignore_invalid_headers_in_responses(true)
+            .http1_allow_spaces_after_header_name_in_responses(true)
+            .http1_allow_obsolete_multiline_headers_in_responses(true)
+            .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .read_timeout(stall_timeout)
             .connect_timeout(stall_timeout)
             .danger_accept_invalid_certs(
                 certificate_policy == DownloadCertificatePolicy::AcceptInvalid,
-            );
-        #[cfg(test)]
-        let builder = match &fixture_resolver {
-            Some(resolver) => builder.dns_resolver(std::sync::Arc::clone(resolver)),
-            None => builder,
-        };
+            )
+            .dns_resolver(resolver);
         let client = network.build_client(builder)?;
         Ok(Self {
             client,
@@ -331,6 +379,9 @@ impl HttpDownloadClient {
                 certificate_invalid: certificate_policy == DownloadCertificatePolicy::AcceptInvalid,
                 system_client: network.uses_system_proxy().then(uuid::Uuid::new_v4),
             },
+            family_clients: std::sync::Arc::new(family_fallback::FamilyClientPool::default()),
+            family_observations,
+            operation_session: None,
             #[cfg(test)]
             injected_artifact_fault: None,
             #[cfg(test)]
@@ -392,7 +443,28 @@ impl HttpDownloadClient {
         resolver: std::sync::Arc<dyn reqwest::dns::Resolve>,
     ) -> Self {
         self.fixture_resolver = Some(resolver);
+        self.family_clients = std::sync::Arc::new(family_fallback::FamilyClientPool::default());
         self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_fresh_operation_session(mut self, correlation_id: uuid::Uuid) -> Self {
+        self.operation_session = Some(std::sync::Arc::new(HttpOperationSession::new(
+            correlation_id,
+        )));
+        self
+    }
+
+    pub(crate) fn resolve_operation_session(
+        &self,
+        correlation_id: Option<uuid::Uuid>,
+    ) -> std::sync::Arc<HttpOperationSession> {
+        match &self.operation_session {
+            Some(session) => std::sync::Arc::clone(session),
+            None => std::sync::Arc::new(HttpOperationSession::new(
+                correlation_id.unwrap_or_else(uuid::Uuid::nil),
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -404,17 +476,18 @@ impl HttpDownloadClient {
         )
     }
 
-    fn observe_response(&self, response: &Response, response_ms: u64) -> DownloadServerObservation {
+    fn observe_response(
+        &self,
+        response: &Response,
+        final_url: &Url,
+        response_ms: u64,
+    ) -> DownloadServerObservation {
         let effective_mode = self
             .network_snapshot
-            .resolve_route_for_url(response.url())
+            .resolve_route_for_url(final_url)
             .mode();
         DownloadServerObservation {
-            host: response
-                .url()
-                .host_str()
-                .expect("HTTP response host")
-                .to_owned(),
+            host: final_url.host_str().expect("HTTP response host").to_owned(),
             peer_ip: response.remote_addr().map(|peer| peer.ip()),
             route_kind: match effective_mode {
                 NetworkProxyMode::Direct => DownloadRouteKind::Direct,
@@ -443,6 +516,10 @@ impl HttpDownloadClient {
         request.validate()?;
         let probe_started = Instant::now();
         let mut timings = ProbeTimings::default();
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
 
         // Start both methods on the same immutable routed client. Once usable headers arrive,
         // collect complementary metadata for a bounded grace period (including HEAD-only names).
@@ -450,24 +527,28 @@ impl HttpDownloadClient {
         // A failed first response still waits for the other attempt before the original GET fallback.
         let head_future = async {
             let started = Instant::now();
-            let result = self.probe_attempt(Method::HEAD, request, false).await;
+            let result = self
+                .probe_attempt(Method::HEAD, request, false, &session)
+                .await;
             (result, started.elapsed().as_millis() as u64)
         };
         let ranged_future = async {
             let started = Instant::now();
-            let result = self.probe_attempt(Method::GET, request, true).await;
+            let result = self
+                .probe_attempt(Method::GET, request, true, &session)
+                .await;
             (result, started.elapsed().as_millis() as u64)
         };
         tokio::pin!(head_future, ranged_future);
         let (head_result, ranged_result) = tokio::select! {
             head = &mut head_future => {
-                let ranged = if head.0.as_ref().is_ok_and(usable_probe_response) {
+                let ranged = if head.0.as_ref().is_ok_and(|(resp, url)| usable_probe_response(resp, url)) {
                     tokio::time::timeout(PROBE_COMPANION_GRACE, &mut ranged_future).await.ok()
                 } else { Some(ranged_future.await) };
                 (Some(head), ranged)
             },
             ranged = &mut ranged_future => {
-                let head = if ranged.0.as_ref().is_ok_and(usable_probe_response) {
+                let head = if ranged.0.as_ref().is_ok_and(|(resp, url)| usable_probe_response(resp, url)) {
                     tokio::time::timeout(PROBE_COMPANION_GRACE, &mut head_future).await.ok()
                 } else { Some(head_future.await) };
                 (head, Some(ranged))
@@ -479,7 +560,7 @@ impl HttpDownloadClient {
             Some((result, elapsed_ms)) => {
                 timings.head_ms = Some(elapsed_ms);
                 match result {
-                    Ok(response) if response.status().is_success() => Some(response),
+                    Ok((response, url)) if response.status().is_success() => Some((response, url)),
                     _ => None,
                 }
             }
@@ -491,8 +572,8 @@ impl HttpDownloadClient {
             Some((result, elapsed_ms)) => {
                 timings.range_ms = Some(elapsed_ms);
                 match result {
-                    Ok(response) if response.status().is_success() => Some(response),
-                    Ok(response) => {
+                    Ok((response, url)) if response.status().is_success() => Some((response, url)),
+                    Ok((response, _)) => {
                         ranged_failure =
                             Some(HttpDownloadError::Status(response.status().as_u16()));
                         None
@@ -507,11 +588,13 @@ impl HttpDownloadClient {
         };
         let fallback = if head.is_none() && ranged.is_none() {
             let started = Instant::now();
-            let result = self.probe_attempt(Method::GET, request, false).await;
+            let result = self
+                .probe_attempt(Method::GET, request, false, &session)
+                .await;
             timings.fallback_ms = Some(started.elapsed().as_millis() as u64);
             match result {
-                Ok(response) if response.status().is_success() => Some(response),
-                Ok(response) => {
+                Ok((response, url)) if response.status().is_success() => Some((response, url)),
+                Ok((response, _)) => {
                     ranged_failure = Some(HttpDownloadError::Status(response.status().as_u16()));
                     None
                 }
@@ -527,10 +610,18 @@ impl HttpDownloadClient {
             return Err(ranged_failure
                 .unwrap_or(HttpDownloadError::Status(StatusCode::BAD_GATEWAY.as_u16())));
         }
-        let range_confirmed = ranged.as_ref().is_some_and(valid_probe_range);
-        let range_metadata = ranged.as_ref().map(ProbeMetadata::from_response);
-        let fallback_metadata = fallback.as_ref().map(ProbeMetadata::from_response);
-        let head_metadata = head.as_ref().map(ProbeMetadata::from_response);
+        let range_confirmed = ranged
+            .as_ref()
+            .is_some_and(|(response, _)| valid_probe_range(response));
+        let range_metadata = ranged
+            .as_ref()
+            .map(|(response, _)| ProbeMetadata::from_response(response));
+        let fallback_metadata = fallback
+            .as_ref()
+            .map(|(response, _)| ProbeMetadata::from_response(response));
+        let head_metadata = head
+            .as_ref()
+            .map(|(response, _)| ProbeMetadata::from_response(response));
         // When the companion Range GET exceeded the grace window (rather than returning 200 or an
         // explicit error), honor an explicit HEAD `Accept-Ranges: bytes` + non-zero Content-Length
         // instead of silently downgrading to non-resumable single-stream.
@@ -538,15 +629,15 @@ impl HttpDownloadClient {
             && head_metadata.as_ref().is_some_and(|meta| {
                 meta.advertises_ranges
                     && !meta.denies_ranges
+                    && !meta.has_content_encoding
                     && meta.content_length.is_some_and(|length| length > 0)
             });
-        let supports_ranges = range_confirmed || head_advertises_ranges;
         let metadata = [head_metadata, range_metadata, fallback_metadata]
             .into_iter()
             .flatten()
             .reduce(ProbeMetadata::merge)
             .expect("probe metadata");
-        let response = ranged
+        let (response, probed_url) = ranged
             .as_ref()
             .or(fallback.as_ref())
             .or(head.as_ref())
@@ -559,22 +650,32 @@ impl HttpDownloadClient {
             timings.head_ms
         }
         .expect("selected response timing");
-        let mut server_observation = self.observe_response(response, response_ms);
-        let probed_url = response.url().clone();
+        let mut server_observation = self.observe_response(response, probed_url, response_ms);
+        let probed_url = probed_url.clone();
         let manifest_started = Instant::now();
         let (final_url, media) = if is_hls_candidate(&probed_url, metadata.content_type.as_deref())
         {
-            let (manifest_url, hls, observation) = self.probe_hls_manifest(request).await?;
+            let (manifest_url, hls, observation) =
+                self.probe_hls_manifest(request, &session).await?;
             server_observation = observation;
             timings.manifest_ms = Some(manifest_started.elapsed().as_millis() as u64);
             (manifest_url, Some(DownloadMediaProbe::Hls(hls)))
         } else if is_dash_candidate(&probed_url, metadata.content_type.as_deref()) {
-            let (manifest_url, dash, observation) = self.probe_dash_manifest(request).await?;
+            let (manifest_url, dash, observation) =
+                self.probe_dash_manifest(request, &session).await?;
             server_observation = observation;
             timings.manifest_ms = Some(manifest_started.elapsed().as_millis() as u64);
             (manifest_url, Some(DownloadMediaProbe::Dash(dash)))
         } else {
             (probed_url, None)
+        };
+
+        let has_content_encoding = metadata.has_content_encoding;
+        let supports_ranges = !has_content_encoding && (range_confirmed || head_advertises_ranges);
+        let total_bytes = if has_content_encoding {
+            None
+        } else {
+            metadata.total_bytes(supports_ranges)
         };
 
         let probe = DownloadProbe {
@@ -583,7 +684,7 @@ impl HttpDownloadClient {
                 metadata.content_disposition.as_deref(),
                 &final_url,
             )),
-            total_bytes: metadata.total_bytes(supports_ranges),
+            total_bytes,
             supports_ranges,
             content_type: metadata.content_type,
             validator: ResourceValidator {
@@ -610,10 +711,14 @@ impl HttpDownloadClient {
     async fn probe_dash_manifest(
         &self,
         request: &DownloadRequest,
+        session: &HttpOperationSession,
     ) -> Result<(url::Url, crate::DashProbe, DownloadServerObservation), HttpDownloadError> {
         let started = Instant::now();
-        let mut response = self.send(Method::GET, request, false).await?;
-        let observation = self.observe_response(&response, started.elapsed().as_millis() as u64);
+        let (mut response, final_url) = self
+            .send_with_session(Method::GET, request, false, session)
+            .await?;
+        let observation =
+            self.observe_response(&response, &final_url, started.elapsed().as_millis() as u64);
         if !response.status().is_success() {
             return Err(HttpDownloadError::Status(response.status().as_u16()));
         }
@@ -623,7 +728,6 @@ impl HttpDownloadClient {
         {
             return Err(HttpDownloadError::DashManifestTooLarge);
         }
-        let final_url = response.url().clone();
         if final_url.as_str().len() > MAX_DASH_URL_BYTES {
             return Err(HttpDownloadError::DashMetadataTooLarge);
         }
@@ -658,9 +762,16 @@ impl HttpDownloadClient {
         manifest_request.source_url = manifest_url.to_owned();
         manifest_request.media = None;
         manifest_request.validate()?;
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
         let started = Instant::now();
-        let mut response = self.send(Method::GET, &manifest_request, false).await?;
-        let observation = self.observe_response(&response, started.elapsed().as_millis() as u64);
+        let (mut response, final_url) = self
+            .send_with_session(Method::GET, &manifest_request, false, &session)
+            .await?;
+        let observation =
+            self.observe_response(&response, &final_url, started.elapsed().as_millis() as u64);
         if !response.status().is_success() {
             return Err(HttpDownloadError::Status(response.status().as_u16()));
         }
@@ -670,7 +781,6 @@ impl HttpDownloadClient {
         {
             return Err(HttpDownloadError::DashManifestTooLarge);
         }
-        let final_url = response.url().clone();
         if final_url.as_str().len() > MAX_DASH_URL_BYTES {
             return Err(HttpDownloadError::DashMetadataTooLarge);
         }
@@ -697,10 +807,14 @@ impl HttpDownloadClient {
     async fn probe_hls_manifest(
         &self,
         request: &DownloadRequest,
+        session: &HttpOperationSession,
     ) -> Result<(url::Url, crate::HlsProbe, DownloadServerObservation), HttpDownloadError> {
         let started = Instant::now();
-        let mut response = self.send(Method::GET, request, false).await?;
-        let observation = self.observe_response(&response, started.elapsed().as_millis() as u64);
+        let (mut response, final_url) = self
+            .send_with_session(Method::GET, request, false, session)
+            .await?;
+        let observation =
+            self.observe_response(&response, &final_url, started.elapsed().as_millis() as u64);
         if !response.status().is_success() {
             return Err(HttpDownloadError::Status(response.status().as_u16()));
         }
@@ -710,7 +824,6 @@ impl HttpDownloadClient {
         {
             return Err(HttpDownloadError::HlsManifestTooLarge);
         }
-        let final_url = response.url().clone();
         if final_url.as_str().len() > MAX_HLS_VARIANT_URL_BYTES {
             return Err(HttpDownloadError::HlsMetadataTooLarge);
         }
@@ -743,9 +856,16 @@ impl HttpDownloadClient {
         playlist_request.source_url = playlist_url.to_owned();
         playlist_request.media = None;
         playlist_request.validate()?;
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
         let started = Instant::now();
-        let mut response = self.send(Method::GET, &playlist_request, false).await?;
-        let observation = self.observe_response(&response, started.elapsed().as_millis() as u64);
+        let (mut response, final_url) = self
+            .send_with_session(Method::GET, &playlist_request, false, &session)
+            .await?;
+        let observation =
+            self.observe_response(&response, &final_url, started.elapsed().as_millis() as u64);
         if !response.status().is_success() {
             return Err(HttpDownloadError::Status(response.status().as_u16()));
         }
@@ -755,7 +875,6 @@ impl HttpDownloadClient {
         {
             return Err(HttpDownloadError::HlsManifestTooLarge);
         }
-        let final_url = response.url().clone();
         if final_url.as_str().len() > MAX_HLS_VARIANT_URL_BYTES {
             return Err(HttpDownloadError::HlsMetadataTooLarge);
         }
@@ -826,6 +945,10 @@ impl HttpDownloadClient {
             TransferDirective::Cancel => return Ok(HlsSegmentDownloadOutcome::Cancelled),
         }
         let _active_transfer = control.statistics.worker();
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
         let mut response = {
             let response_request = async {
                 match byte_range {
@@ -834,17 +957,22 @@ impl HttpDownloadClient {
                             .offset
                             .checked_add(range.length.saturating_sub(1))
                             .ok_or(HttpDownloadError::LengthOverflow)?;
-                        self.send_range(
+                        self.send_range_with_session(
                             &resource_request,
                             resource_url,
                             range.offset,
                             end_byte,
                             &ResourceValidator::default(),
                             false,
+                            &session,
                         )
                         .await
+                        .map(|(resp, _)| resp)
                     }
-                    None => self.send(Method::GET, &resource_request, false).await,
+                    None => self
+                        .send_with_session(Method::GET, &resource_request, false, &session)
+                        .await
+                        .map(|(resp, _)| resp),
                 }
             };
             tokio::pin!(response_request);
@@ -1000,7 +1128,7 @@ impl HttpDownloadClient {
             remove_file_if_exists(staging_path).await?;
             return Err(HttpDownloadError::EmptyHlsSegment);
         }
-        sync_output(&mut output).await?;
+        sync_buffered_file_output(&mut output).await?;
         Ok(HlsSegmentDownloadOutcome::Completed { downloaded_bytes })
     }
 
@@ -1020,9 +1148,13 @@ impl HttpDownloadClient {
             TransferDirective::Pause => return Ok(HlsKeyFetchOutcome::Paused),
             TransferDirective::Cancel => return Ok(HlsKeyFetchOutcome::Cancelled),
         }
-        let response_request = self.send(Method::GET, &key_request, false);
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
+        let response_request = self.send_with_session(Method::GET, &key_request, false, &session);
         tokio::pin!(response_request);
-        let mut response = tokio::select! {
+        let (mut response, _) = tokio::select! {
             biased;
             changed = directives.changed() => {
                 let _ = changed;
@@ -1232,7 +1364,7 @@ impl HttpDownloadClient {
         match prepared_directive {
             TransferDirective::Running => {}
             TransferDirective::Pause => {
-                sync_output(&mut output).await?;
+                sync_file_output(&mut output).await?;
                 return Ok(PreparedDownloadOutcome::Paused {
                     temporary_path,
                     downloaded_bytes: 0,
@@ -1247,9 +1379,10 @@ impl HttpDownloadClient {
             }
         }
         let _active_transfer = control.statistics.worker();
-        let response_request = self.send(Method::GET, request, false);
+        let session = self.resolve_operation_session(Some(*task_id.as_uuid()));
+        let response_request = self.send_with_session(Method::GET, request, false, &session);
         tokio::pin!(response_request);
-        let mut response = tokio::select! {
+        let (mut response, _) = tokio::select! {
             biased;
             changed = directives.changed() => {
                 let _ = changed;
@@ -1257,7 +1390,7 @@ impl HttpDownloadClient {
                 match directive {
                     TransferDirective::Running => response_request.await?,
                     TransferDirective::Pause => {
-                        sync_output(&mut output).await?;
+                        sync_file_output(&mut output).await?;
                         return Ok(PreparedDownloadOutcome::Paused {
                             temporary_path,
                             downloaded_bytes: 0,
@@ -1283,15 +1416,41 @@ impl HttpDownloadClient {
             return Err(HttpDownloadError::Status(response.status().as_u16()));
         }
         // This GET starts at zero; its representation may differ from the earlier probe.
-        let expected_bytes = response.content_length();
-        let mut content_guard = web_page::ContentGuard::new(request, probe, &response, true)?;
+        let encoding_chain = content_encoding::parse_encoding_chain(response.headers())?;
+        let is_compressed = !encoding_chain.is_empty();
+        let encoding_label = content_encoding::format_encoding_chain(&encoding_chain);
+        let expected_wire_bytes = response.content_length();
+        let reported_total_bytes = if is_compressed {
+            None
+        } else {
+            expected_wire_bytes
+        };
+        let mut decoder = content_encoding::BodyDecoder::new(&encoding_chain)?;
+        let mut content_guard = web_page::ContentGuard::new(request, probe, &response, true)
+            .inspect_err(|error| {
+                if matches!(error, HttpDownloadError::UnexpectedWebPage) {
+                    warn!(
+                        event = "download.guard.rejected_truncated_or_error",
+                        correlation_id = %session.correlation_id,
+                        ?task_id,
+                        reason = "unexpected_content_type",
+                        "rejected non-binary error payload before body read"
+                    );
+                }
+            })?;
+        let mut wire_bytes_received = 0_u64;
         let mut downloaded_bytes = 0_u64;
+        let mut scratch = if is_compressed {
+            vec![0_u8; content_encoding::DECODE_SCRATCH_BYTES]
+        } else {
+            Vec::new()
+        };
         loop {
             let directive = *directives.borrow();
             match directive {
                 TransferDirective::Running => {}
                 TransferDirective::Pause => {
-                    sync_output(&mut output).await?;
+                    sync_file_output(&mut output).await?;
                     return Ok(PreparedDownloadOutcome::Paused {
                         temporary_path,
                         downloaded_bytes,
@@ -1320,61 +1479,266 @@ impl HttpDownloadClient {
                     let chunk = chunk.map_err(|error| self.client_error(error))?;
                     let ended = chunk.is_none();
                     let bytes = chunk.as_deref().unwrap_or_default();
-                    let (prefix, consumed) = content_guard.accept(bytes, ended)?;
-                    for chunk in [prefix.as_slice(), &bytes[consumed..]] {
-                    if chunk.is_empty() { continue; }
-                    let bandwidth = control.acquire_bandwidth(chunk.len() as u64);
-                    tokio::pin!(bandwidth);
-                    tokio::select! {
-                            biased;
-                            changed = directives.changed() => {
-                                let _ = changed;
+                    let wire_len = u64::try_from(bytes.len())
+                        .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                    wire_bytes_received = wire_bytes_received
+                        .checked_add(wire_len)
+                        .ok_or(HttpDownloadError::LengthOverflow)?;
+
+                    if !is_compressed {
+                        let (prefix, consumed) =
+                            content_guard.accept(bytes, ended).inspect_err(|error| {
+                                if matches!(error, HttpDownloadError::UnexpectedWebPage) {
+                                    warn!(
+                                        event = "download.guard.rejected_truncated_or_error",
+                                        correlation_id = %session.correlation_id,
+                                        ?task_id,
+                                        reason = "unexpected_error_payload_prefix",
+                                        "rejected tiny error or web page payload"
+                                    );
+                                }
+                            })?;
+                        for piece in [prefix.as_slice(), &bytes[consumed..]] {
+                            if piece.is_empty() { continue; }
+                            let bandwidth = control.acquire_bandwidth(piece.len() as u64);
+                            tokio::pin!(bandwidth);
+                            tokio::select! {
+                                biased;
+                                changed = directives.changed() => {
+                                    let _ = changed;
+                                    let directive = *directives.borrow();
+                                    match directive {
+                                        TransferDirective::Running => bandwidth.await,
+                                        TransferDirective::Pause => {
+                                            sync_file_output(&mut output).await?;
+                                            return Ok(PreparedDownloadOutcome::Paused {
+                                                temporary_path,
+                                                downloaded_bytes,
+                                            });
+                                        }
+                                        TransferDirective::Cancel => {
+                                            drop(output);
+                                            remove_file_if_exists(&temporary_path).await?;
+                                            return Ok(PreparedDownloadOutcome::Cancelled {
+                                                downloaded_bytes,
+                                            });
+                                        }
+                                    }
+                                }
+                                () = &mut bandwidth => {}
+                            }
+                            output.write_all(piece).await?;
+                            control.statistics.add_bytes(piece.len() as u64);
+                            downloaded_bytes = downloaded_bytes
+                                .checked_add(piece.len() as u64)
+                                .ok_or(HttpDownloadError::LengthOverflow)?;
+                            on_progress(DownloadTransferProgress {
+                                downloaded_bytes,
+                                total_bytes: reported_total_bytes,
+                            });
+                        }
+                        if ended { break; }
+                    } else {
+                        if wire_len > 0 {
+                            let bandwidth = control.acquire_bandwidth(wire_len);
+                            tokio::pin!(bandwidth);
+                            tokio::select! {
+                                biased;
+                                changed = directives.changed() => {
+                                    let _ = changed;
+                                    let directive = *directives.borrow();
+                                    match directive {
+                                        TransferDirective::Running => bandwidth.await,
+                                        TransferDirective::Pause => {
+                                            sync_file_output(&mut output).await?;
+                                            return Ok(PreparedDownloadOutcome::Paused {
+                                                temporary_path,
+                                                downloaded_bytes,
+                                            });
+                                        }
+                                        TransferDirective::Cancel => {
+                                            drop(output);
+                                            remove_file_if_exists(&temporary_path).await?;
+                                            return Ok(PreparedDownloadOutcome::Cancelled {
+                                                downloaded_bytes,
+                                            });
+                                        }
+                                    }
+                                }
+                                () = &mut bandwidth => {}
+                            }
+                            control.statistics.add_bytes(wire_len);
+
+                            decoder.reset_chunk();
+                            loop {
                                 let directive = *directives.borrow();
                                 match directive {
-                                TransferDirective::Running => bandwidth.await,
-                                TransferDirective::Pause => {
-                                    sync_output(&mut output).await?;
-                                    return Ok(PreparedDownloadOutcome::Paused {
-                                        temporary_path,
-                                        downloaded_bytes,
-                                    });
+                                    TransferDirective::Running => {}
+                                    TransferDirective::Pause => {
+                                        sync_file_output(&mut output).await?;
+                                        return Ok(PreparedDownloadOutcome::Paused {
+                                            temporary_path,
+                                            downloaded_bytes,
+                                        });
+                                    }
+                                    TransferDirective::Cancel => {
+                                        drop(output);
+                                        remove_file_if_exists(&temporary_path).await?;
+                                        return Ok(PreparedDownloadOutcome::Cancelled {
+                                            downloaded_bytes,
+                                        });
+                                    }
                                 }
-                                TransferDirective::Cancel => {
-                                    drop(output);
-                                    remove_file_if_exists(&temporary_path).await?;
-                                    return Ok(PreparedDownloadOutcome::Cancelled {
-                                        downloaded_bytes,
-                                    });
+                                let (produced, more) = decoder.decode_step(bytes, &mut scratch)?;
+                                if produced > 0 {
+                                    let decoded = &scratch[..produced];
+                                    let (prefix, consumed) = content_guard
+                                        .accept(decoded, false)
+                                        .inspect_err(|error| {
+                                            if matches!(error, HttpDownloadError::UnexpectedWebPage) {
+                                                warn!(
+                                                    event = "download.guard.rejected_truncated_or_error",
+                                                    correlation_id = %session.correlation_id,
+                                                    ?task_id,
+                                                    reason = "unexpected_error_payload_prefix",
+                                                    "rejected tiny error or web page payload"
+                                                );
+                                            }
+                                        })?;
+                                    for piece in [prefix.as_slice(), &decoded[consumed..]] {
+                                        if piece.is_empty() { continue; }
+                                        output.write_all(piece).await?;
+                                        let piece_len = u64::try_from(piece.len())
+                                            .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                                        downloaded_bytes = downloaded_bytes
+                                            .checked_add(piece_len)
+                                            .ok_or(HttpDownloadError::LengthOverflow)?;
+                                        on_progress(DownloadTransferProgress {
+                                            downloaded_bytes,
+                                            total_bytes: None,
+                                        });
+                                    }
+                                }
+                                if !more {
+                                    break;
                                 }
                             }
                         }
-                        () = &mut bandwidth => {}
+                        if ended {
+                            if let Some(expected_wire) = expected_wire_bytes
+                                && wire_bytes_received != expected_wire
+                            {
+                                return Err(HttpDownloadError::LengthMismatch {
+                                    expected_bytes: expected_wire,
+                                    downloaded_bytes: wire_bytes_received,
+                                });
+                            }
+                            loop {
+                                let (produced, done) = decoder.finish_step(&mut scratch)?;
+                                if produced > 0 || done {
+                                    let decoded = &scratch[..produced];
+                                    let (prefix, consumed) = content_guard
+                                        .accept(decoded, done)
+                                        .inspect_err(|error| {
+                                            if matches!(error, HttpDownloadError::UnexpectedWebPage) {
+                                                warn!(
+                                                    event = "download.guard.rejected_truncated_or_error",
+                                                    correlation_id = %session.correlation_id,
+                                                    ?task_id,
+                                                    reason = "unexpected_error_payload_prefix",
+                                                    "rejected tiny error or web page payload"
+                                                );
+                                            }
+                                        })?;
+                                    for piece in [prefix.as_slice(), &decoded[consumed..]] {
+                                        if piece.is_empty() { continue; }
+                                        output.write_all(piece).await?;
+                                        let piece_len = u64::try_from(piece.len())
+                                            .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                                        downloaded_bytes = downloaded_bytes
+                                            .checked_add(piece_len)
+                                            .ok_or(HttpDownloadError::LengthOverflow)?;
+                                        on_progress(DownloadTransferProgress {
+                                            downloaded_bytes,
+                                            total_bytes: None,
+                                        });
+                                    }
+                                }
+                                if done {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                     }
-                    output.write_all(chunk).await?;
-                    control.statistics.add_bytes(chunk.len() as u64);
-                    downloaded_bytes = downloaded_bytes
-                        .checked_add(chunk.len() as u64)
-                        .ok_or(HttpDownloadError::LengthOverflow)?;
-                    on_progress(DownloadTransferProgress {
-                        downloaded_bytes,
-                        total_bytes: expected_bytes,
-                    });
-                    }
-                    if ended { break; }
                 }
             }
         }
 
-        if let Some(expected_bytes) = expected_bytes
-            && downloaded_bytes != expected_bytes
+        if let Some(expected_wire) = expected_wire_bytes
+            && wire_bytes_received != expected_wire
         {
             return Err(HttpDownloadError::LengthMismatch {
-                expected_bytes,
-                downloaded_bytes,
+                expected_bytes: expected_wire,
+                downloaded_bytes: wire_bytes_received,
             });
         }
+        if downloaded_bytes == 0 && probe.total_bytes.is_some_and(|n| n > 0) {
+            warn!(
+                event = "download.guard.rejected_truncated_or_error",
+                correlation_id = %session.correlation_id,
+                ?task_id,
+                reason = "empty_response_against_nonempty_probe",
+                expected_bytes = probe.total_bytes,
+                downloaded_bytes,
+                "response ended with zero bytes while probe reported non-zero total_bytes"
+            );
+            return Err(HttpDownloadError::ShortBody);
+        }
+        if expected_wire_bytes.is_none() && !is_compressed {
+            if let Some(probe_total) = probe.total_bytes
+                && downloaded_bytes != probe_total
+            {
+                warn!(
+                    event = "download.guard.rejected_truncated_or_error",
+                    correlation_id = %session.correlation_id,
+                    ?task_id,
+                    reason = "probe_length_mismatch",
+                    expected_bytes = probe_total,
+                    downloaded_bytes,
+                    "unknown-length stream ended with unexpected byte count"
+                );
+                return Err(HttpDownloadError::LengthMismatch {
+                    expected_bytes: probe_total,
+                    downloaded_bytes,
+                });
+            }
+            if downloaded_bytes == 0 && probe.total_bytes.is_none_or(|n| n > 0) {
+                warn!(
+                    event = "download.guard.rejected_truncated_or_error",
+                    correlation_id = %session.correlation_id,
+                    ?task_id,
+                    reason = "empty_unknown_length_stream",
+                    downloaded_bytes,
+                    "unknown-length stream ended with zero bytes"
+                );
+                return Err(HttpDownloadError::ShortBody);
+            }
+        }
 
-        sync_output(&mut output).await?;
+        if is_compressed {
+            info!(
+                event = "download.http.content_encoding_decoded",
+                correlation_id = %session.correlation_id,
+                ?task_id,
+                encoding = %encoding_label,
+                wire_bytes = wire_bytes_received,
+                decoded_bytes = downloaded_bytes,
+                "decoded compressed download stream"
+            );
+        }
+
+        sync_file_output(&mut output).await?;
         drop(output);
         Ok(PreparedDownloadOutcome::Ready(PreparedDownload {
             temporary_path,
@@ -1393,11 +1757,46 @@ impl HttpDownloadClient {
         &self,
         prepared: PreparedDownload,
     ) -> Result<(), HttpDownloadError> {
-        tokio::task::spawn_blocking(move || {
-            move_final_no_replace(&prepared.temporary_path, &prepared.final_path)
-        })
-        .await
-        .map_err(|error| HttpDownloadError::Io(std::io::Error::other(error)))?
+        const RETRY_DELAYS: [Duration; 4] = [
+            Duration::from_millis(100),
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_millis(1000),
+        ];
+        let correlation_id = self.resolve_operation_session(None).correlation_id;
+        let started = Instant::now();
+        let mut attempt = 0_usize;
+        loop {
+            let temporary_path = prepared.temporary_path.clone();
+            let final_path = prepared.final_path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                move_final_no_replace(&temporary_path, &final_path)
+            })
+            .await
+            .map_err(|error| HttpDownloadError::Io(std::io::Error::other(error)))?;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(HttpDownloadError::Io(error))
+                    if is_file_in_use_error(&error) && attempt < RETRY_DELAYS.len() =>
+                {
+                    let delay = RETRY_DELAYS[attempt];
+                    attempt += 1;
+                    let native_error_code = error.raw_os_error().unwrap_or_default();
+                    warn!(
+                        event = "download.commit.retry_in_use",
+                        %correlation_id,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        native_error_code,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        final_path = %prepared.final_path.display(),
+                        "final publish hit file-in-use lock; retrying commit"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(crate) fn artifact_paths(
@@ -1427,10 +1826,11 @@ impl HttpDownloadClient {
         method: Method,
         request: &DownloadRequest,
         range_probe: bool,
-    ) -> Result<Response, HttpDownloadError> {
+        session: &HttpOperationSession,
+    ) -> Result<(Response, Url), HttpDownloadError> {
         match tokio::time::timeout(
             PROBE_ATTEMPT_TIMEOUT,
-            self.send(method, request, range_probe),
+            self.send_with_session(method, request, range_probe, session),
         )
         .await
         {
@@ -1441,105 +1841,125 @@ impl HttpDownloadClient {
         }
     }
 
-    async fn send_once(
-        &self,
-        method: Method,
-        request: &DownloadRequest,
-        range_probe: bool,
-        browser_fallback: bool,
-    ) -> Result<Response, HttpDownloadError> {
-        #[cfg(test)]
-        let fixture_started = Instant::now();
-        let mut builder = self.client.request(method, &request.source_url);
-        for header in &request.headers {
-            let name = HeaderName::from_bytes(header.name.as_bytes())
-                .map_err(|_| HttpDownloadError::InvalidHeaderName(header.name.clone()))?;
-            let value = HeaderValue::from_str(&header.value)
-                .map_err(|_| HttpDownloadError::InvalidHeaderValue(header.name.clone()))?;
-            builder = builder.header(name, value);
-        }
-        if let Some(cookie) = request.cookie.as_deref() {
-            builder = builder.header(COOKIE, cookie);
-        }
-        if let Some(referrer) = request.referrer.as_deref() {
-            builder = builder.header(REFERER, referrer);
-        }
-        if browser_fallback {
-            builder = apply_browser_fallback_headers(builder, request, &request.source_url);
-        }
-        if range_probe {
-            builder = builder.header(RANGE, PROBE_RANGE);
-        }
-        let response = builder
-            .send()
-            .await
-            .map_err(|error| self.client_error(error))?;
-        #[cfg(test)]
-        if let Some(observer) = &self.fixture_address_observer {
-            observer.record(&response, fixture_started.elapsed());
-        }
-        Ok(response)
+    fn is_direct_domain_route(&self, url: &Url) -> bool {
+        self.network_snapshot.resolve_route_for_url(url) == ResolvedSiteRoute::Direct
+            && matches!(url.host(), Some(url::Host::Domain(_)))
     }
 
-    async fn send(
+    fn observed_first_family(&self, url: &Url) -> Option<family_fallback::AddressFamily> {
+        let host = url.host_str()?;
+        self.family_observations
+            .get(host)
+            .and_then(|record| record.first_family)
+    }
+
+    fn host_has_family(&self, url: &Url, family: family_fallback::AddressFamily) -> bool {
+        url.host_str()
+            .and_then(|host| self.family_observations.get(host))
+            .is_some_and(|record| record.has_family(family))
+    }
+
+    fn client_for_family(
         &self,
-        method: Method,
-        request: &DownloadRequest,
-        range_probe: bool,
-    ) -> Result<Response, HttpDownloadError> {
-        let response = self
-            .send_once(method.clone(), request, range_probe, false)
-            .await?;
-        let status = response.status();
-        if !should_retry_with_browser_headers(request, status) {
-            return Ok(response);
+        family: family_fallback::AddressFamily,
+    ) -> Result<Client, HttpDownloadError> {
+        if let Some(existing) = self.family_clients.get(family) {
+            return Ok(existing);
         }
-        drop(response);
-        let retry = self.send_once(method, request, range_probe, true).await?;
-        info!(
-            event = "download.http.browser_header_fallback",
-            initial_status = status.as_u16(),
-            retry_status = retry.status().as_u16(),
-            succeeded = retry.status().is_success(),
-            ranged = range_probe,
-            "retried refused download request with browser-style headers"
-        );
-        Ok(retry)
+        #[cfg(test)]
+        let inner_resolver = self.fixture_resolver.clone();
+        #[cfg(not(test))]
+        let inner_resolver: Option<std::sync::Arc<dyn reqwest::dns::Resolve>> = None;
+        let resolver = std::sync::Arc::new(family_fallback::FamilyAwareResolver::new(
+            inner_resolver,
+            Some(family),
+            std::sync::Arc::clone(&self.family_observations),
+        ));
+        let client = Client::builder()
+            .user_agent(nxtools_core::DEFAULT_DOWNLOAD_USER_AGENT)
+            .http1_title_case_headers()
+            .http1_ignore_invalid_headers_in_responses(true)
+            .http1_allow_spaces_after_header_name_in_responses(true)
+            .http1_allow_obsolete_multiline_headers_in_responses(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .read_timeout(self.stall_timeout)
+            .connect_timeout(self.stall_timeout)
+            .danger_accept_invalid_certs(
+                self.certificate_policy == DownloadCertificatePolicy::AcceptInvalid,
+            )
+            .no_proxy()
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .dns_resolver(resolver)
+            .build()
+            .map_err(NetworkPolicyError::Client)?;
+        self.family_clients.set(family, client.clone());
+        Ok(client)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_range_once(
+    async fn send_single_hop(
         &self,
+        client: &Client,
+        method: Method,
         request: &DownloadRequest,
-        final_url: &str,
-        start_byte: u64,
-        end_byte: u64,
-        validator: &ResourceValidator,
-        use_if_range: bool,
+        target_url: &Url,
+        cookie_header: Option<&str>,
+        strip_cross_origin_auth: bool,
+        auth_mode: &TransferAuthMode<'_>,
         browser_fallback: bool,
     ) -> Result<Response, HttpDownloadError> {
-        let mut builder = self.client.get(final_url);
+        let mut builder = client.request(method, target_url.as_str());
         for header in &request.headers {
+            if header.name.eq_ignore_ascii_case("cookie") {
+                continue;
+            }
+            if strip_cross_origin_auth
+                && (header.name.eq_ignore_ascii_case("authorization")
+                    || header.name.eq_ignore_ascii_case("proxy-authorization"))
+            {
+                continue;
+            }
             let name = HeaderName::from_bytes(header.name.as_bytes())
                 .map_err(|_| HttpDownloadError::InvalidHeaderName(header.name.clone()))?;
             let value = HeaderValue::from_str(&header.value)
                 .map_err(|_| HttpDownloadError::InvalidHeaderValue(header.name.clone()))?;
             builder = builder.header(name, value);
         }
-        if let Some(cookie) = request.cookie.as_deref() {
+        if let Some(cookie) = cookie_header {
             builder = builder.header(COOKIE, cookie);
         }
         if let Some(referrer) = request.referrer.as_deref() {
             builder = builder.header(REFERER, referrer);
         }
         if browser_fallback {
-            builder = apply_browser_fallback_headers(builder, request, final_url);
+            builder = apply_browser_fallback_headers(builder, request, target_url.as_str());
         }
-        builder = builder
-            .header(ACCEPT_ENCODING, "identity")
-            .header(RANGE, format!("bytes={start_byte}-{end_byte}"));
-        if use_if_range && let Some((_, if_range)) = validator.if_range() {
-            builder = builder.header(IF_RANGE, if_range);
+        match auth_mode {
+            TransferAuthMode::Simple { range_probe } => {
+                if !request_has_header(request, "accept-encoding") {
+                    builder = builder.header(ACCEPT_ENCODING, "identity");
+                }
+                if *range_probe {
+                    builder = builder.header(RANGE, PROBE_RANGE);
+                }
+            }
+            TransferAuthMode::Range {
+                start_byte,
+                end_byte,
+                validator,
+                use_if_range,
+                ..
+            } => {
+                builder = builder
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(RANGE, format!("bytes={start_byte}-{end_byte}"));
+                if *use_if_range && let Some((_, if_range)) = validator.if_range() {
+                    builder = builder.header(IF_RANGE, if_range);
+                }
+            }
         }
         builder
             .send()
@@ -1547,7 +1967,352 @@ impl HttpDownloadClient {
             .map_err(|error| self.client_error(error))
     }
 
-    async fn send_range(
+    #[allow(clippy::too_many_arguments)]
+    async fn send_hop_with_fallback(
+        &self,
+        method: Method,
+        request: &DownloadRequest,
+        target_url: &Url,
+        cookie_header: Option<&str>,
+        strip_cross_origin_auth: bool,
+        auth_mode: &TransferAuthMode<'_>,
+        session: &HttpOperationSession,
+    ) -> Result<Response, HttpDownloadError> {
+        #[cfg(test)]
+        let fixture_started = Instant::now();
+        let direct_domain = self.is_direct_domain_route(target_url);
+        let used_preferred = if direct_domain {
+            session.preferred_family()
+        } else {
+            None
+        };
+        let initial_client = match used_preferred {
+            Some(family) => self.client_for_family(family)?,
+            None => self.client.clone(),
+        };
+        let ranged_flag = !matches!(auth_mode, TransferAuthMode::Simple { range_probe: false });
+
+        let initial_result = self
+            .send_single_hop(
+                &initial_client,
+                method.clone(),
+                request,
+                target_url,
+                cookie_header,
+                strip_cross_origin_auth,
+                auth_mode,
+                false,
+            )
+            .await;
+
+        let response = match initial_result {
+            Ok(mut response) => {
+                let status = response.status();
+                if should_retry_with_browser_headers(request, status) {
+                    drop(response);
+                    let retry = self
+                        .send_single_hop(
+                            &initial_client,
+                            method.clone(),
+                            request,
+                            target_url,
+                            cookie_header,
+                            strip_cross_origin_auth,
+                            auth_mode,
+                            true,
+                        )
+                        .await?;
+                    info!(
+                        event = "download.http.browser_header_fallback",
+                        initial_status = status.as_u16(),
+                        retry_status = retry.status().as_u16(),
+                        succeeded = retry.status().is_success(),
+                        ranged = ranged_flag,
+                        "retried refused download request with browser-style headers"
+                    );
+                    response = retry;
+                }
+                let final_status = response.status();
+                if direct_domain
+                    && matches!(
+                        final_status,
+                        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+                    )
+                    && let Some(from_family) = response
+                        .remote_addr()
+                        .map(family_fallback::AddressFamily::from_socket_addr)
+                        .or(used_preferred)
+                        .or_else(|| self.observed_first_family(target_url))
+                {
+                    let to_family = from_family.opposite();
+                    if self.host_has_family(target_url, to_family) {
+                        drop(response);
+                        let fallback_started = Instant::now();
+                        let fallback_client = self.client_for_family(to_family)?;
+                        let trigger = if final_status == StatusCode::FORBIDDEN {
+                            "http_403"
+                        } else {
+                            "http_401"
+                        };
+                        match self
+                            .send_single_hop(
+                                &fallback_client,
+                                method,
+                                request,
+                                target_url,
+                                cookie_header,
+                                strip_cross_origin_auth,
+                                auth_mode,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(retry_response) => {
+                                let retry_status = retry_response.status();
+                                let succeeded =
+                                    retry_status.is_success() || retry_status.is_redirection();
+                                if succeeded {
+                                    session.set_preferred_family(to_family);
+                                }
+                                info!(
+                                    event = "download.http.ip_family_fallback",
+                                    correlation_id = %session.correlation_id,
+                                    from_family = from_family.as_str(),
+                                    to_family = to_family.as_str(),
+                                    trigger,
+                                    succeeded,
+                                    retry_status = Some(retry_status.as_u16()),
+                                    elapsed_ms = fallback_started.elapsed().as_millis(),
+                                    "direct-route IP family fallback evaluated"
+                                );
+                                response = retry_response;
+                            }
+                            Err(retry_err) => {
+                                info!(
+                                    event = "download.http.ip_family_fallback",
+                                    correlation_id = %session.correlation_id,
+                                    from_family = from_family.as_str(),
+                                    to_family = to_family.as_str(),
+                                    trigger,
+                                    succeeded = false,
+                                    retry_status = Option::<u16>::None,
+                                    elapsed_ms = fallback_started.elapsed().as_millis(),
+                                    "direct-route IP family fallback evaluated"
+                                );
+                                return Err(retry_err);
+                            }
+                        }
+                    }
+                }
+                response
+            }
+            Err(error) => {
+                if direct_domain
+                    && is_connect_phase_fallback_error(&error)
+                    && let Some(from_family) =
+                        used_preferred.or_else(|| self.observed_first_family(target_url))
+                {
+                    let to_family = from_family.opposite();
+                    if self.host_has_family(target_url, to_family) {
+                        let fallback_started = Instant::now();
+                        let fallback_client = self.client_for_family(to_family)?;
+                        match self
+                            .send_single_hop(
+                                &fallback_client,
+                                method,
+                                request,
+                                target_url,
+                                cookie_header,
+                                strip_cross_origin_auth,
+                                auth_mode,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(retry_response) => {
+                                let retry_status = retry_response.status();
+                                let succeeded =
+                                    retry_status.is_success() || retry_status.is_redirection();
+                                if succeeded {
+                                    session.set_preferred_family(to_family);
+                                }
+                                info!(
+                                    event = "download.http.ip_family_fallback",
+                                    correlation_id = %session.correlation_id,
+                                    from_family = from_family.as_str(),
+                                    to_family = to_family.as_str(),
+                                    trigger = "connect_failure",
+                                    succeeded,
+                                    retry_status = Some(retry_status.as_u16()),
+                                    elapsed_ms = fallback_started.elapsed().as_millis(),
+                                    "direct-route IP family fallback evaluated"
+                                );
+                                #[cfg(test)]
+                                if let Some(observer) = &self.fixture_address_observer {
+                                    observer.record(&retry_response, fixture_started.elapsed());
+                                }
+                                return Ok(retry_response);
+                            }
+                            Err(retry_err) => {
+                                info!(
+                                    event = "download.http.ip_family_fallback",
+                                    correlation_id = %session.correlation_id,
+                                    from_family = from_family.as_str(),
+                                    to_family = to_family.as_str(),
+                                    trigger = "connect_failure",
+                                    succeeded = false,
+                                    retry_status = Option::<u16>::None,
+                                    elapsed_ms = fallback_started.elapsed().as_millis(),
+                                    "direct-route IP family fallback evaluated"
+                                );
+                                return Err(retry_err);
+                            }
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        #[cfg(test)]
+        if let Some(observer) = &self.fixture_address_observer {
+            observer.record(&response, fixture_started.elapsed());
+        }
+        Ok(response)
+    }
+
+    async fn send_following_redirects(
+        &self,
+        method: Method,
+        request: &DownloadRequest,
+        initial_url: &str,
+        auth_mode: TransferAuthMode<'_>,
+        session: &HttpOperationSession,
+    ) -> Result<(Response, Url), HttpDownloadError> {
+        let origin_url = Url::parse(initial_url).map_err(|_| DownloadRequestError::InvalidUrl)?;
+        let static_cookie = request.cookie.as_deref().or_else(|| {
+            request
+                .headers
+                .iter()
+                .find(|header| header.name.eq_ignore_ascii_case("cookie"))
+                .map(|header| header.value.as_str())
+        });
+        let mut current_url = origin_url.clone();
+        let mut current_method = method;
+        let mut hop_count = 0_usize;
+        let mut cross_origin_stripped = false;
+
+        self.network_snapshot
+            .prewarm_system_proxy(origin_url.as_str())
+            .await;
+
+        loop {
+            let allow_static_cookie = same_origin(&origin_url, &current_url)
+                && !is_scheme_downgrade(&origin_url, &current_url);
+            if !allow_static_cookie && static_cookie.is_some() {
+                cross_origin_stripped = true;
+            }
+            let strip_cross_origin_auth =
+                should_strip_cross_origin_auth(origin_url.as_str(), current_url.as_str())
+                    || matches!(
+                        auth_mode,
+                        TransferAuthMode::Range { source_url, .. }
+                            if should_strip_cross_origin_auth(source_url, current_url.as_str())
+                    );
+            let cookie_header = {
+                let jar = session.cookie_jar.lock().map_err(|_| {
+                    HttpDownloadError::Io(std::io::Error::other("cookie jar lock poisoned"))
+                })?;
+                jar.cookie_header_for(
+                    &current_url,
+                    if allow_static_cookie {
+                        static_cookie
+                    } else {
+                        None
+                    },
+                )
+            };
+
+            let response = self
+                .send_hop_with_fallback(
+                    current_method.clone(),
+                    request,
+                    &current_url,
+                    cookie_header.as_deref(),
+                    strip_cross_origin_auth,
+                    &auth_mode,
+                    session,
+                )
+                .await?;
+
+            let jar_cookie_count = {
+                let mut jar = session.cookie_jar.lock().map_err(|_| {
+                    HttpDownloadError::Io(std::io::Error::other("cookie jar lock poisoned"))
+                })?;
+                jar.ingest_response(&current_url, response.headers());
+                jar.len()
+            };
+
+            if is_redirect_status(response.status())
+                && let Some(location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                && let Ok(next_url) = current_url.join(location.trim())
+                && matches!(next_url.scheme(), "http" | "https")
+            {
+                if hop_count >= MAX_REDIRECTS {
+                    return Err(HttpDownloadError::RedirectLimitExceeded);
+                }
+                hop_count += 1;
+                if matches!(
+                    response.status(),
+                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                ) && !matches!(current_method, Method::GET | Method::HEAD)
+                {
+                    current_method = Method::GET;
+                }
+                drop(response);
+                current_url = next_url;
+                self.network_snapshot
+                    .prewarm_system_proxy(current_url.as_str())
+                    .await;
+                continue;
+            }
+
+            if hop_count > 0 {
+                tracing::debug!(
+                    event = "download.http.redirect_cookie_jar",
+                    correlation_id = %session.correlation_id,
+                    hop_count,
+                    jar_cookie_count,
+                    cross_origin_stripped,
+                    "processed HTTP redirect chain"
+                );
+            }
+            return Ok((response, current_url));
+        }
+    }
+
+    async fn send_with_session(
+        &self,
+        method: Method,
+        request: &DownloadRequest,
+        range_probe: bool,
+        session: &HttpOperationSession,
+    ) -> Result<(Response, Url), HttpDownloadError> {
+        self.send_following_redirects(
+            method,
+            request,
+            &request.source_url,
+            TransferAuthMode::Simple { range_probe },
+            session,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_range_with_session(
         &self,
         request: &DownloadRequest,
         final_url: &str,
@@ -1555,43 +2320,22 @@ impl HttpDownloadClient {
         end_byte: u64,
         validator: &ResourceValidator,
         use_if_range: bool,
-    ) -> Result<Response, HttpDownloadError> {
-        let response = self
-            .send_range_once(
-                request,
-                final_url,
+        session: &HttpOperationSession,
+    ) -> Result<(Response, Url), HttpDownloadError> {
+        self.send_following_redirects(
+            Method::GET,
+            request,
+            final_url,
+            TransferAuthMode::Range {
+                source_url: &request.source_url,
                 start_byte,
                 end_byte,
                 validator,
                 use_if_range,
-                false,
-            )
-            .await?;
-        let status = response.status();
-        if !should_retry_with_browser_headers(request, status) {
-            return Ok(response);
-        }
-        drop(response);
-        let retry = self
-            .send_range_once(
-                request,
-                final_url,
-                start_byte,
-                end_byte,
-                validator,
-                use_if_range,
-                true,
-            )
-            .await?;
-        info!(
-            event = "download.http.browser_header_fallback",
-            initial_status = status.as_u16(),
-            retry_status = retry.status().as_u16(),
-            succeeded = retry.status().is_success(),
-            ranged = true,
-            "retried refused range request with browser-style headers"
-        );
-        Ok(retry)
+            },
+            session,
+        )
+        .await
     }
 
     pub(crate) fn stall_timeout_duration(&self) -> Duration {
@@ -1611,16 +2355,46 @@ impl HttpDownloadClient {
         expected_total: u64,
         validator: &ResourceValidator,
     ) -> Result<Response, HttpDownloadError> {
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
         let use_if_range = validator.if_range().is_some();
-        let response = tokio::time::timeout(
+        self.send_validated_range_stream_with_options(
+            request,
+            final_url,
+            start_byte,
+            end_byte,
+            expected_total,
+            validator,
+            use_if_range,
+            &session,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_validated_range_stream_with_options(
+        &self,
+        request: &DownloadRequest,
+        final_url: &str,
+        start_byte: u64,
+        end_byte: u64,
+        expected_total: u64,
+        validator: &ResourceValidator,
+        use_if_range: bool,
+        session: &HttpOperationSession,
+    ) -> Result<Response, HttpDownloadError> {
+        let (response, _) = tokio::time::timeout(
             self.stall_timeout,
-            self.send_range(
+            self.send_range_with_session(
                 request,
                 final_url,
                 start_byte,
                 end_byte,
                 validator,
                 use_if_range,
+                session,
             ),
         )
         .await
@@ -1647,18 +2421,50 @@ impl HttpDownloadClient {
         expected_total: u64,
         validator: &ResourceValidator,
     ) -> Result<Vec<u8>, HttpDownloadError> {
+        let session = self.resolve_operation_session(None);
+        self.network_snapshot
+            .prewarm_system_proxy(&request.source_url)
+            .await;
+        let use_if_range = validator.if_range().is_some();
+        self.fetch_validated_range_bytes_with_options(
+            request,
+            final_url,
+            start_byte,
+            end_byte,
+            expected_total,
+            validator,
+            use_if_range,
+            &session,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn fetch_validated_range_bytes_with_options(
+        &self,
+        request: &DownloadRequest,
+        final_url: &str,
+        start_byte: u64,
+        end_byte: u64,
+        expected_total: u64,
+        validator: &ResourceValidator,
+        use_if_range: bool,
+        session: &HttpOperationSession,
+    ) -> Result<Vec<u8>, HttpDownloadError> {
         let expected_len = end_byte
             .checked_sub(start_byte)
             .and_then(|diff| diff.checked_add(1))
             .ok_or(HttpDownloadError::LengthOverflow)?;
         let mut response = self
-            .send_validated_range_stream(
+            .send_validated_range_stream_with_options(
                 request,
                 final_url,
                 start_byte,
                 end_byte,
                 expected_total,
                 validator,
+                use_if_range,
+                session,
             )
             .await?;
         let mut buffer =
@@ -1743,8 +2549,16 @@ pub(crate) enum HlsKeyFetchOutcome {
     Cancelled,
 }
 
-async fn sync_output(output: &mut (impl AsyncWrite + Unpin)) -> Result<(), std::io::Error> {
-    output.flush().await
+async fn sync_file_output(output: &mut tokio::fs::File) -> Result<(), std::io::Error> {
+    output.flush().await?;
+    output.sync_data().await
+}
+
+async fn sync_buffered_file_output(
+    output: &mut tokio::io::BufWriter<tokio::fs::File>,
+) -> Result<(), std::io::Error> {
+    output.flush().await?;
+    output.get_ref().sync_data().await
 }
 
 async fn remove_file_if_exists(path: &PathBuf) -> Result<(), std::io::Error> {
@@ -1998,6 +2812,7 @@ pub(crate) enum InjectedArtifactFault {
     PermissionDenied,
     DiskFull,
     FileInUse,
+    StorageDisconnected,
 }
 
 #[cfg(test)]
@@ -2007,6 +2822,10 @@ impl InjectedArtifactFault {
             Self::PermissionDenied => std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             Self::DiskFull => std::io::Error::from_raw_os_error(112),
             Self::FileInUse => std::io::Error::from_raw_os_error(32),
+            #[cfg(windows)]
+            Self::StorageDisconnected => std::io::Error::from_raw_os_error(55),
+            #[cfg(not(windows))]
+            Self::StorageDisconnected => std::io::Error::from_raw_os_error(19),
         }
     }
 }
@@ -2123,15 +2942,54 @@ pub struct ProbeTimings {
     pub range_companion_skipped: bool,
 }
 
-fn usable_probe_response(response: &Response) -> bool {
+enum TransferAuthMode<'a> {
+    Simple {
+        range_probe: bool,
+    },
+    Range {
+        source_url: &'a str,
+        start_byte: u64,
+        end_byte: u64,
+        validator: &'a ResourceValidator,
+        use_if_range: bool,
+    },
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn is_scheme_downgrade(origin: &Url, target: &Url) -> bool {
+    origin.scheme().eq_ignore_ascii_case("https") && target.scheme().eq_ignore_ascii_case("http")
+}
+
+fn is_connect_phase_fallback_error(error: &HttpDownloadError) -> bool {
+    matches!(error, HttpDownloadError::Stalled { .. })
+        || matches!(error, HttpDownloadError::Client(inner) if inner.is_connect())
+}
+
+fn usable_probe_response(response: &Response, url: &Url) -> bool {
     if !response.status().is_success() {
         return false;
     }
     let content_type = header_string(response.headers().get(CONTENT_TYPE));
     valid_probe_range(response)
         || header_u64(response.headers().get(CONTENT_LENGTH)).is_some()
-        || is_hls_candidate(response.url(), content_type.as_deref())
-        || is_dash_candidate(response.url(), content_type.as_deref())
+        || is_hls_candidate(url, content_type.as_deref())
+        || is_dash_candidate(url, content_type.as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -2144,6 +3002,7 @@ struct ProbeMetadata {
     last_modified: Option<String>,
     advertises_ranges: bool,
     denies_ranges: bool,
+    has_content_encoding: bool,
 }
 
 impl ProbeMetadata {
@@ -2162,6 +3021,10 @@ impl ProbeMetadata {
                 }
             }
         }
+        let has_content_encoding = match content_encoding::parse_encoding_chain(headers) {
+            Ok(chain) => !chain.is_empty(),
+            Err(_) => true,
+        };
         Self {
             content_length: header_u64(headers.get(CONTENT_LENGTH)),
             content_range_total: headers
@@ -2174,6 +3037,7 @@ impl ProbeMetadata {
             last_modified: header_string(headers.get(LAST_MODIFIED)),
             advertises_ranges: advertises_ranges && !denies_ranges,
             denies_ranges,
+            has_content_encoding,
         }
     }
 
@@ -2189,6 +3053,7 @@ impl ProbeMetadata {
             advertises_ranges: !denies_ranges
                 && (self.advertises_ranges || fallback.advertises_ranges),
             denies_ranges,
+            has_content_encoding: self.has_content_encoding || fallback.has_content_encoding,
         }
     }
 
@@ -2551,8 +3416,8 @@ mod tests {
                 Some("attachment; filename=\"say \\\"hi\\\".txt\""),
                 FALLBACK_URL
             ),
-            "fallback-from-url.bin",
-            "a quote is not a valid Windows file-name character"
+            "say _hi_.txt",
+            "escaped quotes are unescaped and sanitized to underscores for Windows"
         );
         assert_eq!(
             name_for(
@@ -2602,6 +3467,134 @@ mod tests {
                 "{header} must be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_connect_failure_switches_to_opposite_family_and_latches_session() {
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener};
+        use std::sync::Arc;
+
+        struct DualStackFixtureResolver {
+            addrs: Vec<SocketAddr>,
+        }
+        impl Resolve for DualStackFixtureResolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                let addrs = self.addrs.clone();
+                Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+            }
+        }
+
+        // Bind only IPv4 on a free port; IPv6 (::1 on same port) will fail TCP connect.
+        let v4_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind v4");
+        let port = v4_listener.local_addr().expect("v4 addr").port();
+        if TcpListener::bind(("::1", port)).is_ok() {
+            // Confirm ::1 wasn't already bound; dropping it immediately leaves ::1 closed!
+        }
+        v4_listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_ref.load(std::sync::atomic::Ordering::Acquire) {
+                match v4_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0_u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nV4_OK_123",
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut settings = NetworkSettings::default();
+        settings.proxy.mode = NetworkProxyMode::Direct;
+        let policy = NetworkPolicy::new(settings).expect("direct policy");
+        let resolver: Arc<dyn Resolve> = Arc::new(DualStackFixtureResolver {
+            addrs: vec![
+                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+                SocketAddr::from(([127, 0, 0, 1], port)),
+            ],
+        });
+        let client = HttpDownloadClient::build_for_snapshot(
+            Duration::from_secs(2),
+            &policy.snapshot().expect("snapshot"),
+            DownloadCertificatePolicy::Strict,
+            Some(resolver),
+        )
+        .expect("client")
+        .with_fresh_operation_session(uuid::Uuid::new_v4());
+
+        // Pre-latch V6 on the session so the initial connect targets closed ::1 and triggers fallback.
+        client
+            .operation_session
+            .as_ref()
+            .expect("session")
+            .set_preferred_family(family_fallback::AddressFamily::V6);
+
+        let dir = tempfile::tempdir().expect("dir");
+        let request = DownloadRequest {
+            source_url: format!("http://dual.connect.test:{port}/file.bin"),
+            save_directory: dir.path().to_path_buf(),
+            save_directory_explicit: true,
+            file_name: Some("file.bin".into()),
+            headers: Vec::new(),
+            cookie: None,
+            referrer: None,
+            source_page: None,
+            certificate_policy: Default::default(),
+            route_override: Default::default(),
+            connection_limit: Some(1),
+            speed_limit_bytes_per_second: None,
+            expected_total_bytes: None,
+            scheduled_at_unix_ms: None,
+            adaptive_segment_policy: None,
+            media: None,
+            category_id: None,
+            category_name: None,
+            duplicate_strategy: Default::default(),
+        };
+        let probe = client
+            .probe(&request)
+            .await
+            .expect("probe falls back to V4");
+        assert_eq!(
+            client
+                .operation_session
+                .as_ref()
+                .expect("session")
+                .preferred_family(),
+            Some(family_fallback::AddressFamily::V4)
+        );
+        let outcome = client
+            .download(
+                &request,
+                &probe,
+                DownloadTaskId::new(),
+                &DownloadTransferControl::new(),
+                |_| {},
+            )
+            .await
+            .expect("download succeeds via latched V4");
+        assert!(matches!(
+            outcome,
+            DownloadTransferOutcome::Completed {
+                downloaded_bytes: 9,
+                ..
+            }
+        ));
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
     }
 }
 
@@ -2696,6 +3689,12 @@ fn validate_segment_response(
             status: response.status().as_u16(),
         });
     }
+    let encoding_chain = content_encoding::parse_encoding_chain(response.headers())?;
+    if !encoding_chain.is_empty() {
+        return Err(HttpDownloadError::UnsupportedContentEncoding(
+            content_encoding::format_encoding_chain(&encoding_chain),
+        ));
+    }
     let raw_content_range = response
         .headers()
         .get(CONTENT_RANGE)
@@ -2771,10 +3770,21 @@ fn duration_millis(duration: Duration) -> u64 {
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let value = value.strip_prefix("bytes ")?;
-    let (range, total) = value.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+    let trimmed = value.trim();
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = trimmed[5..].trim_start();
+    if rest.len() == trimmed[5..].len() {
+        return None;
+    }
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.trim().split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
 }
 
 fn content_range_total(value: &str) -> Option<u64> {
@@ -2782,23 +3792,74 @@ fn content_range_total(value: &str) -> Option<u64> {
 }
 
 fn header_u64(value: Option<&HeaderValue>) -> Option<u64> {
-    value?.to_str().ok()?.parse().ok()
+    value?.to_str().ok()?.trim().parse().ok()
 }
 
 fn header_string(value: Option<&HeaderValue>) -> Option<String> {
-    value?.to_str().ok().map(ToOwned::to_owned)
+    let value = value?;
+    value.to_str().ok().map(ToOwned::to_owned).or_else(|| {
+        std::str::from_utf8(value.as_bytes())
+            .ok()
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn sanitize_windows_file_name(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip path prefixes (e.g. "../foo.zip" or "dir/foo.zip") and reject traversal.
+    if trimmed == "." || trimmed == ".." || trimmed.contains(['/', '\\']) {
+        return None;
+    }
+    if is_safe_windows_file_name(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim().trim_end_matches(['.', ' ']).to_owned();
+    is_safe_windows_file_name(&sanitized).then_some(sanitized)
+}
+
+fn should_strip_cross_origin_auth(source_url: &str, final_url: &str) -> bool {
+    let (Ok(src), Ok(dst)) = (url::Url::parse(source_url), url::Url::parse(final_url)) else {
+        return false;
+    };
+    let same_origin = src.scheme() == dst.scheme()
+        && src.host_str() == dst.host_str()
+        && src.port_or_known_default() == dst.port_or_known_default();
+    if same_origin {
+        return false;
+    }
+    dst.query_pairs().any(|(key, _)| {
+        key.eq_ignore_ascii_case("x-amz-signature")
+            || key.eq_ignore_ascii_case("x-amz-credential")
+            || key.eq_ignore_ascii_case("x-goog-signature")
+            || key.eq_ignore_ascii_case("ossaccesskeyid")
+            || key.eq_ignore_ascii_case("signature")
+            || key.eq_ignore_ascii_case("sig")
+    })
 }
 
 fn resolve_file_name(content_disposition: Option<&str>, final_url: &reqwest::Url) -> String {
     let candidate = content_disposition
         .and_then(content_disposition_file_name)
-        .filter(|name| is_safe_windows_file_name(name))
+        .and_then(|name| sanitize_windows_file_name(&name))
         .or_else(|| {
             final_url
                 .path_segments()?
                 .next_back()
                 .and_then(percent_decode_utf8)
-                .filter(|name| is_safe_windows_file_name(name))
+                .and_then(|name| sanitize_windows_file_name(&name))
         });
     candidate.unwrap_or_else(|| "download.bin".to_owned())
 }
@@ -2934,8 +3995,12 @@ pub enum HttpDownloadError {
     Client(#[from] reqwest::Error),
     #[error(transparent)]
     NetworkPolicy(#[from] NetworkPolicyError),
-    #[error("download followed more than 10 redirects")]
+    #[error("download followed more than 20 redirects")]
     RedirectLimitExceeded,
+    #[error("unsupported HTTP Content-Encoding: {0}")]
+    UnsupportedContentEncoding(String),
+    #[error("failed to decode HTTP Content-Encoding stream ({0})")]
+    ContentDecodingFailed(String),
     #[error("HTTP probe returned status {0}")]
     Status(u16),
     #[error("服务器繁忙（HTTP {status}）")]
@@ -3128,7 +4193,9 @@ impl HttpDownloadError {
                 matches!(*status, 408 | 425 | 429 | 500..=599)
             }
             Self::LengthMismatch { .. } | Self::ResourceValidatorMismatch { .. } => true,
-            Self::RedirectLimitExceeded => false,
+            Self::RedirectLimitExceeded
+            | Self::UnsupportedContentEncoding(_)
+            | Self::ContentDecodingFailed(_) => false,
             Self::InvalidHlsKeyLength { .. }
             | Self::InvalidHlsCiphertextLength { .. }
             | Self::InvalidHlsPadding => true,
@@ -3172,6 +4239,8 @@ impl HttpDownloadError {
             Self::Client(_) => "client",
             Self::NetworkPolicy(_) => "network_policy",
             Self::RedirectLimitExceeded => "redirect_limit",
+            Self::UnsupportedContentEncoding(_) => "unsupported_content_encoding",
+            Self::ContentDecodingFailed(_) => "content_decoding_failed",
             Self::Status(_) => "status",
             Self::Throttled { .. } => "throttled",
             Self::ShortBody => "short_body",
@@ -3236,6 +4305,9 @@ fn storage_io_kind(error: &std::io::Error) -> &'static str {
     if is_file_in_use_error(error) {
         return "file_in_use";
     }
+    if is_storage_disconnected_error(error) {
+        return "storage_disconnected";
+    }
     "io"
 }
 
@@ -3258,6 +4330,32 @@ pub(crate) fn is_file_in_use_error(error: &std::io::Error) -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+pub(crate) fn is_storage_disconnected_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::NotConnected {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_READY (21), ERROR_GEN_FAILURE (31), ERROR_WRONG_DISK (34),
+        // ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55), ERROR_UNEXP_NET_ERR (59),
+        // ERROR_NETNAME_DELETED (64), ERROR_NETWORK_ACCESS_DENIED (65),
+        // ERROR_BAD_NET_NAME (67), ERROR_VOLUME_DISMOUNTED (306),
+        // ERROR_MEDIA_CHANGED (1110), ERROR_NO_MEDIA_IN_DRIVE (1112),
+        // ERROR_IO_DEVICE (1117), ERROR_DEVICE_REMOVED (1617),
+        // ERROR_NOT_CONNECTED (2250).
+        matches!(
+            error.raw_os_error(),
+            Some(
+                21 | 31 | 34 | 53 | 55 | 59 | 64 | 65 | 67 | 306 | 1110 | 1112 | 1117 | 1617 | 2250
+            )
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(error.raw_os_error(), Some(5 | 6 | 19 | 107 | 116))
     }
 }
 

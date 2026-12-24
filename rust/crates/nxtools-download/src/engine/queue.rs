@@ -517,8 +517,7 @@ impl DownloadEngine {
             tasks
                 .values()
                 .filter(|state| {
-                    queue_task_ids.contains(&state.task.id())
-                        && is_active_download_status(state.task.status())
+                    queue_task_ids.contains(&state.task.id()) && state.occupies_concurrency_slot()
                 })
                 .count()
         };
@@ -541,15 +540,88 @@ impl DownloadEngine {
                         .map(crate::DownloadSegment::downloaded_bytes)
                         .sum()
                 });
+            let space_check = {
+                let tasks = self.inner.lock_tasks()?;
+                tasks.get(&task_id).and_then(|state| {
+                    if state.task.status() != DownloadStatus::Waiting
+                        || state.waiting_for_space_bytes.is_none()
+                    {
+                        return None;
+                    }
+                    let total_bytes = state
+                        .transfer
+                        .probe
+                        .as_ref()
+                        .and_then(|probe| probe.total_bytes)
+                        .or(state.task.request().expected_total_bytes)?;
+                    Some((
+                        state.task.request().save_directory.clone(),
+                        state.transfer.temporary_path.clone(),
+                        state
+                            .transfer
+                            .probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.supports_ranges),
+                        total_bytes,
+                    ))
+                })
+            };
+            if let Some((save_directory, temporary_path, supports_ranges, total_bytes)) =
+                space_check
+                && let Some(volume) = self.inner.capacity_probe.volume_capacity(&save_directory)
+            {
+                let durable = restored_segment_bytes.unwrap_or(0);
+                let preallocated_full = supports_ranges
+                    && total_bytes > 0
+                    && temporary_path.as_deref().is_some_and(|path| {
+                        std::fs::metadata(path).is_ok_and(|metadata| {
+                            metadata.len() == total_bytes
+                                && crate::artifact::artifact_allocation(path)
+                                    == crate::ArtifactAllocation::Normal
+                        })
+                    });
+                if let Ok(crate::capacity::VolumeSpaceDecision::WaitingForSpace {
+                    shortfall_bytes,
+                    ..
+                }) = self.inner.volume_space.assess_candidate(
+                    task_id,
+                    &volume.volume_key,
+                    volume.available_bytes,
+                    total_bytes,
+                    durable,
+                    preallocated_full,
+                ) {
+                    let changed = {
+                        let mut tasks = self.inner.lock_tasks()?;
+                        if let Some(state) = tasks.get_mut(&task_id)
+                            && state.waiting_for_space_bytes != Some(shortfall_bytes)
+                        {
+                            state.waiting_for_space_bytes = Some(shortfall_bytes);
+                            Some(state.task.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(task) = changed {
+                        self.inner.emit(DownloadEvent::TaskChanged {
+                            task: Box::new(task),
+                        });
+                    }
+                    continue;
+                }
+            }
             let changed_task = {
                 let mut tasks = self.inner.lock_tasks()?;
                 let Some(state) = tasks.get_mut(&task_id) else {
                     continue;
                 };
+                let resuming_space_waiter =
+                    state.task.status() == DownloadStatus::Waiting && state.control.is_none();
                 if !matches!(
                     state.task.status(),
                     DownloadStatus::Created | DownloadStatus::Paused | DownloadStatus::Failed
-                ) {
+                ) && !resuming_space_waiter
+                {
                     continue;
                 }
                 let mut committed = state.clone();
@@ -557,12 +629,15 @@ impl DownloadEngine {
                 if committed.task.completion_attempt() == 0 {
                     committed.task.set_completion_attempt(1);
                 }
-                let next = if committed.task.status() == DownloadStatus::Created {
-                    DownloadStatus::Probing
-                } else {
-                    DownloadStatus::Waiting
-                };
-                committed.task.transition_to(next, now_unix_ms())?;
+                if !resuming_space_waiter {
+                    let next = if committed.task.status() == DownloadStatus::Created {
+                        DownloadStatus::Probing
+                    } else {
+                        DownloadStatus::Waiting
+                    };
+                    committed.task.transition_to(next, now_unix_ms())?;
+                }
+                committed.waiting_for_space_bytes = None;
                 if committed.transfer.prepared_size_bytes.is_none() {
                     committed.transfer.downloaded_bytes = restored_segment_bytes.unwrap_or(0);
                 }
@@ -609,6 +684,43 @@ impl DownloadEngine {
             "eligible download tasks admitted from queue"
         );
         Ok(())
+    }
+
+    pub(super) fn schedule_queues_with_space_waiters(
+        &self,
+        skip_queue_id: &str,
+        correlation_id: uuid::Uuid,
+    ) {
+        let waiter_ids: Vec<DownloadTaskId> = match self.inner.lock_tasks() {
+            Ok(tasks) => tasks
+                .values()
+                .filter(|state| state.waiting_for_space_bytes.is_some())
+                .map(|state| state.task.id())
+                .collect(),
+            Err(_) => return,
+        };
+        if waiter_ids.is_empty() {
+            return;
+        }
+        let mut queue_ids = HashSet::new();
+        for task_id in waiter_ids {
+            if let Ok(queue_id) = self.inner.store.queue_id_for_task(task_id)
+                && queue_id != skip_queue_id
+            {
+                queue_ids.insert(queue_id);
+            }
+        }
+        for queue_id in queue_ids {
+            if let Err(error) = self.schedule_queue(&queue_id, correlation_id) {
+                warn!(
+                    event = "download.queue.space_refill_failed",
+                    %correlation_id,
+                    queue_id,
+                    error = %error,
+                    "download queue with space-waiting tasks could not refill"
+                );
+            }
+        }
     }
 
     /// Releases delayed submissions whose absolute schedule has elapsed.

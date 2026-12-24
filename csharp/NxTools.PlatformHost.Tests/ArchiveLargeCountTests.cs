@@ -31,13 +31,14 @@ internal static class ArchiveLargeCountTests
     }
     private static ProtocolEnvelope Wire(ArchiveJobCommand command) => ProtocolEnvelope.Create("platform_command", new { command = "archive_job", data = command }, command.OperationId);
     private static async Task<(ArchiveJobTerminal Terminal, byte[] Envelope)> Extract(string root, string path, string output, CountLog log,
-        int cancelAfter = 0, bool largeCount = true, ArchiveJobLimits? limits = null)
+        int cancelAfter = 0, bool largeCount = true, ArchiveJobLimits? limits = null, Action<string>? commitProbe = null)
     {
         await using var jobs = ArchiveJobSession.ForOwnedTestPackage(root, log, largeCount: largeCount);
         var command = new ArchiveJobCommand { Version = 1, OperationId = Guid.NewGuid(), SessionId = Guid.NewGuid(), Generation = 1, Action = "start",
             Request = new() { Kind = "extract", Paths = [path], Destination = output, Limits = limits ?? new(),
                 Extract = new() { Strategy = "here", Conflict = "skip", SingleFileFolder = false, CopyMotw = false } } };
         var published = 0; var cancelAccepted = 0;
+        if (commitProbe is not null) jobs.ProbeOutputCommitForFixture(commitProbe);
         if (cancelAfter > 0) jobs.ProbeOutputCommitForFixture(stage => {
             if (stage == "native_closed" && Interlocked.Increment(ref published) == cancelAfter)
                 Interlocked.Exchange(ref cancelAccepted, jobs.Dispatch(Wire(command with { Action = "cancel", Request = null })).Success ? 1 : -1);
@@ -126,6 +127,28 @@ internal static class ArchiveLargeCountTests
             File.WriteAllBytes(Path.Combine(Environment.GetEnvironmentVariable("PI_SCRATCH_DIR")!, "archive-large-cancel-terminal.json"), result.Envelope);
         } finally { if (passed) Directory.Delete(root, true); else Console.Error.WriteLine("PRESERVED OWNED LARGE-COUNT FIXTURE " + root); }
     }
+    private static async Task CheckSerialCorruption(string root, string path)
+    {
+        var output = Directory.CreateDirectory(Path.Combine(root, "serial")).FullName;
+        var limits = new ArchiveJobLimits();
+        var events = new System.Collections.Concurrent.ConcurrentQueue<ArchiveWorkerEvent>();
+        string? failure = null;
+        using var runner = ArchiveWorkerRunner.ForProductJob(ArchiveReadHelper.OwnedPackage(root), events.Enqueue,
+            (_, frame, _) => {
+                if (frame.GetProperty("op").GetString() == "failure") failure = frame.GetProperty("error_code").GetString();
+                return Task.FromResult<string?>(null);
+            }, new CountLog());
+        Check(runner.Start(new(Guid.NewGuid(), "extract", path, 0,
+            new ArchiveAdmittedLimits(limits.MaxEntries, limits.MaxMetadataBytes, limits.MaxWorkingBytes, limits.MaxEntryBytes, limits.MaxOutputBytes),
+            OutputRoot: output, TimeoutMs: 0, ExtractOptions: new(false), JobExecution: true, JobLargeCount: true,
+            JobExtract: new() { Strategy = "here", Conflict = "skip", SingleFileFolder = false, CopyMotw = false })), "serial control admission");
+        Check(await runner.DrainAsync(900000), "serial corruption cleanup");
+        var exit = events.Single(item => item.Kind == "exited");
+        Check(failure == "CorruptArchive" && exit is { FilesCommitted: 4999, BytesCommitted: 4999, CleanupComplete: true,
+            JournalSummary.TotalRecords: 5000 } && exit.Journal!.Any(fact => fact.Published == false && fact.Cleanup == "partial_removed"),
+            "serial CRC failure must retain exactly 4999 earlier files and clean the last member");
+        Check(Directory.GetFiles(output).Length == 4999 && !File.Exists(Path.Combine(output, "item-04999.txt")), "serial publication count");
+    }
     internal static async Task CorruptionBeyondLegacyBoundary()
     {
         var root = Root(); var passed = false;
@@ -141,6 +164,7 @@ internal static class ArchiveLargeCountTests
             var extra = BitConverter.ToUInt16(archive, offset - 2);
             archive[offset + name.Length + extra] ^= 0x40;
             File.WriteAllBytes(path, archive);
+            await CheckSerialCorruption(root, path);
             var output = Path.Combine(root, "out"); Directory.CreateDirectory(output);
             var log = new CountLog();
             using var sampleStop = new CancellationTokenSource();
@@ -153,14 +177,33 @@ internal static class ArchiveLargeCountTests
                 }
             });
             (ArchiveJobTerminal Terminal, byte[] Envelope) result;
-            try { result = await Extract(root, path, output, log); }
+            var closed = 0;
+            try {
+                result = await Extract(root, path, output, log, commitProbe: stage => {
+                    if (stage == "native_closed") Interlocked.Increment(ref closed);
+                });
+            }
             finally { sampleStop.Cancel(); await sample; }
             var terminal = result.Terminal;
-            Check(terminal.Outcome == "failed" && terminal.Code == "corrupt_archive" && terminal.FilesCommitted == 4999 && terminal.CleanupComplete,
+            // The last CRC failure can interrupt one unfinished member per lane (at most 32 lanes).
+            Check(terminal.FilesCommitted == (ulong)closed, "every native close survives corruption");
+            Check(terminal.Outcome == "failed" && terminal.Code == "corrupt_archive" && closed >= 5000 - 32 && closed < 5000 &&
+                terminal.BytesCommitted == terminal.FilesCommitted && terminal.CleanupComplete,
                 $"corrupt later member retains prior outputs: outcome={terminal.Outcome} code={terminal.Code} committed={terminal.FilesCommitted}");
-            Check((ulong)Directory.GetFiles(output).Length == terminal.FilesCommitted && !File.Exists(Path.Combine(output, "item-04999.txt")), "only CRC-verified members published");
+            var survivors = Directory.GetFiles(output).ToHashSet(StringComparer.Ordinal);
+            Check((ulong)survivors.Count == terminal.FilesCommitted, "terminal count matches surviving files");
+            for (var index = 0; index < 4999; index++) {
+                var file = Path.Combine(output, $"item-{index:D5}.txt");
+                if (survivors.Remove(file)) Check(File.ReadAllBytes(file) is [var value] && value == index % 251, "verified member bytes");
+            }
+            Check(survivors.Count == 0, "no corrupt member or unexpected output survived");
             Check(!Directory.EnumerateFiles(output, ".nxpart-*").Any(), "failed current partial cleaned");
-            Check(terminal.JournalSummary!.TotalRecords == 5000 && terminal.Journal!.Any(fact => fact.Published == false && fact.Cleanup == "partial_removed"), "failed member detail retained ahead of ordinary commits");
+            var summary = terminal.JournalSummary!;
+            var removed = summary.Outcomes.Where(row => row.Published == false && row.Cleanup == "partial_removed")
+                .Aggregate(0UL, (sum, row) => sum + row.Files);
+            Check(removed > 0 && summary.TotalRecords == terminal.FilesCommitted + removed && summary.TotalRecords <= 5000 &&
+                (ulong)terminal.Journal!.Count(fact => fact.Published == false && fact.Cleanup == "partial_removed") == removed,
+                "all unfinished members accounted for ahead of ordinary commits");
             File.WriteAllBytes(Path.Combine(Environment.GetEnvironmentVariable("PI_SCRATCH_DIR")!, "archive-large-corrupt-terminal.json"), result.Envelope);
             Console.WriteLine($"large_corrupt committed={terminal.FilesCommitted} elapsed_ms={terminal.ElapsedMs} host_peak_private_bytes={peakPrivate} terminal_bytes={result.Envelope.Length}");
             Console.WriteLine("large_native_metrics " + JsonSerializer.Serialize(log.TerminalMetrics));

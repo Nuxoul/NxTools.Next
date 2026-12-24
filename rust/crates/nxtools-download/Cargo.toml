@@ -10,10 +10,12 @@ test-support = []
 [dependencies]
 aes.workspace = true
 async-channel.workspace = true
+brotli = { version = "=8.0.2", default-features = false, features = ["std"] }
 cbc.workspace = true
 chrono.workspace = true
 crc32fast = "1.5.0"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
+nxtools-archive = { path = "../nxtools-archive" }
 nxtools-core = { path = "../nxtools-core" }
 nxtools-network = { path = "../nxtools-network" }
 reqwest.workspace = true
@@ -29,6 +31,7 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 zip.workspace = true
+zstd-safe = { version = "=7.2.4", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

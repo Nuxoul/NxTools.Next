@@ -221,10 +221,8 @@ fn blurred(distance: f32, sigma: f32) -> f32 {
 /// Renders and shows the shadow for a body of `width` x `height` device pixels at (`x`, `y`).
 pub fn render(
     shadow: *mut c_void,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
     margin: i32,
     radius: i32,
     scale: f32,
@@ -243,11 +241,7 @@ pub fn render(
     let key_sigma = 9.0 * scale;
     let ambient_sigma = 1.5 * scale;
     // The rim covers the region's 1-bit staircase with an antialiased contour.
-    let (rim_rgb, rim_alpha) = if dark {
-        (255.0, 0.14)
-    } else {
-        (0.0, 0.16)
-    };
+    let (rim_rgb, rim_alpha) = if dark { (255.0, 0.14) } else { (0.0, 0.16) };
     let mut pixels = vec![0u32; (total_w * total_h) as usize];
     for row in 0..total_h {
         let py = row as f32 + 0.5;
@@ -268,7 +262,8 @@ pub fn render(
             }
             let color = (rim * rim_rgb).round().clamp(0.0, 255.0) as u32;
             let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-            pixels[(row * total_w + column) as usize] = (a << 24) | (color << 16) | (color << 8) | color;
+            pixels[(row * total_w + column) as usize] =
+                (a << 24) | (color << 16) | (color << 8) | color;
         }
     }
     // SAFETY: a top-down 32-bit DIB of the exact size receives the premultiplied pixels and is

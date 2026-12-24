@@ -24,6 +24,7 @@ pub struct Theme {
     #[allow(dead_code)] // Later module actions have not all migrated disabled presentation.
     pub text_disabled: Rgba,
     pub accent: Rgba,
+    pub accent_foreground: Rgba,
     #[cfg(test)]
     pub accent_hover: Rgba,
     pub accent_soft: Rgba,
@@ -95,6 +96,7 @@ impl Theme {
             text_muted: colors.muted_foreground.to_rgb(),
             text_disabled: colors.muted_foreground.to_rgb(),
             accent: colors.primary.to_rgb(),
+            accent_foreground: colors.primary_foreground.to_rgb(),
             #[cfg(test)]
             accent_hover: colors.primary_hover.to_rgb(),
             accent_soft: colors.accent.to_rgb(),
@@ -199,6 +201,7 @@ fn set_ui_font_from_catalog(family: &str, installed: &[String], cx: &mut App) ->
     available
 }
 
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn set_theme_preference(preference: nxtools_core::ThemePreference, cx: &mut App) {
     let style = cx
         .try_global::<UiThemeState>()
@@ -209,6 +212,7 @@ pub(crate) fn set_theme_preference(preference: nxtools_core::ThemePreference, cx
 }
 
 /// Saved intent only; native material effectiveness is confirmed separately by Windows.
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn set_appearance_preferences(
     preference: nxtools_core::ThemePreference,
     material_style: nxtools_core::MaterialStyle,

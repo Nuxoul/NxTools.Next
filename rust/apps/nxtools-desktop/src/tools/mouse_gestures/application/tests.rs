@@ -464,6 +464,7 @@ fn mouse_gestures_fast_commit_before_hud_open_never_shows_overlay(cx: &mut TestA
         );
     });
     cx.run_until_parked();
+    assert!(owner.read_with(cx, |app, _| app.hud.is_none()));
     let commands = drain_commands(&endpoint);
     assert!(
         !commands.iter().any(|env| matches!(
@@ -934,4 +935,213 @@ fn mouse_gestures_destroys_hud_window_on_disable_and_recreates_lazily_on_reenabl
         assert_ne!(recreated, hud_window);
         assert!(cx.windows().contains(&recreated));
     });
+}
+
+#[gpui_kit::test]
+fn mouse_gestures_hud_hide_cancels_pending_deferred_refresh_and_coalesces_trails(
+    cx: &mut TestAppContext,
+) {
+    let (owner, _endpoint, _dir, _config_path) = fixture(cx, true);
+    let session = Uuid::new_v4();
+    let warmup = Uuid::new_v4();
+    send_hud_event(&owner, warmup, MouseGesturePhase::Started, cx);
+    send_hud_event(&owner, warmup, MouseGesturePhase::Cancelled, cx);
+    let previous = owner.read_with(cx, |app, _| {
+        app.hud
+            .as_ref()
+            .expect("warm surface")
+            .deferred_refresh_runs
+            .get()
+    });
+
+    // Started + multiple Trail updates + Committed before GPUI drains deferred closures:
+    // hide() must invalidate the queued deferred refresh so the hidden overlay is never repainted.
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session,
+                MouseGesturePhase::Started,
+                "R",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 400, y: 400 }],
+            ))),
+            cx,
+        );
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session,
+                MouseGesturePhase::Trail,
+                "R",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 440, y: 400 }],
+            ))),
+            cx,
+        );
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session,
+                MouseGesturePhase::Committed,
+                "R",
+                4242,
+                "msedge.exe",
+                Vec::new(),
+            ))),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    owner.read_with(cx, |app, _| {
+        let hud = app.hud.as_ref().expect("hud exists");
+        assert!(!hud.visible);
+        assert_eq!(
+            hud.deferred_refresh_runs.get(),
+            previous,
+            "hide() must cancel queued deferred refresh before it repaints hidden overlay"
+        );
+    });
+
+    // Multiple trail updates while active coalesce into a single deferred refresh.
+    let session2 = Uuid::new_v4();
+    owner.update(cx, |app, cx| {
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session2,
+                MouseGesturePhase::Started,
+                "D",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 400, y: 400 }],
+            ))),
+            cx,
+        );
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session2,
+                MouseGesturePhase::Trail,
+                "D",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 400, y: 440 }],
+            ))),
+            cx,
+        );
+        app.handle(
+            PlatformNotification::Event(PlatformEvent::MouseGesture(gesture_event(
+                session2,
+                MouseGesturePhase::Trail,
+                "D",
+                4242,
+                "msedge.exe",
+                vec![MouseGesturePoint { x: 400, y: 480 }],
+            ))),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    owner.read_with(cx, |app, _| {
+        let hud = app.hud.as_ref().expect("hud exists");
+        assert!(hud.visible);
+        assert_eq!(
+            hud.deferred_refresh_runs.get(),
+            previous + 1,
+            "multiple updates in one turn must coalesce into a single deferred refresh"
+        );
+    });
+}
+
+fn send_hud_event(
+    owner: &Entity<MouseGesturesApplication>,
+    session: Uuid,
+    phase: MouseGesturePhase,
+    cx: &mut TestAppContext,
+) {
+    owner.update(cx, |app, cx| {
+        let event = gesture_event(session, phase, "R", 4242, "editor.exe", vec![]);
+        app.handle_gesture_event(event, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn compact_hint_reuses_then_releases_the_idle_window(cx: &mut TestAppContext) {
+    let (owner, endpoint, _dir, _) = fixture(cx, true);
+    owner.update(cx, |app, _| {
+        app.settings.show_track = false;
+        app.settings.show_hint = true;
+    });
+    let first = Uuid::new_v4();
+    send_hud_event(&owner, first, MouseGesturePhase::Started, cx);
+    let original = owner.read_with(cx, |app, _| app.hud.as_ref().expect("hint").window);
+    assert!(drain_commands(&endpoint).iter().any(|env| matches!(&env.message,
+        Message::PlatformCommand(PlatformCommand::MouseGestures(MouseGestureCommand::PrepareOverlay(cmd)))
+            if cmd.width < 1920 && cmd.height < 1040 && cmd.width > 0 && cmd.height > 0)));
+    send_hud_event(&owner, first, MouseGesturePhase::Cancelled, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    let second = Uuid::new_v4();
+    send_hud_event(&owner, second, MouseGesturePhase::Started, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    owner.read_with(cx, |app, _| {
+        assert_eq!(app.hud.as_ref().expect("reused").window, original)
+    });
+    send_hud_event(&owner, second, MouseGesturePhase::Cancelled, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(2100));
+    cx.run_until_parked();
+    owner.read_with(cx, |app, cx| {
+        assert!(app.hud.is_none());
+        assert!(!cx.windows().contains(&original));
+    });
+}
+
+#[gpui_kit::test]
+fn overlay_receipts_and_generation_survive_window_recreation(cx: &mut TestAppContext) {
+    let (owner, endpoint, _dir, _) = fixture(cx, true);
+    let first = Uuid::new_v4();
+    send_hud_event(&owner, first, MouseGesturePhase::Started, cx);
+    send_hud_event(&owner, first, MouseGesturePhase::Cancelled, cx);
+    let commands = drain_commands(&endpoint);
+    let hide = commands.last().expect("hide command").id;
+    let failed = |command_id| PlatformNotification::CommandResult {
+        correlation_id: command_id,
+        result: nxtools_protocol::PlatformCommandResult {
+            success: false,
+            error: None,
+            native_error_code: Some(5),
+            data: None,
+        },
+    };
+    owner.update(cx, |app, cx| app.handle(failed(hide), cx));
+    cx.run_until_parked();
+    assert!(owner.read_with(cx, |app, _| app.hud.is_none()));
+    send_hud_event(&owner, Uuid::new_v4(), MouseGesturePhase::Started, cx);
+    let commands = drain_commands(&endpoint);
+    let show = commands.last().expect("recreated show");
+    assert!(matches!(&show.message,
+        Message::PlatformCommand(PlatformCommand::MouseGestures(MouseGestureCommand::PrepareOverlay(cmd)))
+            if cmd.generation > 2));
+    owner.update(cx, |app, cx| app.handle(failed(hide), cx));
+    assert!(owner.read_with(cx, |app, _| app.hud.is_some()));
+    owner.update(cx, |app, cx| app.handle(failed(show.id), cx));
+    assert!(owner.read_with(cx, |app, _| app.hud.is_none()));
+}
+
+#[gpui_kit::test]
+fn pause_and_suppressed_visuals_do_not_keep_a_surface(cx: &mut TestAppContext) {
+    let (owner, _endpoint, _dir, _) = fixture(cx, true);
+    send_hud_event(&owner, Uuid::new_v4(), MouseGesturePhase::Started, cx);
+    owner.update(cx, |app, cx| {
+        app.toggle_paused(cx);
+        assert!(app.hud.is_none());
+        app.settings.show_hint = false;
+        app.settings.show_track = false;
+        app.toggle_paused(cx);
+    });
+    send_hud_event(&owner, Uuid::new_v4(), MouseGesturePhase::Started, cx);
+    assert!(owner.read_with(cx, |app, _| app.hud.is_none()));
 }

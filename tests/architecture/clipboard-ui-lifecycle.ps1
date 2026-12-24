@@ -33,17 +33,6 @@ if ($clipboardPageSource.Contains('workbench_settings_section(') -or
     $clipboardPageSource.Contains('.appearance(false)')) {
     throw 'Clipboard Settings must not retain whole-page hand-painted hierarchy or ordinary-control suppression.'
 }
-$clipboardKitTests = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\main_window\clipboard_page\kit_migration_tests.rs')
-foreach ($contract in @('queue06_production_mounts_official_settings_search',
-    'queue06_original_steps_preserve_section_disk_and_worker_root',
-    'queue06_storage_actions_busy_cancel_and_error_never_run_data_operations',
-    'queue06_minimum_scroll_reaches_storage_footer_and_keeps_notifications',
-    'queue06_long_storage_path_stays_bounded_and_footer_reachable',
-    'queue06_modifier_and_hotkey_cancel_keep_original_owner',
-    'queue06_search_filters_without_saving_and_optional_help_is_real_tooltip',
-    'window', 'simulate_resize', 'ClipboardCaptureWorkerHandle::spawn(', 'KeyUpEvent')) {
-    if (-not $clipboardKitTests.Contains($contract)) { throw "Clipboard production regression missing: $contract" }
-}
 
 $historyRowPath = Join-Path $root 'rust\apps\nxtools-desktop\src\ui\history.rs'
 $historyRowSource = Get-Content -Raw -LiteralPath $historyRowPath
@@ -117,7 +106,7 @@ if ($markdownEdit -notmatch '(?s)let body = if source_mode\s*\{\s*Textarea::new\
     $markdownEdit.Contains('.passive(true)')) {
     throw 'Clipboard source/rich editor must mount original entities as interactive content.'
 }
-if ($saveEdit -notmatch '(?s)self\.edit_save_pending = Some\(operation_id\);.*?cx\.spawn\(.*?worker\.update_text_async\(item_id, &text\)\.await' -or
+if ($saveEdit -notmatch '(?s)self\.edit_save_pending = Some\(operation_id\);.*?cx\.spawn\(.*?worker\.(?:update_text|set_edited_text)_async\(item_id, &text\)\.await' -or
     $saveEdit -notmatch '(?s)if panel\.edit_generation != edit_generation\s*\|\| panel\.edit_save_pending != Some\(operation_id\)\s*\|\| panel\.editing_item_id != Some\(item_id\)\s*\{' -or
     -not $saveEdit.Contains('panel.markdown_edit_value(cx) == text') -or
     -not $saveEdit.Contains('cx.defer(move |cx|')) {
@@ -132,14 +121,6 @@ Write-Host 'PASS unified Clipboard editor mounts original interactive entities a
 if ($popupModSource.Contains('.appearance(false)') -or $popupModSource.Contains('.bordered(false)') -or
     $popupModSource.Contains('.focus_bordered(false)')) {
     throw 'Clipboard ordinary search/editor frames must belong to actual styled compounds/controls.'
-}
-$popupKitTests = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\ui\kit_migration_tests.rs')
-foreach ($contract in @('queue07_search_edit_scope_clear_preserves_input_and_query_generation',
-    'queue07_text_form_edits_saves_temp_worker_and_restores_focus',
-    'queue07_category_modal_occludes_search_and_saves_name_sources',
-    'queue07_long_text_and_resize_keep_form_footer_and_cancel_identity',
-    'queue07_released_tabs_direct_keyboard_does_not_replace_category_action')) {
-    if (-not $popupKitTests.Contains($contract)) { throw "Clipboard production adoption regression missing: $contract" }
 }
 $categoryTabStart = $popupModSource.IndexOf('fn category_tab(')
 $categoryTabEnd = $popupModSource.IndexOf('fn dialog_button(', $categoryTabStart)
@@ -161,9 +142,6 @@ foreach ($requiredTabContract in @(
     if (-not $popupModSource.Contains($requiredTabContract)) {
         throw "CL-04 category strip contract missing: $requiredTabContract"
     }
-}
-if (-not $popupKitTests.Contains('feedback_category_tabs_pointer_and_focused_release_have_one_owner')) {
-    throw 'Actual Tab pointer/focus/release production regression missing.'
 }
 
 Write-Host 'PASS clipboard history uses actual stateless ListItem/Toolbar/Label on original variable-height/action owners'

@@ -4,8 +4,6 @@
 extern crate gpui_kit as gpui;
 
 mod archive;
-#[cfg(test)]
-mod archive_component_spike;
 mod archive_launch;
 mod assets;
 mod clipboard;
@@ -29,6 +27,7 @@ mod network_settings;
 mod notifications;
 mod platform_events;
 mod popup_lifecycle;
+mod profiling;
 mod quick_launch;
 mod runtime;
 mod shell;
@@ -220,6 +219,7 @@ fn run(
         startup_main_window_presentation(launch_mode, initial_archive.is_some(), markdown_origin);
     let offer_integration_setup = main_show && matches!(launch_mode, DesktopLaunchMode::Normal);
     let mut runtime = DesktopRuntime::initialize(instance_wait, initial_archive, initial_markdown)?;
+    profiling::init_tracy();
     install_panic_logging();
     let platform_bridge = runtime
         .platform_bridge
@@ -287,6 +287,7 @@ fn run(
     gpui_kit::application()
         .with_assets(NxToolsAssets)
         .run(move |cx: &mut App| {
+            profiling::start_gpui_hang_monitor(cx);
             cx.set_global(migration_for_ui);
             cx.set_global(crate::completion_actions::CompletionExitCorrelation(
                 exit_correlation_for_application,
@@ -467,6 +468,7 @@ fn run(
                     Rc::clone(&platform_bridge),
                     app_config.clone(),
                     config_path.clone(),
+                    network_policy.clone(),
                     clipboard.downgrade(),
                     downloads.downgrade(),
                     quick_launch.downgrade(),

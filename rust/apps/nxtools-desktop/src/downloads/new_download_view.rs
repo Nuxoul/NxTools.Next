@@ -3,6 +3,8 @@ use crate::ui::components::popover::list_box;
 use crate::ui::components::tooltip::bounded_text_tooltip;
 use crate::ui::metrics::ordinary_rem;
 use gpui_kit::component::Selectable as _;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::ButtonGroup;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{
     InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
@@ -44,10 +46,9 @@ fn is_safe_fallback_file_name(candidate: &str) -> bool {
     {
         return false;
     }
-    if candidate
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-    {
+    if candidate.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
         return false;
     }
     let stem = candidate.split('.').next().unwrap_or(candidate);
@@ -197,6 +198,7 @@ impl NewDownloadView {
             hour: self.scheduled_hour.read(cx).selected_index(cx),
             minute: self.scheduled_minute.read(cx).selected_index(cx),
             committed_schedule: self.committed_schedule,
+            route_override: self.route_override,
             confirmed_request: self.confirmed_request.clone(),
             submission_idempotency_key: self.submission_idempotency_key,
             probe: self.probe.clone(),
@@ -375,6 +377,7 @@ pub(crate) struct FixedConfirmationDraft {
     hour: Option<IndexPath>,
     minute: Option<IndexPath>,
     committed_schedule: Option<DelayedStartSelection>,
+    route_override: nxtools_core::NetworkRouteOverride,
     confirmed_request: Option<DownloadRequest>,
     submission_idempotency_key: uuid::Uuid,
     probe: Option<DownloadProbe>,
@@ -412,6 +415,7 @@ impl FixedConfirmationDraft {
             select.set_selected_index(self.minute, window, cx)
         });
         view.committed_schedule = self.committed_schedule;
+        view.route_override = self.route_override;
         view.confirmed_request = self.confirmed_request;
         view.submission_idempotency_key = self.submission_idempotency_key;
         view.probe = self.probe;
@@ -485,6 +489,7 @@ pub(crate) struct NewDownloadView {
     pub(crate) scheduled_minute: Entity<SelectState<Vec<String>>>,
     pub(crate) schedule_popover_open: bool,
     pub(crate) committed_schedule: Option<DelayedStartSelection>,
+    pub(crate) route_override: nxtools_core::NetworkRouteOverride,
     pub(crate) default_connection_limit: u16,
     pub(crate) default_adaptive_segment_policy: nxtools_download::DownloadAdaptiveSegmentPolicy,
     pub(crate) external_request: Option<DownloadRequest>,
@@ -510,6 +515,8 @@ pub(crate) struct NewDownloadView {
     pub(crate) confirmed_gate_expired: bool,
     pub(crate) error: Option<String>,
     pub(crate) last_probe_failure: Option<String>,
+    pub(crate) multi_link_clipboard_urls: Option<Vec<String>>,
+    cached_engine: Option<DownloadEngine>,
     pub(crate) _directory_subscription: Subscription,
     _file_name_subscription: Subscription,
     pub(crate) _category_search_subscription: Subscription,
@@ -602,9 +609,11 @@ impl NewDownloadView {
         let url_subscription = cx.subscribe(&url, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) && !this.hydrating_stage {
                 this.url_edit_generation = this.url_edit_generation.wrapping_add(1);
+                let cleared_multi_link = !this.url.read(cx).value().trim().is_empty()
+                    && this.multi_link_clipboard_urls.take().is_some();
                 let cleared_failure = this.last_probe_failure.take().is_some();
                 let cleared_error = this.error.take().is_some();
-                if cleared_failure || cleared_error {
+                if cleared_failure || cleared_error || cleared_multi_link {
                     cx.notify();
                 }
             }
@@ -761,6 +770,11 @@ impl NewDownloadView {
             scheduled_minute,
             schedule_popover_open: false,
             committed_schedule: None,
+            route_override: external_request
+                .as_ref()
+                .map_or(nxtools_core::NetworkRouteOverride::FollowGlobal, |req| {
+                    req.route_override
+                }),
             default_connection_limit,
             default_adaptive_segment_policy,
             external_request,
@@ -793,6 +807,8 @@ impl NewDownloadView {
             confirmed_gate_expired: false,
             error: None,
             last_probe_failure: None,
+            multi_link_clipboard_urls: None,
+            cached_engine: None,
             _directory_subscription: directory_subscription,
             _file_name_subscription: file_name_subscription,
             _category_search_subscription: category_search_subscription,
@@ -802,6 +818,15 @@ impl NewDownloadView {
             _bounds_subscription: bounds_subscription,
         };
         view.schedule_directory_space_probe(cx);
+        let weak_view = cx.entity().downgrade();
+        let engine_app = view.application.clone();
+        cx.defer(move |cx| {
+            let engine = engine_app.read(cx).engine.clone();
+            let _ = weak_view.update(cx, |view, cx| {
+                view.cached_engine = Some(engine);
+                cx.notify();
+            });
+        });
         view
     }
 
@@ -827,10 +852,74 @@ impl NewDownloadView {
         if !self.clipboard_prefill_eligible(cx) {
             return false;
         }
+        self.multi_link_clipboard_urls = None;
         self.url
             .update(cx, |input, cx| input.set_value(url, window, cx));
         cx.notify();
         true
+    }
+
+    pub(crate) fn apply_pasted_clipboard_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.len() > clipboard_prefill::MAX_DOWNLOAD_INTAKE_BYTES {
+            self.notify_validation_failure("链接文本超过 2 MiB，请拆分后再导入。".into(), cx);
+            return;
+        }
+        let mut multi = clipboard_prefill::extract_download_urls(trimmed);
+        if multi.len() >= 2 {
+            self.offer_multi_link_clipboard(multi, window, cx);
+            return;
+        }
+        let single = multi.pop().unwrap_or_else(|| trimmed.to_owned());
+        self.multi_link_clipboard_urls = None;
+        self.url
+            .update(cx, |input, cx| input.replace_all(single, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn offer_multi_link_clipboard(
+        &mut self,
+        urls: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if urls.len() < 2 || self.controlled_handoff.is_some() || self.external_blob.is_some() {
+            return;
+        }
+        self.multi_link_clipboard_urls = Some(urls);
+        if self.probe.is_none() && self.error.is_none() {
+            let target = new_download_error_window_size(false);
+            if window.viewport_size().height < target.height {
+                self.resize_window_with_correlation(window, target, uuid::Uuid::new_v4(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_to_batch_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.controlled_handoff.is_some() || self.external_blob.is_some() || self.submitting {
+            return;
+        }
+        let Some(urls) = self.multi_link_clipboard_urls.clone() else {
+            return;
+        };
+        let application = self.application.clone();
+        let source_window = window.window_handle();
+        cx.defer(move |cx| {
+            if cx.windows().contains(&source_window)
+                && application.update(cx, |app, cx| app.open_batch_import_window(urls, cx))
+            {
+                let _ = source_window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
     }
 
     pub(super) fn request_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1019,6 +1108,7 @@ impl NewDownloadView {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(self.default_connection_limit),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -1038,8 +1128,33 @@ impl NewDownloadView {
         request.connection_limit = Some(self.default_connection_limit);
         request.adaptive_segment_policy = Some(self.default_adaptive_segment_policy);
         request.scheduled_at_unix_ms = scheduled_at_unix_ms;
+        request.route_override = self.route_override;
         request.validate().map_err(|error| error.to_string())?;
         Ok(request)
+    }
+
+    pub(crate) fn set_route_override(
+        &mut self,
+        route_override: nxtools_core::NetworkRouteOverride,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route_override == route_override {
+            return;
+        }
+        self.route_override = route_override;
+        if let Some(confirmed) = self.confirmed_request.as_mut() {
+            confirmed.route_override = route_override;
+        }
+        if self.probe.is_none() {
+            self.handoff_staged = false;
+        }
+        info!(
+            event = "download.new_dialog.route_changed",
+            route_override = ?route_override,
+            confirmed = self.probe.is_some(),
+            "new download route override updated"
+        );
+        cx.notify();
     }
 
     pub(crate) fn reset_schedule_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1129,10 +1244,10 @@ impl NewDownloadView {
         }
         if self.handoff_staged
             && self.probe.is_some()
-            && self
-                .confirmed_request
-                .as_ref()
-                .is_some_and(|request| request.source_url == self.url.read(cx).value().trim())
+            && self.confirmed_request.as_ref().is_some_and(|request| {
+                request.source_url == self.url.read(cx).value().trim()
+                    && request.route_override == self.route_override
+            })
         {
             if !self.handoff_pending {
                 self.schedule_fixed_confirmation(window, uuid::Uuid::new_v4(), cx);
@@ -2431,23 +2546,103 @@ impl Render for NewDownloadView {
                     }))
             })
         });
-        let (footer_leading_actions, footer_probe_actions) = if confirmed {
-            (
-                Some(
-                    div()
-                        .debug_selector(|| "download-new-footer-leading-actions".into())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(schedule_control)
-                        .child(footer_actions)
-                        .when_some(remote_zip_preview_button, |row, button| row.child(button))
-                        .into_any_element(),
-                ),
-                None,
-            )
-        } else {
-            (None, Some(footer_actions))
+        let (footer_leading_actions, footer_probe_actions) = {
+            let route_toggle = self.external_blob.is_none().then(|| {
+                let current_url = self.url.read(cx).value();
+                let effective_mode = match self.route_override {
+                    nxtools_core::NetworkRouteOverride::System => {
+                        nxtools_core::NetworkProxyMode::System
+                    }
+                    nxtools_core::NetworkRouteOverride::Direct => {
+                        nxtools_core::NetworkProxyMode::Direct
+                    }
+                    nxtools_core::NetworkRouteOverride::FollowGlobal => self
+                        .cached_engine
+                        .as_ref()
+                        .map_or_else(Default::default, |engine| {
+                            engine.effective_network_mode(Some(current_url.as_str()))
+                        }),
+                };
+                let is_system = effective_mode == nxtools_core::NetworkProxyMode::System;
+                let is_direct = effective_mode == nxtools_core::NetworkProxyMode::Direct;
+                let manual_global = effective_mode.is_manual();
+                let system_tooltip = if manual_global {
+                    "当前跟随全局手动代理，点击可为本次下载改走系统代理"
+                } else {
+                    "本次下载使用 Windows 系统代理进行探测与传输"
+                };
+                let direct_tooltip = if manual_global {
+                    "当前跟随全局手动代理，点击可为本次下载改为直连"
+                } else {
+                    "本次下载绕过代理，直接连接目标服务器"
+                };
+                div()
+                    .debug_selector(|| "download-new-route-control".into())
+                    .flex_none()
+                    .child(
+                        ButtonGroup::new("download-new-route-group")
+                            .outline()
+                            .small()
+                            .child(
+                                Button::new("download-new-route-system")
+                                    .debug_selector(|| "download-new-route-system".into())
+                                    .label("系统代理")
+                                    .selected(is_system)
+                                    .disabled(probing || submitting)
+                                    .tooltip(system_tooltip)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_route_override(
+                                            nxtools_core::NetworkRouteOverride::System,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("download-new-route-direct")
+                                    .debug_selector(|| "download-new-route-direct".into())
+                                    .label("直连")
+                                    .selected(is_direct)
+                                    .disabled(probing || submitting)
+                                    .tooltip(direct_tooltip)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_route_override(
+                                            nxtools_core::NetworkRouteOverride::Direct,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+            });
+            if confirmed {
+                (
+                    Some(
+                        div()
+                            .debug_selector(|| "download-new-footer-leading-actions".into())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(schedule_control)
+                            .child(footer_actions)
+                            .when_some(route_toggle, |row, toggle| row.child(toggle))
+                            .when_some(remote_zip_preview_button, |row, button| row.child(button))
+                            .into_any_element(),
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    route_toggle.map(|toggle| {
+                        div()
+                            .debug_selector(|| "download-new-footer-leading-actions".into())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(toggle)
+                            .into_any_element()
+                    }),
+                    Some(footer_actions),
+                )
+            }
         };
         let footer_submission_actions = confirmed.then(|| {
             div()
@@ -2555,11 +2750,15 @@ impl Render for NewDownloadView {
                             "下载地址",
                             new_download_url_control_layout(
                                 &self.url,
+                                cx.entity().downgrade(),
                                 false,
                                 probe.media.is_none(),
                             ),
                         )),
                 )
+                .when_some(self.multi_link_clipboard_urls.as_ref(), |body, urls| {
+                    body.child(new_download_multi_link_alert(urls.len(), cx))
+                })
                 .child(
                     div()
                         .debug_selector(|| "download-new-confirmed-form".into())
@@ -2676,8 +2875,18 @@ impl Render for NewDownloadView {
                 .gap_0()
                 .child(new_download_compact_url_control(
                     &self.url,
+                    cx.entity().downgrade(),
                     self.handoff_pending,
                 ))
+                .when_some(self.multi_link_clipboard_urls.as_ref(), |body, urls| {
+                    body.child(
+                        div()
+                            .pt_1()
+                            .flex_none()
+                            .w_full()
+                            .child(new_download_multi_link_alert(urls.len(), cx)),
+                    )
+                })
                 .when(probing || compact_error, |body| {
                     body.child(
                         div()
@@ -2720,11 +2929,6 @@ impl Render for NewDownloadView {
                                     .min_w_0()
                                     .flex_1()
                                     .when(!compact_error, |text| text.truncate())
-                                    .map(|text| {
-                                        #[cfg(test)]
-                                        let text = text.child(rem_tests::type_probe("guidance"));
-                                        text
-                                    })
                                     .text_size(ordinary_rem(TEXT_BODY))
                                     .line_height(ordinary_rem(LINE_HEIGHT_BODY))
                                     .text_color(if compact_error {
@@ -2924,11 +3128,6 @@ pub(crate) fn new_download_probe_inspector(
                         .line_height(measure(LINE_HEIGHT_BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.success)
-                        .map(|text| {
-                            #[cfg(test)]
-                            let text = text.child(rem_tests::type_probe("status"));
-                            text
-                        })
                         .child(status),
                 ),
         )
@@ -2943,12 +3142,7 @@ pub(crate) fn new_download_probe_inspector(
                 .line_height(measure(LINE_HEIGHT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text)
-                .child(size_label)
-                .map(|text| {
-                    #[cfg(test)]
-                    let text = text.child(rem_tests::type_probe("size"));
-                    text
-                }),
+                .child(size_label),
         )
         .child(
             div()
@@ -2964,12 +3158,7 @@ pub(crate) fn new_download_probe_inspector(
                 } else {
                     theme.text_muted
                 })
-                .child(capability)
-                .map(|text| {
-                    #[cfg(test)]
-                    let text = text.child(rem_tests::type_probe("capability"));
-                    text
-                }),
+                .child(capability),
         )
         .when_some(
             directory_space_indicator(directory_available_bytes, probe.total_bytes),
@@ -3127,6 +3316,8 @@ pub(crate) fn hls_quality_options(
             selector: "download-hls-quality-scroll",
             row_count: variants.len(),
             content: RadioGroup::new("download-hls-quality-group")
+                .w_full()
+                .min_w_0()
                 .selected_index(Some(selected))
                 .children(rows)
                 .on_change(move |index, _, cx| {
@@ -3229,6 +3420,8 @@ pub(crate) fn dash_track_options(
                 },
                 row_count: rows.len(),
                 content: RadioGroup::new(label)
+                    .w_full()
+                    .min_w_0()
                     .selected_index(selected)
                     .children(rows)
                     .into_any_element(),
@@ -3539,13 +3732,18 @@ pub(crate) const NEW_DOWNLOAD_CONFIRMED_HEIGHT: f32 = 34.0
     + CONTROL_HEIGHT_INPUT
     + SPACING_8
     + NEW_DOWNLOAD_PROBE_INSPECTOR_HEIGHT;
+const NEW_DOWNLOAD_COMPACT_WIDTH: f32 = 560.0;
+const NEW_DOWNLOAD_CONFIRMED_WIDTH: f32 = 640.0;
 const NEW_DOWNLOAD_MEDIA_BASE_HEIGHT: f32 = 278.0;
 
 pub(crate) fn new_download_window_size(confirmed: bool) -> gpui_kit::Size<gpui_kit::Pixels> {
     if confirmed {
-        size(px(560.0), px(NEW_DOWNLOAD_CONFIRMED_HEIGHT))
+        size(
+            px(NEW_DOWNLOAD_CONFIRMED_WIDTH),
+            px(NEW_DOWNLOAD_CONFIRMED_HEIGHT),
+        )
     } else {
-        size(px(560.0), px(136.0))
+        size(px(NEW_DOWNLOAD_COMPACT_WIDTH), px(136.0))
     }
 }
 
@@ -3576,10 +3774,8 @@ pub(crate) const NEW_DOWNLOAD_ERROR_RESERVE_HEIGHT: gpui_kit::Pixels = px(38.0);
 /// so reusing the compact error height for a confirmed dialog pushed the
 /// file-name/category row and the footer out of the fixed window.
 pub(crate) fn new_download_error_window_size(confirmed: bool) -> gpui_kit::Size<gpui_kit::Pixels> {
-    size(
-        px(560.0),
-        new_download_window_size(confirmed).height + NEW_DOWNLOAD_ERROR_RESERVE_HEIGHT,
-    )
+    let base = new_download_window_size(confirmed);
+    size(base.width, base.height + NEW_DOWNLOAD_ERROR_RESERVE_HEIGHT)
 }
 
 pub(crate) fn new_download_window_size_for_probe(
@@ -3594,7 +3790,7 @@ pub(crate) fn new_download_window_size_for_probe(
                 SETTINGS_ROW_MIN_HEIGHT * 3.0,
             );
             size(
-                px(560.0),
+                px(NEW_DOWNLOAD_CONFIRMED_WIDTH),
                 px(NEW_DOWNLOAD_MEDIA_BASE_HEIGHT + 16.0 + SPACING_4 + rows_height),
             )
         }
@@ -3607,7 +3803,7 @@ pub(crate) fn new_download_window_size_for_probe(
                 SETTINGS_ROW_MIN_HEIGHT * 3.0,
             );
             size(
-                px(560.0),
+                px(NEW_DOWNLOAD_CONFIRMED_WIDTH),
                 px(NEW_DOWNLOAD_MEDIA_BASE_HEIGHT + 16.0 + SPACING_4 + 15.0 + rows_height),
             )
         }
@@ -3827,11 +4023,6 @@ fn new_download_form_field(
             div()
                 .debug_selector(move || format!("{selector}-label"))
                 .child(label)
-                .map(|text| {
-                    #[cfg(test)]
-                    let text = text.child(rem_tests::type_probe(selector));
-                    text
-                })
         })
         .child(
             div()
@@ -3864,8 +4055,42 @@ fn new_download_path_picker_shell(
         .into_any_element()
 }
 
+fn new_download_multi_link_alert(count: usize, cx: &mut Context<NewDownloadView>) -> AnyElement {
+    div()
+        .debug_selector(|| "download-new-multi-link-banner".into())
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .debug_selector(|| "download-new-multi-link-alert".into())
+                .child(
+                    Alert::info(
+                        "download-new-multi-link-alert",
+                        format!("检测到剪贴板中有 {count} 个下载链接"),
+                    )
+                    .small(),
+                ),
+        )
+        .child(
+            Button::new("download-switch-batch-import")
+                .debug_selector(|| "download-switch-batch-import".into())
+                .outline()
+                .small()
+                .label("批量导入…")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.switch_to_batch_import(window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
 fn new_download_url_control_layout(
     input: &Entity<InputState>,
+    view: gpui_kit::WeakEntity<NewDownloadView>,
     disabled: bool,
     ordinary: bool,
 ) -> AnyElement {
@@ -3890,9 +4115,15 @@ fn new_download_url_control_layout(
                             .read_from_clipboard()
                             .and_then(|item| item.text())
                             .unwrap_or_default();
-                        let text = text.trim().to_owned();
-                        if !text.is_empty() {
-                            url.update(cx, |state, cx| state.replace_all(text, window, cx));
+                        let trimmed = text.trim().to_owned();
+                        if !trimmed.is_empty()
+                            && view
+                                .update(cx, |view, cx| {
+                                    view.apply_pasted_clipboard_text(text, window, cx)
+                                })
+                                .is_err()
+                        {
+                            url.update(cx, |state, cx| state.replace_all(trimmed, window, cx));
                         }
                     }),
             )
@@ -3908,12 +4139,16 @@ fn new_download_media_radio(selector: String, title: String, detail: String) -> 
         .small()
         .debug_selector(move || selector.clone())
         .w_full()
+        .min_w_0()
+        .pr(gpui_kit::rems(1.5))
+        .overflow_hidden()
         .min_h(ordinary_rem(SETTINGS_ROW_MIN_HEIGHT))
         .flex_none()
         .accessibility_label(format!("{title} · {detail}"))
         .child(
             div()
                 .debug_selector(move || title_selector.clone())
+                .w_full()
                 .min_w_0()
                 .whitespace_normal()
                 .child(title),
@@ -3921,6 +4156,7 @@ fn new_download_media_radio(selector: String, title: String, detail: String) -> 
         .child(
             div()
                 .debug_selector(move || detail_selector.clone())
+                .w_full()
                 .min_w_0()
                 .whitespace_normal()
                 .text_xs()
@@ -3932,15 +4168,11 @@ fn new_download_media_radio(selector: String, title: String, detail: String) -> 
 #[path = "new_download_keyboard_tests.rs"]
 mod keyboard_tests;
 
-#[cfg(test)]
-#[path = "new_download_rem_tests.rs"]
-mod rem_tests;
-
-#[cfg(test)]
-#[path = "new_download_overlay_rem_tests.rs"]
-mod overlay_rem_tests;
-
-fn new_download_compact_url_control(input: &Entity<InputState>, disabled: bool) -> AnyElement {
+fn new_download_compact_url_control(
+    input: &Entity<InputState>,
+    view: gpui_kit::WeakEntity<NewDownloadView>,
+    disabled: bool,
+) -> AnyElement {
     let url = input.clone();
     div()
         .debug_selector(|| "download-new-url-control".into())
@@ -3980,10 +4212,18 @@ fn new_download_compact_url_control(input: &Entity<InputState>, disabled: bool) 
                                                         .read_from_clipboard()
                                                         .and_then(|item| item.text())
                                                         .unwrap_or_default();
-                                                    let text = text.trim().to_owned();
-                                                    if !text.is_empty() {
+                                                    let trimmed = text.trim().to_owned();
+                                                    if !trimmed.is_empty()
+                                                        && view
+                                                            .update(cx, |view, cx| {
+                                                                view.apply_pasted_clipboard_text(
+                                                                    text, window, cx,
+                                                                )
+                                                            })
+                                                            .is_err()
+                                                    {
                                                         url.update(cx, |input, cx| {
-                                                            input.replace_all(text, window, cx)
+                                                            input.replace_all(trimmed, window, cx)
                                                         });
                                                     }
                                                 }),

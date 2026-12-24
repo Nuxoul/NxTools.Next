@@ -121,13 +121,27 @@ pub(crate) struct LinkPanelSession {
     pub(crate) last_panel_copied: Option<(String, i64)>,
 }
 
+pub(crate) struct LinkPanelAutoHide {
+    hovered: bool,
+    _task: gpui_kit::Task<()>,
+}
+
+fn panel_hovered(window: &Window) -> bool {
+    let position = window.mouse_position();
+    let owns_pointer = window.is_window_hovered();
+    // TestWindow has no native hover callback and resets its pointer to (0, 0) on resize.
+    #[cfg(test)]
+    let owns_pointer = owns_pointer || position != Default::default();
+    owns_pointer && window.is_visible() && window.visual_viewport_bounds().contains(&position)
+}
+
 pub(crate) struct LinkPanelView {
     pub(crate) links: Vec<DetectedLinkRow>,
     pub(crate) application: WeakEntity<ClipboardApplication>,
     pub(crate) expanded: bool,
     pub(crate) auto_hide_ms: u64,
     pub(crate) window_handle: Option<AnyWindowHandle>,
-    pub(crate) auto_hide_task: Option<gpui_kit::Task<()>>,
+    pub(crate) auto_hide_task: Option<LinkPanelAutoHide>,
 }
 
 impl LinkPanelView {
@@ -144,42 +158,55 @@ impl LinkPanelView {
         self.arm_auto_hide(window_handle, cx);
     }
 
-    pub(crate) fn pause_auto_hide(&mut self) {
-        self.auto_hide_task = None;
+    pub(crate) fn arm_auto_hide(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        self.schedule_auto_hide(window_handle, false, cx);
     }
 
-    pub(crate) fn sync_auto_hide(
+    fn sync_auto_hide(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let hovered = panel_hovered(window);
+        if self
+            .auto_hide_task
+            .as_ref()
+            .is_some_and(|clock| clock.hovered != hovered)
+        {
+            self.schedule_auto_hide(window.window_handle(), hovered, cx);
+        }
+    }
+
+    fn schedule_auto_hide(
         &mut self,
-        hovered: bool,
         window_handle: AnyWindowHandle,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) {
-        if hovered || self.expanded {
-            self.pause_auto_hide();
-        } else if self.auto_hide_task.is_none() {
-            self.arm_auto_hide(window_handle, cx);
-        }
-    }
-
-    /// The window closes ITSELF after the dwell time. Every app-side close
-    /// went through an entity update; when the stored handle went stale the
-    /// removal silently failed and the visible window leaked forever — the
-    /// reported "never disappears". A window-scoped timer needs no entity.
-    /// Arms the window-scoped auto-hide. The handle must come from the
-    /// owning Window (Context cannot reach it), so construction sites pass
-    /// it in.
-    pub(crate) fn arm_auto_hide(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
-        if self.expanded {
-            self.auto_hide_task = None;
-            return;
-        }
-        let dwell = std::time::Duration::from_millis(self.auto_hide_ms);
-        // Dropping the previous task retires its capture before arming the next
-        // dwell; an earlier timer must never close a restaged generation.
-        self.auto_hide_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(dwell).await;
-            let _ = window_handle.update(cx, |_, window, _| window.remove_window());
-        }));
+        // Replacing the task cancels the previous capture or hover interval.
+        let delay = if hovered {
+            std::time::Duration::from_secs(1)
+        } else {
+            std::time::Duration::from_millis(self.auto_hide_ms)
+        };
+        let task = cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                if window.is_window_hovered() {
+                    // A missed native leave can stale both the hover bit and the last
+                    // mouse event. Resample client coordinates through GPUI, not IPC.
+                    window.bounds_changed(cx);
+                }
+                let still_inside = panel_hovered(window);
+                if !hovered && !still_inside {
+                    window.remove_window();
+                } else {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.schedule_auto_hide(window_handle, still_inside, cx);
+                    });
+                }
+            });
+        });
+        self.auto_hide_task = Some(LinkPanelAutoHide {
+            hovered,
+            _task: task,
+        });
     }
 }
 
@@ -194,17 +221,8 @@ impl Render for LinkPanelView {
             1
         };
         let needs_expander = self.links.len() > 1 && !self.expanded;
-        let hovered_cell = window
-            .use_keyed_state("link-panel-hovered", cx, |_, _| {
-                std::rc::Rc::new(std::cell::Cell::new(false))
-            })
-            .read(cx)
-            .clone();
-        if hovered_cell.get() || self.expanded {
-            self.pause_auto_hide();
-        }
-        let hovered_for_cb = hovered_cell.clone();
-        let hovered_for_collapse = hovered_cell.clone();
+        // Windows can refresh hover ownership without sending a final mouse move.
+        self.sync_auto_hide(window, cx);
         let mut container = div()
             .id("link-panel-root")
             .debug_selector(|| "link-panel".into())
@@ -217,11 +235,8 @@ impl Render for LinkPanelView {
             .flex()
             .flex_col()
             .py(px(SPACING_4))
-            .on_hover(cx.listener(move |this, is_hovered: &bool, window, cx| {
-                let hovered = *is_hovered;
-                hovered_for_cb.set(hovered);
-                let handle = this.window_handle.unwrap_or_else(|| window.window_handle());
-                this.sync_auto_hide(hovered, handle, cx);
+            .on_hover(cx.listener(|this, _: &bool, window, cx| {
+                this.sync_auto_hide(window, cx);
             }));
         let mut rows = div().w_full().flex().flex_col();
         for (index, link) in self.links.iter().enumerate().take(visible_count) {
@@ -432,7 +447,6 @@ impl Render for LinkPanelView {
                     .mx(px(SPACING_4))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.expanded = true;
-                        this.pause_auto_hide();
                         let source = this.window_handle.unwrap_or_else(|| window.window_handle());
                         let total_rows = this.links.len();
                         let application = this.application.clone();
@@ -478,11 +492,6 @@ impl Render for LinkPanelView {
                                         let source = this
                                             .window_handle
                                             .unwrap_or_else(|| window.window_handle());
-                                        this.sync_auto_hide(
-                                            hovered_for_collapse.get(),
-                                            source,
-                                            cx,
-                                        );
                                         let total_rows = this.links.len();
                                         let application = this.application.clone();
                                         cx.defer(move |cx| {
@@ -619,16 +628,16 @@ mod tests {
         );
     }
 
-    #[gpui_kit::test]
-    fn hover_and_expanded_states_pause_auto_hide_and_resume_after_leave_and_collapse(
+    fn timed_panel(
         cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<LinkPanelView>,
+        &mut gpui_kit::VisualTestContext,
     ) {
-        use gpui_kit::{AppContext as _, Modifiers, point, size};
+        use gpui_kit::{AppContext as _, size};
         cx.update(gpui_kit::init);
         cx.update(crate::theme::apply_component_theme);
         cx.executor().allow_parking();
-        let executor = cx.executor();
-        let windows_before = cx.windows().len();
 
         let (root_view, window) = cx.add_window_view(|window, cx| {
             let handle = window.window_handle();
@@ -667,56 +676,46 @@ mod tests {
         });
         window.simulate_resize(size(px(LINK_PANEL_WIDTH), px(link_panel_height(2, false))));
         window.refresh().expect("collapsed panel rendered");
+        (panel_view, window)
+    }
 
-        // 1. Hovering inside pauses auto-hide well past the 200ms dwell.
-        let panel_bounds = window.debug_bounds("link-panel").expect("panel bounds");
-        window.simulate_mouse_move(panel_bounds.center(), None, Modifiers::default());
+    #[gpui_kit::test]
+    fn expanded_hover_pauses_and_leave_restarts_full_dwell_without_collapse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, point, size};
+        use std::time::Duration;
+        let windows_before = cx.windows().len();
+        let (panel, window) = timed_panel(cx);
+        let executor = window.executor();
+        let inside = window.debug_bounds("link-panel").expect("panel").center();
+        window.simulate_mouse_move(inside, None, Modifiers::default());
         window.run_until_parked();
-        assert!(window.read(|cx| panel_view.read(cx).auto_hide_task.is_none()));
-        executor.advance_clock(std::time::Duration::from_millis(500));
+        executor.advance_clock(Duration::from_millis(500));
         window.run_until_parked();
-        assert_eq!(
-            window.read(|cx| cx.windows().len()),
-            windows_before + 1,
-            "hovered panel must remain open past dwell timeout"
-        );
+        assert_eq!(window.windows().len(), windows_before + 1);
 
-        // 2. Expanding keeps auto-hide paused even after pointer moves outside.
         let expander = window
             .debug_bounds("link-panel-expander")
             .expect("expander bounds");
         window.simulate_click(expander.center(), Modifiers::default());
         window.simulate_resize(size(px(LINK_PANEL_WIDTH), px(link_panel_height(2, true))));
         window.refresh().expect("expanded panel rendered");
+        window.simulate_mouse_move(inside, None, Modifiers::default());
+        window.run_until_parked();
+        for _ in 0..3 {
+            executor.advance_clock(Duration::from_secs(1));
+            window.run_until_parked();
+        }
+        assert_eq!(window.windows().len(), windows_before + 1);
+        assert!(window.read(|cx| panel.read(cx).expanded));
         window.simulate_mouse_move(
             point(px(LINK_PANEL_WIDTH + 40.0), px(400.0)),
             None,
             Modifiers::default(),
         );
         window.run_until_parked();
-        executor.advance_clock(std::time::Duration::from_millis(500));
-        window.run_until_parked();
-        assert_eq!(
-            window.read(|cx| cx.windows().len()),
-            windows_before + 1,
-            "expanded panel must remain open even after pointer leaves"
-        );
-
-        // 3. Collapsing and leaving restarts the fresh dwell timer and closes cleanly.
-        let collapse = window
-            .debug_bounds("link-panel-collapse")
-            .expect("collapse button");
-        window.simulate_click(collapse.center(), Modifiers::default());
-        window.simulate_mouse_move(
-            point(px(LINK_PANEL_WIDTH + 40.0), px(400.0)),
-            None,
-            Modifiers::default(),
-        );
-        window.run_until_parked();
-        assert!(window.read(|cx| !panel_view.read(cx).expanded));
-        assert!(window.read(|cx| panel_view.read(cx).auto_hide_task.is_some()));
-
-        executor.advance_clock(std::time::Duration::from_millis(120));
+        executor.advance_clock(Duration::from_millis(120));
         window.run_until_parked();
         assert_eq!(
             window.read(|cx| cx.windows().len()),
@@ -724,12 +723,95 @@ mod tests {
             "restarted timer must not fire before full dwell elapses"
         );
 
-        executor.advance_clock(std::time::Duration::from_millis(120));
+        executor.advance_clock(Duration::from_millis(120));
         window.run_until_parked();
         assert_eq!(
             cx.windows().len(),
             windows_before,
-            "unhovered collapsed panel closes once restarted dwell elapses"
+            "leaving the expanded panel closes it without a collapse click"
         );
+    }
+
+    #[gpui_kit::test]
+    fn collapse_keeps_hover_pause_until_leave(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, point, size};
+        use std::time::Duration;
+        let windows_before = cx.windows().len();
+        let (panel, window) = timed_panel(cx);
+        let expand = window
+            .debug_bounds("link-panel-expander")
+            .expect("expand button")
+            .center();
+        window.simulate_click(expand, Modifiers::default());
+        window.simulate_resize(size(px(LINK_PANEL_WIDTH), px(link_panel_height(2, true))));
+        window.refresh().expect("expanded panel rendered");
+        let collapse = window
+            .debug_bounds("link-panel-collapse")
+            .expect("collapse button")
+            .center();
+        window.simulate_click(collapse, Modifiers::default());
+        window.simulate_mouse_move(expand, None, Modifiers::default());
+        window.run_until_parked();
+        assert!(window.read(|cx| !panel.read(cx).expanded));
+        window.executor().advance_clock(Duration::from_millis(300));
+        window.run_until_parked();
+        assert_eq!(window.windows().len(), windows_before + 1);
+        window.simulate_mouse_move(point(px(-50.0), px(10.0)), None, Modifiers::default());
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(250));
+        window.run_until_parked();
+        assert_eq!(cx.windows().len(), windows_before);
+    }
+
+    #[gpui_kit::test]
+    fn missed_leave_does_not_pin_a_hidden_hovered_panel(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+        let windows_before = cx.windows().len();
+        let (_, window) = timed_panel(cx);
+        let inside = window.debug_bounds("link-panel").expect("panel").center();
+        window.simulate_mouse_move(inside, None, gpui_kit::Modifiers::default());
+        window.executor().advance_clock(Duration::from_millis(300));
+        window.run_until_parked();
+        assert_eq!(window.windows().len(), windows_before + 1);
+        window.simulate_visibility_change(gpui_kit::WindowVisibility::Hidden);
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_secs(1));
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(250));
+        window.run_until_parked();
+        assert_eq!(cx.windows().len(), windows_before);
+    }
+
+    #[gpui_kit::test]
+    fn restaging_after_hover_without_mouse_move_uses_new_dwell(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+        let windows_before = cx.windows().len();
+        let (panel, window) = timed_panel(cx);
+        let inside = window.debug_bounds("link-panel").expect("panel").center();
+        window.simulate_mouse_move(inside, None, gpui_kit::Modifiers::default());
+        window.executor().advance_clock(Duration::from_millis(300));
+        window.run_until_parked();
+        assert_eq!(window.windows().len(), windows_before + 1);
+        // A native restage samples new client coordinates without a MouseMove.
+        window.simulate_resize(gpui_kit::size(
+            px(LINK_PANEL_WIDTH),
+            px(link_panel_height(1, false)),
+        ));
+        window.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.auto_hide_ms = 400;
+                let links = vec![panel.links[1].clone()];
+                panel.swap_links(links, window.window_handle(), cx);
+                cx.notify();
+            });
+        });
+        window.refresh().expect("restaged without a mouse exit");
+        window.run_until_parked();
+        window.executor().advance_clock(Duration::from_millis(300));
+        window.run_until_parked();
+        assert_eq!(window.windows().len(), windows_before + 1);
+        window.executor().advance_clock(Duration::from_millis(150));
+        window.run_until_parked();
+        assert_eq!(cx.windows().len(), windows_before);
     }
 }

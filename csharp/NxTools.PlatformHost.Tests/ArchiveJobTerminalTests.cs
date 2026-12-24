@@ -28,16 +28,18 @@ internal static class ArchiveJobTerminalTests
     {
         var type = typeof(ArchiveWorkerRunner).GetNestedType("Run", BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("Missing real Run");
+        var start = (byte[])Invoke(typeof(ArchiveWorkerRunner), null, "Pack",
+            new { schema = 2, op = "start", operation_id = id, operation, job_execution = true });
         var run = Activator.CreateInstance(type, Instance, null,
             [new ArchiveWorkerRequest(id, operation, @"C:\owned\fixture.7z", 0, new { }, JobExecution: true),
-             ArchiveWorkerRunner.DefaultMemory, Array.Empty<byte>()], null) ?? throw new InvalidOperationException("Missing Run constructor");
+             ArchiveWorkerRunner.DefaultMemory, start], null) ?? throw new InvalidOperationException("Missing Run constructor");
         try
         {
             // Actual first-failure CAS precedes the consequential worker Cancelled frame.
             if (nativeFailure)
                 type.GetMethod("FailNative", Instance)!.Invoke(run,
                     [new ArchiveNativeOutputFailure(id, Guid.NewGuid(), action, Guid.NewGuid(), category, nativeCode, state)]);
-            else type.GetMethod("Fail", Instance)!.Invoke(run, [category, nativeCode]);
+            else type.GetMethod("Fail", Instance)!.Invoke(run, [category, nativeCode, false]);
             type.GetField("Journal", Instance)!.SetValue(run,
                 new ArchiveJobCommit[] { new(0, state.ToString(), false, 203, "owned-fixture-identity", false, "partial_removed") });
             type.GetField("OutputPublished", Instance)!.SetValue(run, false);

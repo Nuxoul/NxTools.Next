@@ -74,6 +74,7 @@ fn build_track_request(
         referrer: track.referrer.clone(),
         source_page: base.source_page.clone(),
         certificate_policy: base.certificate_policy,
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: base.speed_limit_bytes_per_second,
         expected_total_bytes: track.expected_total_bytes,

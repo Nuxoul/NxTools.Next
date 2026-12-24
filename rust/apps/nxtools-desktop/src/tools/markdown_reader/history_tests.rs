@@ -82,8 +82,14 @@ fn markdown_reader_history_global_quota_evicts_oldest_unnamed_versions_first() {
     let (rows, bytes) = store.total_stats().expect("stats after row eviction");
     assert_eq!(rows, 4);
     assert!(bytes <= 100);
-    assert!(store.bytes(&doc_a, named_id).is_ok(), "named version survives ahead of unnamed");
-    assert!(store.bytes(&doc_a, unnamed_old).is_err(), "oldest unnamed evicted first");
+    assert!(
+        store.bytes(&doc_a, named_id).is_ok(),
+        "named version survives ahead of unnamed"
+    );
+    assert!(
+        store.bytes(&doc_a, unnamed_old).is_err(),
+        "oldest unnamed evicted first"
+    );
     assert!(store.bytes(&doc_b, unnamed_mid).is_ok());
     assert!(store.bytes(&doc_b, unnamed_new).is_ok());
     assert!(store.bytes(&doc_b, fifth).is_ok());
@@ -94,8 +100,20 @@ fn markdown_reader_history_global_quota_evicts_oldest_unnamed_versions_first() {
         .record_with_limits(&doc_b, &big, "saved", 10, 40)
         .expect("record byte-capped version");
     let (rows_after_bytes, bytes_after) = store.total_stats().expect("stats after byte eviction");
-    assert!(bytes_after <= 40, "global bytes stayed within cap: {bytes_after}");
-    assert_eq!(rows_after_bytes, 2, "named (16B) + latest (24B) fit exactly within 40B cap");
-    assert!(store.bytes(&doc_a, named_id).is_ok(), "named version still preserved");
-    assert!(store.bytes(&doc_b, latest_id).is_ok(), "newly inserted version preserved");
+    assert!(
+        bytes_after <= 40,
+        "global bytes stayed within cap: {bytes_after}"
+    );
+    assert_eq!(
+        rows_after_bytes, 2,
+        "named (16B) + latest (24B) fit exactly within 40B cap"
+    );
+    assert!(
+        store.bytes(&doc_a, named_id).is_ok(),
+        "named version still preserved"
+    );
+    assert!(
+        store.bytes(&doc_b, latest_id).is_ok(),
+        "newly inserted version preserved"
+    );
 }

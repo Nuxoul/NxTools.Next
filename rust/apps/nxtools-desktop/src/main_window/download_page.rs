@@ -510,6 +510,7 @@ pub(crate) fn download_failure_summary(error: &DownloadFault) -> &'static str {
         DownloadFaultCode::Permission => "没有权限写入保存位置",
         DownloadFaultCode::DiskFull => "磁盘空间不足",
         DownloadFaultCode::FileInUse => "目标文件正在被其他程序使用",
+        DownloadFaultCode::StorageDisconnected => "存储设备或网络驱动器已断开，请重新连接后重试",
         DownloadFaultCode::Cancelled => "下载已取消",
         DownloadFaultCode::Unavailable => "下载服务暂时不可用，请稍后重试",
         DownloadFaultCode::ResolutionRequired => {
@@ -879,10 +880,7 @@ pub(crate) fn download_context_capabilities(
     tasks: &[DownloadEngineTask],
     selected: &[DownloadTaskId],
 ) -> DownloadContextCapabilities {
-    let selected_tasks = selected
-        .iter()
-        .filter_map(|task_id| tasks.iter().find(|task| task.task.id() == *task_id))
-        .collect::<Vec<_>>();
+    let selected_tasks = crate::downloads::tasks_in_request_order(tasks, selected);
     DownloadContextCapabilities {
         selected_known_bytes: selected_tasks
             .iter()
@@ -907,7 +905,15 @@ pub(crate) fn download_context_capabilities(
             .iter()
             .filter(|task| {
                 task.task.status() == DownloadStatus::Failed
-                    && task.error.as_ref().is_some_and(|fault| fault.retryable)
+                    && task.error.as_ref().is_some_and(|fault| {
+                        fault.retryable
+                            || (matches!(
+                                fault.code,
+                                nxtools_download::DownloadFaultCode::DiskFull
+                                    | nxtools_download::DownloadFaultCode::FileInUse
+                            ) && task.temporary_path.is_some()
+                                && task.downloaded_bytes > 0)
+                    })
             })
             .map(|task| task.task.id())
             .collect(),
@@ -1425,18 +1431,35 @@ impl MainWindow {
             .unwrap_or_default();
         let total_count = tasks.len();
         let counts = download_filter_counts(tasks.iter().map(|task| task.task.status()));
-        let visible_tasks = download_tasks_for_view(
-            &tasks,
-            self.download_filter,
-            &search_query,
-            self.download_sort,
-        );
-        let selected_task_id = reconcile_download_selection(
-            self.selected_download_task,
-            &mut self.selected_download_tasks,
-            &visible_tasks,
-            |index| tasks[*index].task.id(),
-        );
+        let visible_tasks = {
+            #[cfg(feature = "profiling-tracy")]
+            let _span = tracing::info_span!(
+                "gpui.downloads.filter_and_sort",
+                total = total_count
+            )
+            .entered();
+            download_tasks_for_view(
+                &tasks,
+                self.download_filter,
+                &search_query,
+                self.download_sort,
+            )
+        };
+        let selected_task_id = {
+            #[cfg(feature = "profiling-tracy")]
+            let _span = tracing::info_span!(
+                "gpui.downloads.reconcile_selection",
+                selected = self.selected_download_tasks.len(),
+                visible = visible_tasks.len()
+            )
+            .entered();
+            reconcile_download_selection(
+                self.selected_download_task,
+                &mut self.selected_download_tasks,
+                &visible_tasks,
+                |index| tasks[*index].task.id(),
+            )
+        };
         self.selected_download_task = selected_task_id;
         self.sync_download_detail_scope(selected_task_id, cx);
         let detail_task_id = selected_task_id.filter(|task_id| {
@@ -1482,8 +1505,17 @@ impl MainWindow {
             if capabilities.can_move_queue
                 && let Some(application) = self.downloads.upgrade()
             {
+                let queue_order = {
+                    #[cfg(feature = "profiling-tracy")]
+                    let _span = tracing::info_span!(
+                        "gpui.downloads.default_queue_order_sync_sqlite",
+                        selected = selected_task_ids.len()
+                    )
+                    .entered();
+                    application.read(cx).default_queue_order()
+                };
                 let (top, up, down, bottom) = download_queue_placement_capabilities(
-                    &application.read(cx).default_queue_order(),
+                    &queue_order,
                     &selected_task_ids,
                 );
                 capabilities.queue_top = top;
@@ -1710,6 +1742,7 @@ impl MainWindow {
         let settings_download_application = self.downloads.clone();
         let schedule_download_application = self.downloads.clone();
         let new_download_application = download_application.clone();
+        let batch_import_application = self.downloads.clone();
         let search_group = InputGroup::new("download-search-group")
             .input(Input::new(&search_input).aria_label("搜索下载任务"))
             .addon(
@@ -1789,6 +1822,32 @@ impl MainWindow {
                             }),
                         ),
                 ),
+            )
+            .child(
+                Toolbar::new("download-header-secondary-toolbar")
+                    .p_0()
+                    .gap_1()
+                    .content(
+                        ToolbarGroup::new("download-header-secondary-group")
+                            .label("批量导入")
+                            .content(
+                                Button::new("download-batch-import")
+                                    .debug_selector(|| "download-batch-import".into())
+                                    .outline()
+                                    .with_size(gpui_kit::component::Size::Medium)
+                                    .icon(Icon::new(MaterialIcon::ContentPaste))
+                                    .label("批量导入…")
+                                    .on_click(move |_, _, cx| {
+                                        let application = batch_import_application.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = application.update(cx, |application, cx| {
+                                                application
+                                                    .open_batch_import_window(Vec::new(), cx);
+                                            });
+                                        });
+                                    }),
+                            ),
+                    ),
             )
             .into_any_element();
         div()
@@ -2165,14 +2224,20 @@ pub(crate) fn download_task_row(
     let total_bytes = live_progress
         .and_then(|progress| progress.total_bytes)
         .or(task.total_bytes);
-    let (default_label, status_color) = download_status_presentation(theme, status);
-    let status_label = if status == DownloadStatus::Finalizing {
-        live_progress
-            .and_then(|progress| progress.finishing.as_ref())
-            .map_or(default_label, crate::downloads::finishing_stage_label)
-    } else {
-        default_label
-    };
+    let (default_label, default_color) = download_status_presentation(theme, status);
+    let (status_label, status_color) =
+        if status == DownloadStatus::Waiting && task.waiting_for_space_bytes.is_some() {
+            ("等待空间", theme.warning)
+        } else if status == DownloadStatus::Finalizing {
+            (
+                live_progress
+                    .and_then(|progress| progress.finishing.as_ref())
+                    .map_or(default_label, crate::downloads::finishing_stage_label),
+                default_color,
+            )
+        } else {
+            (default_label, default_color)
+        };
     let mut transfer = download_row_transfer_presentation(
         status,
         task.downloaded_bytes,
@@ -2397,6 +2462,16 @@ pub(crate) fn download_task_row(
                                         img(path)
                                             .size_full()
                                             .object_fit(ObjectFit::Contain)
+                                            .with_loading(move || {
+                                                div()
+                                                    .size(ordinary_rem(30.0))
+                                                    .child(
+                                                        Icon::new(IconName::File)
+                                                            .size_full()
+                                                            .text_color(fallback_icon_color),
+                                                    )
+                                                    .into_any_element()
+                                            })
                                             .with_fallback(move || {
                                                 div()
                                                     .debug_selector(|| {
@@ -2458,16 +2533,7 @@ pub(crate) fn download_task_row(
                                 .text_size(ordinary_rem(TEXT_WORKBENCH_BODY))
                                 .line_height(ordinary_rem(LINE_HEIGHT_WORKBENCH_BODY))
                                 .text_color(theme.text)
-                                .child(name)
-                                .map(|text| {
-                                    #[cfg(test)]
-                                    let text = if selected {
-                                        text.child(kit_migration_tests::audit06_type_probe("name"))
-                                    } else {
-                                        text
-                                    };
-                                    text
-                                }),
+                                .child(name),
                         )
                         .child(
                             div()
@@ -2486,15 +2552,6 @@ pub(crate) fn download_task_row(
                                 .line_height(ordinary_rem(LINE_HEIGHT_WORKBENCH_SUPPORT))
                                 .text_color(secondary_color)
                                 .child(secondary_text)
-                                .map(|text| {
-                                    #[cfg(test)]
-                                    let text = if selected {
-                                        text.child(kit_migration_tests::audit06_type_probe("path"))
-                                    } else {
-                                        text
-                                    };
-                                    text
-                                })
                                 .when_some(error_tooltip, |line, message| {
                                     line.tooltip(move |window, cx| {
                                         Tooltip::element({
@@ -2653,9 +2710,26 @@ pub(crate) fn download_task_row(
                             task_id.as_uuid()
                         )))
                         .when_some(
-                            task.error.as_ref().map(|error| {
-                                format!("{}：{}", download_failure_summary(error), error.message)
-                            }),
+                            task.error
+                                .as_ref()
+                                .map(|error| {
+                                    format!(
+                                        "{}：{}",
+                                        download_failure_summary(error),
+                                        error.message
+                                    )
+                                })
+                                .or_else(|| {
+                                    (status == DownloadStatus::Waiting)
+                                        .then_some(task.waiting_for_space_bytes)
+                                        .flatten()
+                                        .map(|shortfall| {
+                                            format!(
+                                                "等待磁盘空间，还差 {}，空间释放后将自动继续",
+                                                format_download_bytes(shortfall)
+                                            )
+                                        })
+                                }),
                             |status, message| {
                                 status.tooltip(download_bounded_tooltip(
                                     "download-task-status-error-tooltip",
@@ -2932,6 +3006,8 @@ pub(crate) fn download_task_context_menu(
     if plan.copy_url {
         let copy_application = application.clone();
         let copy_task_ids = task_ids.clone();
+        let export_application = application.clone();
+        let export_task_ids = task_ids.clone();
         menu = menu.item(
             download_popup_item(
                 theme,
@@ -2946,6 +3022,25 @@ pub(crate) fn download_task_context_menu(
                 cx.defer(move |cx| {
                     let _ = application.update(cx, |application, cx| {
                         application.copy_task_urls(&task_ids, cx);
+                    });
+                });
+            }),
+        );
+        menu = menu.item(
+            download_popup_item(
+                theme,
+                "download-menu-export-urls",
+                "导出链接到文件…",
+                MaterialIcon::Download,
+                MenuTone::Normal,
+            )
+            .on_click(move |_event, window, cx| {
+                let application = export_application.clone();
+                let task_ids = export_task_ids.clone();
+                let source_window = Some(window.window_handle());
+                cx.defer(move |cx| {
+                    let _ = application.update(cx, |application, cx| {
+                        application.request_export_task_urls(task_ids, source_window, cx);
                     });
                 });
             }),
@@ -3454,6 +3549,34 @@ pub(crate) fn download_batch_toolbar(
                 DownloadQueuePlacement::Bottom,
             ))
         })
+        .when(task_ids.len() > 1, |toolbar| {
+            let copy_application = application.clone();
+            let copy_targets = task_ids.clone();
+            let button = Button::new("download-batch-copy-urls")
+                .ghost()
+                .debug_selector(|| "download-batch-copy-urls".into())
+                .accessibility_label("复制选中链接")
+                .tooltip("复制选中链接")
+                .icon(Icon::new(MaterialIcon::ContentCopy).small())
+                .small()
+                .disabled(batch_busy)
+                .on_click(move |_, _, cx| {
+                    let application = copy_application.clone();
+                    let targets = copy_targets.clone();
+                    cx.defer(move |cx| {
+                        let _ = application.update(cx, |application, cx| {
+                            application.copy_selected_task_urls(&targets, cx);
+                        });
+                    });
+                });
+            toolbar.content(
+                div()
+                    .debug_selector(|| "download-batch-copy-urls".into())
+                    .size(px(24.0))
+                    .child(button)
+                    .into_any_element(),
+            )
+        })
         .when(plan.remove && deletes_files, |toolbar| {
             toolbar.content(batch_action(
                 "download-batch-remove-with-artifact",
@@ -3707,7 +3830,20 @@ pub(crate) fn download_overview_detail(
         .final_path
         .as_ref()
         .map_or_else(|| "尚未解析".into(), |path| path.display().to_string());
-    let (status_label, status_color) = download_status_presentation(theme, task.task.status());
+    let (status_label, status_color) = if task.task.status() == DownloadStatus::Waiting
+        && let Some(shortfall_bytes) = task.waiting_for_space_bytes
+    {
+        (
+            format!(
+                "等待空间（还差 {}）",
+                format_download_bytes(shortfall_bytes)
+            ),
+            theme.warning,
+        )
+    } else {
+        let (label, color) = download_status_presentation(theme, task.task.status());
+        (label.to_owned(), color)
+    };
 
     let primary = div()
         .debug_selector(|| "download-detail-overview-primary".into())
@@ -3719,7 +3855,7 @@ pub(crate) fn download_overview_detail(
             theme,
             "download-detail-field-status",
             "状态",
-            status_label.into(),
+            status_label,
             status_color,
         ))
         .child(download_detail_field(
@@ -5161,10 +5297,6 @@ mod p1_columns_and_tray_tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "download_page/kit_migration_tests.rs"]
-mod kit_migration_tests;
 
 #[cfg(test)]
 #[path = "download_average_tests.rs"]

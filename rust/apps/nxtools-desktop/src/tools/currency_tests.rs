@@ -403,8 +403,9 @@ fn currency_thousands_commas_strict_word_boundaries_and_yen_disambiguation() {
         "CNY"
     );
     assert_eq!(
-        parse_amounts_with_yen("￥12,800", catalog, YenSymbolCurrency::Jpy).expect("jpy default")[0]
-            .currency,
+        parse_amounts_with_yen("￥12,800", catalog, YenSymbolCurrency::Jpy).expect("jpy default")
+            [0]
+        .currency,
         "JPY"
     );
     for text in [

@@ -16,6 +16,7 @@ pub(crate) fn open(cx: &mut App) -> anyhow::Result<()> {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: Some(4096),

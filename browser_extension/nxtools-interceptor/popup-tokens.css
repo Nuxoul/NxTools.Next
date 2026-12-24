@@ -1,24 +1,28 @@
-/* Browser workbench semantic tokens. Shared with shadow-styles.js.
- * User-authorized 2026-10-12 neutral redesign, refined 2026-10-22 (direction A):
- * same graphite palette plus one low-saturation success tone. No desktop theme mutation. */
+/* Browser workbench semantic tokens. Shared declaration-for-declaration with shadow-styles.js.
+ * Dark neutral graphite design system with layered surfaces, crisp borders and
+ * low-saturation semantic feedback tones. No desktop theme mutation. */
 :root {
   --nt-canvas: #18181b;
+  --nt-surface-subtle: #1b1b1f;
   --nt-surface: #1f1f23;
   --nt-surface-raised: #27272a;
   --nt-surface-hover: #303034;
   --nt-surface-pressed: #353539;
   --nt-border-subtle: #343438;
   --nt-border: #48484f;
+  --nt-border-strong: #585862;
   --nt-text: #f4f4f5;
   --nt-text-secondary: #a1a1aa;
   --nt-text-muted: #92929c;
   --nt-text-disabled: #71717a;
   --nt-accent: #bfc0c4;
+  --nt-accent-hover: #dcdde0;
   --nt-accent-soft: #353539;
   --nt-accent-text: #18181b;
   --nt-success: #7fbf9a;
   --nt-success-soft: #22302a;
   --nt-warning: #d6a85f;
+  --nt-warning-soft: #31291f;
   --nt-danger: #ff6b78;
   --nt-danger-soft: #35252a;
 }

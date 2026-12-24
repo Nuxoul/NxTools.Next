@@ -11,9 +11,11 @@
   <a class="skip-nav" href="#mainContent">跳到主要内容</a>
   <div class="shell">
     <header class="masthead">
-      <img class="brand-mark" src="icons/icon-32.png" alt="" width="20" height="20">
-      <h1>NxTools</h1>
-      <div class="connection" role="status" aria-live="polite"><span id="statusDot" class="dot"></span><span id="statusText">读取桌面状态…</span></div>
+      <div class="brand-group">
+        <img class="brand-mark" src="icons/icon-32.png" alt="" width="20" height="20">
+        <h1>NxTools</h1>
+      </div>
+      <div id="connectionPill" class="connection" role="status" aria-live="polite" data-connected="false"><span id="statusDot" class="dot"></span><span id="statusText">读取桌面状态…</span></div>
     </header>
     <section class="page-context" aria-label="当前网页">
       <div class="page-copy"><strong id="activeTabTitle">正在读取当前页面</strong><small id="activeTabDomain">—</small></div>
@@ -27,10 +29,24 @@
     </nav>
     <main id="mainContent" class="workspace" tabindex="-1">
       <section id="tasksView" class="view active" role="tabpanel" aria-labelledby="tasksTab" aria-hidden="false">
-        <label class="switch-row site-toggle" id="siteToggleRow"><span><strong>接管当前网站的下载</strong><small id="siteToggleHint">正在读取网站策略</small></span><input id="siteEnabledToggle" type="checkbox" aria-label="切换当前网站接管"></label>
-        <section class="home-statuses" aria-label="接管与连接状态">
+        <section class="card home-control-card" aria-label="下载接管控制">
+          <label class="switch-row site-toggle" id="siteToggleRow"><span><strong>接管当前网站的下载</strong><small id="siteToggleHint">正在读取网站策略</small></span><input id="siteEnabledToggle" type="checkbox" aria-label="切换当前网站接管"></label>
           <div class="home-status-row"><span><strong id="homeCaptureStatus">正在读取自动接管状态</strong><small id="homeCaptureHint">不会更改下载接管总开关</small></span><button id="homeCapturePauseButton" aria-pressed="false">临时暂停</button></div>
-          <div id="homeConnectionPanel" class="home-status-row connection-help"><span><strong id="homeConnectionMessage">正在读取桌面连接</strong><small id="homeConnectionGuidance">打开面板不会自动启动桌面端</small></span><button id="homeTestButton">测试连接</button></div>
+        </section>
+        <section class="card overview-media-card" aria-label="当前页面捕获概览">
+          <div class="card-head"><h2>当前页面媒体与资源</h2><small id="homeMediaSummaryBadge" class="status-chip">读取中</small></div>
+          <div class="overview-metrics">
+            <button id="overviewMetricAll" class="metric-tile" type="button" data-jump-filter="all"><strong id="overviewCountAll">0</strong><small>全部资源</small></button>
+            <button id="overviewMetricVideo" class="metric-tile" type="button" data-jump-filter="video"><strong id="overviewCountVideo">0</strong><small>视频 / 流</small></button>
+            <button id="overviewMetricAudio" class="metric-tile" type="button" data-jump-filter="audio"><strong id="overviewCountAudio">0</strong><small>音频</small></button>
+          </div>
+          <div class="overview-quick-row">
+            <span><strong>媒体悬浮入口</strong><small id="overviewOverlayState">正在读取状态</small></span>
+            <button id="overviewOpenMediaBtn" type="button" class="ghost-action">媒体工具</button>
+          </div>
+        </section>
+        <section id="homeConnectionPanel" class="card home-connection-card connection-help" aria-label="桌面连接状态" data-connected="false">
+          <div class="home-status-row"><span><strong id="homeConnectionMessage">正在读取桌面连接</strong><small id="homeConnectionGuidance">打开面板不会自动启动桌面端</small></span><button id="homeTestButton">测试连接</button></div>
         </section>
         <p id="handoffStatus" class="handoff-status" role="status" aria-live="polite" hidden></p>
       </section>
@@ -52,7 +68,7 @@
         <details id="otherResourcesDetails" class="other-resources"><summary>其他页面 <small id="otherResourceCountText">0</small></summary><div id="otherResourceList" class="list compact-list resource-list" aria-label="其他页面资源"></div></details>
       </section>
       <section id="advancedView" class="view" role="tabpanel" aria-labelledby="advancedTab" aria-hidden="true">
-        <section class="panel tool-panel"><div class="section-head inline"><h2>当前媒体</h2><small id="mediaStateText">未检测到媒体</small></div>
+        <section class="card panel tool-panel"><div class="section-head inline"><h2>当前媒体</h2><small id="mediaStateText" class="time-pill">未检测到媒体</small></div>
           <select id="mediaSelect" class="select" aria-label="选择页面媒体"></select>
           <div class="media-actions"><button id="mediaPlayButton" class="primary">播放</button><button id="mediaPipButton">画中画</button><button id="mediaScreenshotButton">截图</button></div>
           <label class="range-row"><span>进度</span><input id="mediaTimeRange" type="range" min="0" max="1000" value="0"></label>
@@ -60,16 +76,16 @@
           <div class="media-actions secondary"><button id="mediaMuteButton" aria-pressed="false">静音</button><button id="mediaLoopButton" aria-pressed="false">循环</button><div class="speed-control"><label for="mediaSpeedInput">倍速</label><input id="mediaSpeedInput" type="number" min="0.25" max="4" step="0.05" value="1" aria-label="播放倍速"><button id="mediaSpeedButton">应用</button></div></div>
         </section>
         <div class="section-head"><h2>当前标签页工具</h2><small>即时生效</small></div>
-        <section class="panel feature-grid" aria-label="捕获工具开关">
-          <button id="featureOverlayButton" class="feature-card" aria-pressed="false"><span><strong>媒体悬浮入口</strong><small>在视频旁选择资源并发送下载</small></span><span class="feature-state" aria-hidden="true"></span></button>
+        <section class="card panel feature-grid" aria-label="捕获工具开关">
+          <button id="featureOverlayButton" class="feature-card" aria-pressed="false"><span><strong>媒体悬浮入口</strong><small>在视频与音频旁预览封面、试听并下载</small></span><span class="feature-state" aria-hidden="true"></span></button>
           <button id="featureDeepScanButton" class="feature-card" aria-pressed="false"><span><strong>深度资源捕获</strong><small>按需扫描页面，不持续遍历网页</small></span><span class="feature-state" aria-hidden="true"></span></button>
           <button id="featureMobileUaButton" class="feature-card" aria-pressed="false"><span><strong>移动端 User-Agent</strong><small>仅当前标签页，刷新后生效</small></span><span class="feature-state" aria-hidden="true"></span></button>
         </section>
       </section>
       <section id="settingsView" class="view" role="tabpanel" aria-labelledby="settingsTab" aria-hidden="true">
-        <section class="settings-intro"><div><h2>本地连接</h2><small>连接 NxTools 桌面端。打开面板不会自动启动桌面端。</small></div><button id="testButton">测试连接</button></section>
+        <section class="card settings-intro"><div><h2>本地连接</h2><small>连接 NxTools 桌面端。打开面板不会自动启动桌面端。</small></div><button id="testButton">测试连接</button></section>
         <p class="settings-policy">更改会自动保存。保存失败时保留当前选择，可用底部按钮重试。</p>
-        <section class="settings-group"><h2 class="group-label">下载接管</h2>
+        <section class="card settings-group"><h2 class="group-label">下载接管</h2>
           <label class="switch-row"><span><strong>拦截浏览器下载</strong><small>仅在 NxTools 明确接受后取消浏览器原下载</small></span><input id="interceptDownloads" type="checkbox"></label>
           <div class="switch-row"><span><strong>本次浏览器会话</strong><small id="capturePauseHint">临时暂停自动接管，不更改启用设置；重启浏览器后恢复</small></span><button id="capturePauseButton" aria-pressed="false" aria-describedby="capturePauseHint">临时暂停</button></div>
           <label class="field"><span>按住快捷键临时跳过接管（交还浏览器）</span><select id="bypassShortcut" class="select"><option value="alt">Alt + 点击</option><option value="ctrl+alt">Ctrl + Alt + 点击</option><option value="shift+alt">Shift + Alt + 点击</option><option value="none">关闭</option></select></label>
@@ -78,21 +94,21 @@
           <label class="switch-row"><span><strong>页面资源捕获</strong><small>事件驱动捕获媒体与常见文件资源</small></span><input id="captureResources" type="checkbox"></label>
           <label class="switch-row"><span><strong>清理浏览器下载记录</strong><small>只移除已成功交接的取消项</small></span><input id="eraseBrowserHistory" type="checkbox"></label>
         </section>
-        <section class="settings-group capture-rules"><h2 class="group-label">自动接管规则</h2>
+        <section class="card settings-group capture-rules"><h2 class="group-label">自动接管规则</h2>
           <label class="field"><span>文件扩展名（逗号分隔，留空接管全部类型）</span><input id="captureFileTypes" type="text" maxlength="1024" placeholder="zip, pdf, mp4"></label>
           <label class="field"><span>最小已知大小 KiB（0 不限制；未知大小继续原确认流程）</span><input id="captureMinimumKiB" type="text" inputmode="numeric"></label>
           <label class="field"><span>排除网站（精确主机名或通配符如 *.example.com，每行一项）</span><textarea id="captureExcludedSites" rows="2" maxlength="1024" placeholder="example.com&#10;*.cdn.example.com"></textarea></label>
           <label class="field"><span>排除地址包含（不区分大小写，每行一项）</span><textarea id="captureExcludedAddresses" rows="2" maxlength="1024" placeholder="/preview/"></textarea></label>
-          <small>暂停和排除优先于类型、大小规则；手动拖放、菜单及面板发送不受自动规则限制。</small>
+          <small class="rules-note">暂停和排除优先于类型、大小规则；手动拖放、菜单及面板发送不受自动规则限制。</small>
         </section>
-        <section class="settings-group"><h2 class="group-label">网页入口</h2>
-          <label class="switch-row"><span><strong>媒体悬浮入口</strong><small>在当前媒体旁显示下载动作</small></span><input id="mediaOverlayEnabled" type="checkbox"></label>
+        <section class="card settings-group"><h2 class="group-label">网页入口</h2>
+          <label class="switch-row"><span><strong>媒体悬浮入口</strong><small>在当前媒体旁显示下载、封面预览与试听动作</small></span><input id="mediaOverlayEnabled" type="checkbox"></label>
           <label class="switch-row"><span><strong>全屏播放时隐藏悬浮入口</strong><small>进入网页全屏视频时自动隐藏，避免遮挡画面</small></span><input id="mediaOverlayHideInFullscreen" type="checkbox"></label>
           <label class="field"><span>媒体悬浮入口尺寸</span><select id="mediaOverlayScale" class="select"><option value="80">80%（紧凑）</option><option value="100">100%（默认）</option><option value="120">120%（放大）</option></select></label>
           <label class="switch-row"><span><strong>拖放目标</strong><small>拖动网页链接时显示发送区域</small></span><input id="dropTargetEnabled" type="checkbox"></label>
           <div class="drop-target-settings"><label class="field"><span>位置</span><select id="dropTargetPosition" class="select"><option value="left-top">左上</option><option value="left-bottom">左下</option><option value="right-top">右上</option><option value="right-bottom">右下</option><option value="center-top">中间顶部</option><option value="center-bottom">中间底部</option></select></label><label class="field"><span>宽度 px</span><input id="dropTargetWidth" type="text" inputmode="numeric"></label><label class="field"><span>高度 px</span><input id="dropTargetHeight" type="text" inputmode="numeric"></label></div>
         </section>
-        <section class="settings-group"><h2 class="group-label">请求上下文</h2>
+        <section class="card settings-group"><h2 class="group-label">请求上下文</h2>
           <label class="switch-row"><span><strong>携带必要 Header</strong><small>仅保留下载所需的白名单字段</small></span><input id="includeRequestHeaders" type="checkbox"></label>
           <label class="switch-row"><span><strong>携带 Cookie</strong><small>用于需要登录状态的资源，仅交给本地下载端</small></span><input id="includeCookies" type="checkbox"></label>
         </section>

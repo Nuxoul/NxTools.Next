@@ -39,6 +39,7 @@ if ($Configuration -eq 'Release') {
 }
 
 $hostBuildRoot = $null
+$rustFixtureRoot = $null
 Push-Location $root
 try {
     & '.\tests\architecture\quick-launch-lifecycle.ps1'
@@ -64,15 +65,16 @@ try {
     Assert-NativeSuccess 'fixed editor library clippy'
 
     $originalFixtureEnvironment = @{}
-    foreach ($name in @('PI_SCRATCH_DIR', 'TEMP', 'TMP', 'STORY_MD', 'NXTOOLS_TAR_STREAM_CHAIN_CASES',
+    foreach ($name in @('PI_SCRATCH_DIR', 'TEMP', 'TMP', 'STORY_MD', 'RUST_TEST_THREADS', 'NXTOOLS_TAR_STREAM_CHAIN_CASES',
         'NXTOOLS_TAR_STREAM_EVIDENCE_ROOT', 'NXTOOLS_TAR_STREAM_FIXTURES', 'NXTOOLS_TAR_STREAM_HOST',
         'NXTOOLS_ARCHIVE_WORKER_FIXTURE', 'NXTOOLS_ARCHIVE_AC_PROGRESS_WIRE', 'NXTOOLS_OPT03_CREATE_WIRE')) {
         $originalFixtureEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $fixtureScratch = if ($env:PI_SCRATCH_DIR) { $env:PI_SCRATCH_DIR } else { [IO.Path]::GetTempPath() }
-    $rustFixtureRoot = $null
     try {
-        $rustFixtureRoot = (New-Item -ItemType Directory -Path (Join-Path $fixtureScratch ('rust-tests-' + [Guid]::NewGuid().ToString('N')))).FullName
+        # Leave room for nested Win32 installer fixtures under a long session scratch path.
+        $fixtureName = 'rust-tests-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+        $rustFixtureRoot = (New-Item -ItemType Directory -Path (Join-Path $fixtureScratch $fixtureName)).FullName
         $env:PI_SCRATCH_DIR = $rustFixtureRoot
         $env:TEMP = $rustFixtureRoot
         $env:TMP = $rustFixtureRoot
@@ -103,6 +105,8 @@ try {
         Assert-NativeSuccess 'Rust workspace C# wire fixture exports'
 
         Assert-CargoBuildLaneIdle
+        # Cargo jobs do not serialize tests sharing process-wide storage and HTTP limits.
+        $env:RUST_TEST_THREADS = '1'
         cargo test --workspace --jobs 1
         Assert-NativeSuccess 'cargo test'
     }
@@ -110,7 +114,6 @@ try {
         foreach ($name in $originalFixtureEnvironment.Keys) {
             [Environment]::SetEnvironmentVariable($name, $originalFixtureEnvironment[$name])
         }
-        if ($rustFixtureRoot) { Remove-Item -LiteralPath $rustFixtureRoot -Recurse -Force }
     }
 
     if ($Configuration -eq 'Release') {
@@ -151,7 +154,7 @@ try {
 
     }
     & (Join-Path $PSScriptRoot 'test-platformhost-fixtures.ps1') `
-        -Configuration $Configuration -HostBuildRoot $hostBuildRoot
+        -Configuration $Configuration -HostBuildRoot $hostBuildRoot -FixtureRoot $rustFixtureRoot -ArchiveOracle $tarStreamOracle
 }
 finally {
     try {
@@ -161,5 +164,12 @@ finally {
     }
     finally {
         Pop-Location
+        if ($rustFixtureRoot) {
+            # Archive fixtures intentionally exceed MAX_PATH on Windows PowerShell.
+            $cleanupPath = if ($rustFixtureRoot.StartsWith('\\')) {
+                '\\?\UNC\' + $rustFixtureRoot.Substring(2)
+            } else { '\\?\' + $rustFixtureRoot }
+            Remove-Item -LiteralPath $cleanupPath -Recurse -Force
+        }
     }
 }

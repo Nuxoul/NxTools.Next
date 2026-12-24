@@ -123,44 +123,7 @@ impl QuickLaunchPanel {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
-                    this.stop_search_feedback();
-                    this.dismiss_preview(cx);
-                    let application = this.application.clone();
-                    cx.defer(move |cx| {
-                        let _ = application.update(cx, |application, _| {
-                            application.cancel_extension_providers()
-                        });
-                    });
-                    this.ime_enter_gate.observe_change();
-                    this.query_dispatch_generation =
-                        this.query_dispatch_generation.wrapping_add(1).max(1);
-                    if let Some(mode) = this.action_mode.as_mut() {
-                        mode.set_filter(&query);
-                        this.search_pending = false;
-                    } else if this.recent_directory_mode {
-                        this.selected = 0;
-                        this.results =
-                            recent_directory_results(&this.recent_directories, &query).into();
-                        this.search_pending = false;
-                        this.reset_presented_results();
-                        this.result_scroll
-                            .0
-                            .borrow()
-                            .base_handle
-                            .set_offset(point(px(0.0), px(0.0)));
-                    } else {
-                        let _ = this.application.update(cx, |application, _| {
-                            application.index_search.invalidate();
-                        });
-                        if query.trim().is_empty() {
-                            this.run_search(query.clone(), cx);
-                        } else {
-                            this.schedule_search(query.clone(), cx);
-                        }
-                    }
-                    this.sync_window_content_size(&query, window, cx);
-                    this.status = None;
-                    cx.notify();
+                    this.handle_query_changed(query, false, window, cx);
                 }
                 InputEvent::PressEnter { secondary, shift } => {
                     // The native IME may consume its confirming key without
@@ -326,6 +289,63 @@ impl QuickLaunchPanel {
         });
         self.dismiss_preview(cx);
         window.resize(size(px(PANEL_WIDTH), px(COLLAPSED_PANEL_HEIGHT)));
+        cx.notify();
+    }
+
+    pub(crate) fn apply_programmatic_query(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_input.update(cx, |input, cx| {
+            input.set_value(query.clone(), window, cx);
+        });
+        self.handle_query_changed(query, true, window, cx);
+    }
+
+    fn handle_query_changed(
+        &mut self,
+        query: String,
+        immediate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_search_feedback();
+        self.dismiss_preview(cx);
+        let application = self.application.clone();
+        cx.defer(move |cx| {
+            let _ = application.update(cx, |application, _| {
+                application.cancel_extension_providers()
+            });
+        });
+        self.ime_enter_gate.observe_change();
+        self.query_dispatch_generation = self.query_dispatch_generation.wrapping_add(1).max(1);
+        if let Some(mode) = self.action_mode.as_mut() {
+            mode.set_filter(&query);
+            self.search_pending = false;
+        } else if self.recent_directory_mode {
+            self.selected = 0;
+            self.results = recent_directory_results(&self.recent_directories, &query).into();
+            self.search_pending = false;
+            self.reset_presented_results();
+            self.result_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(0.0)));
+        } else {
+            let _ = self.application.update(cx, |application, _| {
+                application.index_search.invalidate();
+            });
+            if immediate || query.trim().is_empty() {
+                self.run_search(query.clone(), cx);
+            } else {
+                self.schedule_search(query.clone(), cx);
+            }
+        }
+        self.sync_window_content_size(&query, window, cx);
+        self.status = None;
         cx.notify();
     }
 

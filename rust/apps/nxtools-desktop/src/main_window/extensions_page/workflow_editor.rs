@@ -80,6 +80,7 @@ pub(super) enum InspectorMode {
     Entry,
     Step(Uuid),
     Result,
+    #[cfg(debug_assertions)]
     Variables,
 }
 

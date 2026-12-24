@@ -33,7 +33,20 @@ internal sealed record ClipboardHotKeyBinding(uint Modifiers, uint VirtualKey, s
             out binding,
             out error);
 
-    private static bool TryCreate(
+    public static bool TryCreate(
+        ClipboardQueueHotKeySpec spec,
+        string feature,
+        out ClipboardHotKeyBinding binding,
+        out string? error)
+        => TryCreate(
+            spec.Modifiers,
+            spec.Key,
+            spec.Display,
+            feature,
+            out binding,
+            out error);
+
+    internal static bool TryCreate(
         IReadOnlyList<string> hotkeyModifiers,
         string hotkeyKey,
         string hotkeyDisplay,

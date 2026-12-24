@@ -33,14 +33,19 @@ internal static class ArchiveBrowserTests
     {
         var root = ArchiveProductReadTests.Root();
         try {
+            // Entry admission reserves the source object before the runner acquires its helper.
+            var source = Path.Combine(root, "source.zip");
+            using (var zip = System.IO.Compression.ZipFile.Open(source, System.IO.Compression.ZipArchiveMode.Create))
+                zip.CreateEntry("entry.txt");
             await using var session = ArchiveEntrySession.ForOwnedTestPackage(root);
             var command = new ArchiveEntryCommand { Version = 1, OperationId = Guid.NewGuid(), SessionId = Guid.NewGuid(), Generation = 1,
-                Action = "materialize", Path = Path.Combine(root, "not-opened.zip"), Ordinal = 0, CopyMotw = false,
+                Action = "materialize", Path = source, Ordinal = 0, CopyMotw = false,
                 Browser = new(Guid.NewGuid(), "Zip", "", new("v1:1:1:1:1", new uint[32], 1, 1)) };
             ProtocolEnvelope Envelope(ArchiveEntryCommand item) => ProtocolEnvelope.Create("platform_command", new { command = "archive_entry", data = item }, item.OperationId);
             var reply = await session.Dispatch(Envelope(command)).WaitAsync(TimeSpan.FromSeconds(10));
             var terminal = JsonSerializer.Deserialize<ArchiveEntryResult>(reply.Data!, JsonDefaults.Options)!;
-            Check(!reply.Success && terminal.Code == "helper_missing" && terminal.Path is null && terminal.CleanupComplete, "missing helper terminal");
+            Check(!reply.Success && terminal.Code == "helper_missing" && terminal.NativeErrorCode is 2 or 3 &&
+                terminal.OperationId == command.OperationId && terminal.Path is null && terminal.CleanupComplete, "missing helper terminal: " + terminal.Code);
             Check(!(await session.Dispatch(Envelope(command))).Success, "retired duplicate replaced operation");
             var cancel = command with { Action = "cancel", Path = null, Browser = null, Ordinal = null, CopyMotw = null };
             Check(!(await session.Dispatch(Envelope(cancel))).Success && !(await session.Dispatch(Envelope(cancel with { Generation = 2 }))).Success, "stale control accepted");

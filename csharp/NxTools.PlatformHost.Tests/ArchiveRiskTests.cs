@@ -114,7 +114,13 @@ internal static class ArchiveRiskTests
                     var frame = events.Single(e => e.Frame is { } f && f.GetProperty("op").GetString() == "failure").Frame!.Value;
                     var expected = mode is "decline" or "cancel" or "production_pending" ? "Cancelled" : mode is "entry_limit" or "total_limit" or "declared_limit" ? "ResourceLimit" : mode == "unsafe" ? "UnsafePath" : mode == "collision" ? "OutputCollision" : "CorruptArchive";
                     Check(frame.GetProperty("error_code").GetString() == expected, "unchanged safety/budget category: " + mode);
-                    Check(terminal.FilesCommitted == (mode is "total_limit" or "cancel" ? 1 : 0) && File.ReadAllText(old) == "original-target", "current output refused, old bytes retained");
+                    Check(terminal.FilesCommitted == (mode is "total_limit" or "cancel" ? 1 : 0), "unexpected committed output: " + mode);
+                    if (mode is "entry_limit" or "total_limit" or "corrupt") {
+                        // Approved overwrite truncates the final name before decoding. Only the unfinished file is deleted.
+                        Check(!File.Exists(old) && terminal.Journal?.LastOrDefault() is
+                            { Replaced: true, State: "FailedBeforeCommit", Published: false, Cleanup: "partial_removed" },
+                            "failed decode must remove incomplete replacement: " + mode);
+                    } else Check(File.ReadAllText(old) == "original-target", "pre-decode refusal changed existing bytes: " + mode);
                     if (expected == "Cancelled") Check(terminal.Category == (mode == "cancel" ? "cancelled_with_committed_output" : "cancelled"), "wait cancellation truth");
                     if (mode is "total_limit" or "cancel") Check(File.ReadAllBytes(Path.Combine(output.FullName, "prior.bin")).SequenceEqual(new byte[256]), "prior commit retained, not rolled back");
                     if (mode is "decline" or "cancel") Check(!File.Exists(Path.Combine(output.FullName, "later.bin")), "no later member after rejected risk wait");

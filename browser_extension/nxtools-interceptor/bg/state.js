@@ -38,6 +38,7 @@ const lastFrameScanByTab = new Map();
 // Page poster/og:image reported by the last scan, used as the popup thumbnail
 // for resources without a frame of their own. Cleared with the tab resources.
 const pageThumbnailByTab = new Map();
+const overlayNotifiedUrlsByTab = new Map();
 const disabledSites = new Set();
 const bypassUntilByTab = new Map();
 let lastGlobalBypassUntil = 0;

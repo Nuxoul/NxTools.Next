@@ -11,7 +11,12 @@ internal sealed record SelectionDotConfigureRequest(
     bool SuppressInFullscreen,
     string[] ExcludedProcesses,
     long DotWindowHandle,
-    bool SurfaceActive)
+    bool SurfaceActive,
+    string TriggerModifier = "none",
+    string ProcessFilterMode = "blacklist",
+    string[]? SummonHotkeyModifiers = null,
+    string SummonHotkeyKey = "",
+    string SummonHotkeyDisplay = "")
 {
     public static readonly SelectionDotConfigureRequest Disabled = new(
         Enabled: false,
@@ -162,8 +167,10 @@ internal static class SelectionDotContract
         error = null;
         if (!HasOnlyAllowedKeys(data,
                 "action", "enabled", "trigger_on_drag", "trigger_on_double_click",
-                "clipboard_fallback_enabled", "suppress_in_fullscreen",
-                "excluded_processes", "dot_window_handle", "surface_active"))
+                "trigger_modifier", "clipboard_fallback_enabled", "suppress_in_fullscreen",
+                "process_filter_mode", "excluded_processes",
+                "summon_hotkey_modifiers", "summon_hotkey_key", "summon_hotkey_display",
+                "dot_window_handle", "surface_active"))
         {
             return Fail("invalid_request", out error);
         }
@@ -199,6 +206,72 @@ internal static class SelectionDotContract
             }
         }
 
+        var triggerModifier = "none";
+        if (data.TryGetProperty("trigger_modifier", out var modElem))
+        {
+            if (modElem.ValueKind != JsonValueKind.String)
+                return Fail("invalid_request", out error);
+            triggerModifier = (modElem.GetString() ?? string.Empty).Trim().ToLowerInvariant();
+            if (triggerModifier is not ("none" or "alt" or "ctrl" or "shift"))
+                return Fail("invalid_request", out error);
+        }
+
+        var processFilterMode = "blacklist";
+        if (data.TryGetProperty("process_filter_mode", out var modeElem))
+        {
+            if (modeElem.ValueKind != JsonValueKind.String)
+                return Fail("invalid_request", out error);
+            processFilterMode = (modeElem.GetString() ?? string.Empty).Trim().ToLowerInvariant();
+            if (processFilterMode is not ("blacklist" or "whitelist"))
+                return Fail("invalid_request", out error);
+        }
+
+        var summonModifiers = new List<string>();
+        if (data.TryGetProperty("summon_hotkey_modifiers", out var hkModsElem))
+        {
+            if (hkModsElem.ValueKind != JsonValueKind.Array)
+                return Fail("invalid_request", out error);
+            foreach (var item in hkModsElem.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                    return Fail("invalid_request", out error);
+                var m = (item.GetString() ?? string.Empty).Trim().ToLowerInvariant();
+                if (m is not ("control" or "alt" or "shift" or "win"))
+                    return Fail("invalid_request", out error);
+                summonModifiers.Add(m);
+            }
+        }
+
+        var summonKey = string.Empty;
+        if (data.TryGetProperty("summon_hotkey_key", out var hkKeyElem))
+        {
+            if (hkKeyElem.ValueKind != JsonValueKind.String)
+                return Fail("invalid_request", out error);
+            summonKey = (hkKeyElem.GetString() ?? string.Empty).Trim();
+            if (summonKey.Length > 32 || ContainsControl(summonKey))
+                return Fail("invalid_request", out error);
+        }
+
+        var summonDisplay = string.Empty;
+        if (data.TryGetProperty("summon_hotkey_display", out var hkDispElem))
+        {
+            if (hkDispElem.ValueKind != JsonValueKind.String)
+                return Fail("invalid_request", out error);
+            summonDisplay = (hkDispElem.GetString() ?? string.Empty).Trim();
+            if (summonDisplay.Length > 64 || ContainsControl(summonDisplay))
+                return Fail("invalid_request", out error);
+        }
+
+        if (string.IsNullOrEmpty(summonKey))
+        {
+            if (summonModifiers.Count > 0)
+                return Fail("invalid_request", out error);
+        }
+        else if (summonModifiers.Count == 0 || string.IsNullOrEmpty(summonDisplay))
+        {
+            return Fail("invalid_request", out error);
+        }
+
         long dotWindowHandle = 0;
         if (data.TryGetProperty("dot_window_handle", out var hwndElem))
         {
@@ -222,7 +295,12 @@ internal static class SelectionDotContract
             suppressFullscreen,
             excluded.ToArray(),
             dotWindowHandle,
-            surfaceActive);
+            surfaceActive,
+            triggerModifier,
+            processFilterMode,
+            summonModifiers.ToArray(),
+            summonKey,
+            summonDisplay);
         return true;
     }
 

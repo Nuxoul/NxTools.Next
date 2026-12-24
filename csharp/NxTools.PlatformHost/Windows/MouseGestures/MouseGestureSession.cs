@@ -13,8 +13,13 @@ internal sealed class MouseGestureSession : IAsyncDisposable
     private readonly IPlatformLog _log;
     private readonly Func<long, int, int, int, int, bool, WindowsCommandResult> _prepareOverlay;
     private readonly Func<long, WindowsCommandResult> _hideOverlay;
-    private readonly object _overlaySync = new();
+    // _stateSync protects in-memory lifecycle/generation state ONLY (nanosecond critical sections,
+    // zero Win32/IPC/logging) so WH_MOUSE_LL / WH_KEYBOARD_LL callbacks can never stall behind
+    // cross-process overlay SetWindowPos calls serialized by _nativeOverlayGate.
+    private readonly object _stateSync = new();
+    private readonly object _nativeOverlayGate = new();
     private ulong _lastOverlayGeneration;
+    private ulong _lifecycleEndEpoch;
     private long _visibleOverlayHandle;
     private Guid _activeGestureSessionId;
     private readonly Queue<Guid> _endedSessionOrder = new();
@@ -75,7 +80,7 @@ internal sealed class MouseGestureSession : IAsyncDisposable
         ulong generationSnapshot = 0;
         var correlationId = payload.SessionId;
         var reason = payload.Phase;
-        lock (_overlaySync)
+        lock (_stateSync)
         {
             switch (payload.Phase)
             {
@@ -90,6 +95,7 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                 case "committed":
                 case "cancelled":
                 case "hook_health":
+                    _lifecycleEndEpoch++;
                     if (payload.SessionId != Guid.Empty)
                     {
                         RecordEndedSessionLocked(payload.SessionId);
@@ -133,13 +139,43 @@ internal sealed class MouseGestureSession : IAsyncDisposable
 
     private WindowsCommandResult HandlePrepareOverlay(MouseGesturePrepareOverlayRequest overlay, Guid correlationId)
     {
-        lock (_overlaySync)
+        lock (_nativeOverlayGate)
         {
-            if (Volatile.Read(ref _stopped) != 0)
+            ulong endEpochAtStart;
+            ulong staleLatestGeneration = 0;
+            Guid? endedSessionId = null;
+            lock (_stateSync)
             {
-                return new WindowsCommandResult(false, "mouse_gestures_stopped");
+                if (Volatile.Read(ref _stopped) != 0)
+                {
+                    return new WindowsCommandResult(false, "mouse_gestures_stopped");
+                }
+                if (overlay.Generation > 0 && overlay.Generation < _lastOverlayGeneration)
+                {
+                    staleLatestGeneration = _lastOverlayGeneration;
+                }
+                else if (overlay.Visible
+                    && overlay.SessionId is { } sessionId
+                    && sessionId != Guid.Empty
+                    && _endedSessions.Contains(sessionId))
+                {
+                    if (overlay.Generation > _lastOverlayGeneration)
+                    {
+                        _lastOverlayGeneration = overlay.Generation;
+                    }
+                    endedSessionId = sessionId;
+                }
+                else
+                {
+                    if (overlay.Generation > _lastOverlayGeneration)
+                    {
+                        _lastOverlayGeneration = overlay.Generation;
+                    }
+                }
+                endEpochAtStart = _lifecycleEndEpoch;
             }
-            if (overlay.Generation > 0 && overlay.Generation < _lastOverlayGeneration)
+
+            if (staleLatestGeneration != 0)
             {
                 _log.Write(
                     "info",
@@ -148,20 +184,13 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                     new Dictionary<string, object?>
                     {
                         ["generation"] = overlay.Generation,
-                        ["latest_generation"] = _lastOverlayGeneration,
+                        ["latest_generation"] = staleLatestGeneration,
                         ["visible"] = overlay.Visible
                     });
                 return new WindowsCommandResult(true);
             }
-            if (overlay.Visible
-                && overlay.SessionId is { } sessionId
-                && sessionId != Guid.Empty
-                && _endedSessions.Contains(sessionId))
+            if (endedSessionId is { } ignoredSessionId)
             {
-                if (overlay.Generation > _lastOverlayGeneration)
-                {
-                    _lastOverlayGeneration = overlay.Generation;
-                }
                 _log.Write(
                     "info",
                     "mouse_gestures.overlay.ended_session_ignored",
@@ -169,15 +198,12 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                     new Dictionary<string, object?>
                     {
                         ["generation"] = overlay.Generation,
-                        ["session_id"] = sessionId
+                        ["session_id"] = ignoredSessionId
                     });
                 return new WindowsCommandResult(true);
             }
-            if (overlay.Generation > _lastOverlayGeneration)
-            {
-                _lastOverlayGeneration = overlay.Generation;
-            }
 
+            var started = Stopwatch.GetTimestamp();
             var result = _prepareOverlay(
                 overlay.WindowHandle,
                 overlay.X,
@@ -185,25 +211,9 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                 overlay.Width,
                 overlay.Height,
                 overlay.Visible);
-            if (result.Success)
-            {
-                var wasVisible = _visibleOverlayHandle == overlay.WindowHandle;
-                _visibleOverlayHandle = overlay.Visible ? overlay.WindowHandle : 0;
-                if (overlay.Visible && !wasVisible)
-                {
-                    _log.Write(
-                        "info",
-                        "mouse_gestures.overlay.shown",
-                        correlationId,
-                        new Dictionary<string, object?>
-                        {
-                            ["generation"] = overlay.Generation,
-                            ["width"] = overlay.Width,
-                            ["height"] = overlay.Height
-                        });
-                }
-            }
-            else
+            var elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+
+            if (!result.Success)
             {
                 _log.Write(
                     "warning",
@@ -213,7 +223,89 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                     {
                         ["generation"] = overlay.Generation,
                         ["visible"] = overlay.Visible,
-                        ["native_error_code"] = result.NativeErrorCode ?? 0
+                        ["native_error_code"] = result.NativeErrorCode ?? 0,
+                        ["elapsed_ms"] = elapsedMs
+                    });
+                return result;
+            }
+
+            string? autoHideReason = null;
+            var shouldLogShown = false;
+            lock (_stateSync)
+            {
+                if (overlay.Visible)
+                {
+                    if (Volatile.Read(ref _stopped) != 0)
+                    {
+                        autoHideReason = "stopped_during_prepare";
+                    }
+                    else if (overlay.Generation > 0 && overlay.Generation < _lastOverlayGeneration)
+                    {
+                        autoHideReason = "superseded_during_prepare";
+                    }
+                    else if (overlay.SessionId is { } completedSid
+                        && completedSid != Guid.Empty
+                        && _endedSessions.Contains(completedSid))
+                    {
+                        autoHideReason = "ended_during_prepare";
+                    }
+                    else if (_lifecycleEndEpoch != endEpochAtStart && _activeGestureSessionId == Guid.Empty)
+                    {
+                        autoHideReason = "ended_during_prepare";
+                    }
+
+                    if (autoHideReason is not null)
+                    {
+                        if (_visibleOverlayHandle == overlay.WindowHandle)
+                        {
+                            _visibleOverlayHandle = 0;
+                        }
+                    }
+                    else
+                    {
+                        var wasVisible = _visibleOverlayHandle == overlay.WindowHandle;
+                        _visibleOverlayHandle = overlay.WindowHandle;
+                        shouldLogShown = !wasVisible;
+                    }
+                }
+                else if (_visibleOverlayHandle == overlay.WindowHandle)
+                {
+                    _visibleOverlayHandle = 0;
+                }
+            }
+
+            if (autoHideReason is not null)
+            {
+                var hideStarted = Stopwatch.GetTimestamp();
+                var hideResult = _hideOverlay(overlay.WindowHandle);
+                var hideElapsedMs = Stopwatch.GetElapsedTime(hideStarted).TotalMilliseconds;
+                _log.Write(
+                    hideResult.Success ? "info" : "warning",
+                    "mouse_gestures.overlay.auto_hidden",
+                    correlationId,
+                    new Dictionary<string, object?>
+                    {
+                        ["reason"] = autoHideReason,
+                        ["success"] = hideResult.Success,
+                        ["native_error_code"] = hideResult.NativeErrorCode ?? 0,
+                        ["prepare_elapsed_ms"] = elapsedMs,
+                        ["elapsed_ms"] = hideElapsedMs
+                    });
+                return result;
+            }
+
+            if (shouldLogShown)
+            {
+                _log.Write(
+                    "info",
+                    "mouse_gestures.overlay.shown",
+                    correlationId,
+                    new Dictionary<string, object?>
+                    {
+                        ["generation"] = overlay.Generation,
+                        ["width"] = overlay.Width,
+                        ["height"] = overlay.Height,
+                        ["elapsed_ms"] = elapsedMs
                     });
             }
             return result;
@@ -222,21 +314,35 @@ internal sealed class MouseGestureSession : IAsyncDisposable
 
     private WindowsCommandResult HandleHideOverlay(MouseGestureHideOverlayRequest hide, Guid correlationId)
     {
-        lock (_overlaySync)
+        lock (_nativeOverlayGate)
         {
-            if (hide.Generation > 0 && hide.Generation < _lastOverlayGeneration)
+            bool wasVisible;
+            lock (_stateSync)
             {
-                return new WindowsCommandResult(true);
+                if (hide.Generation > 0 && hide.Generation < _lastOverlayGeneration)
+                {
+                    return new WindowsCommandResult(true);
+                }
+                if (hide.Generation > _lastOverlayGeneration)
+                {
+                    _lastOverlayGeneration = hide.Generation;
+                }
+                wasVisible = _visibleOverlayHandle == hide.WindowHandle;
             }
-            if (hide.Generation > _lastOverlayGeneration)
-            {
-                _lastOverlayGeneration = hide.Generation;
-            }
-            var wasVisible = _visibleOverlayHandle == hide.WindowHandle;
+
+            var started = Stopwatch.GetTimestamp();
             var result = _hideOverlay(hide.WindowHandle);
-            if (result.Success && _visibleOverlayHandle == hide.WindowHandle)
+            var elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+
+            if (result.Success)
             {
-                _visibleOverlayHandle = 0;
+                lock (_stateSync)
+                {
+                    if (_visibleOverlayHandle == hide.WindowHandle)
+                    {
+                        _visibleOverlayHandle = 0;
+                    }
+                }
             }
             if (wasVisible || !result.Success)
             {
@@ -248,7 +354,8 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                     {
                         ["generation"] = hide.Generation,
                         ["success"] = result.Success,
-                        ["native_error_code"] = result.NativeErrorCode ?? 0
+                        ["native_error_code"] = result.NativeErrorCode ?? 0,
+                        ["elapsed_ms"] = elapsedMs
                     });
             }
             return result;
@@ -259,9 +366,10 @@ internal sealed class MouseGestureSession : IAsyncDisposable
     {
         long handleToHide;
         ulong generationSnapshot;
-        lock (_overlaySync)
+        lock (_stateSync)
         {
             _activeGestureSessionId = Guid.Empty;
+            _lifecycleEndEpoch++;
             handleToHide = _visibleOverlayHandle;
             generationSnapshot = _lastOverlayGeneration;
             _visibleOverlayHandle = 0;
@@ -274,18 +382,24 @@ internal sealed class MouseGestureSession : IAsyncDisposable
 
     private void ForceHideOverlayHandle(long handle, ulong expectedGeneration, Guid correlationId, string reason)
     {
-        lock (_overlaySync)
+        lock (_nativeOverlayGate)
         {
-            if (Volatile.Read(ref _stopped) == 0
-                && (_activeGestureSessionId != Guid.Empty || _lastOverlayGeneration > expectedGeneration))
+            lock (_stateSync)
             {
-                return;
+                if (Volatile.Read(ref _stopped) == 0
+                    && (_activeGestureSessionId != Guid.Empty || _lastOverlayGeneration > expectedGeneration))
+                {
+                    return;
+                }
+                if (_visibleOverlayHandle == handle)
+                {
+                    _visibleOverlayHandle = 0;
+                }
             }
-            if (_visibleOverlayHandle == handle)
-            {
-                _visibleOverlayHandle = 0;
-            }
+
+            var started = Stopwatch.GetTimestamp();
             var result = _hideOverlay(handle);
+            var elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             _log.Write(
                 result.Success ? "info" : "warning",
                 "mouse_gestures.overlay.auto_hidden",
@@ -294,7 +408,8 @@ internal sealed class MouseGestureSession : IAsyncDisposable
                 {
                     ["reason"] = reason,
                     ["success"] = result.Success,
-                    ["native_error_code"] = result.NativeErrorCode ?? 0
+                    ["native_error_code"] = result.NativeErrorCode ?? 0,
+                    ["elapsed_ms"] = elapsedMs
                 });
         }
     }
@@ -347,10 +462,12 @@ internal sealed class MouseGestureSession : IAsyncDisposable
             MouseGestureExecuteRequest execute => Task.Run(
                 () => MouseGestureActionExecutor.Execute(execute, request.Id, _log),
                 cancellationToken),
-            MouseGesturePrepareOverlayRequest overlay => Task.FromResult(
-                HandlePrepareOverlay(overlay, request.Id)),
-            MouseGestureHideOverlayRequest hide => Task.FromResult(
-                HandleHideOverlay(hide, request.Id)),
+            MouseGesturePrepareOverlayRequest overlay => Task.Run(
+                () => HandlePrepareOverlay(overlay, request.Id),
+                cancellationToken),
+            MouseGestureHideOverlayRequest hide => Task.Run(
+                () => HandleHideOverlay(hide, request.Id),
+                cancellationToken),
             _ => Task.FromResult(new WindowsCommandResult(false, "Unsupported mouse gesture request."))
         };
     }

@@ -4,6 +4,47 @@
 // Classic script sharing the background global scope; loaded by background.js
 // (Chrome importScripts) and manifest background.scripts (Firefox).
 
+function notifyTabMediaCaptured(tabId, resource, settings) {
+  if (!tabId || tabId <= 0 || !resource || settings?.mediaOverlayEnabled === false) {
+    return;
+  }
+  if (!isHttpUrl(resource.url) || NxToolsCapturePolicy.discoveryCandidateReason(resource)) {
+    return;
+  }
+  const info = describeResource(resource);
+  if (info.kind !== "audio" && info.kind !== "video" && info.kind !== "streaming") {
+    return;
+  }
+  const key = normalizeResourceUrlKey(resource.url);
+  if (!key) {
+    return;
+  }
+  let seen = overlayNotifiedUrlsByTab.get(tabId);
+  if (!seen) {
+    seen = new Set();
+    overlayNotifiedUrlsByTab.set(tabId, seen);
+  }
+  if (seen.has(key) || seen.size >= RESOURCE_LIMIT_PER_TAB) {
+    return;
+  }
+  seen.add(key);
+  void sendMessageToTab(tabId, {
+    type: "background_media_captured",
+    payload: {
+      resourceId: resource.id,
+      url: resource.url,
+      filename: buildResourceFileName(resource),
+      mime: resource.mime || mimeFromUrl(resource.url) || "",
+      size: Number(resource.size || 0),
+      width: Number(resource.width || 0),
+      height: Number(resource.height || 0),
+      kind: info.kind,
+      poster: resource.poster || "",
+      capturedAt: Number(resource.capturedAt || Date.now())
+    }
+  }, { frameId: 0 });
+}
+
 async function captureNetworkResource(details) {
   let owner = details.tabId > 0 ? bucketForTab(details.tabId) : null;
   const settings = await getSettings();
@@ -64,7 +105,7 @@ async function captureNetworkResource(details) {
     headers.referer = referer;
   }
 
-  cacheResource({
+  const cached = cacheResource({
     id: `${resolvedTabId}:${normalizeResourceUrlKey(details.url)}`,
     tabId: resolvedTabId,
     frameId: Number.isInteger(details.frameId) && details.frameId >= 0 ? details.frameId : 0,
@@ -91,6 +132,9 @@ async function captureNetworkResource(details) {
     source: "webRequest-response",
     capturedAt: Date.now()
   }, owner);
+  if (cached) {
+    notifyTabMediaCaptured(resolvedTabId, cached, settings);
+  }
 }
 
 function shouldCaptureRequestResource(details) {

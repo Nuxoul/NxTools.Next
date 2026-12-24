@@ -4,18 +4,18 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import urllib.request
 import uuid
 
 scratch = Path(os.environ['PI_SCRATCH_DIR']).resolve()
 oracle = Path(os.environ['NXTOOLS_ARCHIVE_7ZIP_ORACLE']).resolve(strict=True)
+libarchive = Path(__file__).resolve().parent / 'libarchive'
 root = scratch / ('archive-product-opt04-rar4-' + str(uuid.uuid4()))
 root.mkdir()
 (root / 'owned-opt04-rar4').write_text('OPT04 owned solid RAR4 fixture\n', encoding='utf-8')
 commit = '79c571f845dbdd250d69bff9d93ae034f674135e'
 base = f'https://raw.githubusercontent.com/libarchive/libarchive/{commit}/'
 relative = 'libarchive/test/test_read_format_rar4_solid_encrypted.rar.uu'
-raw = urllib.request.urlopen(base + relative, timeout=45).read()
+raw = (libarchive / Path(relative).name).read_bytes()
 (root / 'source.rar.uu').write_bytes(raw)
 lines = raw.splitlines()
 start = next(i for i, line in enumerate(lines) if line.startswith(b'begin '))
@@ -39,7 +39,7 @@ files = sorted(p for p in expected.rglob('*') if p.is_file())
 assert [p.name for p in files] == ['a.txt', 'b.txt', 'c.txt', 'd.txt']
 assert all(p.read_bytes() == ('This is from ' + p.name).encode('ascii') for p in files)
 for remote, local in [('COPYING', 'libarchive-COPYING'), ('libarchive/test/test_read_format_rar_encryption.c', 'upstream-test.c')]:
-    (root / local).write_bytes(urllib.request.urlopen(base + remote, timeout=45).read())
+    (root / local).write_bytes((libarchive / Path(remote).name).read_bytes())
 (root / 'fixture-provenance.json').write_text(json.dumps({
     'name': 'rar4-solid-encrypted', 'archive': source.name, 'source': base + relative,
     'archive_bytes': len(payload), 'independent_decoder': str(oracle),

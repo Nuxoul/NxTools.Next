@@ -12,6 +12,7 @@
     </ItemGroup>
   </Target>
   <ItemGroup>
+    <None Update="Fixtures\LegacyRelease30\NxTools.release.*" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\NxTools.PlatformHost\NxTools.PlatformHost.csproj" />
     <ProjectReference Include="..\NxTools.ShellSelectionHelper\NxTools.ShellSelectionHelper.csproj" />
   </ItemGroup>

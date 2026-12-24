@@ -14,9 +14,14 @@ pub(super) struct ArmedNumberKey {
 impl ClipboardPanel {
     pub(super) fn history_keyboard_ready(&self, window: &mut Window, cx: &mut App) -> bool {
         self.is_open
+            && self.smart_paste.is_none()
             && window.window_handle() == self.notification_source
             && self.category_editor.is_none()
             && self.editing_item_id.is_none()
+            && !self.tag_manager_open
+            && self.note_editor_item_id.is_none()
+            && !self.new_favorite_open
+            && self.active_view_tab != tab_bar::ClipboardViewTab::Materials
             && !self.search_pending
             && self.query_error.is_none()
             && self.pending_action.is_none()
@@ -92,7 +97,12 @@ impl ClipboardPanel {
     ) -> Option<&'static str> {
         if !self.is_open {
             Some("panel_closed")
-        } else if self.category_editor.is_some() || self.editing_item_id.is_some() {
+        } else if self.category_editor.is_some()
+            || self.editing_item_id.is_some()
+            || self.tag_manager_open
+            || self.note_editor_item_id.is_some()
+            || self.new_favorite_open
+        {
             Some("editor_active")
         } else if window.has_active_dialog(cx)
             || components::native_context_menu::active(window, cx)
@@ -149,6 +159,16 @@ impl ClipboardPanel {
             self.armed_number_key = None;
             if !event.is_held {
                 self.reject_number_shortcut(index, reason);
+            }
+            return;
+        }
+        let pointer_only_blocked = self.panel_prefs.number_key_scope
+            == nxtools_core::ClipboardNumberKeyScope::PointerInsideOnly
+            && !self.pointer_inside_panel;
+        if pointer_only_blocked {
+            self.armed_number_key = None;
+            if !event.is_held {
+                self.reject_number_shortcut(index, "pointer_outside_panel");
             }
             return;
         }
@@ -242,12 +262,42 @@ impl ClipboardPanel {
         &mut self,
         page: nxtools_clipboard::ClipboardSummaryPage,
     ) -> ClipboardHistoryPage {
-        let items = page
+        let items: Vec<ClipboardItem> = page
             .items
             .into_iter()
             .map(|summary| {
                 self.summary_counts
                     .insert(summary.item.id, summary.text_character_count);
+                if let Some(snippet) = summary.search_match {
+                    self.search_snippets.insert(summary.item.id, snippet);
+                } else {
+                    self.search_snippets.remove(&summary.item.id);
+                }
+                if summary.tags.is_empty() {
+                    self.item_tags.remove(&summary.item.id);
+                } else {
+                    self.item_tags.insert(summary.item.id, summary.tags);
+                }
+                if summary.note.is_empty() {
+                    self.item_notes.remove(&summary.item.id);
+                } else {
+                    self.item_notes.insert(summary.item.id, summary.note);
+                }
+                if summary.has_edited_overlay {
+                    self.edited_overlay_items.insert(summary.item.id);
+                } else {
+                    self.edited_overlay_items.remove(&summary.item.id);
+                }
+                if summary.use_count > 0 {
+                    self.use_counts.insert(summary.item.id, summary.use_count);
+                } else {
+                    self.use_counts.remove(&summary.item.id);
+                }
+                if summary.has_html_format {
+                    self.html_format_ids.insert(summary.item.id);
+                } else {
+                    self.html_format_ids.remove(&summary.item.id);
+                }
                 summary.item
             })
             .collect();
@@ -260,6 +310,48 @@ impl ClipboardPanel {
 
     pub(crate) fn with_summary_counts(mut self, counts: HashMap<i64, usize>) -> Self {
         self.summary_counts = counts;
+        self
+    }
+
+    pub(crate) fn with_search_snippets(
+        mut self,
+        snippets: HashMap<i64, nxtools_clipboard::SearchSnippet>,
+    ) -> Self {
+        self.search_snippets = snippets;
+        self
+    }
+
+    pub(crate) fn with_tags_and_notes(
+        mut self,
+        tags: Vec<nxtools_clipboard::ClipboardTag>,
+        item_tags: HashMap<i64, Vec<nxtools_clipboard::ClipboardTag>>,
+        item_notes: HashMap<i64, String>,
+    ) -> Self {
+        self.tags = tags;
+        self.item_tags = item_tags;
+        self.item_notes = item_notes;
+        self
+    }
+
+    pub(crate) fn with_edited_overlay_items(mut self, edited: HashSet<i64>) -> Self {
+        self.edited_overlay_items = edited;
+        self
+    }
+
+    pub(crate) fn with_use_counts(mut self, counts: HashMap<i64, u32>) -> Self {
+        self.use_counts = counts;
+        let items = self.entries.borrow().clone();
+        self.rebuild_heatmap_from_entries(&items);
+        self
+    }
+
+    pub(crate) fn with_html_format_ids(mut self, ids: HashSet<i64>) -> Self {
+        self.html_format_ids = ids;
+        self
+    }
+
+    pub(crate) fn with_gallery_root(mut self, root: PathBuf) -> Self {
+        self.materials.configure_gallery_root(root);
         self
     }
 

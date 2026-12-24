@@ -1205,25 +1205,22 @@ impl WorkflowEditor {
                 let view = view.clone();
                 let focus = focus.clone();
                 let on_close = on_close.clone();
-                render(
-                    dialog.w(px(560.)).overlay_closable(false),
-                    window,
-                    cx,
-                )
-                .on_close(move |_, window, cx| {
-                    on_close();
-                    let view = view.clone();
-                    let focus = focus.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = view.update(cx, |editor, cx| {
-                            editor.dialog_open = false;
-                            editor.variable_dialog = false;
-                            editor.resume_close(cx);
-                            focus.focus(window, cx);
-                            cx.notify();
+                render(dialog.w(px(560.)).overlay_closable(false), window, cx).on_close(
+                    move |_, window, cx| {
+                        on_close();
+                        let view = view.clone();
+                        let focus = focus.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = view.update(cx, |editor, cx| {
+                                editor.dialog_open = false;
+                                editor.variable_dialog = false;
+                                editor.resume_close(cx);
+                                focus.focus(window, cx);
+                                cx.notify();
+                            });
                         });
-                    });
-                })
+                    },
+                )
             });
         });
         cx.notify();

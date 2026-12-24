@@ -67,6 +67,17 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
     private const long QuickLaunchContextMaximumAgeMilliseconds = 1_000;
     internal static int NativeInputSize => NativeMethods.InputSize;
     internal static int BottomRightResizeSystemCommand => 0xF008;
+    internal static int ResizeSystemCommand(string? edge) => edge?.ToLowerInvariant() switch
+    {
+        "left" => 0xF001,
+        "right" => 0xF002,
+        "top" => 0xF003,
+        "top_left" => 0xF004,
+        "top_right" => 0xF005,
+        "bottom" => 0xF006,
+        "bottom_left" => 0xF007,
+        _ => BottomRightResizeSystemCommand,
+    };
     internal static int MoveCaptionSystemCommand => 0xF012;
     internal const string DesktopExecutableEnvironmentVariable = "NXTOOLS_DESKTOP_EXECUTABLE";
 
@@ -378,7 +389,7 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
             new ImageClipboardPastePayload(
                 command.ImagePath, command.TargetWindowHandle,
                 command.TargetFocusWindowHandle, command.IncludeFileDropFallback,
-                command.PasteAfterWrite),
+                command.PasteAfterWrite, command.ImageFallbackTextPath),
             correlationId,
             cancellationToken);
 
@@ -387,7 +398,8 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         => EnqueuePaste(
             new NativeFormatsClipboardPastePayload(
                 command.Formats, command.ImagePathFallback, command.TargetWindowHandle,
-                command.TargetFocusWindowHandle, command.PasteAfterWrite),
+                command.TargetFocusWindowHandle, command.PasteAfterWrite,
+                command.ImageFallbackTextPath),
             correlationId,
             cancellationToken);
 
@@ -986,7 +998,9 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
             new IntPtr(focusWindowHandle));
 
     public WindowsCommandResult BeginWindowResize(BeginWindowResizeCommand command) =>
-        NativeMethods.BeginWindowResize(new IntPtr(command.WindowHandle));
+        NativeMethods.BeginWindowResize(
+            new IntPtr(command.WindowHandle),
+            ResizeSystemCommand(command.Edge));
 
     public WindowsCommandResult BeginWindowMove(BeginWindowMoveCommand command) =>
         NativeMethods.BeginWindowMove(new IntPtr(command.WindowHandle));
@@ -1419,6 +1433,131 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         _log.Write(
             result.Success ? "info" : "warning",
             "clipboard.image_save_picker.terminal",
+            correlationId,
+            new Dictionary<string, object?>
+            {
+                ["success"] = result.Success,
+                ["selected"] = result.Success && !string.IsNullOrEmpty(result.Data),
+                ["error"] = result.Error,
+                ["native_error_code"] = result.NativeErrorCode,
+                ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+            });
+        return result;
+    }
+
+    public WindowsCommandResult PickDownloadLinksExportPath(
+        PickDownloadLinksExportPathCommand command,
+        Guid correlationId = default,
+        CancellationToken cancellationToken = default)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var result = BoundedStaOperationRunner.TryRun(
+            "NxTools download links export picker",
+            Timeout.InfiniteTimeSpan,
+            token => StaDialogRunner.RunInline(() =>
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return new WindowsCommandResult(false, "cancelled", NativeErrorCode: 995);
+                }
+                var suggested = string.IsNullOrWhiteSpace(command.SuggestedFileName)
+                    ? "downloads.txt"
+                    : Path.GetFileName(command.SuggestedFileName.Trim());
+                if (string.IsNullOrWhiteSpace(suggested) || suggested is "." or "..")
+                {
+                    suggested = "downloads.txt";
+                }
+                var ext = Path.GetExtension(suggested).TrimStart('.').ToLowerInvariant();
+                if (ext is not ("txt" or "urls"))
+                {
+                    ext = "txt";
+                    suggested += ".txt";
+                }
+                using var dialog = new SaveFileDialog
+                {
+                    AddExtension = true,
+                    AutoUpgradeEnabled = true,
+                    CheckPathExists = true,
+                    DefaultExt = ext,
+                    FileName = suggested,
+                    Filter = "文本链接列表 (*.txt)|*.txt|URL 列表 (*.urls)|*.urls|所有文件 (*.*)|*.*",
+                    OverwritePrompt = true,
+                    RestoreDirectory = true,
+                    Title = "导出下载链接"
+                };
+                if (!string.IsNullOrWhiteSpace(command.CurrentDirectory) && Directory.Exists(command.CurrentDirectory))
+                {
+                    dialog.InitialDirectory = command.CurrentDirectory;
+                }
+                return PickerOwner.Run(command.SourceWindowHandle, command.SourceProcessId, token, owner =>
+                    dialog.ShowDialog(owner) == DialogResult.OK
+                        ? new WindowsCommandResult(true, Data: dialog.FileName)
+                        : new WindowsCommandResult(true, Data: string.Empty));
+            }, token, command.SourceWindowHandle, command.SourceProcessId),
+            out WindowsCommandResult? picked,
+            out _,
+            cancellationToken)
+            ? picked ?? new WindowsCommandResult(false, "picker_failed")
+            : new WindowsCommandResult(false, "picker_busy", NativeErrorCode: 170);
+
+        _log.Write(
+            result.Success ? "info" : "warning",
+            "download.links_export_picker.terminal",
+            correlationId,
+            new Dictionary<string, object?>
+            {
+                ["success"] = result.Success,
+                ["selected"] = result.Success && !string.IsNullOrEmpty(result.Data),
+                ["error"] = result.Error,
+                ["native_error_code"] = result.NativeErrorCode,
+                ["elapsed_ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+            });
+        return result;
+    }
+
+    public WindowsCommandResult PickDownloadLinksImportPath(
+        PickDownloadLinksImportPathCommand command,
+        Guid correlationId = default,
+        CancellationToken cancellationToken = default)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var result = BoundedStaOperationRunner.TryRun(
+            "NxTools download links import picker",
+            Timeout.InfiniteTimeSpan,
+            token => StaDialogRunner.RunInline(() =>
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return new WindowsCommandResult(false, "cancelled", NativeErrorCode: 995);
+                }
+                using var dialog = new OpenFileDialog
+                {
+                    AutoUpgradeEnabled = true,
+                    CheckFileExists = true,
+                    CheckPathExists = true,
+                    Multiselect = false,
+                    Filter = "链接文本文件 (*.txt;*.urls)|*.txt;*.urls|所有文件 (*.*)|*.*",
+                    RestoreDirectory = true,
+                    Title = "从文本导入下载链接"
+                };
+                if (!string.IsNullOrWhiteSpace(command.CurrentDirectory) && Directory.Exists(command.CurrentDirectory))
+                {
+                    dialog.InitialDirectory = command.CurrentDirectory;
+                }
+                return PickerOwner.Run(command.SourceWindowHandle, command.SourceProcessId, token, owner =>
+                    dialog.ShowDialog(owner) == DialogResult.OK
+                        ? new WindowsCommandResult(true, Data: dialog.FileName)
+                        : new WindowsCommandResult(true, Data: string.Empty));
+            }, token, command.SourceWindowHandle, command.SourceProcessId),
+            out WindowsCommandResult? picked,
+            out _,
+            cancellationToken)
+            ? picked ?? new WindowsCommandResult(false, "picker_failed")
+            : new WindowsCommandResult(false, "picker_busy", NativeErrorCode: 170);
+
+        _log.Write(
+            result.Success ? "info" : "warning",
+            "download.links_import_picker.terminal",
             correlationId,
             new Dictionary<string, object?>
             {

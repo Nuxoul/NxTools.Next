@@ -114,7 +114,11 @@ impl DownloadTaskWindowView {
                 let app = self.application.downgrade();
                 cx.defer(move |cx| {
                     let _ = app.update(cx, |app, cx| {
-                        app.abort_controlled_browser_handoff(&context, "refresh_draft_inactive", cx);
+                        app.abort_controlled_browser_handoff(
+                            &context,
+                            "refresh_draft_inactive",
+                            cx,
+                        );
                     });
                 });
             }
@@ -136,7 +140,9 @@ impl DownloadTaskWindowView {
         draft.captured_handoff = controlled_handoff;
         draft.error = None;
         draft.capture_notice = Some(match source_label {
-            "browser" => "已从浏览器捕获新链接（附带最新请求上下文），点击下方按钮即可验证续传。".into(),
+            "browser" => {
+                "已从浏览器捕获新链接（附带最新请求上下文），点击下方按钮即可验证续传。".into()
+            }
             _ => "已从剪贴板捕获新链接，点击下方按钮即可验证续传。".into(),
         });
         let input = draft.input.clone();
@@ -160,7 +166,11 @@ impl DownloadTaskWindowView {
         if self.source_draft.is_some() {
             return;
         }
-        let Some(task) = self.snapshot.as_ref().filter(|task| can_replace_task_url(task)) else {
+        let Some(task) = self
+            .snapshot
+            .as_ref()
+            .filter(|task| can_replace_task_url(task))
+        else {
             return;
         };
         let was_failed = task.task.status() == DownloadStatus::Failed;
@@ -486,7 +496,11 @@ impl DownloadTaskWindowView {
             return;
         };
         let source_url = draft.input.read(cx).value().trim().to_owned();
-        let Some(task) = self.snapshot.as_ref().filter(|task| can_replace_task_url(task)) else {
+        let Some(task) = self
+            .snapshot
+            .as_ref()
+            .filter(|task| can_replace_task_url(task))
+        else {
             return;
         };
         let mut candidate = task.task.request().clone();

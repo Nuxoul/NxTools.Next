@@ -4,8 +4,8 @@ use crate::tools::selection_dot::{self, settings_view::SelectionDotSettingsView}
 pub(super) const CARD: ToolCard = ToolCard {
     id: "tool-selection-dot",
     title: "滑动小点",
-    summary: "划选文本后在插入符右下角出现小点，悬停四向展开智能工具栏",
-    description: "识别划词或双击选中的文本，在选区右下角显示不抢焦点的小点；悬停后按屏幕空间自动横向/竖向展开，提供网盘/链接/本地路径/算式/汇率等智能识别、浏览器搜索、复制、下载与快找。",
+    summary: "划选文本后弹出自适应工具栏，支持免费翻译、离线解码、智能识别与快找",
+    description: "识别划词、双击或快捷键选中的文本，在选区右下角显示不抢焦点的小点；悬停四向展开，支持免费多引擎翻译、自定义快捷动作、编码解码、.md 直开 Markdown 阅读器、网盘/链接/算式/汇率识别、搜索与快找。",
     icon: MaterialIcon::ManageSearch,
 };
 
@@ -25,7 +25,12 @@ pub(super) fn render_card(
             })
         })
     });
-    let enabled = selection_dot::current(cx).is_some_and(|owner| owner.read(cx).settings().enabled);
+    let (enabled, paused_minutes) = selection_dot::current(cx)
+        .map(|owner| {
+            let app = owner.read(cx);
+            (app.settings().enabled, app.paused_remaining_minutes())
+        })
+        .unwrap_or((false, None));
     let theme = this.theme;
     let switch_toggle = cx.listener(|_, requested: &bool, _, cx| {
         let requested = *requested;
@@ -38,11 +43,23 @@ pub(super) fn render_card(
             }
         });
     });
+    let card = if let Some(mins) = paused_minutes {
+        ToolCard {
+            summary: if mins > 30 {
+                "当前已临时暂停（剩余超过 30 分钟），点击配置可立即恢复"
+            } else {
+                "当前已临时暂停（30 分钟内自动恢复），点击配置可立即恢复"
+            },
+            ..CARD
+        }
+    } else {
+        CARD
+    };
     render_tool_card(
-        CARD,
+        card,
         "滑动小点工具",
         "配置…",
-        enabled,
+        enabled && paused_minutes.is_none(),
         &this.selection_dot_tool_focus,
         theme,
         window,

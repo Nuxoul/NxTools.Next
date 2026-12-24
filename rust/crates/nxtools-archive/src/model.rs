@@ -1,3 +1,4 @@
+use crate::ArchiveError;
 pub use nxtools_protocol::archive_job::{ArchiveModificationRefusal, ArchiveOperation};
 use std::{path::PathBuf, sync::Arc, time::SystemTime};
 use uuid::Uuid;
@@ -350,4 +351,22 @@ impl ArchiveOutcome {
     pub fn bytes_verified(&self) -> u64 {
         self.bytes_verified
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveCorruptSpan {
+    pub format: ArchiveFormat,
+    pub start_byte: u64,
+    pub end_byte_inclusive: u64,
+    pub entry_ordinal: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArchiveVerifyResult {
+    Verified(ArchiveOutcome),
+    SkippedEncrypted,
+    Corrupt {
+        span: Option<ArchiveCorruptSpan>,
+        error: ArchiveError,
+    },
 }

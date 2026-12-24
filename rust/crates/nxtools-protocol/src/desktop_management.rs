@@ -374,8 +374,7 @@ pub fn valid_desktop_item_name(name: &str) -> bool {
         || trimmed.ends_with('.')
         || trimmed.encode_utf16().count() > 255
         || trimmed.chars().any(|ch| {
-            ch.is_control()
-                || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
     {
         return false;
@@ -889,7 +888,10 @@ mod drawer_tests {
             "nul.txt",
             "bad\nname",
         ] {
-            assert!(!valid_desktop_item_name(bad), "expected invalid name: {bad:?}");
+            assert!(
+                !valid_desktop_item_name(bad),
+                "expected invalid name: {bad:?}"
+            );
         }
 
         let rename = DesktopRenameItemCommand {

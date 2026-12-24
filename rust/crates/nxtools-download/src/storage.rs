@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -487,6 +488,41 @@ impl SqliteDownloadStore {
             )
             .optional()?
             .ok_or(DownloadStorageError::TaskNotFound(task_id))
+    }
+
+    pub(crate) fn load_task_queue_ids(
+        &self,
+        task_ids: &[DownloadTaskId],
+    ) -> Result<HashMap<DownloadTaskId, String>, DownloadStorageError> {
+        const CHUNK_SIZE: usize = 500;
+        let mut resolved = HashMap::with_capacity(task_ids.len());
+        if task_ids.is_empty() {
+            return Ok(resolved);
+        }
+        let connection = self.lock()?;
+        for chunk in task_ids.chunks(CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT task_id, queue_id FROM download_queue_items WHERE task_id IN ({placeholders})"
+            );
+            let params = chunk
+                .iter()
+                .map(|id| Value::Text(id.as_uuid().to_string()))
+                .collect::<Vec<_>>();
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(params), |row| {
+                let raw_id: String = row.get(0)?;
+                let queue_id: String = row.get(1)?;
+                Ok((raw_id, queue_id))
+            })?;
+            for row in rows {
+                let (raw_id, queue_id) = row?;
+                if let Ok(uuid) = Uuid::parse_str(&raw_id) {
+                    resolved.insert(DownloadTaskId::from_uuid(uuid), queue_id);
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     pub fn append_to_queue(
@@ -2210,6 +2246,23 @@ impl SqliteDownloadStore {
             .map_err(Into::into)
     }
 
+    pub(crate) fn load_held_controlled_browser_handoff_tasks(
+        &self,
+    ) -> Result<HashSet<DownloadTaskId>, DownloadStorageError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT task_id FROM download_controlled_browser_handoffs WHERE state = 'held'",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut held = HashSet::new();
+        for row in rows {
+            if let Ok(uuid) = Uuid::parse_str(&row?) {
+                held.insert(DownloadTaskId::from_uuid(uuid));
+            }
+        }
+        Ok(held)
+    }
+
     pub(crate) fn controlled_browser_handoff_start_now(
         &self,
         task_id: DownloadTaskId,
@@ -2388,6 +2441,44 @@ impl SqliteDownloadStore {
             [task_id.as_uuid().to_string()],
         )?;
         Ok(removed > 0)
+    }
+
+    pub fn remove_tasks(
+        &self,
+        task_ids: &[DownloadTaskId],
+    ) -> Result<HashSet<DownloadTaskId>, DownloadStorageError> {
+        const CHUNK_SIZE: usize = 500;
+        let mut removed = HashSet::with_capacity(task_ids.len());
+        if task_ids.is_empty() {
+            return Ok(removed);
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for chunk in task_ids.chunks(CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let select_sql =
+                format!("SELECT task_id FROM download_tasks WHERE task_id IN ({placeholders})");
+            let params = chunk
+                .iter()
+                .map(|id| Value::Text(id.as_uuid().to_string()))
+                .collect::<Vec<_>>();
+            {
+                let mut statement = transaction.prepare(&select_sql)?;
+                let rows = statement.query_map(params_from_iter(params.clone()), |row| {
+                    row.get::<_, String>(0)
+                })?;
+                for row in rows {
+                    if let Ok(uuid) = Uuid::parse_str(&row?) {
+                        removed.insert(DownloadTaskId::from_uuid(uuid));
+                    }
+                }
+            }
+            let delete_sql =
+                format!("DELETE FROM download_tasks WHERE task_id IN ({placeholders})");
+            transaction.execute(&delete_sql, params_from_iter(params))?;
+        }
+        transaction.commit()?;
+        Ok(removed)
     }
 
     pub fn recover_interrupted_tasks(
@@ -4436,6 +4527,7 @@ mod tests {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -4466,6 +4558,7 @@ mod tests {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,

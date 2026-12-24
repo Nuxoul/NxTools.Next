@@ -99,7 +99,13 @@ pub(super) fn preferred_source_page_url(request: &nxtools_download::DownloadRequ
         .as_ref()
         .map(|page| page.url.trim())
         .filter(|url| !url.is_empty())
-        .or_else(|| request.referrer.as_deref().map(str::trim).filter(|url| !url.is_empty()))
+        .or_else(|| {
+            request
+                .referrer
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+        })
         .unwrap_or(request.source_url.as_str())
         .to_owned()
 }
@@ -482,13 +488,7 @@ impl DownloadApplication {
                 paths.push(path);
             }
         }
-        (!paths.is_empty()).then(|| {
-            (
-                Rc::clone(&self.platform),
-                self.notifications.clone(),
-                paths,
-            )
-        })
+        (!paths.is_empty()).then(|| (Rc::clone(&self.platform), self.notifications.clone(), paths))
     }
 
     pub(super) fn begin_task_file_drag(

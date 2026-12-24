@@ -86,7 +86,11 @@ fn corner_surface_quick_root_header_and_expansion_keep_material_and_identity(
         let header = window
             .painted_quads()
             .into_iter()
-            .find(|quad| quad.bounds == header.scale(scale) && !quad.background.is_transparent())
+            .find(|quad| {
+                quad.bounds == header.scale(scale)
+                    && quad.content_mask.bounds.contains(&quad.bounds.origin)
+                    && !quad.background.is_transparent()
+            })
             .expect("actual Solid header quad");
         assert_eq!(
             header.corner_radii,

@@ -467,7 +467,7 @@ fn outline_tree(
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .pr(px(if index == 0 { 20. } else { 2. }))
+                    .pr(px(if index == 0 { 28. } else { 14. }))
                     .child(dash(cx, current, index))
                     .child(
                         div()

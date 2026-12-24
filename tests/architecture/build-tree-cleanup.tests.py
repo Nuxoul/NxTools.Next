@@ -14,6 +14,8 @@ RUST_FIXTURE_ENV = (
     "PI_SCRATCH_DIR", "TEMP", "TMP", "STORY_MD", "NXTOOLS_TAR_STREAM_CHAIN_CASES",
     "NXTOOLS_TAR_STREAM_EVIDENCE_ROOT", "NXTOOLS_TAR_STREAM_FIXTURES", "NXTOOLS_TAR_STREAM_HOST",
     "NXTOOLS_ARCHIVE_WORKER_FIXTURE", "NXTOOLS_ARCHIVE_AC_PROGRESS_WIRE", "NXTOOLS_OPT03_CREATE_WIRE",
+    "RUST_TEST_THREADS",
+    "NXTOOLS_ARCHIVE_OPT_ROOT", "NXTOOLS_ARCHIVE_SFX_STUB_FIXTURE", "NXTOOLS_OPT06_BASELINE",
 )
 
 TOOLS = r"""
@@ -35,6 +37,15 @@ function Native-Failed([string]$Step) {
 function Assert-PackageTreeAlive([string]$Step) {
     if (-not (Test-Path -LiteralPath $env:CLEANUP_PACKAGE_TREE -PathType Container)) { throw "premature-build-tree-cleanup:$Step" }
     [IO.File]::AppendAllText($env:CLEANUP_TOOL_LOG, "alive:$Step`n")
+}
+Set-Item -LiteralPath ('Function:\global:' + $env:CLEANUP_MAKEAPPX_PATH) -Value {
+    Assert-PackageTreeAlive 'makeappx'
+    if ($args[0] -ne 'pack' -or $args[1] -ne '/d' -or $args[3] -ne '/p') { throw 'unexpected makeappx arguments' }
+    foreach ($item in @('AppxManifest.xml', 'Assets\Square44x44Logo.png', 'Assets\Square150x150Logo.png')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $args[2] $item) -PathType Leaf)) { throw 'missing staged shell asset' }
+    }
+    [IO.File]::WriteAllText($args[4], 'synthetic sparse package')
+    $global:LASTEXITCODE=0
 }
 if ($env:CLEANUP_INSTALLER -eq '1') {
     function global:powershell.exe {
@@ -60,6 +71,15 @@ function cargo {
     $step = if ($args[0] -eq 'test') { 'workspace-test' }
         elseif ($args[0] -eq 'build' -and $args -contains 'isolated-codecs') { 'fixture-worker' }
         else { 'cargo' }
+    if ($step -eq 'workspace-test') {
+        if ($env:RUST_TEST_THREADS -ne '1') { throw 'shared fixture tests require serial execution' }
+        [IO.File]::WriteAllText((Join-Path $env:PI_SCRATCH_DIR 'archive-r45-n01-long-root-wire.json'), 'owned wire')
+        if ($env:CLEANUP_LONG_PATH) {
+            $nested = '\\?\' + $env:PI_SCRATCH_DIR + '\' + ('a' * 100) + '\' + ('b' * 100)
+            [IO.Directory]::CreateDirectory($nested) | Out-Null
+            [IO.File]::WriteAllText(($nested + '\fixture.txt'), 'owned long path')
+        }
+    }
     Fail-Step $step
     if (Native-Failed $step) { return }
     $global:LASTEXITCODE=0
@@ -181,6 +201,15 @@ function New-Item {
 """
 
 SCRIPTS = {
+    "prepare-archive-host-fixtures.ps1": r"""
+param([string]$FixtureRoot, [string]$ArchiveOracle)
+if ($FixtureRoot -ne $env:PI_SCRATCH_DIR -or $ArchiveOracle -ne $env:NXTOOLS_TAR_STREAM_ORACLE -or
+    -not (Test-Path -LiteralPath (Join-Path $FixtureRoot 'archive-r45-n01-long-root-wire.json'))) { throw 'missing current Rust wire or oracle' }
+$env:NXTOOLS_ARCHIVE_OPT_ROOT = Join-Path $FixtureRoot 'opt'
+$env:NXTOOLS_ARCHIVE_SFX_STUB_FIXTURE = 'fixture stub'
+$env:NXTOOLS_OPT06_BASELINE = $null
+Fail-Step 'archive-inputs'
+""",
     "write-shell-selection-identity.ps1": r"""
 param([string]$DesktopPath,[string]$OutputPath)
 [IO.File]::WriteAllText($OutputPath, '// synthetic desktop identity')
@@ -254,6 +283,14 @@ class WrapperFixture:
         (extension / "manifest.json").write_text("{}")
         for name in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
             (self.root / name).write_text("synthetic license evidence")
+        fonts = self.root / "rust/apps/nxtools-desktop/assets/fonts"
+        fonts.mkdir(parents=True)
+        for name in ("SarasaUiSC-Regular.ttf", "OFL-Sarasa-Gothic.txt"):
+            (fonts / name).write_text("synthetic font asset")
+        shell = self.root / "csharp/NxTools.ShellSelectionHelper/Win11Package"
+        (shell / "Assets").mkdir(parents=True)
+        for name in ("AppxManifest.xml", "Assets/Square44x44Logo.png", "Assets/Square150x150Logo.png"):
+            (shell / name).write_text("synthetic shell asset")
         self.scratch = self.area / "scratch"
         self.os_temp = self.area / "os temp"
         self.scratch.mkdir()
@@ -268,6 +305,7 @@ class WrapperFixture:
             self.foreign.append(marker)
         self.caller_host = self.owned_base / "caller-host"
         self.caller_host.mkdir()
+        (self.caller_host / "archive-r45-n01-long-root-wire.json").write_text("owned wire")
         (self.caller_host / "keep.txt").write_text("caller-owned input")
         self.key = self.area / "publisher-material" / "existing.pem"
         self.key.parent.mkdir()
@@ -299,6 +337,10 @@ class WrapperFixture:
         programs = self.area / "programs"
         programs.mkdir()
         self.env["ProgramFiles"] = self.env["ProgramFiles(x86)"] = str(programs)
+        makeappx = programs / "Windows Kits/10/bin/x64/makeappx.exe"
+        makeappx.parent.mkdir(parents=True)
+        makeappx.write_text("fixture marker - never execute")
+        self.env["CLEANUP_MAKEAPPX_PATH"] = str(makeappx)
         self.env["CLEANUP_NATIVE_FAIL"] = ""
         self.env["CLEANUP_PACKAGE_TREE"] = ""
         self.env["CLEANUP_INSTALLER"] = "0"
@@ -309,7 +351,7 @@ class WrapperFixture:
             tool.write_text("fixture marker - never execute")
             self.env["CLEANUP_INSTALLER"] = "1"
             self.env["CLEANUP_ISCC_PATH"] = str(tool)
-            self.env["CLEANUP_INSTALLER_OUTPUT"] = str(self.root / "artifacts/installer/NxTools.Next-setup-0.7.8.exe")
+            self.env["CLEANUP_INSTALLER_OUTPUT"] = str(self.root / "artifacts/installer/NxTools.Next-setup-0.7.9.exe")
             installer_script = self.root / "installer/nxtools-next.iss"
             installer_script.parent.mkdir()
             installer_script.write_text("synthetic compiler input - only tool stubs consume this")
@@ -369,6 +411,13 @@ class BuildTreeCleanupTests(unittest.TestCase):
         self.assertEqual((fixture.caller_host / "keep.txt").read_text(), "caller-owned input")
         self.assertEqual(fixture.remaining(), [], "only the exact invocation-owned build trees must be removed")
 
+    def test_workspace_serializes_shared_limits_and_cleans_long_paths(self):
+        fixture = self.fixture("scratch")
+        fixture.env["RUST_TEST_THREADS"] = "8"
+        fixture.env["CLEANUP_LONG_PATH"] = "1"
+        result = fixture.run("build.ps1", "-Configuration Debug")
+        self.assert_common(fixture, result, "")
+
     def test_build_owner_success_and_downstream_failures(self):
         for mode in ("scratch", "temp"):
             for configuration, failure in [("Debug", ""), ("Release", ""), *[("Release", step) for step in (
@@ -384,7 +433,7 @@ class BuildTreeCleanupTests(unittest.TestCase):
 
     def test_fixture_owner_cleans_only_its_debug_tree_and_restores_environment(self):
         for mode in ("scratch", "temp"):
-            for failure in ("", "identity", "helper", "manifest", "host", "test-build", "fixtures"):
+            for failure in ("", "identity", "helper", "manifest", "host", "test-build", "archive-inputs", "fixtures"):
                 with self.subTest(mode=mode, failure=failure):
                     fixture = self.fixture(mode, failure, custom_evidence=True)
                     result = fixture.run("test-platformhost-fixtures.ps1", "-Configuration Release -HostBuildRoot " + ps_quote(fixture.caller_host))
@@ -493,11 +542,12 @@ class BuildTreeCleanupTests(unittest.TestCase):
                     log = (fixture.area / "tools.log").read_text("utf-8-sig")
                     self.assertIn("alive:installer-gate", log)
                     self.assertIn("alive:native-shell-gate", log)
+                    self.assertTrue((destination / "win11-shell/NxTools.ShellSparse.msix").is_file())
                     self.assertIn("alive:installer-runtime", log)
                     self.assertIn("alive:iscc", log)
                     if failure != "iscc":
                         self.assertIn("alive:distribution", log)
-                        self.assertTrue((fixture.root / "artifacts/installer/NxTools.Next-setup-0.7.8.exe").is_file())
+                        self.assertTrue((fixture.root / "artifacts/installer/NxTools.Next-setup-0.7.9.exe").is_file())
                     self.assertTrue((destination / "NxTools.release.sig").is_file())
 
     def test_publisher_borrows_outputs_until_its_caller_consumes_them(self):

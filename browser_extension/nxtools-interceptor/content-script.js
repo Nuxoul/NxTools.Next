@@ -10,16 +10,17 @@
   // injectContentBridge); this file owns all shared page state.
   const { OVERLAY_GAP, MEDIA_CANDIDATE_TTL_MS, DIRECT_DOWNLOAD_EXTENSIONS, MEDIA_SELECTOR, MEDIA_CONTAINER_SELECTOR } = NxToolsContent.constants;
   const { safeRuntimeSendMessage, normalizeMediaOverlayScale, isDocumentFullscreen, matchesBypassShortcut, inspectTrackElement, isLikelyWebBrowseRoute, parseExcludedSites, isSiteBlockedByPolicy, syncPageHookSiteBlocked, removedMediaElementUrls } = NxToolsContent.runtime;
-  const { extensionOf, isInterestingUrl, isOverlayMediaResourceUrl, mediaElementKind, isUsableGoogleVideoUrl, filenameFromUrl, firstSrcsetUrl, mediaMimeFromElement, mediaDimensions, mediaResolutionText, mediaCandidateKey, currentPageKey, performanceEntryCapturedAt, candidateMediaInfo, mediaKindIcon } = NxToolsContent.media;
+  const { extensionOf, isInterestingUrl, isOverlayMediaResourceUrl, mediaElementKind, isUsableGoogleVideoUrl, filenameFromUrl, firstSrcsetUrl, mediaMimeFromElement, mediaDimensions, mediaCandidateKey, currentPageKey, performanceEntryCapturedAt, candidateMediaInfo } = NxToolsContent.media;
   const { observedMediaElement, sameMediaElementFacts } = NxToolsContent.media;
-  const { normalizeChoiceKey, rankResourceChoice, backgroundResourceChoiceCandidates, resourceChoiceLabel, resourceChoiceQuality, resourceChoiceTypeText, resourceChoiceSizeText, resourceChoiceFileText, resourceChoiceMetaText } = NxToolsContent.choices;
+  const { rankAndSelectOverlayChoices, localOverlayMediaCandidates, localOverlaySubtitleCandidates, compactQualityBadge, backgroundResourceChoiceCandidates } = NxToolsContent.choices;
   const { blobInfoFromPage, uploadBlobFromPage, readBlobInPage, downloadBlobInPage } = NxToolsContent.blob;
   const { mediaHasPlayableSource, viewportFallbackRect, visibleElementRect, visibleMediaRect, hasMediaSurface, containerUrl, mediaContainerScore, mediaScore, mediaElements, selectionResolutionText, sameResourceUrl } = NxToolsContent.geometry;
+  const { createOverlayPanelController } = NxToolsContent.overlayUi;
 
   const sent = new Map();
   const mediaCandidates = new Map();
   let detectedCount = 0;
-  let overlayHost = null, overlayEnabled = true, overlayDismissed = false;
+  let overlayHost = null, overlayPanelController = null, overlayEnabled = true, overlayDismissed = false;
   let mediaOverlayHideInFullscreen = true, mediaOverlayScale = 100, overlayIdleTimer = 0, overlayHovered = false, bypassShortcut = "alt";
   let captureResourcesEnabled = false;
   let dropTargetHost = null;
@@ -96,11 +97,17 @@
       url: absoluteUrl,
       key,
       pageKey: extra.pageKey || currentPageKey(),
+      filename: extra.filename || previous?.filename || "",
       mime: extra.mime || previous?.mime || "",
       ext: extra.ext || extensionOf(absoluteUrl) || previous?.ext || "",
+      kind: extra.kind || previous?.kind || "",
       size: Number(extra.size || 0) > 0 ? Number(extra.size || 0) : Number(previous?.size || 0),
       width: Number(extra.width || 0) > 0 ? Number(extra.width || 0) : Number(previous?.width || 0),
       height: Number(extra.height || 0) > 0 ? Number(extra.height || 0) : Number(previous?.height || 0),
+      duration: Number(extra.duration || extra.mediaElement?.duration || 0) > 0
+        ? Number(extra.duration || extra.mediaElement?.duration || 0)
+        : Number(previous?.duration || 0),
+      poster: extra.poster || previous?.poster || "",
       sourceUrl: extra.sourceUrl || previous?.sourceUrl || "",
       sourceMime: extra.sourceMime || previous?.sourceMime || "",
       sourceSize: Number(extra.sourceSize || 0) > 0 ? Number(extra.sourceSize || 0) : Number(previous?.sourceSize || 0),
@@ -144,42 +151,14 @@
     ensurePageContext();
     harvestPerformanceMediaCandidates();
     pruneMediaCandidates();
-    const cutoff = Date.now() - maxAgeMs;
-    const pageKey = currentPageKey();
-    return [...mediaCandidates.values()]
-      .filter((candidate) =>
-        !NxToolsCapturePolicy.discoveryCandidateReason(candidate) &&
-        Number(candidate.capturedAt || 0) >= cutoff &&
-        (!candidate.pageKey || candidate.pageKey === pageKey) &&
-        isOverlayMediaResourceUrl(candidate.url, candidate) &&
-        isUsableGoogleVideoUrl(candidate.url))
-      .sort((left, right) => Number(right.capturedAt || 0) - Number(left.capturedAt || 0))
-      .slice(0, 80);
+    return localOverlayMediaCandidates(mediaCandidates.values(), Date.now() - maxAgeMs, currentPageKey());
   }
 
   async function resourceChoiceCandidates(selected = null) {
-    const seen = new Set();
-    const localChoices = recentMediaResourceCandidates(100 * 1000);
-    const combined = await backgroundResourceChoiceCandidates(selected, localChoices);
-    return combined
-      .filter((candidate) => !String(candidate.url || "").startsWith("blob:") || candidate.sourceUrl)
-      .filter((candidate) => {
-        const idKey = candidate.resourceId ? `id:${candidate.resourceId}` : "";
-        const urlKey = normalizeChoiceKey(candidate.url);
-        const normalizedUrlKey = urlKey ? `url:${urlKey}` : "";
-        if ((!idKey && !normalizedUrlKey) || (idKey && seen.has(idKey)) || (normalizedUrlKey && seen.has(normalizedUrlKey))) {
-          return false;
-        }
-        if (idKey) {
-          seen.add(idKey);
-        }
-        if (normalizedUrlKey) {
-          seen.add(normalizedUrlKey);
-        }
-        return true;
-      })
-      .sort((left, right) => rankResourceChoice(right) - rankResourceChoice(left))
-      .slice(0, 12);
+    const localMedia = recentMediaResourceCandidates(100 * 1000);
+    const localSubtitles = localOverlaySubtitleCandidates(mediaCandidates.values(), Date.now() - 10 * 60 * 1000, currentPageKey());
+    const combined = await backgroundResourceChoiceCandidates(selected, [...localMedia, ...localSubtitles]);
+    return rankAndSelectOverlayChoices(combined);
   }
 
   function sendResource(url, element, extra = {}) {
@@ -218,16 +197,22 @@
       height: Math.max(resolvedHeight, previous?.height || 0)
     });
     trackMediaCandidate(absoluteUrl, {
+      filename: element?.getAttribute?.("download") || element?.getAttribute?.("title") || extra.filename || "",
       mime,
       ext: extra.ext || extensionOf(absoluteUrl),
       size,
       width: resolvedWidth,
       height: resolvedHeight,
+      duration: Number(extra.duration || mediaElement?.duration || 0),
+      poster: extra.poster || videoPosterUrl(element),
       sourceUrl: extra.sourceUrl || "",
       sourceMime: extra.sourceMime || "",
       sourceSize: Number(extra.sourceSize || 0),
       elementKind,
       mediaElement,
+      trackKind: extra.trackKind || "",
+      trackLang: extra.trackLang || "",
+      trackLabel: extra.trackLabel || "",
       pageKey: currentPageKey(),
       source: extra.source || "content",
       capturedAt: Number(extra.capturedAt || Date.now())
@@ -265,7 +250,7 @@
         source: extra.source || "content",
         blobUrl: absoluteUrl.startsWith("blob:") ? absoluteUrl : "",
         trackKind: extra.trackKind || "", trackLang: extra.trackLang || "", trackLabel: extra.trackLabel || "",
-        poster: videoPosterUrl(element)
+        poster: extra.poster || videoPosterUrl(element)
       }
     });
   }
@@ -423,15 +408,22 @@
   }
 
   function resourceOnlySelection() {
-    if (recentMediaResourceCandidates(90 * 1000).length === 0) {
+    const recent = recentMediaResourceCandidates(90 * 1000);
+    if (recent.length === 0) {
       return null;
     }
 
+    const kinds = recent.map((candidate) => candidateMediaInfo(candidate).kind);
+    const kind = kinds.every((item) => item === "audio")
+      ? "audio"
+      : kinds.some((item) => item === "video" || item === "streaming")
+        ? "video"
+        : "media";
     return {
       media: null,
       rect: viewportFallbackRect(),
       score: 1,
-      kind: "media",
+      kind,
       resourceOnly: true
     };
   }
@@ -491,8 +483,8 @@
         return poster;
       }
     }
-    const meta = document.querySelector('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"], meta[property="twitter:image"]');
-    return httpUrlOrEmpty(meta?.getAttribute("content") || "");
+    const meta = document.querySelector('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"], meta[property="twitter:image"], link[rel="image_src"]');
+    return httpUrlOrEmpty(meta?.getAttribute("content") || meta?.getAttribute("href") || "");
   }
 
   function closeOverlayPanel(schedule = true) {
@@ -500,6 +492,7 @@
       return false;
     }
 
+    overlayPanelController?.stopPlayback();
     const panel = overlayHost.shadowRoot.querySelector(".panel");
     if (!panel || panel.hidden) {
       return false;
@@ -548,7 +541,8 @@
     }
   }
 
-  function handleOverlayViewportChange() {
+  function handleOverlayViewportChange(event) {
+    if (event && isOverlayEvent(event)) return;
     if (isCurrentSiteDisabled() || !overlayEnabled || overlayDismissed || !hasPotentialOverlayMedia()) return;
     closeOverlayPanel(false);
     if (viewportUpdateTimer) return;
@@ -581,6 +575,7 @@
     root.innerHTML = `
       <button class="trigger" type="button" title="选择媒体资源" aria-haspopup="true" aria-controls="nxtools-media-panel" aria-expanded="false">
         <span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg></span>
+        <span class="quality-badge" aria-hidden="true"></span>
         <span class="label">下载此媒体</span>
         <span class="status" role="status" aria-live="polite"></span>
       </button>
@@ -595,6 +590,22 @@
     const label = root.querySelector(".label");
     const status = root.querySelector(".status");
     const panel = root.querySelector(".panel");
+    let activeOverlaySelection = null;
+    overlayPanelController = createOverlayPanelController(panel, {
+      onDownload: (candidate) => {
+        if (activeOverlaySelection && candidate) {
+          sendOverlayResource(activeOverlaySelection, candidate);
+        }
+      },
+      onDownloadAllSubtitles: (subtitles) => {
+        if (Array.isArray(subtitles) && subtitles.length > 0) {
+          sendOverlaySubtitles(subtitles);
+        }
+      },
+      onClose: () => {
+        closeOverlayPanel();
+      }
+    });
 
     panel.addEventListener("keydown", (event) => {
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp" &&
@@ -633,7 +644,29 @@
       }
     }
 
+    function sendOverlaySubtitles(subtitles) {
+      overlayPanelController?.stopPlayback();
+      button.disabled = true;
+      label.textContent = "正在发送字幕";
+      setStatus("");
+      if (panel) panel.hidden = true;
+      button.setAttribute("aria-expanded", "false");
+      safeRuntimeSendMessage({
+        type: "page_download_subtitles",
+        resourceIds: subtitles.map((item) => item.resourceId).filter(Boolean),
+        urls: subtitles.map((item) => item.url).filter(Boolean),
+        href: location.href
+      }, (result, lastError) => {
+        const ok = !lastError && result?.ok !== false;
+        setStatus(lastError?.message || result?.message || (ok ? `已发送 ${subtitles.length} 条字幕` : "发送字幕失败"), !ok);
+        label.textContent = "下载此媒体";
+        button.disabled = false;
+        scheduleOverlayUpdate();
+      });
+    }
+
     function sendOverlayResource(selected, chosenCandidate = null) {
+      overlayPanelController?.stopPlayback();
       button.disabled = true;
       label.textContent = "正在发送";
       setStatus("");
@@ -681,55 +714,17 @@
     }
 
     function showResourceChoices(selected, choices) {
-      if (!panel) {
+      if (!panel || !overlayPanelController) {
         return false;
       }
 
-      const rows = choices.map((candidate, index) => {
-        const choice = document.createElement("button");
-        choice.className = "choice";
-        choice.type = "button";
-        choice.dataset.index = String(index);
-        choice.setAttribute(
-          "aria-label",
-          `${resourceChoiceLabel(candidate, index)}，${resourceChoiceFileText(candidate, index)}，${resourceChoiceMetaText(candidate)}`,
-        );
-        choice.title = `${resourceChoiceLabel(candidate, index)}\n${resourceChoiceFileText(candidate, index)}\n${resourceChoiceMetaText(candidate)}`;
-
-        const file = document.createElement("span");
-        file.className = "choice-file";
-        file.textContent = resourceChoiceFileText(candidate, index);
-
-        const meta = document.createElement("span");
-        meta.className = "choice-meta";
-        meta.textContent = `${resourceChoiceQuality(candidate, index)} · ${resourceChoiceTypeText(candidate)} · ${resourceChoiceSizeText(candidate)}`;
-
-        const icon = document.createElement("span");
-        icon.className = "choice-kind";
-        icon.dataset.kind = candidateMediaInfo(candidate).kind === "audio" ? "audio" : "video";
-        icon.append(mediaKindIcon(icon.dataset.kind));
-
-        const text = document.createElement("span");
-        text.className = "choice-text";
-        text.append(file, meta);
-        choice.append(icon, text);
-        return choice;
+      activeOverlaySelection = selected;
+      overlayPanelController.render(choices, {
+        activeMedia: selected?.media || null,
+        pageThumbnail: pageThumbnailUrl()
       });
-      panel.replaceChildren(...rows);
       panel.hidden = false;
       button.setAttribute("aria-expanded", "true");
-      panel.querySelectorAll(".choice").forEach((choice) => {
-        choice.addEventListener("click", (event) => {
-          if (!event.isTrusted) return;
-          event.preventDefault();
-          event.stopPropagation();
-          const index = Number(choice.getAttribute("data-index") || 0);
-          const candidate = choices[index];
-          if (candidate) {
-            sendOverlayResource(selected, candidate);
-          }
-        });
-      });
       label.textContent = "选择资源";
       setStatus(`${choices.length} 项`);
       scheduleOverlayUpdate();
@@ -741,11 +736,7 @@
       event.preventDefault();
       event.stopPropagation();
       if (panel?.hidden === false) {
-        panel.hidden = true;
-        button.setAttribute("aria-expanded", "false");
-        label.textContent = "下载此媒体";
-        setStatus("");
-        scheduleOverlayUpdate();
+        closeOverlayPanel();
         return;
       }
 
@@ -840,12 +831,16 @@
     if (wasHidden) scheduleOverlayIdleFade();
     const shadowRoot = host.shadowRoot;
     const label = shadowRoot?.querySelector(".label");
+    const qualityBadge = shadowRoot?.querySelector(".quality-badge");
     const button = shadowRoot?.querySelector(".trigger");
     const panel = shadowRoot?.querySelector(".panel");
     if (label && !button?.disabled && panel?.hidden !== false) {
       const resolution = selectionResolutionText(selected);
       const baseLabel = selected.kind === "audio" ? "下载此音频" : selected.kind === "video" ? "下载此视频" : "下载此媒体";
       label.textContent = resolution ? `${baseLabel} · ${resolution}` : baseLabel;
+      if (qualityBadge) {
+        qualityBadge.textContent = compactQualityBadge(selected, mediaCandidates.values());
+      }
     }
 
     const gap = OVERLAY_GAP;
@@ -1340,6 +1335,7 @@
     sendResource(detail.url, null, {
       mime: detail.mime || "", ext: detail.ext || extensionOf(detail.url || ""),
       size: Number(detail.size || 0), width: Number(detail.width || 0), height: Number(detail.height || 0),
+      duration: Number(detail.duration || 0), poster: detail.poster || "", elementKind: detail.elementKind || "",
       sourceUrl: detail.sourceUrl || "", sourceMime: detail.sourceMime || "", sourceSize: Number(detail.sourceSize || 0),
       filename: detail.filename || "", capturedAt: Number(detail.capturedAt || Date.now()), source: detail.source || "page-hook"
     });
@@ -1386,7 +1382,7 @@
   document.addEventListener("fullscreenchange", scheduleOverlayUpdate, { passive: true });
   document.addEventListener("webkitfullscreenchange", scheduleOverlayUpdate, { passive: true });
   document.addEventListener("keydown", handleOverlayKeydown, true);
-  addEventListener("blur", () => closeOverlayPanel(false), true);
+  addEventListener("blur", (event) => { if (event.target === window) closeOverlayPanel(false); });
   addEventListener("resize", handleOverlayViewportChange, { passive: true });
   addEventListener("popstate", () => resetMediaCandidatesForNavigation("popstate"), { passive: true });
   addEventListener("hashchange", () => resetMediaCandidatesForNavigation("hashchange"), { passive: true });
@@ -1428,6 +1424,20 @@
 
     if (message?.type === "background_page_navigated") {
       resetMediaCandidatesForNavigation("background-history-state", false, true);
+      sendResponse({ ok: true });
+      return true;
+    }
+
+    if (message?.type === "background_media_captured") {
+      if (!isCurrentSiteDisabled() && message.payload?.url) {
+        ensurePageContext();
+        trackMediaCandidate(message.payload.url, {
+          ...message.payload,
+          pageKey: currentPageKey(),
+          source: "webRequest-response"
+        });
+        scheduleOverlayUpdate();
+      }
       sendResponse({ ok: true });
       return true;
     }

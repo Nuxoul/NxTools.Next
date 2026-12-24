@@ -197,7 +197,7 @@ impl DesktopRuntime {
         let clipboard_asset_dir = clipboard_storage_root.join("clipboard-images");
         std::fs::create_dir_all(&clipboard_asset_dir)
             .context("failed to create clipboard image directory")?;
-        let clipboard_worker = ClipboardCaptureWorkerHandle::spawn(
+        let clipboard_worker = ClipboardCaptureWorkerHandle::spawn_with_capacity(
             clipboard_storage_root.join("clipboard.db"),
             &clipboard_asset_dir,
             ClipboardRetentionPolicy {
@@ -205,6 +205,7 @@ impl DesktopRuntime {
                 retention_days: config.clipboard.retention_days,
             },
             nxtools_ipc::unix_time_ms(),
+            config.clipboard.capacity_mib,
         )
         .context("failed to start clipboard capture worker")?;
         let finder_catalog = FinderCatalog::open(
@@ -1113,6 +1114,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,

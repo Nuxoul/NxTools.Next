@@ -211,32 +211,31 @@ impl ArchiveApplication {
             return false;
         };
         let mut win11_status: Option<Win11PrimaryMenuStatus> = None;
-        let outcome =
-            if !result.success {
-                IntegrationOutcome::NotDelivered("native_command_failed")
-            } else if pending.action.is_none() {
-                if result.data.as_deref() == Some("opened") {
-                    IntegrationOutcome::DefaultAppsOpened
-                } else {
+        let outcome = if !result.success {
+            IntegrationOutcome::NotDelivered("native_command_failed")
+        } else if pending.action.is_none() {
+            if result.data.as_deref() == Some("opened") {
+                IntegrationOutcome::DefaultAppsOpened
+            } else {
+                IntegrationOutcome::NotDelivered("invalid_response")
+            }
+        } else {
+            match result.data.as_deref().and_then(|data| {
+                let parsed = serde_json::from_str::<ArchiveShellIntegrationResult>(data).ok()?;
+                win11_status = serde_json::from_str::<ObservedIntegrationEnvelope>(data)
+                    .ok()
+                    .and_then(|env| env.win11_primary_menu);
+                Some(parsed)
+            }) {
+                Some(observed) if observed.validate().is_ok() => {
+                    IntegrationOutcome::Observed(observed)
+                }
+                _ => {
+                    win11_status = None;
                     IntegrationOutcome::NotDelivered("invalid_response")
                 }
-            } else {
-                match result.data.as_deref().and_then(|data| {
-                    let parsed = serde_json::from_str::<ArchiveShellIntegrationResult>(data).ok()?;
-                    win11_status = serde_json::from_str::<ObservedIntegrationEnvelope>(data)
-                        .ok()
-                        .and_then(|env| env.win11_primary_menu);
-                    Some(parsed)
-                }) {
-                    Some(observed) if observed.validate().is_ok() => {
-                        IntegrationOutcome::Observed(observed)
-                    }
-                    _ => {
-                        win11_status = None;
-                        IntegrationOutcome::NotDelivered("invalid_response")
-                    }
-                }
-            };
+            }
+        };
         if pending.action.is_some() {
             self.last_win11_primary_menu = match &outcome {
                 IntegrationOutcome::Observed(_) => win11_status.clone(),
@@ -516,7 +515,11 @@ mod tests {
         });
         cx.run_until_parked();
         let active = owner.read_with(cx, |app, _| app.last_win11_primary_menu.clone());
-        assert!(active.as_ref().is_some_and(|w| w.active && w.status == "active"));
+        assert!(
+            active
+                .as_ref()
+                .is_some_and(|w| w.active && w.status == "active")
+        );
 
         owner.update(cx, |app, cx| {
             app.notification(

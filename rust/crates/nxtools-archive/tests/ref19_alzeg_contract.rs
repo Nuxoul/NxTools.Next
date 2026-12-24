@@ -886,7 +886,11 @@ fn ref19_alz_original_password_session_prepares_before_output() {
                     .iter()
                     .filter(|state| state["state"] == "awaiting_password")
                     .count(),
-                if effect == Effect::PasswordWrong { 2 } else { 1 },
+                if effect == Effect::PasswordWrong {
+                    2
+                } else {
+                    1
+                },
                 "bounded password retry cap"
             );
             if effect == Effect::PasswordCorrect {
@@ -1205,7 +1209,11 @@ fn ref19_egg_original_password_session_prepares_before_output() {
                         .iter()
                         .filter(|s| s["state"] == "awaiting_password")
                         .count(),
-                    if effect == Effect::PasswordWrong { 2 } else { 1 },
+                    if effect == Effect::PasswordWrong {
+                        2
+                    } else {
+                        1
+                    },
                     "bounded password retry cap"
                 );
                 if effect == Effect::PasswordCorrect {

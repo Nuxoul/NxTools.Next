@@ -404,6 +404,26 @@ function bindPopupEvents() {
     });
   });
 
+  document.querySelectorAll("[data-jump-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const targetFilter = button.dataset.jumpFilter || "all";
+      currentResourceFilter = targetFilter;
+      document.querySelectorAll("[data-resource-filter]").forEach((item) => {
+        const active = item.dataset.resourceFilter === targetFilter;
+        item.classList.toggle("active", active);
+        item.setAttribute("aria-pressed", String(active));
+      });
+      setView("resources", { trackIntent: true, persist: true });
+      if (currentState) renderResourceLists();
+      refreshAfterCurrent().catch(() => {});
+    });
+  });
+
+  elements.overviewOpenMediaBtn?.addEventListener("click", () => {
+    setView("advanced", { trackIntent: true, persist: true });
+    refreshAfterCurrent().catch(() => {});
+  });
+
   document.querySelectorAll("[data-resource-filter]").forEach((button) => {
     button.addEventListener("click", () => {
       currentResourceFilter = button.dataset.resourceFilter || "all";

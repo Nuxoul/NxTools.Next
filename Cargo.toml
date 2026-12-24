@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.8"
+version = "0.7.9"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -41,7 +41,7 @@ markdown = "=1.0.0"
 memmap2 = "0.9.11"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic", "std"] }
 rayon = "1.12.0"
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "system-proxy", "socks"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "system-proxy", "socks", "http2"] }
 roxmltree = "0.20.0"
 rusqlite = { version = "0.40.1", features = ["backup", "bundled"] }
 raw-window-handle = "0.6"
@@ -98,3 +98,8 @@ opt-level = 3
 
 [profile.release]
 strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

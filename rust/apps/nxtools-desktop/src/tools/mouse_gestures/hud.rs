@@ -2,6 +2,9 @@
 //! paints real-time vector stroke trails (valid/invalid color feedback) plus cursor-follow or
 //! fixed bottom-center action name pill, without ever stealing focus or blocking pointer input.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::base::{Root, StyledExt as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, label::Label, tag::Tag};
 use gpui_kit::{
@@ -10,11 +13,10 @@ use gpui_kit::{
     div, hsla, point, prelude::*, px, size, transparent_black,
 };
 use nxtools_core::format_gesture_pattern_arrows;
-use nxtools_ipc::PlatformBridge;
+use nxtools_protocol::CursorMonitorSnapshot;
 use nxtools_protocol::mouse_gestures::{
     MouseGestureCommand, MouseGestureHideOverlayCommand, MouseGestureOverlayCommand,
 };
-use nxtools_protocol::{CursorMonitorSnapshot, PlatformCommand};
 
 use super::preview::{paint_arrow_polyline, paint_dot, parse_hex_hsla};
 
@@ -231,7 +233,15 @@ impl Render for HudView {
                 pill = pill.child(hint_row);
             }
 
-            if content.fixed_hint_position {
+            if !content.show_track {
+                let mut compact = div().absolute().inset_0().flex().justify_center();
+                if content.fixed_hint_position {
+                    compact = compact.items_end();
+                } else {
+                    compact = compact.items_start();
+                }
+                surface = surface.child(compact.child(pill.max_w_full().overflow_hidden()));
+            } else if content.fixed_hint_position {
                 surface = surface.child(
                     div()
                         .absolute()
@@ -277,7 +287,11 @@ pub(crate) struct HudSurface {
     pub hwnd: i64,
     pub visible: bool,
     pub last_bounds: Option<(i32, i32, i32, i32)>,
-    pub overlay_generation: u64,
+    pub pending_command: Option<uuid::Uuid>,
+    pub confirmed_visible: bool,
+    refresh_token: Rc<Cell<u64>>,
+    #[cfg(test)]
+    pub(crate) deferred_refresh_runs: Rc<Cell<u64>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -340,7 +354,11 @@ impl HudSurface {
                 hwnd,
                 visible: false,
                 last_bounds: None,
-                overlay_generation: 0,
+                pending_command: None,
+                confirmed_visible: false,
+                refresh_token: Rc::new(Cell::new(0)),
+                #[cfg(test)]
+                deferred_refresh_runs: Rc::new(Cell::new(0)),
             }),
             (Ok(window), _) => {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -355,68 +373,106 @@ impl HudSurface {
         session_id: Option<uuid::Uuid>,
         content: HudContent,
         placement: HudPlacement,
-        platform: &PlatformBridge,
+        sequence: &mut u64,
         cx: &mut App,
-    ) {
+    ) -> Option<MouseGestureCommand> {
+        let bounds = presentation_bounds(&content, placement);
         self.view
             .update(cx, |view, cx| view.set_content(Some(content), cx));
+        let token = self.refresh_token.get().wrapping_add(1).max(1);
+        self.refresh_token.set(token);
+        let refresh_token = Rc::clone(&self.refresh_token);
+        #[cfg(test)]
+        let refresh_runs = Rc::clone(&self.deferred_refresh_runs);
         let hud_window = self.window;
         cx.defer(move |cx| {
+            if refresh_token.get() != token {
+                return;
+            }
+            #[cfg(test)]
+            refresh_runs.set(refresh_runs.get() + 1);
             let _ = hud_window.update(cx, |_, window, _| window.refresh());
         });
 
-        let bounds = compute_overlay_bounds(placement);
         if self.visible && self.last_bounds == Some(bounds) {
-            return;
+            return None;
         }
-        self.overlay_generation = self.overlay_generation.wrapping_add(1).max(1);
+        *sequence = sequence.wrapping_add(1).max(1);
+        self.visible = true;
+        self.last_bounds = Some(bounds);
         let (x, y, width, height) = bounds;
-        let _ = platform.send_command(PlatformCommand::MouseGestures(
-            MouseGestureCommand::PrepareOverlay(MouseGestureOverlayCommand {
+        Some(MouseGestureCommand::PrepareOverlay(
+            MouseGestureOverlayCommand {
                 window_handle: self.hwnd,
                 x,
                 y,
                 width,
                 height,
                 visible: true,
-                generation: self.overlay_generation,
+                generation: *sequence,
                 session_id,
-            }),
-        ));
-        self.visible = true;
-        self.last_bounds = Some(bounds);
+            },
+        ))
     }
 
-    pub(crate) fn hide(&mut self, platform: &PlatformBridge, cx: &mut App) {
+    pub(crate) fn hide(&mut self, sequence: &mut u64, cx: &mut App) -> Option<MouseGestureCommand> {
+        self.refresh_token
+            .set(self.refresh_token.get().wrapping_add(1));
         self.view.update(cx, |view, cx| view.set_content(None, cx));
         if !self.visible {
-            return;
+            return None;
         }
         self.visible = false;
-        self.overlay_generation = self.overlay_generation.wrapping_add(1).max(1);
-        let _ = platform.send_command(PlatformCommand::MouseGestures(
-            MouseGestureCommand::HideOverlay(MouseGestureHideOverlayCommand {
+        *sequence = sequence.wrapping_add(1).max(1);
+        Some(MouseGestureCommand::HideOverlay(
+            MouseGestureHideOverlayCommand {
                 window_handle: self.hwnd,
-                generation: self.overlay_generation,
-            }),
-        ));
+                generation: *sequence,
+            },
+        ))
     }
 
-    pub(crate) fn destroy(mut self, platform: &PlatformBridge, cx: &mut App) {
-        if self.visible {
-            self.visible = false;
-            self.overlay_generation = self.overlay_generation.wrapping_add(1).max(1);
-            let _ = platform.send_command(PlatformCommand::MouseGestures(
-                MouseGestureCommand::HideOverlay(MouseGestureHideOverlayCommand {
-                    window_handle: self.hwnd,
-                    generation: self.overlay_generation,
-                }),
-            ));
-        }
+    pub(crate) fn destroy(self, cx: &mut App) {
+        self.refresh_token
+            .set(self.refresh_token.get().wrapping_add(1));
         let _ = self
             .window
             .update(cx, |_, window, _| window.remove_window());
     }
+}
+
+fn presentation_bounds(content: &HudContent, placement: HudPlacement) -> (i32, i32, i32, i32) {
+    let area @ (left, top, width, height) = compute_overlay_bounds(placement);
+    if content.show_track {
+        return area;
+    }
+    let scale = content.dpi.max(96) as f32 / 96.0;
+    let physical = |dip: f32| (dip * scale).ceil() as i32;
+    let candidates = !content.candidates.is_empty();
+    let w = physical(if candidates { 480.0 } else { 360.0 }).min(width);
+    let h = physical(if candidates { 140.0 } else { 60.0 }).min(height);
+    let (x, y) = if content.fixed_hint_position {
+        (left + (width - w) / 2, top + height - h - physical(140.0))
+    } else {
+        let near = |cursor, origin, span, extent| {
+            let after = cursor + physical(22.0);
+            if after + extent <= origin + span {
+                after
+            } else {
+                cursor - extent - physical(16.0)
+            }
+        };
+        (
+            near(content.cursor_x, left, width, w),
+            near(content.cursor_y, top, height, h),
+        )
+    };
+    (
+        x.clamp(left, left + width - w),
+        y.clamp(top, top + height - h),
+        w,
+        h,
+    )
 }
 
 pub(crate) fn compute_overlay_bounds(placement: HudPlacement) -> (i32, i32, i32, i32) {

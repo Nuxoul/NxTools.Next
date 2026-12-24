@@ -1,6 +1,13 @@
 //! Completed download handoff into the built-in nxtools-archive owner.
 use super::*;
-use crate::archive::{DownloadArchiveDispatch, dispatch_from_download, has_active_jobs};
+use crate::archive::{
+    DownloadArchiveDispatch, dispatch_from_download, dispatch_silent_test_from_download,
+    has_active_jobs,
+};
+use nxtools_download::{
+    ArchiveVerifyFuture, DownloadArchiveKind, DownloadArchiveVerifyOutcome, DownloadEngineError,
+};
+use nxtools_protocol::archive_job::{ArchiveJobOutcome, ArchiveJobTerminal};
 
 const MAX_DEFERRED_FULLSCREEN_ARCHIVE_EXTRACTS: usize = 32;
 
@@ -38,7 +45,10 @@ pub(crate) fn is_recognized_archive_path(path: &Path) -> bool {
         return false;
     }
     const COMPOUND_SUFFIXES: [&str; 4] = [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"];
-    if COMPOUND_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+    if COMPOUND_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
         return true;
     }
     crate::archive_launch::recognized_archive(path)
@@ -272,6 +282,168 @@ impl DownloadApplication {
     }
 }
 
+pub(crate) struct WorkerArchiveVerifyRequest {
+    path: PathBuf,
+    correlation_id: uuid::Uuid,
+    reply: async_channel::Sender<ArchiveJobTerminal>,
+}
+
+pub(crate) struct WorkerArchiveVerifier {
+    sender: async_channel::Sender<WorkerArchiveVerifyRequest>,
+}
+
+impl WorkerArchiveVerifier {
+    pub(crate) fn channel() -> (
+        async_channel::Sender<WorkerArchiveVerifyRequest>,
+        async_channel::Receiver<WorkerArchiveVerifyRequest>,
+    ) {
+        async_channel::bounded(64)
+    }
+
+    pub(crate) fn new(sender: async_channel::Sender<WorkerArchiveVerifyRequest>) -> Self {
+        Self { sender }
+    }
+}
+
+pub(crate) fn dispatch_worker_archive_verify(request: WorkerArchiveVerifyRequest, cx: &mut App) {
+    dispatch_silent_test_from_download(request.path, request.correlation_id, request.reply, cx);
+}
+
+fn archive_kind_label(kind: DownloadArchiveKind) -> &'static str {
+    match kind {
+        DownloadArchiveKind::Zip => "zip",
+        DownloadArchiveKind::SevenZ => "7z",
+        DownloadArchiveKind::Rar => "rar",
+    }
+}
+
+pub(crate) fn map_worker_test_terminal(
+    terminal: ArchiveJobTerminal,
+) -> Result<DownloadArchiveVerifyOutcome, DownloadEngineError> {
+    match terminal.outcome {
+        ArchiveJobOutcome::Succeeded | ArchiveJobOutcome::SucceededWithWarnings => {
+            Ok(DownloadArchiveVerifyOutcome::Verified)
+        }
+        ArchiveJobOutcome::Cancelled => match terminal.code.as_deref() {
+            Some("password_required" | "wrong_password") => {
+                Ok(DownloadArchiveVerifyOutcome::SkippedEncrypted)
+            }
+            _ => Ok(DownloadArchiveVerifyOutcome::SkippedUnsupported),
+        },
+        ArchiveJobOutcome::Failed | ArchiveJobOutcome::Rejected => match terminal.code.as_deref() {
+            Some("password_required" | "wrong_password") => {
+                Ok(DownloadArchiveVerifyOutcome::SkippedEncrypted)
+            }
+            Some(
+                "unsupported_format"
+                | "unsupported_operation"
+                | "unsupported_encryption"
+                | "worker_capability_mismatch"
+                | "worker_unavailable"
+                | "disconnected_before_start"
+                | "disconnected"
+                | "not_submitted"
+                | "native_admission_rejected"
+                | "stale_connection"
+                | "invalid_request",
+            ) => Ok(DownloadArchiveVerifyOutcome::SkippedUnsupported),
+            Some(code @ ("io_failure" | "source_unavailable")) => Err(DownloadEngineError::Io(
+                std::io::Error::other(code.to_owned()),
+            )),
+            other => Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                corrupt_span: None,
+                message: other.unwrap_or("corrupt_archive").to_owned(),
+            }),
+        },
+    }
+}
+
+impl nxtools_download::DownloadArchiveVerifier for WorkerArchiveVerifier {
+    fn verify_archive<'a>(
+        &'a self,
+        path: &'a Path,
+        format_hint: DownloadArchiveKind,
+    ) -> ArchiveVerifyFuture<'a> {
+        let path = path.to_path_buf();
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let correlation_id = uuid::Uuid::new_v4();
+            let started = Instant::now();
+            tracing::info!(
+                event = "download.archive_verify.started",
+                %correlation_id,
+                kind = archive_kind_label(format_hint),
+                "starting archive integrity verification"
+            );
+            let outcome = match format_hint {
+                DownloadArchiveKind::Zip => {
+                    let result = tokio::task::spawn_blocking(move || {
+                        nxtools_archive::ArchiveEngine::default()
+                            .verify_archive(&path, &nxtools_archive::OperationControl::default())
+                    })
+                    .await
+                    .map_err(|error| DownloadEngineError::Io(std::io::Error::other(error)))?;
+                    match result {
+                        Ok(nxtools_archive::ArchiveVerifyResult::Verified(_)) => {
+                            Ok(DownloadArchiveVerifyOutcome::Verified)
+                        }
+                        Ok(nxtools_archive::ArchiveVerifyResult::SkippedEncrypted) => {
+                            Ok(DownloadArchiveVerifyOutcome::SkippedEncrypted)
+                        }
+                        Ok(nxtools_archive::ArchiveVerifyResult::Corrupt { span, error }) => {
+                            Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                                corrupt_span: span
+                                    .map(|span| (span.start_byte, span.end_byte_inclusive)),
+                                message: error.to_string(),
+                            })
+                        }
+                        Err(nxtools_archive::ArchiveError::UnsupportedFormat) => {
+                            Ok(DownloadArchiveVerifyOutcome::SkippedUnsupported)
+                        }
+                        Err(nxtools_archive::ArchiveError::IoFailure) => {
+                            Err(DownloadEngineError::Io(std::io::Error::other(
+                                nxtools_archive::ArchiveError::IoFailure.to_string(),
+                            )))
+                        }
+                        Err(error) => Ok(DownloadArchiveVerifyOutcome::Corrupt {
+                            corrupt_span: None,
+                            message: error.to_string(),
+                        }),
+                    }
+                }
+                DownloadArchiveKind::SevenZ | DownloadArchiveKind::Rar => {
+                    let (reply_tx, reply_rx) = async_channel::bounded(1);
+                    if sender
+                        .send(WorkerArchiveVerifyRequest {
+                            path,
+                            correlation_id,
+                            reply: reply_tx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        Ok(DownloadArchiveVerifyOutcome::SkippedUnsupported)
+                    } else {
+                        match reply_rx.recv().await {
+                            Ok(terminal) => map_worker_test_terminal(terminal),
+                            Err(_) => Ok(DownloadArchiveVerifyOutcome::SkippedUnsupported),
+                        }
+                    }
+                }
+            };
+            tracing::info!(
+                event = "download.archive_verify.finished",
+                %correlation_id,
+                kind = archive_kind_label(format_hint),
+                success = outcome.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "finished archive integrity verification"
+            );
+            outcome
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +465,7 @@ mod tests {
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: Some(2048),
@@ -326,6 +499,7 @@ mod tests {
             queue_eligible: false,
             has_final_artifact: true,
             scheduled: false,
+            waiting_for_space_bytes: None,
         }
     }
 
@@ -374,15 +548,19 @@ mod tests {
     ) {
         let zip_task = completed_fixture("package.zip");
         let zip_id = zip_task.task.id();
-        let zip_plan =
-            download_context_menu_plan(&download_context_capabilities(std::slice::from_ref(&zip_task), &[zip_id]), 1);
+        let zip_plan = download_context_menu_plan(
+            &download_context_capabilities(std::slice::from_ref(&zip_task), &[zip_id]),
+            1,
+        );
         assert!(zip_plan.artifact);
         assert!(zip_plan.archive_artifact);
 
         let bin_task = completed_fixture("firmware.bin");
         let bin_id = bin_task.task.id();
-        let bin_plan =
-            download_context_menu_plan(&download_context_capabilities(std::slice::from_ref(&bin_task), &[bin_id]), 1);
+        let bin_plan = download_context_menu_plan(
+            &download_context_capabilities(std::slice::from_ref(&bin_task), &[bin_id]),
+            1,
+        );
         assert!(bin_plan.artifact);
         assert!(!bin_plan.archive_artifact);
 

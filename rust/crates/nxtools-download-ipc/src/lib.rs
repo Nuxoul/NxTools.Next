@@ -535,6 +535,7 @@ fn is_mutating_command(command: &DownloadCommand) -> bool {
     matches!(
         command,
         DownloadCommand::Submit { .. }
+            | DownloadCommand::SubmitWithBatch { .. }
             | DownloadCommand::SubmitResolved { .. }
             | DownloadCommand::BrowserSubmitResolved { .. }
             | DownloadCommand::BrowserSubmit { .. }
@@ -835,6 +836,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: None,
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -906,6 +908,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: None,
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -1008,6 +1011,7 @@ mod tests {
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: None,
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -1227,6 +1231,7 @@ mod tests {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: None,
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,

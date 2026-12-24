@@ -1,3 +1,5 @@
+pub mod smart_paste;
+
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde_json::Value;
 
@@ -160,11 +162,14 @@ fn looks_like_truncated_json_container(trimmed: &str) -> bool {
         return false;
     };
     let next = bytes.find(|b| !b.is_ascii_whitespace());
-    match (first, next) {
-        (b'{', Some(b'"' | b'}')) => true,
-        (b'[', Some(b'"' | b'{' | b'[' | b']' | b'-' | b't' | b'f' | b'n' | b'0'..=b'9')) => true,
-        _ => false,
-    }
+    matches!(
+        (first, next),
+        (b'{', Some(b'"' | b'}'))
+            | (
+                b'[',
+                Some(b'"' | b'{' | b'[' | b']' | b'-' | b't' | b'f' | b'n' | b'0'..=b'9')
+            )
+    )
 }
 
 pub fn detect_text_quick_actions(text: &str) -> Vec<DetectedClipboardQuickAction> {
@@ -322,109 +327,55 @@ fn local_datetime_to_unix_timestamp(trimmed: &str) -> Option<String> {
 }
 
 fn color_hex_to_rgb(trimmed: &str) -> Option<String> {
-    let hex = trimmed.strip_prefix('#')?;
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !trimmed.starts_with('#') {
         return None;
     }
-    match hex.len() {
-        3 => {
-            let r = expand_hex_nibble(hex.as_bytes()[0])?;
-            let g = expand_hex_nibble(hex.as_bytes()[1])?;
-            let b = expand_hex_nibble(hex.as_bytes()[2])?;
-            Some(format!("rgb({r}, {g}, {b})"))
-        }
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(format!("rgb({r}, {g}, {b})"))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            if a == 255 {
-                Some(format!("rgb({r}, {g}, {b})"))
-            } else {
-                Some(format!(
-                    "rgba({r}, {g}, {b}, {})",
-                    format_alpha(a as f32 / 255.0)
-                ))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn expand_hex_nibble(byte: u8) -> Option<u8> {
-    let nibble = match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => return None,
-    };
-    Some((nibble << 4) | nibble)
-}
-
-fn format_alpha(alpha: f32) -> String {
-    let rounded = (alpha * 100.0).round() / 100.0;
-    let formatted = format!("{rounded:.2}");
-    formatted
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned()
+    crate::color::parse_color_literal(trimmed).map(crate::color::ParsedColor::to_rgb_string)
 }
 
 fn color_rgb_to_hex(trimmed: &str) -> Option<String> {
-    let lower = trimmed.to_ascii_lowercase();
-    let (has_alpha, body) = if let Some(rest) = lower
-        .strip_prefix("rgba(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        (true, rest)
-    } else if let Some(rest) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
-        (false, rest)
-    } else {
-        return None;
-    };
-    let parts: Vec<&str> = body.split(',').map(str::trim).collect();
-    if (!has_alpha && parts.len() != 3) || (has_alpha && parts.len() != 4) {
+    if trimmed.starts_with('#') {
         return None;
     }
-    let r = parse_u8_channel(parts[0])?;
-    let g = parse_u8_channel(parts[1])?;
-    let b = parse_u8_channel(parts[2])?;
-    if !has_alpha {
-        return Some(format!("#{r:02X}{g:02X}{b:02X}"));
-    }
-    let alpha = parse_alpha_channel(parts[3])?;
-    if alpha == u8::MAX {
-        Some(format!("#{r:02X}{g:02X}{b:02X}"))
-    } else {
-        Some(format!("#{r:02X}{g:02X}{b:02X}{alpha:02X}"))
-    }
-}
-
-fn parse_u8_channel(raw: &str) -> Option<u8> {
-    raw.parse::<u16>().ok().and_then(|v| u8::try_from(v).ok())
-}
-
-fn parse_alpha_channel(raw: &str) -> Option<u8> {
-    let val = if let Some(pct) = raw.strip_suffix('%') {
-        pct.trim().parse::<f32>().ok()? / 100.0
-    } else {
-        raw.parse::<f32>().ok()?
-    };
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return None;
-    }
-    Some((val * 255.0).round() as u8)
+    crate::color::parse_color_literal(trimmed).map(crate::color::ParsedColor::to_hex)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_text_conversions_keep_columns_quotes_and_line_order() {
+        let values = smart_paste::text_choices("名称\t备注\t\r\n甲,乙\t他说\"好\"\t末尾\r\n");
+        assert!(
+            values
+                .iter()
+                .any(|choice| choice.text == "名称,备注,\r\n\"甲,乙\",\"他说\"\"好\"\"\",末尾")
+        );
+        let values = smart_paste::text_choices("  甲   乙 \r\n\r\n 丙  \n");
+        assert!(values.iter().any(|choice| choice.text == "甲 乙\r\n丙"));
+        assert!(values.iter().any(|choice| choice.text == "甲 乙 丙"));
+        assert!(smart_paste::text_choices("\n\r\t").is_empty());
+        assert!(smart_paste::text_choices(&"a".repeat(MAX_QUICK_ACTION_TEXT_BYTES + 1)).is_empty());
+        assert!(
+            smart_paste::text_choices("{bad}")
+                .iter()
+                .all(|c| !c.label.contains("JSON"))
+        );
+        for (text, kind) in [
+            ("#abc", ClipboardQuickAction::ColorHexToRgb),
+            ("1700000000", ClipboardQuickAction::TimestampToDateTime),
+            (r#"{"a":1}"#, ClipboardQuickAction::JsonPretty),
+            ("{ \"a\": 1 }", ClipboardQuickAction::JsonMinify),
+        ] {
+            let converted = apply_text_quick_action(text, kind).expect("applicable quick action");
+            assert!(
+                smart_paste::text_choices(text)
+                    .iter()
+                    .any(|c| c.text == converted)
+            );
+        }
+    }
 
     #[test]
     fn json_detection_and_round_trip_pretty_minify() {
@@ -523,8 +474,11 @@ mod tests {
         assert!(hints.iter().all(|h| h.preview.is_none()));
 
         assert!(
-            detect_text_quick_action_menu_items(&truncated_object, Some(MAX_QUICK_ACTION_TEXT_BYTES + 1))
-                .is_empty(),
+            detect_text_quick_action_menu_items(
+                &truncated_object,
+                Some(MAX_QUICK_ACTION_TEXT_BYTES + 1)
+            )
+            .is_empty(),
             "oversized truncated text must not advertise quick actions"
         );
         let huge = format!("{{{}}}", " ".repeat(MAX_QUICK_ACTION_TEXT_BYTES + 16));

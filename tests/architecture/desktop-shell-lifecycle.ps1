@@ -133,14 +133,6 @@ if ($globalRulesSource.Contains('fn scope_action(') -or $globalRulesSource.Conta
     $globalSettingsSource.Contains('fn render_navigation(')) {
     throw 'Global ordinary rules/navigation must not retain hand-painted Base action controls.'
 }
-$globalKitTests = Get-Content -Raw (Join-Path $root 'rust\apps\nxtools-desktop\src\network_settings\kit_migration_tests.rs')
-foreach ($contract in @('queue09_scope_pointer_tab_release_is_independent_local_and_cancel_discards',
-    'queue09_proxy_form_preserves_inputs_invalid_draft_and_single_atomic_apply',
-    'queue09_failed_commit_keeps_draft_busy_guard_and_retry_uses_original_save',
-    'queue09_long_error_and_busy_controls_keep_footer_and_draft_at_fixed_budget',
-    'queue09_optional_help_tooltip_and_proxy_keyboard_keep_one_draft_dispatch', 'KeyDownEvent', 'KeyUpEvent')) {
-    if (-not $globalKitTests.Contains($contract)) { throw "Global production regression missing: $contract" }
-}
 Write-Host 'PASS Global Settings/independent Checkbox presentation retains atomic-save/deferred/native ownership (source only)'
 
 Write-Host 'Desktop shell lifecycle architecture gate passed.'

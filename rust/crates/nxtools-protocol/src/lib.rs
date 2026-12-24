@@ -155,6 +155,9 @@ pub enum PlatformEvent {
     GlobalPointerPressed(PointerPressContext),
     ClipboardCaptured(ClipboardCapture),
     ClipboardPanelRequested(ClipboardPanelRequest),
+    ClipboardQueueHotKeyRequested(ClipboardQueueHotKeyEvent),
+    ClipboardQuickPasteEvent(ClipboardQuickPasteEvent),
+    ClipboardNumberKeyRequested(ClipboardNumberKeyEvent),
     QuickLaunchPanelRequested(QuickLaunchPanelRequest),
     QuickLaunchKeyboardHealthChanged(QuickLaunchKeyboardHealthChanged),
     QuickLaunchDirectoryContextResolved(QuickLaunchDirectoryContextResolution),
@@ -300,6 +303,92 @@ pub struct ClipboardPanelRequest {
     pub requested_at_unix_ms: i64,
     #[serde(default)]
     pub event_sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardQueueHotKeyAction {
+    CollectSelection,
+    PasteNext,
+    PastePrevious,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardQueueHotKeyEvent {
+    pub action: ClipboardQueueHotKeyAction,
+    pub target: ForegroundContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_monitor: Option<CursorMonitorSnapshot>,
+    pub requested_at_unix_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardQueueHotKeySpec {
+    pub modifiers: Vec<String>,
+    pub key: String,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardDoubleTapSpec {
+    pub key: String,
+    pub interval_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardMiddleMouseSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modifier: Option<String>,
+    pub hold_threshold_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardAppRuleSpec {
+    pub process: String,
+    #[serde(default)]
+    pub disable_capture: bool,
+    #[serde(default)]
+    pub disable_hotkeys: bool,
+    #[serde(default)]
+    pub disable_edge_hide: bool,
+    #[serde(default)]
+    pub image_paste_as_path: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardQuickPasteAction {
+    Open,
+    StepNext,
+    StepPrevious,
+    SwitchTab,
+    Commit,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardQuickPasteEvent {
+    pub action: ClipboardQuickPasteAction,
+    pub target: ForegroundContext,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub cursor_monitor_dpi: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_monitor: Option<CursorMonitorSnapshot>,
+    pub requested_at_unix_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardNumberKeyEvent {
+    pub index: u8,
+    pub target: ForegroundContext,
+    pub requested_at_unix_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,6 +856,30 @@ pub struct ConfigureClipboardCommand {
     pub max_image_bytes: u64,
     #[serde(default = "default_clipboard_max_image_pixels")]
     pub max_image_pixels: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_collect_hotkey: Option<Box<ClipboardQueueHotKeySpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_paste_next_hotkey: Option<Box<ClipboardQueueHotKeySpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_paste_previous_hotkey: Option<Box<ClipboardQueueHotKeySpec>>,
+    #[serde(default)]
+    pub paste_key_mode: String,
+    #[serde(default)]
+    pub image_paste_fallback_mode: String,
+    #[serde(default)]
+    pub ctrl_v_hotkey_conflict: bool,
+    #[serde(default)]
+    pub shift_insert_hotkey_conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_tap: Option<Box<ClipboardDoubleTapSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middle_mouse: Option<Box<ClipboardMiddleMouseSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_paste_hotkey: Option<Box<ClipboardQueueHotKeySpec>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rules: Vec<ClipboardAppRuleSpec>,
+    #[serde(default)]
+    pub global_number_keys_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,6 +1107,8 @@ pub struct PasteNativeFormatsCommand {
     pub formats: Vec<ClipboardNativeFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_path_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fallback_text_path: Option<String>,
     pub paste_after_write: bool,
     pub target_window_handle: i64,
     pub target_focus_window_handle: i64,
@@ -1022,6 +1137,8 @@ pub struct PasteImageCommand {
     pub image_path: String,
     #[serde(default = "default_true")]
     pub include_file_drop_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fallback_text_path: Option<String>,
     #[serde(default = "default_true")]
     pub paste_after_write: bool,
     pub target_window_handle: i64,
@@ -1268,9 +1385,25 @@ pub struct SwitchableWindowList {
     pub items: Vec<SwitchableWindowEntry>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowResizeEdge {
+    Left,
+    Right,
+    Top,
+    TopLeft,
+    TopRight,
+    Bottom,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeginWindowResizeCommand {
     pub window_handle: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<WindowResizeEdge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1754,6 +1887,7 @@ mod tests {
             Message::PlatformCommand(PlatformCommand::PasteImage(PasteImageCommand {
                 image_path: "C:/image.png".into(),
                 include_file_drop_fallback: true,
+                image_fallback_text_path: Some("C:/image.png".into()),
                 paste_after_write: true,
                 target_window_handle: 5,
                 target_focus_window_handle: 6,
@@ -1790,6 +1924,7 @@ mod tests {
             PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
                 formats: vec![format],
                 image_path_fallback: Some("C:/images/history.png".into()),
+                image_fallback_text_path: Some("C:/images/history.png".into()),
                 paste_after_write: false,
                 target_window_handle: 42,
                 target_focus_window_handle: 43,
@@ -1973,7 +2108,10 @@ mod tests {
                 width: 700,
                 height: 348,
             }),
-            PlatformCommand::BeginWindowResize(BeginWindowResizeCommand { window_handle: 779 }),
+            PlatformCommand::BeginWindowResize(BeginWindowResizeCommand {
+                window_handle: 779,
+                edge: Some(WindowResizeEdge::TopLeft),
+            }),
             PlatformCommand::BeginWindowMove(BeginWindowMoveCommand { window_handle: 780 }),
             PlatformCommand::BeginFileDrag(BeginFileDragCommand {
                 path: "C:/data/one.txt".into(),
@@ -2167,6 +2305,38 @@ mod tests {
                 max_text_bytes: 12 * 1024 * 1024,
                 max_image_bytes: 96 * 1024 * 1024,
                 max_image_pixels: 120_000_000,
+                queue_collect_hotkey: Some(Box::new(ClipboardQueueHotKeySpec {
+                    modifiers: vec!["control".into(), "shift".into()],
+                    key: "C".into(),
+                    display: "Ctrl+Shift+C".into(),
+                })),
+                queue_paste_next_hotkey: None,
+                queue_paste_previous_hotkey: None,
+                paste_key_mode: "auto".into(),
+                image_paste_fallback_mode: "auto".into(),
+                ctrl_v_hotkey_conflict: false,
+                shift_insert_hotkey_conflict: false,
+                double_tap: Some(Box::new(ClipboardDoubleTapSpec {
+                    key: "control_right".into(),
+                    interval_ms: 300,
+                })),
+                middle_mouse: Some(Box::new(ClipboardMiddleMouseSpec {
+                    modifier: Some("alt".into()),
+                    hold_threshold_ms: 200,
+                })),
+                quick_paste_hotkey: Some(Box::new(ClipboardQueueHotKeySpec {
+                    modifiers: vec!["alt".into()],
+                    key: "Q".into(),
+                    display: "Alt+Q".into(),
+                })),
+                app_rules: vec![ClipboardAppRuleSpec {
+                    process: "wechat".into(),
+                    disable_capture: false,
+                    disable_hotkeys: true,
+                    disable_edge_hide: true,
+                    image_paste_as_path: true,
+                }],
+                global_number_keys_enabled: true,
             }),
         ));
         let decoded = Envelope::decode_line(&envelope.encode_line().expect("encode"))

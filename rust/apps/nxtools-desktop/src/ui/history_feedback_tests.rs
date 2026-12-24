@@ -67,12 +67,20 @@ impl Render for FeedbackRow {
                 list_image: None,
                 source_icon_color: None,
                 text_character_count: None,
+                search_snippet: None,
                 text_card_max_height: nxtools_core::default_clipboard_text_card_max_height(),
                 open_targets: None,
                 extension_actions: Vec::new(),
                 extension_feedback: None,
                 ocr_available: false,
                 paste_queue_position: None,
+                multi_select_active: false,
+                multi_select_position: None,
+                all_tags: Vec::new(),
+                item_tags: Vec::new(),
+                item_note: None,
+                has_edited_overlay: false,
+                display: Default::default(),
                 suppressed_summon_modifiers: Rc::new(std::cell::Cell::new(
                     gpui_kit::Modifiers::default(),
                 )),
@@ -234,7 +242,7 @@ fn r2_pointer_hover_reveals_then_retracts_actions_without_selection_or_dispatch(
         "real ListItem group hover reveals actions"
     );
     let before = action_snapshot(&mut surface, "delete").bounds();
-    assert_eq!(before.size, size(px(20.0), px(20.0)));
+    assert_eq!(before.size, size(px(18.0), px(18.0)));
     surface.simulate_mouse_move(point(px(290.0), px(400.0)));
     redraw(&mut app, &mut surface, &view);
     assert!(

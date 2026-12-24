@@ -393,6 +393,7 @@ impl FloatingAssistantApplication {
                                 let command = PlatformCommand::PasteImage(PasteImageCommand {
                                     image_path: image.path.to_string_lossy().into_owned(),
                                     include_file_drop_fallback: false,
+                                    image_fallback_text_path: None,
                                     paste_after_write: false,
                                     target_window_handle: 0,
                                     target_focus_window_handle: 0,

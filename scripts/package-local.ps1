@@ -3,6 +3,7 @@ param(
     [switch]$CheckOnly,
     [switch]$SkipVerification,
     [switch]$CreateDistributionArchive,
+    [switch]$PublishGitHub,
     [string]$SigningKeyPath = $env:NXTOOLS_RELEASE_SIGNING_KEY
 )
 
@@ -17,7 +18,7 @@ if ([string]::IsNullOrWhiteSpace($SigningKeyPath)) {
 $SigningKeyPath = [IO.Path]::GetFullPath($SigningKeyPath)
 $ledgerPath = $SigningKeyPath + '.release-sequence.json'
 $packageDirectory = Join-Path $root 'artifacts\win-x64'
-$installerPath = Join-Path $root 'artifacts\installer\NxTools.Next-setup-0.7.8.exe'
+$installerPath = Join-Path $root 'artifacts\installer\NxTools.Next-setup-0.7.9.exe'
 if (-not (Test-Path -LiteralPath $SigningKeyPath -PathType Leaf)) {
     throw "Existing release PEM not found: $SigningKeyPath. See PACKAGING.md; do not generate a replacement key."
 }
@@ -123,6 +124,11 @@ try {
     $state.authenticode = (Get-AuthenticodeSignature -LiteralPath $installerPath).Status.ToString()
     Write-Host "Installer: $installerPath"
     Write-Host "SHA256: $installerHash"
+    if ($PublishGitHub) {
+        & (Join-Path $PSScriptRoot 'publish-github-release.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "GitHub Release publish failed with exit code $LASTEXITCODE" }
+        $state.github_published = $true
+    }
 }
 catch {
     $state.state = 'Failed'

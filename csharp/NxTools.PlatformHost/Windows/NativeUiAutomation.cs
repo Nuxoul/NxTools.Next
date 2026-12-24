@@ -21,6 +21,7 @@ internal static class NativeUiaCom
     internal static readonly Guid ValuePatternId = new("a94cd8b1-0844-4cd6-9d2d-640537ab39e9");
     internal static readonly Guid ExpandCollapsePatternId = new("619be086-1f4e-4ee4-bafa-210128738730");
     internal static readonly Guid TextPatternId = new("32eba289-3583-42c9-9c59-3b6d9a1e9b6a");
+    internal static readonly Guid TextChildPatternId = new("6552b038-ae05-40c8-abfd-aa08352aab86");
 
     internal static T Method<T>(nint pointer, int slot) where T : Delegate =>
         Marshal.GetDelegateForFunctionPointer<T>(
@@ -134,12 +135,13 @@ internal readonly record struct NativeUiaRect(double Left, double Top, double Wi
 
 internal readonly record struct NativeUiaSelectionResult(string Text, NativeUiaRect? LastRect);
 
-// 24-byte x64 VARIANT: vt at offset 0; the BSTR union arm at offset 8.
+// 24-byte x64 VARIANT: vt at offset 0; the BSTR/I4 union arm at offset 8.
 [StructLayout(LayoutKind.Explicit, Size = 24)]
 internal struct NativeUiaVariant
 {
     [FieldOffset(0)] internal ushort Type;
     [FieldOffset(8)] internal nint Bstr;
+    [FieldOffset(8)] internal int IntValue;
 }
 
 internal sealed class NativeUiAutomation : IDisposable
@@ -231,6 +233,17 @@ internal sealed class NativeUiAutomation : IDisposable
     internal NativeUiaCondition ClassNameCondition(string className) => StringPropertyCondition(30012, className);
 
     internal NativeUiaCondition NameCondition(string name) => StringPropertyCondition(30005, name);
+
+    internal NativeUiaCondition ControlTypeCondition(int controlType) => IntPropertyCondition(30003, controlType);
+
+    private NativeUiaCondition IntPropertyCondition(int propertyId, int value)
+    {
+        var variant = new NativeUiaVariant { Type = 3, IntValue = value }; // VT_I4
+        var client = Client;
+        var hr = NativeUiaCom.Method<NativeUiaCom.PropertyCondition>(client, 23)(
+            client, propertyId, variant, out var condition);
+        return new NativeUiaCondition(NativeUiaCom.Required(hr, condition));
+    }
 
     private NativeUiaCondition StringPropertyCondition(int propertyId, string value)
     {
@@ -484,7 +497,46 @@ internal sealed class NativeUiaElement(nint ownedPointer) : NativeUiaReference(o
         var iid = NativeUiaCom.TextPatternId;
         var hr = NativeUiaCom.Method<NativeUiaCom.PatternAs>(pointer, 14)(
             pointer, 10014, ref iid, out var pattern); // UIA_TextPatternId
-        return hr >= 0 && pattern == 0 ? null : new NativeUiaTextPattern(NativeUiaCom.Required(hr, pattern));
+        if (hr is NativeUiaCom.NotSupported or NativeUiaCom.NoInterface or NativeUiaCom.ElementNotAvailable)
+        {
+            if (pattern != 0) Marshal.Release(pattern);
+            return null;
+        }
+        if (hr < 0)
+        {
+            if (pattern != 0) Marshal.Release(pattern);
+            NativeUiaCom.Check(hr);
+        }
+        return pattern == 0 ? null : new NativeUiaTextPattern(pattern);
+    }
+
+    internal NativeUiaElement? TextChildContainer()
+    {
+        var pointer = Handle;
+        var iid = NativeUiaCom.TextChildPatternId;
+        var hr = NativeUiaCom.Method<NativeUiaCom.PatternAs>(pointer, 14)(
+            pointer, 10029, ref iid, out var pattern); // UIA_TextChildPatternId
+        if (hr is NativeUiaCom.NotSupported or NativeUiaCom.NoInterface or NativeUiaCom.ElementNotAvailable)
+        {
+            if (pattern != 0) Marshal.Release(pattern);
+            return null;
+        }
+        if (hr < 0)
+        {
+            if (pattern != 0) Marshal.Release(pattern);
+            return null;
+        }
+        if (pattern == 0) return null;
+        try
+        {
+            var containerHr = NativeUiaCom.Method<NativeUiaCom.NoArgOut>(pattern, 3)(pattern, out var container); // get_TextContainer
+            var owned = NativeUiaCom.Optional(containerHr, container);
+            return owned is nint containerPtr ? new NativeUiaElement(containerPtr) : null;
+        }
+        finally
+        {
+            Marshal.Release(pattern);
+        }
     }
 
     internal NativeUiaValuePattern? ValuePattern()
@@ -592,7 +644,8 @@ internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReferen
     internal NativeUiaSelectionResult? ReadSelectionWithBounds(
         int maximumLength,
         Action checkpoint,
-        bool includeBounds = true)
+        bool includeBounds = true,
+        bool truncateToBudget = false)
     {
         var pointer = Handle;
         NativeUiaCom.Check(NativeUiaCom.Method<NativeUiaCom.IntOut>(pointer, 8)(pointer, out var supported));
@@ -617,8 +670,14 @@ internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReferen
                 {
                     checkpoint();
                     var remaining = maximumLength - text.Length;
+                    if (remaining <= 0)
+                    {
+                        if (truncateToBudget) break;
+                        throw new InvalidDataException();
+                    }
                     // Request one code unit beyond the budget to detect a provider-truncated result.
-                    hr = NativeUiaCom.Method<NativeUiaCom.IntInPtrOut>(range, 12)(range, remaining + 1, out var bstr); // GetText
+                    var requestLength = truncateToBudget ? remaining : remaining + 1;
+                    hr = NativeUiaCom.Method<NativeUiaCom.IntInPtrOut>(range, 12)(range, requestLength, out var bstr); // GetText
                     var rangeHasText = false;
                     try
                     {
@@ -626,10 +685,12 @@ internal sealed class NativeUiaTextPattern(nint ownedPointer) : NativeUiaReferen
                         if (bstr != 0)
                         {
                             var length = NativeUiaCom.SysStringLen(bstr);
-                            if (length > (uint)remaining) throw new InvalidDataException();
+                            if (length > (uint)remaining && !truncateToBudget) throw new InvalidDataException();
                             if (length > 0)
                             {
-                                text.Append(Marshal.PtrToStringBSTR(bstr));
+                                var chunk = Marshal.PtrToStringBSTR(bstr);
+                                if (chunk.Length > remaining) chunk = chunk[..remaining];
+                                text.Append(chunk);
                                 rangeHasText = true;
                             }
                         }

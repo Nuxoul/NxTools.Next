@@ -198,6 +198,17 @@ fn material_task_reveal_waits_for_qualified_receipt(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (app, directory, endpoint) = fixture(cx);
     connect_material(&endpoint, cx);
+    // The initial tray snapshot shares the platform queue with window commands.
+    app.update(cx, |app, cx| app.sync_tray_download_menu_state(cx));
+    let tray = endpoint
+        .try_receive_command_for_contract_test()
+        .expect("initial tray state");
+    let expected_menu = app.read_with(cx, |app, _| app.tray_download_menu_state());
+    assert!(matches!(
+        tray.message,
+        nxtools_protocol::Message::PlatformCommand(PlatformCommand::ConfigureDesktopShell(shell))
+            if shell.download_menu_state == Some(expected_menu)
+    ));
     let task_id = DownloadTaskId::new();
     app.update(cx, |app, cx| {
         app.task_window_native_handle_override = Some(701);
@@ -478,5 +489,116 @@ fn material_taskbar_uses_transparent_host_and_keeps_original_hidden_projection(
         assert!(!app.taskbar_overlay_model().is_visible());
     });
     assert!(endpoint.try_receive_command_for_contract_test().is_err());
+    std::fs::remove_dir_all(directory).expect("remove temporary download material directory");
+}
+
+#[gpui_kit::test]
+fn material_batch_import_waits_for_backdrop_material_before_activation(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (app, directory, endpoint) = fixture(cx);
+    connect_material(&endpoint, cx);
+    app.update(cx, |app, cx| {
+        app.open_batch_import_window(Vec::new(), cx);
+        let window = app.batch_import_window.expect("batch import window");
+        crate::ui::material::runtime::set_test_window_handle(window, 704, cx);
+    });
+    cx.run_until_parked();
+    let (id, command) = next_material(&endpoint);
+    assert_eq!(command.window_handle, 704);
+    assert_eq!(
+        command.surface,
+        nxtools_protocol::window_material::MaterialSurface::Backdrop
+    );
+    accept_material(&app, &endpoint, id, command, cx);
+    let mut activated = false;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        if let nxtools_protocol::Message::PlatformCommand(PlatformCommand::ActivateWindow(cmd)) =
+            envelope.message
+        {
+            assert_eq!(cmd.window_handle, 704);
+            activated = true;
+        }
+    }
+    assert!(
+        activated,
+        "batch import dialog must activate after backdrop material admission"
+    );
+    std::fs::remove_dir_all(directory).expect("remove temporary download material directory");
+}
+
+#[gpui_kit::test]
+fn material_remote_zip_preview_applies_backdrop_then_raises_topmost_above_new_download(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let (app, directory, endpoint) = fixture(cx);
+    connect_material(&endpoint, cx);
+    let owner_slot = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&owner_slot);
+    let app_for_owner = app.clone();
+    let dir_for_owner = directory.clone();
+    let (_, _) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = super::new_download_view::NewDownloadView::new(
+                super::new_download_view::NewDownloadViewInit {
+                    application: app_for_owner,
+                    default_directory: dir_for_owner,
+                    default_connection_limit: 4,
+                    default_adaptive_segment_policy: Default::default(),
+                    categories: DownloadSettings::default().categories,
+                    initial_source: None,
+                },
+                window,
+                cx,
+            );
+            view.probe_generation = 3;
+            view
+        });
+        *capture.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let owner = owner_slot
+        .borrow()
+        .clone()
+        .expect("owner new download view");
+    let (_, preview_surface) = cx.add_window_view(|_, _| gpui_kit::Empty);
+    let preview_handle = preview_surface.update(|window, _| window.window_handle());
+    cx.update(|cx| {
+        owner.update(cx, |view, _| {
+            view.remote_zip_preview_window = Some(preview_handle);
+        });
+        crate::ui::material::runtime::set_test_window_handle(preview_handle, 705, cx);
+        app.update(cx, |app, cx| {
+            app.prepare_remote_zip_material(preview_handle, owner.downgrade(), 3, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (id, command) = next_material(&endpoint);
+    assert_eq!(command.window_handle, 705);
+    assert_eq!(
+        command.surface,
+        nxtools_protocol::window_material::MaterialSurface::Backdrop
+    );
+    accept_material(&app, &endpoint, id, command, cx);
+    let mut saw_topmost = false;
+    let mut saw_activate = false;
+    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+        match envelope.message {
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::SetWindowTopmost(cmd)) => {
+                assert_eq!(cmd.window_handle, 705);
+                assert!(cmd.enabled);
+                saw_topmost = true;
+            }
+            nxtools_protocol::Message::PlatformCommand(PlatformCommand::ActivateWindow(cmd)) => {
+                assert_eq!(cmd.window_handle, 705);
+                saw_activate = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_topmost && saw_activate,
+        "remote ZIP preview must request topmost and foreground activation after backdrop material"
+    );
     std::fs::remove_dir_all(directory).expect("remove temporary download material directory");
 }

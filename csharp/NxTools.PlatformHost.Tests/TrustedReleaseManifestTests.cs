@@ -8,7 +8,7 @@ using NxTools.PlatformHost.Windows;
 
 namespace NxTools.PlatformHost.Tests;
 
-// All artifacts and keys are synthetic GUID-owned temporary fixtures; no service or production PEM.
+// Only public metadata is retained from release 30. Complete packages use isolated fixtures.
 internal static class TrustedReleaseManifestTests
 {
     internal static Task ValidSignatureAndLockedCopy()
@@ -58,37 +58,22 @@ internal static class TrustedReleaseManifestTests
 
     internal static Task LegacySnapshotIsRecoveryOnly()
     {
-        var workspace = FindWorkspaceRoot();
-        var package = Path.Combine(workspace, ".diagnostics", "packaging", "20261115-121004-bb6cb18d-published", "previous-package");
-        Require(Directory.Exists(package), "Retained legacy release fixture is required.");
-        var manifestPath = Path.Combine(package, TrustedReleaseManifest.ManifestName);
-        var manifestBytes = File.ReadAllBytes(manifestPath);
-        var manifest = JsonSerializer.Deserialize<ReleaseManifest>(manifestBytes)
-            ?? throw new InvalidDataException("Legacy release manifest is missing.");
-        var manifestSha = Convert.ToHexString(SHA256.HashData(manifestBytes)).ToLowerInvariant();
+        var package = Path.Combine(AppContext.BaseDirectory, "Fixtures", "LegacyRelease30");
+        var manifestBytes = File.ReadAllBytes(Path.Combine(package, TrustedReleaseManifest.ManifestName));
+        var signature = File.ReadAllBytes(Path.Combine(package, TrustedReleaseManifest.SignatureName));
         var legacyKey = Convert.FromBase64String(LegacyUpdateTrust.PublicKeySpkiBase64);
         var currentKey = Convert.FromBase64String(UpdateTrust.PublicKeySpkiBase64);
-        Require(manifest.PublicKeySha256 == Convert.ToHexString(SHA256.HashData(legacyKey)).ToLowerInvariant(), "Legacy fixture is bound to the historical trust anchor.");
         Require(!legacyKey.SequenceEqual(currentKey), "Historical and current trust anchors must differ.");
-        using (var recovered = TrustedReleaseManifest.VerifyRecoverySnapshot(package, legacyKey,
-            manifest.ReleaseSequence, manifest.ReleaseId, manifestSha))
-            Require(recovered.RecoveryOnly, "Historical snapshot is accepted only through recovery verification.");
+        using var verifier = RSA.Create();
+        verifier.ImportSubjectPublicKeyInfo(legacyKey, out var consumed);
+        Require(consumed == legacyKey.Length && verifier.VerifyData(manifestBytes, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pss),
+            "Historical signing key must authenticate the original release 30 manifest.");
+        var manifest = JsonSerializer.Deserialize<ReleaseManifest>(manifestBytes);
+        Require(manifest is { ReleaseSequence: 30 } && manifest.PublicKeySha256 == TrustedReleaseManifest.Hash(legacyKey),
+            "Release 30 is bound to the historical trust anchor.");
         Reject<CryptographicException>(() => { using var rejected = TrustedReleaseManifest.VerifyPackage(package, currentKey, 0); });
+        TrustedUpdateRecoveryTests.AssertLegacySnapshotIsRecoveryOnly();
         return Task.CompletedTask;
-    }
-
-    private static string FindWorkspaceRoot()
-    {
-        foreach (var start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
-        {
-            var directory = new DirectoryInfo(start);
-            while (directory is not null)
-            {
-                if (Directory.Exists(Path.Combine(directory.FullName, ".diagnostics"))) return directory.FullName;
-                directory = directory.Parent;
-            }
-        }
-        throw new DirectoryNotFoundException("Workspace root not found.");
     }
 
     internal static Task SignedDuplicateTraversalAndSchemaRejected()

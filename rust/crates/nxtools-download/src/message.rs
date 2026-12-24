@@ -137,6 +137,15 @@ pub enum DownloadCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<Uuid>,
     },
+    SubmitWithBatch {
+        request: DownloadRequest,
+        #[serde(default)]
+        mode: DownloadSubmitMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion_batch_id: Option<Uuid>,
+    },
     BrowserSubmit {
         handoff_id: Uuid,
         request: DownloadRequest,
@@ -511,6 +520,8 @@ pub struct DownloadTaskSummary {
     pub queue_eligible: bool,
     pub has_final_artifact: bool,
     pub scheduled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_space_bytes: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadSnapshot {
@@ -662,6 +673,7 @@ pub struct DownloadProgress {
 pub enum DownloadFinishingStage {
     Concatenating,
     Muxing,
+    Verifying,
     Publishing,
 }
 
@@ -703,6 +715,7 @@ pub enum DownloadFaultCode {
     Permission,
     DiskFull,
     FileInUse,
+    StorageDisconnected,
     Cancelled,
     Unavailable,
     ResolutionRequired,

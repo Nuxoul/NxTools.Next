@@ -73,9 +73,16 @@ internal static class ClipboardImageBudgetTests
             }
             fixture.Capture();
             await fixture.Window.ClipboardPublication.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert(encodes == 1, "within-pixel-budget image reaches the actual PNG encoder once");
-            Assert(observedLength >= 0 && (ulong)observedLength <= Limits.MaxImageBytes,
-                "PNG output must stop before exceeding the configured byte budget");
+            if (fromFile)
+            {
+                Assert(encodes == 0, "over-byte-budget disk image must reject on file size without re-encoding");
+            }
+            else
+            {
+                Assert(encodes == 1, "within-pixel-budget native image reaches the actual PNG encoder once");
+                Assert(observedLength >= 0 && (ulong)observedLength <= Limits.MaxImageBytes,
+                    "PNG output must stop before exceeding the configured byte budget");
+            }
             Assert(!fixture.PayloadFiles().Any(), "over-byte-budget PNG is not left in staging");
             Assert(fixture.Events.Reader.TryRead(out var item) && item is ClipboardCapturedEvent capture &&
                 capture.Image is null && capture.Text == "fixture", "independent content survives encoded-byte rejection");
@@ -109,8 +116,15 @@ internal static class ClipboardImageBudgetTests
             Assert(fixture.Events.Reader.TryRead(out var item) && item is ClipboardCapturedEvent { Image: not null }, "image exactly at the pixel limit is accepted");
             var capture = (ClipboardCapturedEvent)item!;
             Assert(capture.Image!.Width == 1000 && capture.Image.Height == 1000, "accepted dimensions are not scaled");
-            using (var decoded = new Bitmap(capture.Image.StagingPath))
-                Assert(decoded.GetPixel(0, 0).ToArgb() == Color.FromArgb(127, 23, 45, 67).ToArgb(), "PNG preserves pixel alpha and color");
+            var imageFilePath = fromFile ? capture.Image.SourcePath : capture.Image.StagingPath;
+            Assert(!string.IsNullOrEmpty(imageFilePath), "accepted image exposes its backing file path");
+            if (fromFile)
+            {
+                Assert(string.IsNullOrEmpty(capture.Image.StagingPath) && !fixture.PayloadFiles().Any(),
+                    "disk-backed image must reference source path without creating a duplicate staging copy");
+            }
+            using (var decoded = new Bitmap(imageFilePath!))
+                Assert(decoded.GetPixel(0, 0).ToArgb() == Color.FromArgb(127, 23, 45, 67).ToArgb(), "image preserves pixel alpha and color");
             WindowsPlatformAdapter.CleanupClipboardCapturedStaging(capture);
             if (fromFile) Assert(File.Exists(source), "successful promotion preserves borrowed source");
         }
@@ -143,13 +157,11 @@ internal static class ClipboardImageBudgetTests
         using var image = new Bitmap(2, 2);
         image.SetPixel(0, 0, Color.FromArgb(255, 17, 34, 51));
         image.Save(source, ImageFormat.Png);
-        var failed = ClipboardImagePromotion.TryPromote([source], null, fixture.Run.DirectoryPath,
-            (_, path, _) =>
-            {
-                File.WriteAllBytes(path, [137, 80, 78, 71]);
-                throw new System.Runtime.InteropServices.ExternalException("fixture PNG conversion failure");
-            }, limits: Limits);
-        Assert(failed is null && !fixture.PayloadFiles().Any() && File.Exists(source), "codec failure cleans partial output without deleting input");
+        var promoted = ClipboardImagePromotion.TryPromote([source], null, fixture.Run.DirectoryPath, limits: Limits);
+        Assert(promoted is not null && string.IsNullOrEmpty(promoted.Image.StagingPath) &&
+            string.Equals(promoted.Image.SourcePath, Path.GetFullPath(source), StringComparison.OrdinalIgnoreCase) &&
+            !fixture.PayloadFiles().Any() && File.Exists(source),
+            "valid disk image references original path without writing staging copy");
         var png = File.ReadAllBytes(source);
         using var buffers = new ClipboardNativeBuffers();
         Assert(ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(png, buffers, out var v5, out var dib), "valid small PNG retains canonical conversion");

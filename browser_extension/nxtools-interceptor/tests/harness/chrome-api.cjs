@@ -140,6 +140,7 @@ function createChromeApi(options = {}) {
         const item = downloadItems.get(id);
         if (!item) throw new Error(`No download with id: ${id}`);
         item.paused = true;
+        item.canResume = true;
         // Firefox pause calls Download.cancel() while retaining partial data.
         if (options.firefox) Object.assign(item, { state: "interrupted", error: "USER_CANCELED" });
       },
@@ -147,7 +148,11 @@ function createChromeApi(options = {}) {
         record("downloads.resume", [id]);
         const item = downloadItems.get(id);
         if (!item) throw new Error(`No download with id: ${id}`);
+        if (item.state === "interrupted" && item.canResume === false) {
+          throw new Error("Download cannot be resumed");
+        }
         item.paused = false;
+        item.canResume = false;
         item.state = "in_progress";
         delete item.error;
       },
@@ -156,7 +161,14 @@ function createChromeApi(options = {}) {
         if (options.cancelFails) throw new Error("synthetic cancel failure");
         const item = downloadItems.get(id);
         if (!item) throw new Error(`No download with id: ${id}`);
-        Object.assign(item, { state: "interrupted", error: "USER_CANCELED", paused: false });
+        // Chromium DownloadItemImpl::Cancel transitions to CANCELLED_INTERNAL (canResume=false)
+        // without clearing paused_; Firefox finalize(true) clears both paused and canResume.
+        Object.assign(item, {
+          state: "interrupted",
+          error: "USER_CANCELED",
+          canResume: false,
+          ...(options.firefox ? { paused: false } : {})
+        });
       },
       async erase(query) {
         record("downloads.erase", [query]);

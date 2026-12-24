@@ -31,9 +31,10 @@ pub use dash::{
     MAX_DASH_REPRESENTATIONS, MAX_DASH_SEGMENTS, MAX_DASH_URL_BYTES,
 };
 pub use engine::{
-    BrowserDownloadDialogRequest, BrowserDownloadDialogSource, DownloadCompletionSnapshot,
-    DownloadCompletionTask, DownloadEngine, DownloadEngineError, DownloadEngineTask,
-    DownloadScheduleMoment, WeakDownloadEngine, daily_schedule_window_contains,
+    ArchiveVerifyFuture, BrowserDownloadDialogRequest, BrowserDownloadDialogSource,
+    DownloadArchiveKind, DownloadArchiveVerifier, DownloadArchiveVerifyOutcome,
+    DownloadCompletionSnapshot, DownloadCompletionTask, DownloadEngine, DownloadEngineError,
+    DownloadEngineTask, DownloadScheduleMoment, WeakDownloadEngine, daily_schedule_window_contains,
 };
 pub use ffmpeg_install::{
     FfmpegInstallControl, FfmpegInstallFailure, FfmpegInstallOperation, FfmpegInstallPhase,
@@ -237,6 +238,11 @@ pub struct DownloadRequest {
     pub source_page: Option<DownloadSourcePage>,
     #[serde(default, skip_serializing_if = "DownloadCertificatePolicy::is_strict")]
     pub certificate_policy: DownloadCertificatePolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "nxtools_core::NetworkRouteOverride::is_follow_global"
+    )]
+    pub route_override: nxtools_core::NetworkRouteOverride,
     pub connection_limit: Option<u16>,
     #[serde(default)]
     pub speed_limit_bytes_per_second: Option<u64>,
@@ -1157,7 +1163,10 @@ impl DownloadStatus {
                 )
             }
             Self::Verifying => {
-                matches!(next, Self::Completed | Self::Failed | Self::Cancelled)
+                matches!(
+                    next,
+                    Self::Downloading | Self::Completed | Self::Failed | Self::Cancelled
+                )
             }
             Self::Failed => matches!(next, Self::Paused | Self::Waiting | Self::Cancelled),
             Self::Completed | Self::Cancelled => false,

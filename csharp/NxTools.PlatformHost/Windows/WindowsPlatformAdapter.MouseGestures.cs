@@ -4,7 +4,10 @@ namespace NxTools.PlatformHost.Windows;
 
 internal sealed partial class WindowsPlatformAdapter
 {
+    private const int GestureGwlStyle = -16;
     private const int GestureGwlExStyle = -20;
+    private const long GestureWsPopup = 0x8000_0000L;
+    private const long GestureWsDisallowedBaseStyles = 0x40CF_0000L; // WS_CHILD | WS_OVERLAPPEDWINDOW
     private const long GestureWsExTopmost = 0x0000_0008L;
     private const long GestureWsExTransparent = 0x0000_0020L;
     private const long GestureWsExToolWindow = 0x0000_0080L;
@@ -26,6 +29,9 @@ internal sealed partial class WindowsPlatformAdapter
 
     internal static CursorMonitorSnapshot? QueryCurrentCursorMonitor() =>
         NativeMethods.GetCursorLocation().Monitor;
+
+    internal static CursorMonitorSnapshot? QueryMonitorAtPoint(int x, int y) =>
+        NativeMethods.GetMonitorAtPoint(x, y);
 
     internal static bool TryActivateTargetWindow(IntPtr target, IntPtr focus) =>
         NativeMethods.ActivateWindow(target, focus);
@@ -57,7 +63,22 @@ internal sealed partial class WindowsPlatformAdapter
             return new WindowsCommandResult(false, "Gesture overlay window does not exist.");
         }
 
-        var style = GestureGetWindowLongPtrW(hwnd, GestureGwlExStyle).ToInt64();
+        var styleChanged = false;
+        var baseStyle = GestureGetWindowLongPtrW(hwnd, GestureGwlStyle).ToInt64() & 0xFFFF_FFFFL;
+        var nextBaseStyle = (baseStyle & ~GestureWsDisallowedBaseStyles) | GestureWsPopup;
+        if (nextBaseStyle != baseStyle)
+        {
+            Marshal.SetLastPInvokeError(0);
+            var previousBase = GestureSetWindowLongPtrW(hwnd, GestureGwlStyle, new IntPtr(nextBaseStyle));
+            var err = Marshal.GetLastPInvokeError();
+            if (previousBase == IntPtr.Zero && err != 0)
+            {
+                return new WindowsCommandResult(false, "Failed to apply popup style to gesture overlay.", NativeErrorCode: err);
+            }
+            styleChanged = true;
+        }
+
+        var style = GestureGetWindowLongPtrW(hwnd, GestureGwlExStyle).ToInt64() & 0xFFFF_FFFFL;
         var nextStyle = (style | GestureOverlayRequiredExStyle) & ~GestureWsExAppWindow;
         var addedLayered = (style & GestureWsExLayered) == 0;
         if (nextStyle != style)
@@ -69,6 +90,7 @@ internal sealed partial class WindowsPlatformAdapter
             {
                 return new WindowsCommandResult(false, "Failed to style gesture overlay.", NativeErrorCode: err);
             }
+            styleChanged = true;
         }
         // WS_EX_TRANSPARENT only passes cross-process pointer hit-testing through on layered windows.
         if (addedLayered && !GestureSetLayeredWindowAttributes(hwnd, 0, 255, GestureLwaAlpha))
@@ -79,13 +101,16 @@ internal sealed partial class WindowsPlatformAdapter
                 NativeErrorCode: Marshal.GetLastPInvokeError());
         }
 
-        var flags = GestureSwpNoActivate | GestureSwpNoOwnerZOrder | GestureSwpFrameChanged
+        var flags = GestureSwpNoActivate | GestureSwpNoOwnerZOrder
+            | (styleChanged ? GestureSwpFrameChanged : 0u)
             | (visible ? GestureSwpShowWindow : GestureSwpHideWindow);
         if (!GestureSetWindowPos(hwnd, new IntPtr(-1), x, y, width, height, flags))
         {
             return new WindowsCommandResult(false, "Failed to position gesture overlay.", NativeErrorCode: Marshal.GetLastPInvokeError());
         }
-        return new WindowsCommandResult(true);
+        return GestureIsWindowVisible(hwnd) == visible
+            ? new WindowsCommandResult(true)
+            : new WindowsCommandResult(false, "Gesture overlay visibility did not match the request.");
     }
 
     internal static bool HasClickThroughOverlayStyles(long windowHandle)
@@ -95,9 +120,12 @@ internal sealed partial class WindowsPlatformAdapter
         {
             return false;
         }
-        var style = GestureGetWindowLongPtrW(hwnd, GestureGwlExStyle).ToInt64();
-        return (style & GestureOverlayRequiredExStyle) == GestureOverlayRequiredExStyle
-            && (style & GestureWsExAppWindow) == 0;
+        var baseStyle = GestureGetWindowLongPtrW(hwnd, GestureGwlStyle).ToInt64() & 0xFFFF_FFFFL;
+        var exStyle = GestureGetWindowLongPtrW(hwnd, GestureGwlExStyle).ToInt64() & 0xFFFF_FFFFL;
+        return (baseStyle & GestureWsPopup) == GestureWsPopup
+            && (baseStyle & GestureWsDisallowedBaseStyles) == 0
+            && (exStyle & GestureOverlayRequiredExStyle) == GestureOverlayRequiredExStyle
+            && (exStyle & GestureWsExAppWindow) == 0;
     }
 
     internal static WindowsCommandResult HideGestureOverlayWindow(long windowHandle)
@@ -116,7 +144,9 @@ internal sealed partial class WindowsPlatformAdapter
         {
             _ = GestureShowWindow(hwnd, GestureSwHide);
         }
-        return new WindowsCommandResult(true);
+        return GestureIsWindowVisible(hwnd)
+            ? new WindowsCommandResult(false, "Gesture overlay remained visible after hide.")
+            : new WindowsCommandResult(true);
     }
 
     [DllImport("user32.dll", EntryPoint = "IsWindow")]

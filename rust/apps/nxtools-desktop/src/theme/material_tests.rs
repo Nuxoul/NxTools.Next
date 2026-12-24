@@ -82,6 +82,20 @@ fn frosted_style_tints_layers_with_the_scheme_and_solid_restores_it(
             ));
             assert_eq!(colors.primary, original.colors.primary);
             assert_eq!(
+                colors.primary_foreground,
+                original.colors.primary_foreground
+            );
+            let desktop_theme = Theme::active(cx);
+            assert_eq!(desktop_theme.canvas.a, 0.0, "{preference:?}");
+            assert_eq!(
+                desktop_theme.accent_foreground.a, 1.0,
+                "accent foreground must stay opaque under Acrylic for {preference:?}"
+            );
+            assert_eq!(
+                desktop_theme.accent_foreground,
+                original.colors.primary_foreground.to_rgb()
+            );
+            assert_eq!(
                 (
                     colors.list_active.h,
                     colors.list_active.s,

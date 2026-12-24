@@ -48,6 +48,7 @@ The supervising main session owns commits. Report what changed; do not commit on
 - Follow existing code patterns
 - Don't add unnecessary abstractions
 - Only do what the PRD asks for; no speculative scope expansion
+- Test retention: only add and keep tests for new feature behavior and real bug debugging/regressions; do not add one-off migration/audit/polish/duplicate tests, and remove temporary or obsolete tests once settled
 - Surface uncertainty back to the channel rather than guessing
 
 ## Report Format

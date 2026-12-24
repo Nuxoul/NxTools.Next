@@ -46,6 +46,7 @@ internal sealed partial class ArchiveWorkerOutputBridge : IDisposable
     internal long PayloadConversionInputBytes { get; private set; }
     private int filesCommitted;
     private readonly Dictionary<Guid,ulong> tokenBytes=[];
+    private Dictionary<Guid, ulong>? cancelledOffsets;
     private long committedBytes;
     internal ulong BytesCommitted => (ulong)Interlocked.Read(ref committedBytes);
     private Guid? committingToken;
@@ -249,6 +250,17 @@ internal sealed partial class ArchiveWorkerOutputBridge : IDisposable
             if (action is "begin" or "begin_overwrite") Interlocked.Add(ref beginTicks, elapsed);
             else if (action is "directory" or "directory_new") Interlocked.Add(ref directoryTicks, elapsed);
             else if (action == "directory_metadata") Interlocked.Add(ref directoryMetadataTicks, elapsed);
+        }
+    }
+    internal void DrainCancelledWrite(ArchiveBulkBinding binding)
+    {
+        lock (parallelGate) {
+            RequireToken(binding.Token);
+            cancelledOffsets ??= [];
+            var offset = cancelledOffsets.GetValueOrDefault(binding.Token, tokenBytes[binding.Token]);
+            if (binding.Offset != offset || binding.Length > 32 * 1024 || offset > maxTotal || binding.Length > maxTotal - offset)
+                throw new ArchiveOutputException("invalid_native_call");
+            cancelledOffsets[binding.Token] = offset + binding.Length;
         }
     }
     private void WritePayload(Guid token, ReadOnlyMemory<byte> data)

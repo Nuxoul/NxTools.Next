@@ -55,7 +55,7 @@ You are already the `trellis-check` sub-agent that the main session dispatched. 
 
 - Behavioral regressions and missing requirements.
 - Spec or platform contract violations.
-- Missing or weak tests for logic changes.
+- Test retention: keep only tests for new feature behavior and real bug debugging/regressions; prune or flag bloated, duplicate, one-off migration/audit/polish, or temporary debugging tests.
 - Cross-platform path, command, and encoding assumptions.
 
 ## Output

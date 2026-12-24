@@ -674,11 +674,14 @@ internal static class MouseGestureTests
                 var hwnd = form.Handle.ToInt64();
                 var prepared = WindowsPlatformAdapter.PrepareGestureOverlayWindow(hwnd, -32000, -32000, 64, 64, visible: true);
                 Assert(prepared.Success, $"PrepareGestureOverlayWindow failed: {prepared.Error} ({prepared.NativeErrorCode})");
+                Assert(NativeOverlayIsWindowVisible(new IntPtr(hwnd)), "successful prepare must show the popup");
                 Assert(WindowsPlatformAdapter.HasClickThroughOverlayStyles(hwnd),
                     "gesture overlay must carry WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE without WS_EX_APPWINDOW");
                 var hidden = WindowsPlatformAdapter.HideGestureOverlayWindow(hwnd);
                 Assert(hidden.Success, $"HideGestureOverlayWindow failed: {hidden.Error} ({hidden.NativeErrorCode})");
                 Assert(!NativeOverlayIsWindowVisible(new IntPtr(hwnd)), "hidden gesture overlay must not remain visible");
+                Assert(WindowsPlatformAdapter.HideGestureOverlayWindow(hwnd).Success,
+                    "the independent end-of-session hide must be idempotent");
                 nativeCheck.SetResult();
             }
             catch (Exception error)
@@ -865,6 +868,272 @@ internal static class MouseGestureTests
         Assert(shortUp.ReplayTriggerClick && !monitor.IsGesturePendingOrActiveForTest,
             "recovered short right-click replays cleanly and returns to Idle");
     }
+
+    public static async Task HookLifecycleNeverBlocksDuringStalledOverlayAndNormalizesPopupStyle()
+    {
+        // 1. Cross-process PrepareOverlay stalling in Win32 must NEVER block WH_MOUSE_LL's
+        //    ObserveGestureLifecycle, and if the gesture commits while PrepareOverlay is in flight,
+        //    the overlay must be auto-hidden immediately once PrepareOverlay returns.
+        using var prepareEntered = new ManualResetEventSlim(false);
+        using var releasePrepare = new ManualResetEventSlim(false);
+        using var hideEntered = new ManualResetEventSlim(false);
+        using var releaseHide = new ManualResetEventSlim(true);
+        var visibleState = false;
+        var hideCalls = 0;
+        var blockNextHide = 0;
+
+        await using (var session = new MouseGestureSession(
+            desktopProcessId: 999,
+            publishEnvelope: _ => true,
+            log: new NullPlatformLog(),
+            prepareOverlay: (_, _, _, _, _, visible) =>
+            {
+                prepareEntered.Set();
+                releasePrepare.Wait(TimeSpan.FromSeconds(5));
+                visibleState = visible;
+                return new WindowsCommandResult(true);
+            },
+            hideOverlay: _ =>
+            {
+                if (Interlocked.Exchange(ref blockNextHide, 0) == 1)
+                {
+                    hideEntered.Set();
+                    releaseHide.Wait(TimeSpan.FromSeconds(5));
+                }
+                Interlocked.Increment(ref hideCalls);
+                visibleState = false;
+                return new WindowsCommandResult(true);
+            }))
+        {
+            var sessionId = Guid.NewGuid();
+            session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                Phase: "started",
+                SessionId: sessionId,
+                Pattern: "R",
+                TargetWindowHandle: 0x1001,
+                TargetFocusWindowHandle: 0x1001,
+                TargetProcessId: 1234,
+                TargetProcessName: "chrome",
+                CursorX: 400,
+                CursorY: 400,
+                CursorMonitorDpi: 96,
+                CursorMonitor: null));
+
+            var prepareEnvelope = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new
+                {
+                    Action = "prepare_overlay",
+                    WindowHandle = 0x7777L,
+                    X = 0,
+                    Y = 0,
+                    Width = 2560,
+                    Height = 1400,
+                    Visible = true,
+                    Generation = 1UL,
+                    SessionId = sessionId
+                }
+            });
+
+            var prepareTask = Task.Run(() => session.DispatchAsync(prepareEnvelope, CancellationToken.None));
+            Assert(prepareEntered.Wait(TimeSpan.FromSeconds(2)), "prepareOverlay should enter");
+
+            try
+            {
+                var observeSw = System.Diagnostics.Stopwatch.StartNew();
+                var observeTask = Task.Run(() =>
+                {
+                    session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                        Phase: "trail",
+                        SessionId: sessionId,
+                        Pattern: "R",
+                        TargetWindowHandle: 0x1001,
+                        TargetFocusWindowHandle: 0x1001,
+                        TargetProcessId: 1234,
+                        TargetProcessName: "chrome",
+                        CursorX: 460,
+                        CursorY: 400,
+                        CursorMonitorDpi: 96,
+                        CursorMonitor: null));
+                    session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                        Phase: "committed",
+                        SessionId: sessionId,
+                        Pattern: "R",
+                        TargetWindowHandle: 0x1001,
+                        TargetFocusWindowHandle: 0x1001,
+                        TargetProcessId: 1234,
+                        TargetProcessName: "chrome",
+                        CursorX: 520,
+                        CursorY: 400,
+                        CursorMonitorDpi: 96,
+                        CursorMonitor: null));
+                });
+                var observeCompleted = observeTask.Wait(TimeSpan.FromMilliseconds(250));
+                observeSw.Stop();
+                Assert(observeCompleted,
+                    $"ObserveGestureLifecycle blocked for >250ms while PrepareOverlay was stalled in Win32 (WH_MOUSE_LL freeze)");
+            }
+            finally
+            {
+                releasePrepare.Set();
+            }
+
+            var prepareResult = await prepareTask.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert(prepareResult.Success, "prepareTask should complete cleanly");
+            Assert(!visibleState && Volatile.Read(ref hideCalls) >= 1,
+                $"overlay shown after gesture committed in flight must be auto-hidden immediately: visible={visibleState}, hides={Volatile.Read(ref hideCalls)}");
+
+            // 2. Stalled HideOverlay must NEVER block a subsequent gesture's ObserveGestureLifecycle either.
+            var session2 = Guid.NewGuid();
+            session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                Phase: "started",
+                SessionId: session2,
+                Pattern: "D",
+                TargetWindowHandle: 0x1001,
+                TargetFocusWindowHandle: 0x1001,
+                TargetProcessId: 1234,
+                TargetProcessName: "chrome",
+                CursorX: 300,
+                CursorY: 300,
+                CursorMonitorDpi: 96,
+                CursorMonitor: null));
+            var prepare2 = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new
+                {
+                    Action = "prepare_overlay",
+                    WindowHandle = 0x7777L,
+                    X = 0,
+                    Y = 0,
+                    Width = 2560,
+                    Height = 1400,
+                    Visible = true,
+                    Generation = 2UL,
+                    SessionId = session2
+                }
+            });
+            Assert((await session.DispatchAsync(prepare2, CancellationToken.None)).Success, "second prepare succeeds");
+
+            releaseHide.Reset();
+            Volatile.Write(ref blockNextHide, 1);
+            var hide2 = ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = MouseGestureContract.Command,
+                Data = new { Action = "hide_overlay", WindowHandle = 0x7777L, Generation = 3UL }
+            });
+            var hideTask = Task.Run(() => session.DispatchAsync(hide2, CancellationToken.None));
+            Assert(hideEntered.Wait(TimeSpan.FromSeconds(2)), "hideOverlay should enter");
+            try
+            {
+                var session3 = Guid.NewGuid();
+                var observeDuringHide = Task.Run(() =>
+                {
+                    session.ObserveGestureLifecycle(new MouseGestureEventPayload(
+                        Phase: "started",
+                        SessionId: session3,
+                        Pattern: "L",
+                        TargetWindowHandle: 0x1001,
+                        TargetFocusWindowHandle: 0x1001,
+                        TargetProcessId: 1234,
+                        TargetProcessName: "chrome",
+                        CursorX: 250,
+                        CursorY: 300,
+                        CursorMonitorDpi: 96,
+                        CursorMonitor: null));
+                });
+                Assert(observeDuringHide.Wait(TimeSpan.FromMilliseconds(250)),
+                    "ObserveGestureLifecycle blocked while HideOverlay was stalled in Win32 (WH_MOUSE_LL freeze)");
+            }
+            finally
+            {
+                releaseHide.Set();
+            }
+            Assert((await hideTask.WaitAsync(TimeSpan.FromSeconds(2))).Success, "hideTask should complete cleanly");
+        }
+
+        // 3. PrepareGestureOverlayWindow must normalize GWL_STYLE to WS_POPUP without caption/thickframe chrome.
+        var styleCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                using var form = new System.Windows.Forms.Form
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    Bounds = new System.Drawing.Rectangle(-32000, -32000, 32, 32),
+                };
+                var hwnd = form.Handle.ToInt64();
+                var prepared = WindowsPlatformAdapter.PrepareGestureOverlayWindow(hwnd, -32000, -32000, 64, 64, visible: true);
+                Assert(prepared.Success, $"PrepareGestureOverlayWindow failed: {prepared.Error} ({prepared.NativeErrorCode})");
+                var baseStyle = NativeOverlayGetWindowLongPtrW(new IntPtr(hwnd), -16).ToInt64() & 0xFFFF_FFFFL;
+                const long wsPopup = 0x8000_0000L;
+                const long disallowedFrame = 0x40CF_0000L;
+                Assert((baseStyle & wsPopup) == wsPopup && (baseStyle & disallowedFrame) == 0,
+                    $"gesture overlay GWL_STYLE must set WS_POPUP and strip overlapped frame chrome, got 0x{baseStyle:X8}");
+                Assert(WindowsPlatformAdapter.HasClickThroughOverlayStyles(hwnd),
+                    "gesture overlay must satisfy popup + click-through styles");
+                var hidden = WindowsPlatformAdapter.HideGestureOverlayWindow(hwnd);
+                Assert(hidden.Success && !NativeOverlayIsWindowVisible(new IntPtr(hwnd)),
+                    "gesture overlay must be hidden before releasing its owner");
+                styleCheck.SetResult();
+            }
+            catch (Exception error)
+            {
+                styleCheck.SetException(error);
+            }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        await styleCheck.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(sta.Join(TimeSpan.FromSeconds(5)), "gesture overlay STA must destroy the window and exit");
+
+        // 4. WH_MOUSE_LL callback must never call SetWindowsHookExW/UnhookWindowsHookEx synchronously
+        //    when the hook message loop is active; it posts WmAppSyncKeyboardHook instead.
+        var syncKbInstalls = 0;
+        var syncKbUninstalls = 0;
+        var postedMessages = new List<(uint ThreadId, uint Msg)>();
+        using (var hookMonitor = new MouseGestureHookMonitor(
+            desktopProcessId: 999,
+            publish: _ => { },
+            log: new NullPlatformLog(),
+            resolvePointerTarget: (_, _) => Target(),
+            isAnyModifierKeyHeld: () => false,
+            installKeyboardHook: () => { Interlocked.Increment(ref syncKbInstalls); return new IntPtr(0x2000); },
+            uninstallKeyboardHook: _ => { Interlocked.Increment(ref syncKbUninstalls); },
+            postThreadMessage: (tid, msg) => { postedMessages.Add((tid, msg)); return true; }))
+        {
+            hookMonitor.ConfigureStateMachineForTest(ActiveConfig());
+            hookMonitor.SetHookThreadIdForTest(4321u);
+
+            const int wmRButtonDown = 0x0204;
+            const int wmRButtonUp = 0x0205;
+            const uint wmAppSyncKeyboardHook = 0x8002;
+
+            var down = hookMonitor.ProcessMouseHookForTest(wmRButtonDown, new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 300, Y = 300 }
+            });
+            Assert(down.Swallow && hookMonitor.IsGesturePendingOrActiveForTest, "right-down enters Pending");
+            Assert(Volatile.Read(ref syncKbInstalls) == 0 && !hookMonitor.IsKeyboardHookInstalledForTest,
+                "WH_MOUSE_LL callback must not synchronously install WH_KEYBOARD_LL");
+            Assert(postedMessages.Count == 1 && postedMessages[0] == (4321u, wmAppSyncKeyboardHook),
+                $"WH_MOUSE_LL callback must post WmAppSyncKeyboardHook to hook thread, posted={postedMessages.Count}");
+
+            var up = hookMonitor.ProcessMouseHookForTest(wmRButtonUp, new MouseGestureHookMonitor.MsLlHookStruct
+            {
+                Pt = new MouseGestureHookMonitor.NativePoint { X = 300, Y = 300 }
+            });
+            Assert(up.ReplayTriggerClick && !hookMonitor.IsGesturePendingOrActiveForTest, "short right-up replays cleanly");
+            Assert(Volatile.Read(ref syncKbInstalls) == 0 && Volatile.Read(ref syncKbUninstalls) == 0,
+                "short right-click inside WH_MOUSE_LL callback performs zero synchronous keyboard hook installs/uninstalls");
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr NativeOverlayGetWindowLongPtrW(IntPtr hWnd, int nIndex);
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]

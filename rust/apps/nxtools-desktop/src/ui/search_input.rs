@@ -24,8 +24,10 @@ impl SearchInputFallback {
                 if !panel.search_input_ready(window, cx) {
                     return false;
                 }
+                panel.search_expanded = true;
                 panel.focus_search_input(window, cx);
                 panel.dismiss_preview_for_input("search_input", cx);
+                cx.notify();
                 true
             })
             .unwrap_or(false)
@@ -135,9 +137,12 @@ impl InputHandler for SearchInputFallback {
 impl ClipboardPanel {
     pub(super) fn search_input_ready(&self, window: &mut Window, cx: &mut App) -> bool {
         self.is_open
+            && self.smart_paste.is_none()
             && window.window_handle() == self.notification_source
             && self.category_editor.is_none()
             && self.editing_item_id.is_none()
+            && !self.new_favorite_open
+            && !self.materials.creating_gallery_group
             && self.pending_action.is_none()
             && self.full_item_request.is_none()
             && !window.has_active_dialog(cx)

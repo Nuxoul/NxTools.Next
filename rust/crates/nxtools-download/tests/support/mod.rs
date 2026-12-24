@@ -1675,6 +1675,14 @@ fn serve_mutable_range(
     body: &[u8],
 ) {
     let revision = revision.load(Ordering::Acquire);
+    let versioned;
+    let body = if revision > 0 {
+        let mask = ((revision & 0xFF) as u8).max(1);
+        versioned = body.iter().map(|byte| byte ^ mask).collect::<Vec<_>>();
+        versioned.as_slice()
+    } else {
+        body
+    };
     let etag = format!("\"mutable-v{revision}\"");
     let last_modified = format!("Mon, 27 Jul 2026 00:00:{revision:02} GMT");
     let common = [

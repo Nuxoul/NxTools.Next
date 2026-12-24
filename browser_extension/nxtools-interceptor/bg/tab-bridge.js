@@ -164,6 +164,9 @@ const CONTENT_SCRIPT_FILES = [
   "content/resource-choice-text.js",
   "content/blob-bridge.js",
   "content/media-geometry.js",
+  "content/overlay-media.js",
+  "content/overlay-audio-dock.js",
+  "content/overlay-ui.js",
   "content-script.js"
 ];
 

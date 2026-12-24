@@ -41,8 +41,6 @@ use crate::downloads::DownloadApplication;
 use crate::icons::MaterialIcon;
 use crate::network_settings::NetworkSettingsApplication;
 use crate::notifications::NotificationCenter;
-#[cfg(test)]
-use crate::notifications::NotificationLevel;
 use crate::quick_launch::{
     QuickLaunchApplication, QuickLaunchApplicationEvent, QuickLaunchHotkeyLifecycle,
     QuickLaunchPerformanceSnapshot,
@@ -209,6 +207,7 @@ pub(crate) struct MainWindow {
     clipboard_overview_loading: bool,
     clipboard_overview_dirty: bool,
     capacity_editor: clipboard_page::CapacityEditor,
+    clipboard_group2: clipboard_page::ClipboardGroup2Editor,
     _subscriptions: Vec<Subscription>,
     integration_setup_offered: bool,
     integration_setup_window: Option<AnyWindowHandle>,
@@ -656,6 +655,7 @@ impl MainWindow {
             clipboard_overview_loading: false,
             clipboard_overview_dirty: false,
             capacity_editor: clipboard_page::CapacityEditor::default(),
+            clipboard_group2: clipboard_page::ClipboardGroup2Editor::default(),
             custom_command_run_as_admin: initial_custom_command
                 .as_ref()
                 .is_some_and(|command| command.run_as_admin),
@@ -681,6 +681,14 @@ impl MainWindow {
 }
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "profiling-tracy")]
+        let _trace_span = tracing::info_span!(
+            "gpui.MainWindow.render",
+            visible = self.window_visible,
+            module = ?self.shell.active_module()
+        )
+        .entered();
+        crate::profiling::frame_mark();
         crate::ui::motion::observe_motion(window, cx);
         crate::theme::observe_theme(window, cx);
         self.theme = Theme::active(cx);
@@ -762,15 +770,6 @@ mod currency_tests;
 mod floating_assistant_tests;
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod kit_foundation_tests;
-
-#[cfg(test)]
-mod shared_rem_tests;
-
-#[cfg(test)]
-mod page_rem_tests;
 
 #[cfg(test)]
 mod command_naming_tests;

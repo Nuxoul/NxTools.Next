@@ -4,24 +4,38 @@ mod efficiency;
 mod extension_feedback;
 #[cfg(debug_assertions)]
 pub(crate) mod final_gallery;
+mod floating_toolbar;
+mod heat_scrollbar;
 mod history;
 mod history_filters;
+mod html_preview;
 mod icon_colors;
+mod info_row;
 pub(crate) mod markdown_document;
 mod markdown_edit;
 pub(crate) mod material;
+pub(crate) mod materials;
 pub(crate) mod metrics;
 pub(crate) mod monitor_placement;
 pub(crate) mod motion;
 #[cfg(debug_assertions)]
 pub(crate) mod native_acceptance;
 pub(crate) mod ocr_overlay;
+mod panel_group3;
 pub(crate) mod popup_surface;
 mod preview;
 pub(crate) mod preview_image;
 mod preview_text;
+pub(crate) mod queue_capsule;
+pub(crate) mod quick_paste;
+mod reorder;
 mod search_input;
+mod smart_paste;
+mod smooth_scroll;
+pub(crate) mod sticky_note;
 mod summary_targets;
+mod tab_bar;
+mod tags_panel;
 pub(crate) mod typography;
 
 use std::cell::RefCell;
@@ -44,7 +58,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::tab::Tab;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Selectable, Sizable};
+use gpui_kit::component::{Disableable, Selectable, Sizable};
 use gpui_kit::{
     App, AppContext, Bounds, Context, Div, Entity, Focusable, ImageSource, KeystrokeEvent,
     ListAlignment, ListState, MouseButton, Pixels, Point, Render, ScrollHandle, Subscription,
@@ -79,9 +93,6 @@ pub(crate) use preview::{
     ClipboardPreview, PREVIEW_APPEAR_DURATION, PreviewLayout, preview_layout_with_image_mode,
     preview_media_surface, preview_shell,
 };
-
-#[cfg(test)]
-pub(crate) use preview::preview_layout;
 
 const CATEGORY_GAP: f32 = 4.0;
 const CATEGORY_ICON_WIDTH: f32 = 12.0;
@@ -326,6 +337,43 @@ pub(crate) fn native_window_handle(_window: &Window) -> Option<i64> {
     None
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ClipboardPanelPrefs {
+    pub(crate) preview_trigger: nxtools_core::ClipboardPreviewTrigger,
+    pub(crate) number_key_scope: nxtools_core::ClipboardNumberKeyScope,
+    pub(crate) pinned_cleanup_rules: Vec<nxtools_core::ClipboardCleanupRule>,
+    pub(crate) edge_hide_disabled_processes: HashSet<String>,
+    pub(crate) ui_prefs: nxtools_core::ClipboardUiPreferences,
+}
+
+impl ClipboardPanelPrefs {
+    pub(crate) fn from_settings(settings: &nxtools_core::ClipboardSettings) -> Self {
+        Self {
+            preview_trigger: settings.preview_trigger,
+            number_key_scope: settings.number_key_scope,
+            pinned_cleanup_rules: settings
+                .cleanup_rules
+                .iter()
+                .filter(|rule| rule.enabled && rule.show_in_menu && rule.is_valid())
+                .cloned()
+                .collect(),
+            edge_hide_disabled_processes: settings
+                .app_rules
+                .iter()
+                .filter(|rule| rule.disable_edge_hide)
+                .map(|rule| nxtools_core::normalize_process_stem(&rule.process))
+                .filter(|stem| !stem.is_empty())
+                .collect(),
+            ui_prefs: settings.ui_prefs.clone(),
+        }
+    }
+
+    pub(crate) fn is_edge_hide_disabled_for(&self, process_name: &str) -> bool {
+        let stem = nxtools_core::normalize_process_stem(process_name);
+        !stem.is_empty() && self.edge_hide_disabled_processes.contains(&stem)
+    }
+}
+
 pub(crate) struct ClipboardPanel {
     theme: Theme,
     history_worker: crate::clipboard_worker::ClipboardCaptureWorkerHandle,
@@ -336,13 +384,31 @@ pub(crate) struct ClipboardPanel {
     window_start_offset: usize,
     next_page_cursor: Option<ClipboardPageCursor>,
     summary_counts: HashMap<i64, usize>,
+    search_snippets: HashMap<i64, nxtools_clipboard::SearchSnippet>,
+    tags: Vec<nxtools_clipboard::ClipboardTag>,
+    item_tags: HashMap<i64, Vec<nxtools_clipboard::ClipboardTag>>,
+    item_notes: HashMap<i64, String>,
+    edited_overlay_items: HashSet<i64>,
+    hovered_item_id: Option<i64>,
+    pointer_inside_panel: bool,
+    panel_prefs: ClipboardPanelPrefs,
+    tag_manager_open: bool,
+    tag_create_open: bool,
+    tag_search_input: Entity<InputState>,
+    tag_name_input: Entity<InputState>,
+    tag_selected_color: String,
+    search_expanded: bool,
+    note_editor_item_id: Option<i64>,
+    note_editor_input: Entity<TextareaState>,
     full_item_request: Option<uuid::Uuid>,
+    smart_paste: Option<smart_paste::SmartPaste>,
     capture_pause: crate::clipboard::CapturePauseSnapshot,
     ocr_available: bool,
     active_ocr_operation: Option<uuid::Uuid>,
     open_targets: HashMap<i64, Vec<nxtools_clipboard::ClipboardOpenTarget>>,
     open_targets_pending: bool,
     paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot,
+    multi_select: crate::clipboard::multi_select::MultiSelectState,
     total_entries: usize,
     has_more_entries: bool,
     page_request_pending: bool,
@@ -402,6 +468,36 @@ pub(crate) struct ClipboardPanel {
     last_deleted_item_id: Option<i64>,
     dialog_owned_keystroke: bool,
     extension_feedback: HashMap<i64, Entity<extension_feedback::InlineExtensionFeedback>>,
+    // Group 3: responsive dual-layer nav, dual-pane split, heat scrollbar, floating toolbar,
+    // smooth scroll, 160ms hover info row, drag reorder, HTML contrast previews & materials.
+    active_view_tab: tab_bar::ClipboardViewTab,
+    previous_view_tab_index: usize,
+    sidebar_collapsed: bool,
+    active_split_pane: tab_bar::ClipboardViewTab,
+    split_divider_drag: Option<panel_group3::SplitDividerDrag>,
+    split_container_bounds: Bounds<Pixels>,
+    info_row_state: info_row::InfoRowState,
+    reorder_state: reorder::ReorderPreviewState,
+    list_smooth_scroll: smooth_scroll::SmoothScroll,
+    horizontal_scroll: ScrollHandle,
+    materials: materials::MaterialsState,
+    use_counts: HashMap<i64, u32>,
+    html_format_ids: HashSet<i64>,
+    html_previews: HashMap<i64, Option<nxtools_clipboard::ParsedHtmlPreview>>,
+    html_preview_pending: HashSet<i64>,
+    heat_map: heat_scrollbar::ListHeatmap,
+    heat_scrollbar: heat_scrollbar::HeatScrollbarState,
+    floating_toolbar_bottom: f32,
+    floating_toolbar_drag: Option<floating_toolbar::FloatingToolbarDrag>,
+    list_viewport_bounds: Bounds<Pixels>,
+    new_favorite_open: bool,
+    new_favorite_input: Entity<TextareaState>,
+    new_favorite_note_input: Entity<InputState>,
+    favorites_entries: Rc<RefCell<Vec<ClipboardItem>>>,
+    favorites_total: usize,
+    favorites_list_scroll: ListState,
+    favorites_query_generation: u64,
+    favorites_split_initialized: bool,
     _subscriptions: Vec<Subscription>,
 }
 impl ClipboardPanel {
@@ -430,8 +526,13 @@ impl ClipboardPanel {
 
     fn hover_preview_ready(&self) -> bool {
         self.is_open
+            && self.smart_paste.is_none()
             && self.category_editor.is_none()
             && self.editing_item_id.is_none()
+            && !self.tag_manager_open
+            && self.note_editor_item_id.is_none()
+            && !self.new_favorite_open
+            && self.active_view_tab != tab_bar::ClipboardViewTab::Materials
             && self.armed_number_key.is_none()
             && self.pending_action.is_none()
             && self.pending_action_started_at.is_none()
@@ -481,17 +582,9 @@ impl ClipboardPanel {
         );
     }
 
-    pub(crate) fn begin_ocr_status(
-        &mut self,
-        operation_id: uuid::Uuid,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn begin_ocr_status(&mut self, operation_id: uuid::Uuid, cx: &mut Context<Self>) {
         self.active_ocr_operation = Some(operation_id);
-        self.set_operation_status_for(
-            operation_id,
-            PanelStatus::Pending("正在识别图片文字…"),
-            cx,
-        );
+        self.set_operation_status_for(operation_id, PanelStatus::Pending("正在识别图片文字…"), cx);
     }
 
     pub(crate) fn finish_ocr_status(
@@ -514,11 +607,7 @@ impl ClipboardPanel {
         cx.notify();
     }
 
-    pub(crate) fn clear_ocr_status(
-        &mut self,
-        operation_id: uuid::Uuid,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn clear_ocr_status(&mut self, operation_id: uuid::Uuid, cx: &mut Context<Self>) {
         if self.active_ocr_operation == Some(operation_id) {
             self.active_ocr_operation = None;
             self.status = PanelStatus::Ready(String::new());
@@ -562,6 +651,7 @@ impl ClipboardPanel {
         failure_kind: &'static str,
         cx: &mut Context<Self>,
     ) {
+        self.end_smart_paste(failure_kind, cx);
         let pending_action = self.pending_action.take();
         let pending_started_at = self.pending_action_started_at.take();
         if pending_action.is_some() || pending_started_at.is_some() {
@@ -733,17 +823,29 @@ impl ClipboardPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let index = match self.selected_entry_index {
-            Some(index) => index,
-            None => {
-                if self.entries.borrow().is_empty() {
-                    return false;
-                }
-                self.selected_entry_index = Some(0);
-                0
-            }
-        };
-        let Some(entry) = self.entries.borrow().get(index).cloned() else {
+        let entry = self
+            .hovered_item_id
+            .and_then(|hovered_id| {
+                self.entries
+                    .borrow()
+                    .iter()
+                    .find(|entry| entry.id == hovered_id)
+                    .cloned()
+            })
+            .or_else(|| {
+                let index = match self.selected_entry_index {
+                    Some(index) => index,
+                    None => {
+                        if self.entries.borrow().is_empty() {
+                            return None;
+                        }
+                        self.selected_entry_index = Some(0);
+                        0
+                    }
+                };
+                self.entries.borrow().get(index).cloned()
+            });
+        let Some(entry) = entry else {
             return false;
         };
         let panel_bounds = window.bounds();
@@ -755,21 +857,114 @@ impl ClipboardPanel {
         schedule_entity_update(
             self.application.clone(),
             move |application, cx| {
-                application.toggle_keyboard_preview(
-                    entry,
-                    panel_bounds,
-                    anchor,
-                    scale_factor,
-                    cx,
-                );
+                application.toggle_keyboard_preview(entry, panel_bounds, anchor, scale_factor, cx);
             },
             cx,
         );
         true
     }
 
+    pub(crate) fn prune_deleted_item_ids(&mut self, deleted_ids: &[i64], cx: &mut Context<Self>) {
+        if deleted_ids.is_empty() {
+            return;
+        }
+        for &item_id in deleted_ids {
+            self.multi_select.prune_item(item_id);
+            self.html_previews.remove(&item_id);
+            self.html_preview_pending.remove(&item_id);
+        }
+        if self.is_open {
+            self.refresh_entries(cx);
+        }
+    }
+
+    fn has_blocking_overlay(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.category_editor.is_some()
+            || self.editing_item_id.is_some()
+            || self.tag_manager_open
+            || self.note_editor_item_id.is_some()
+            || self.new_favorite_open
+            || window.has_active_dialog(cx)
+    }
+
+    pub(super) fn sync_after_programmatic_scroll(
+        &mut self,
+        horizontal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_motion_anchor.set(None);
+        self.scroll_hover_recovery.set(true);
+        schedule_entity_update(
+            self.application.clone(),
+            |application, cx| application.suspend_preview_for_scroll(cx),
+            cx,
+        );
+        self.observe_heat_scroll_activity(horizontal, cx);
+        if horizontal {
+            return;
+        }
+        let top_ix = self.list_scroll.logical_scroll_top().item_ix;
+        let offset_y = self.list_scroll.scroll_px_offset_for_scrollbar().y;
+        let is_scrolled = top_ix > 0 || offset_y < px(-1.0);
+        if self.list_is_scrolled != is_scrolled {
+            self.list_is_scrolled = is_scrolled;
+        }
+        let count = self.entries.borrow().len();
+        let should_load_previous = self.window_start_offset > 0
+            && !self.page_request_pending
+            && !self.search_pending
+            && top_ix <= HISTORY_PAGE_PREFETCH_ITEMS;
+        let should_load_next = self.has_more_entries
+            && !self.page_request_pending
+            && !self.search_pending
+            && top_ix
+                .saturating_add(16)
+                .saturating_add(HISTORY_PAGE_PREFETCH_ITEMS)
+                >= count;
+        if should_load_previous {
+            self.page_request_pending = true;
+            let panel = cx.entity().downgrade();
+            schedule_entity_update(panel, |panel, cx| panel.load_previous_page(cx), cx);
+        } else if should_load_next {
+            self.page_request_pending = true;
+            let panel = cx.entity().downgrade();
+            schedule_entity_update(panel, |panel, cx| panel.load_next_page(cx), cx);
+        }
+    }
+
+    pub(super) fn search_bar_visible(&self, cx: &App) -> bool {
+        self.search_expanded
+            || !self.search_input.read(cx).value().is_empty()
+            || self.history_filters.query.source_process.is_some()
+            || self
+                .history_filters
+                .query
+                .captured_between_unix_ms
+                .is_some()
+            || self.history_filters.query.note_only
+            || self.search_scope == ClipboardSearchScope::Extended
+            || self.multi_select.is_visible()
+    }
+
+    pub(super) fn toggle_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_bar_visible(cx) {
+            if !self.search_input.read(cx).value().is_empty() {
+                self.clear_search_query(window, cx);
+            } else {
+                self.search_expanded = false;
+                self.focus_search_input(window, cx);
+                cx.notify();
+            }
+        } else {
+            self.search_expanded = true;
+            self.focus_search_input(window, cx);
+            cx.notify();
+        }
+    }
+
     fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_preview_for_input("search_cleared", cx);
+        self.search_expanded = false;
         // `InputState::set_value` suppresses `InputEvent::Change` internally (`emit_events = false`),
         // so clearing here dispatches only the single immediate `Replace` request below.
         if !self.search_input.read(cx).value().is_empty() {
@@ -789,6 +984,9 @@ impl ClipboardPanel {
             None,
             cx,
         );
+        if self.panel_prefs.ui_prefs.list_layout != nxtools_core::ClipboardListLayout::Single {
+            self.refresh_favorites_split_pane(cx);
+        }
         self.focus_search_input(window, cx);
         cx.notify();
     }
@@ -846,6 +1044,11 @@ impl ClipboardPanel {
                     None,
                     cx,
                 );
+                if panel.panel_prefs.ui_prefs.list_layout
+                    != nxtools_core::ClipboardListLayout::Single
+                {
+                    panel.refresh_favorites_split_pane(cx);
+                }
             });
         })
         .detach();
@@ -875,6 +1078,32 @@ impl ClipboardPanel {
                 .with_image_policy(markdown_editor::ImagePolicy::Placeholder)
         });
         let category_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("分类名称"));
+        let tag_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索标签…"));
+        let tag_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("新建标签名称"));
+        let note_editor_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("输入条目标注（备注）…"));
+        let new_favorite_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("输入要收藏的文本内容…"));
+        let new_favorite_note_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选备注"));
+        let tag_search_subscription = cx.subscribe_in(
+            &tag_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) && this.tag_manager_open {
+                    cx.notify();
+                }
+            },
+        );
+        let tag_name_subscription = cx.subscribe_in(
+            &tag_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.tag_manager_open {
+                    this.create_new_tag(window, cx);
+                }
+            },
+        );
         let category_name_subscription = cx.subscribe_in(
             &category_name_input,
             window,
@@ -893,6 +1122,9 @@ impl ClipboardPanel {
                 if matches!(event, InputEvent::Change) {
                     this.dismiss_preview_for_input("search_changed", cx);
                     let query = state.read(cx).value().to_string();
+                    if !query.is_empty() {
+                        this.search_expanded = true;
+                    }
                     this.query_dispatch_generation =
                         this.query_dispatch_generation.wrapping_add(1).max(1);
                     let generation = this.query_dispatch_generation;
@@ -908,6 +1140,10 @@ impl ClipboardPanel {
             }
             this.dialog_owned_keystroke = window.has_active_dialog(cx);
             if this.dialog_owned_keystroke {
+                return;
+            }
+            if this.smart_paste.is_some() {
+                this.smart_key(event, window, cx);
                 return;
             }
             if !this.history_keyboard_ready(window, cx) || this.search_is_composing(window, cx) {
@@ -951,9 +1187,27 @@ impl ClipboardPanel {
                     .values()
                     .any(|handle| handle.is_focused(window));
             let handled = match key_lower.as_str() {
+                "f" if only_control => {
+                    this.search_expanded = true;
+                    this.focus_search_input(window, cx);
+                    cx.notify();
+                    true
+                }
                 "p" if only_control => this.toggle_selected_preview_from_keyboard(window, cx),
                 "q" if only_control => this.trigger_toggle_selected_paste_queue(window, cx),
+                "m" if only_control => {
+                    this.toggle_multi_select_mode(cx);
+                    true
+                }
                 "space" if only_alt => this.toggle_selected_preview_from_keyboard(window, cx),
+                "space"
+                    if plain_modifiers
+                        && (!search_focused || this.search_input.read(cx).value().is_empty())
+                        && this.panel_prefs.preview_trigger
+                            == nxtools_core::ClipboardPreviewTrigger::Space =>
+                {
+                    this.toggle_selected_preview_from_keyboard(window, cx)
+                }
                 "pageup" if plain_modifiers => this.move_page(-1, window, cx),
                 "pagedown" if plain_modifiers => this.move_page(1, window, cx),
                 "up" if plain_modifiers => {
@@ -983,21 +1237,38 @@ impl ClipboardPanel {
                         || only_shift
                         || ((search_focused || active_category_tab_focused) && plain_modifiers) =>
                 {
-                    let action = if only_control {
-                        ClipboardAction::CopyOnly
-                    } else if only_shift {
-                        ClipboardAction::PlainText
+                    if this.multi_select.is_active() {
+                        this.trigger_multi_select_merge(!only_control, cx);
+                        true
                     } else {
-                        ClipboardAction::OriginalPaste
-                    };
-                    this.activate_selected_from_keyboard(action, window, cx)
+                        let action = if only_control {
+                            ClipboardAction::CopyOnly
+                        } else if only_shift {
+                            ClipboardAction::PlainText
+                        } else {
+                            ClipboardAction::OriginalPaste
+                        };
+                        this.activate_selected_from_keyboard(action, window, cx)
+                    }
                 }
-                "delete" if only_shift => this.delete_selected_from_keyboard(window, cx),
+                "delete" if only_shift => {
+                    if this.multi_select.is_active() {
+                        this.trigger_multi_select_delete(cx);
+                        true
+                    } else {
+                        this.delete_selected_from_keyboard(window, cx)
+                    }
+                }
                 "delete"
                     if plain_modifiers
                         && (!search_focused || this.search_input.read(cx).value().is_empty()) =>
                 {
-                    this.delete_selected_from_keyboard(window, cx)
+                    if this.multi_select.is_active() {
+                        this.trigger_multi_select_delete(cx);
+                        true
+                    } else {
+                        this.delete_selected_from_keyboard(window, cx)
+                    }
                 }
                 _ => false,
             };
@@ -1019,10 +1290,27 @@ impl ClipboardPanel {
                     this.cancel_category_editor(window, cx);
                 } else if this.editing_item_id.is_some() {
                     this.cancel_edit(window, cx);
+                } else if this.note_editor_item_id.is_some() {
+                    this.cancel_note_edit(window, cx);
+                } else if this.new_favorite_open {
+                    this.new_favorite_open = false;
+                    this.focus_search_input(window, cx);
+                    cx.notify();
+                } else if this.tag_manager_open {
+                    this.close_tag_manager(window, cx);
+                } else if this.materials.creating_gallery_group {
+                    this.materials.creating_gallery_group = false;
+                    this.focus_search_input(window, cx);
+                    cx.notify();
+                } else if this.multi_select.is_visible() {
+                    this.clear_multi_select(cx);
                 } else if !this.search_is_composing(window, cx)
                     && !this.search_input.read(cx).value().is_empty()
                 {
                     this.clear_search_query(window, cx);
+                } else if !this.search_is_composing(window, cx) && this.search_expanded {
+                    this.search_expanded = false;
+                    cx.notify();
                 } else if !this.search_is_composing(window, cx) {
                     this.close_with_reason(window, cx, PopupCloseReason::Escape);
                 }
@@ -1036,6 +1324,16 @@ impl ClipboardPanel {
                 && event.keystroke.modifiers.control
             {
                 this.save_edit(window, cx);
+            } else if this.note_editor_item_id.is_some()
+                && event.keystroke.key.eq_ignore_ascii_case("enter")
+                && event.keystroke.modifiers.control
+            {
+                this.save_note_edit(window, cx);
+            } else if this.new_favorite_open
+                && event.keystroke.key.eq_ignore_ascii_case("enter")
+                && event.keystroke.modifiers.control
+            {
+                this.save_new_favorite(window, cx);
             }
         });
 
@@ -1073,12 +1371,18 @@ impl ClipboardPanel {
         };
         let next_page_cursor = entries.last().map(ClipboardPageCursor::from);
         let list_scroll = ListState::new(entries.len(), ListAlignment::Top, px(180.0));
+        list_scroll.set_estimated_item_height(px(history::TEXT_ROW_HEIGHT + history::ROW_GAP));
         let panel = cx.entity().downgrade();
         let preview_application = application.clone();
         list_scroll.set_scroll_handler(move |event, _window, app| {
             schedule_entity_update(
                 preview_application.clone(),
                 |application, cx| application.suspend_preview_for_scroll(cx),
+                app,
+            );
+            schedule_entity_update(
+                panel.clone(),
+                |panel, cx| panel.observe_heat_scroll_activity(false, cx),
                 app,
             );
             let load_request = panel.update(app, |panel, cx| {
@@ -1151,13 +1455,31 @@ impl ClipboardPanel {
             next_page_cursor,
             total_entries: page.total,
             summary_counts: HashMap::new(),
+            search_snippets: HashMap::new(),
+            tags: Vec::new(),
+            item_tags: HashMap::new(),
+            item_notes: HashMap::new(),
+            edited_overlay_items: HashSet::new(),
+            hovered_item_id: None,
+            pointer_inside_panel: false,
+            panel_prefs: ClipboardPanelPrefs::default(),
+            tag_manager_open: false,
+            tag_create_open: false,
+            tag_search_input,
+            tag_name_input,
+            tag_selected_color: nxtools_clipboard::DEFAULT_TAG_COLOR.to_owned(),
+            search_expanded: false,
+            note_editor_item_id: None,
+            note_editor_input,
             full_item_request: None,
+            smart_paste: None,
             capture_pause: crate::clipboard::CapturePauseSnapshot::default(),
             ocr_available: false,
             active_ocr_operation: None,
             open_targets: HashMap::new(),
             open_targets_pending: false,
             paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot::default(),
+            multi_select: crate::clipboard::multi_select::MultiSelectState::default(),
             has_more_entries: page.has_more,
             page_request_pending: false,
             notification_source: window.window_handle(),
@@ -1222,9 +1544,41 @@ impl ClipboardPanel {
             last_deleted_item_id: None,
             dialog_owned_keystroke: false,
             extension_feedback: HashMap::new(),
+            active_view_tab: tab_bar::ClipboardViewTab::History,
+            previous_view_tab_index: 0,
+            sidebar_collapsed: false,
+            active_split_pane: tab_bar::ClipboardViewTab::History,
+            split_divider_drag: None,
+            split_container_bounds: Bounds::default(),
+            info_row_state: info_row::InfoRowState::default(),
+            reorder_state: reorder::ReorderPreviewState::default(),
+            list_smooth_scroll: smooth_scroll::SmoothScroll::new(true),
+            horizontal_scroll: ScrollHandle::new(),
+            materials: materials::MaterialsState::default(),
+            use_counts: HashMap::new(),
+            html_format_ids: HashSet::new(),
+            html_previews: HashMap::new(),
+            html_preview_pending: HashSet::new(),
+            heat_map: heat_scrollbar::ListHeatmap::default(),
+            heat_scrollbar: heat_scrollbar::HeatScrollbarState::default(),
+            floating_toolbar_bottom: f32::from(
+                nxtools_core::ClipboardUiPreferences::default().floating_toolbar_bottom_px,
+            ),
+            floating_toolbar_drag: None,
+            list_viewport_bounds: Bounds::default(),
+            new_favorite_open: false,
+            new_favorite_input,
+            new_favorite_note_input,
+            favorites_entries: Rc::new(RefCell::new(Vec::new())),
+            favorites_total: 0,
+            favorites_list_scroll: ListState::new(0, ListAlignment::Top, px(180.0)),
+            favorites_query_generation: 0,
+            favorites_split_initialized: false,
             _subscriptions: vec![
                 search_subscription,
                 category_name_subscription,
+                tag_search_subscription,
+                tag_name_subscription,
                 keystroke_subscription,
                 navigation_subscription,
                 bounds_subscription,
@@ -1263,24 +1617,19 @@ impl ClipboardPanel {
         snapshot: crate::clipboard::paste_queue::PasteQueueSnapshot,
         cx: &mut Context<Self>,
     ) {
+        if self.paste_queue.positions != snapshot.positions {
+            self.invalidate_smart_route(cx);
+        }
         self.paste_queue = snapshot;
         cx.notify();
     }
 
-    pub(crate) fn set_operation_status_notice(
-        &mut self,
-        message: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_operation_status_notice(&mut self, message: String, cx: &mut Context<Self>) {
         self.set_operation_status(PanelStatus::Notice(message), cx);
         cx.notify();
     }
 
-    pub(crate) fn set_operation_status_error(
-        &mut self,
-        message: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_operation_status_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.set_operation_status(PanelStatus::Error(message), cx);
         cx.notify();
     }
@@ -1301,11 +1650,7 @@ impl ClipboardPanel {
             cx,
         );
         if !self.fixed_display {
-            self.close_with_reason(
-                window,
-                cx,
-                PopupCloseReason::PasteSuccess { command_id },
-            );
+            self.close_with_reason(window, cx, PopupCloseReason::PasteSuccess { command_id });
         } else {
             cx.notify();
         }
@@ -1361,6 +1706,7 @@ impl ClipboardPanel {
         let paste_panel = cx.entity().downgrade();
         let skip_panel = cx.entity().downgrade();
         let clear_panel = cx.entity().downgrade();
+        let capsule_app = self.application.clone();
         let skip_app = self.application.clone();
         let clear_app = self.application.clone();
         div()
@@ -1376,14 +1722,11 @@ impl ClipboardPanel {
             .items_center()
             .gap(px(6.0))
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        gpui_kit::component::label::Label::new(summary)
-                            .text_size(px(TEXT_META))
-                            .text_color(theme.text_secondary),
-                    ),
+                div().min_w_0().flex_1().child(
+                    gpui_kit::component::label::Label::new(summary)
+                        .text_size(px(TEXT_META))
+                        .text_color(theme.text_secondary),
+                ),
             )
             .child(
                 Button::new("clipboard-queue-paste-next")
@@ -1400,6 +1743,24 @@ impl ClipboardPanel {
                                     ClipboardAction::OriginalPaste,
                                     cx,
                                 );
+                            },
+                            app,
+                        );
+                    }),
+            )
+            .child(
+                Button::new("clipboard-queue-open-capsule")
+                    .debug_selector(|| "clipboard-queue-open-capsule".into())
+                    .outline()
+                    .xsmall()
+                    .label("胶囊")
+                    .tooltip("展开顶部粘贴队列胶囊")
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        schedule_entity_update(
+                            capsule_app.clone(),
+                            move |application, cx| {
+                                application.toggle_queue_capsule_expanded(cx);
                             },
                             app,
                         );
@@ -1441,6 +1802,314 @@ impl ClipboardPanel {
                         );
                     }),
             )
+    }
+
+    pub(crate) fn toggle_multi_select_mode(&mut self, cx: &mut Context<Self>) {
+        self.multi_select.toggle_mode();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_multi_select(&mut self, cx: &mut Context<Self>) {
+        if self.multi_select.is_visible() {
+            self.multi_select.clear();
+            cx.notify();
+        }
+    }
+
+    fn toggle_multi_select_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        self.multi_select.toggle(item_id);
+        cx.notify();
+    }
+
+    fn select_multi_select_range(&mut self, target_id: i64, cx: &mut Context<Self>) {
+        let visible_ids: Vec<i64> = self.entries.borrow().iter().map(|e| e.id).collect();
+        self.multi_select.select_range(&visible_ids, target_id);
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_multi_select_merge(
+        &mut self,
+        paste_after_write: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.multi_select.is_active() {
+            return;
+        }
+        let ids = self.multi_select.selected_ids.clone();
+        let target = self.target.clone();
+        let panel = cx.entity().downgrade();
+        schedule_entity_update(
+            self.application.clone(),
+            move |application, cx| {
+                application.execute_multi_select_merge(
+                    ids,
+                    target,
+                    paste_after_write,
+                    Some(panel),
+                    cx,
+                );
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn trigger_multi_select_enqueue(&mut self, cx: &mut Context<Self>) {
+        if !self.multi_select.is_active() {
+            return;
+        }
+        let ids = self.multi_select.selected_ids.clone();
+        let panel = cx.entity().downgrade();
+        schedule_entity_update(
+            self.application.clone(),
+            move |application, cx| {
+                application.enqueue_multi_select_items(ids, Some(panel), cx);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn trigger_multi_select_delete(&mut self, cx: &mut Context<Self>) {
+        if !self.multi_select.is_active() {
+            return;
+        }
+        let ids = self.multi_select.selected_ids.clone();
+        let panel = cx.entity().downgrade();
+        schedule_entity_update(
+            self.application.clone(),
+            move |application, cx| {
+                application.delete_multi_select_items(ids, Some(panel), cx);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_multi_select_merge_completed(
+        &mut self,
+        success: bool,
+        error: Option<String>,
+        pasted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if success {
+            let count = self.multi_select.len();
+            self.multi_select.clear();
+            self.set_operation_status(
+                PanelStatus::Notice(if pasted {
+                    format!("已合并粘贴 {count} 项")
+                } else {
+                    format!("已合并复制 {count} 项")
+                }),
+                cx,
+            );
+            if pasted && !self.fixed_display {
+                self.close_with_reason(
+                    window,
+                    cx,
+                    PopupCloseReason::PasteSuccess {
+                        command_id: uuid::Uuid::new_v4(),
+                    },
+                );
+                return;
+            }
+        } else {
+            let reason = error.unwrap_or_else(|| "未知 Windows 错误".into());
+            self.set_operation_status(PanelStatus::Error(format!("合并失败：{reason}")), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_multi_select_deleted(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.multi_select.clear();
+        if count > 0 {
+            self.set_operation_status(PanelStatus::Notice(format!("已批量删除 {count} 项")), cx);
+            self.refresh_entries(cx);
+        }
+        cx.notify();
+    }
+
+    fn render_multi_select_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let count = self.multi_select.len();
+        let has_selection = count > 0;
+        let panel_paste = cx.entity().downgrade();
+        let panel_copy = cx.entity().downgrade();
+        let panel_enqueue = cx.entity().downgrade();
+        let panel_tag = cx.entity().downgrade();
+        let panel_delete = cx.entity().downgrade();
+        let panel_cancel = cx.entity().downgrade();
+
+        div()
+            .debug_selector(|| "clipboard-multi-select-bar".into())
+            .mb(px(PANEL_CONTENT_INSET))
+            .px_2()
+            .py(px(6.0))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border_active)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(TEXT_META))
+                    .text_color(theme.accent_text)
+                    .child(if has_selection {
+                        format!("已选 {count} 项")
+                    } else {
+                        "多选模式 · 点击条目勾选".into()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("clipboard-multi-merge-paste")
+                            .debug_selector(|| "clipboard-multi-merge-paste".into())
+                            .primary()
+                            .xsmall()
+                            .disabled(!has_selection)
+                            .label("合并粘贴")
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                schedule_entity_update(
+                                    panel_paste.clone(),
+                                    |panel, cx| panel.trigger_multi_select_merge(true, cx),
+                                    app,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("clipboard-multi-merge-copy")
+                            .debug_selector(|| "clipboard-multi-merge-copy".into())
+                            .outline()
+                            .xsmall()
+                            .disabled(!has_selection)
+                            .label("合并复制")
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                schedule_entity_update(
+                                    panel_copy.clone(),
+                                    |panel, cx| panel.trigger_multi_select_merge(false, cx),
+                                    app,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("clipboard-multi-enqueue")
+                            .debug_selector(|| "clipboard-multi-enqueue".into())
+                            .outline()
+                            .xsmall()
+                            .disabled(!has_selection)
+                            .label("入队")
+                            .tooltip("按勾选顺序批量加入粘贴队列")
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                schedule_entity_update(
+                                    panel_enqueue.clone(),
+                                    |panel, cx| panel.trigger_multi_select_enqueue(cx),
+                                    app,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("clipboard-multi-tag")
+                            .debug_selector(|| "clipboard-multi-tag".into())
+                            .outline()
+                            .xsmall()
+                            .disabled(!has_selection)
+                            .label("批量标签")
+                            .on_click(move |_, window, app| {
+                                app.stop_propagation();
+                                let _ = panel_tag.update(app, |panel, cx| {
+                                    panel.open_tag_manager(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("clipboard-multi-delete")
+                            .debug_selector(|| "clipboard-multi-delete".into())
+                            .outline()
+                            .danger()
+                            .xsmall()
+                            .disabled(!has_selection)
+                            .label("删除")
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                schedule_entity_update(
+                                    panel_delete.clone(),
+                                    |panel, cx| panel.trigger_multi_select_delete(cx),
+                                    app,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("clipboard-multi-cancel")
+                            .debug_selector(|| "clipboard-multi-cancel".into())
+                            .ghost()
+                            .xsmall()
+                            .label("取消")
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                schedule_entity_update(
+                                    panel_cancel.clone(),
+                                    |panel, cx| panel.clear_multi_select(cx),
+                                    app,
+                                );
+                            }),
+                    ),
+            )
+    }
+
+    pub(crate) fn with_panel_prefs(mut self, prefs: ClipboardPanelPrefs) -> Self {
+        self.floating_toolbar_bottom = f32::from(prefs.ui_prefs.floating_toolbar_bottom_px);
+        self.list_smooth_scroll
+            .set_enabled(prefs.ui_prefs.smooth_scroll_enabled);
+        self.panel_prefs = prefs;
+        self
+    }
+
+    pub(crate) fn update_panel_prefs(
+        &mut self,
+        prefs: ClipboardPanelPrefs,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_toolbar_bottom = f32::from(prefs.ui_prefs.floating_toolbar_bottom_px);
+        self.list_smooth_scroll
+            .set_enabled(prefs.ui_prefs.smooth_scroll_enabled);
+        let item_display_changed =
+            self.panel_prefs.ui_prefs.item_display != prefs.ui_prefs.item_display;
+        if !prefs.ui_prefs.materials_tab_enabled
+            && self.active_view_tab == tab_bar::ClipboardViewTab::Materials
+        {
+            self.materials.clear_twemoji_resources(None, cx);
+            self.materials.creating_gallery_group = false;
+            self.active_view_tab = tab_bar::ClipboardViewTab::History;
+        }
+        let entered_split = self.panel_prefs.ui_prefs.list_layout
+            == nxtools_core::ClipboardListLayout::Single
+            && prefs.ui_prefs.list_layout != nxtools_core::ClipboardListLayout::Single;
+        self.panel_prefs = prefs;
+        if item_display_changed {
+            self.info_row_state.reset();
+            self.list_scroll.remeasure();
+        }
+        if entered_split {
+            self.favorites_split_initialized = true;
+            if self.active_category_id == nxtools_clipboard::BUILTIN_FAVORITE_CATEGORY_ID {
+                self.active_category_id = BUILTIN_ALL_CATEGORY_ID.into();
+                self.refresh_entries(cx);
+            } else {
+                self.refresh_favorites_split_pane(cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_text_card_max_height(&mut self, height: u32, cx: &mut Context<Self>) {
@@ -1594,6 +2263,8 @@ impl ClipboardPanel {
                                 .window_start_offset
                                 .saturating_add(panel.entries.borrow().len())
                                 < panel.total_entries;
+                            let snapshot = panel.entries.borrow().clone();
+                            panel.rebuild_heatmap_from_entries(&snapshot);
                         }
                         ClipboardPageRequest::Prepend => {
                             let prepended = page.items.len();
@@ -1615,6 +2286,8 @@ impl ClipboardPanel {
                                 .window_start_offset
                                 .saturating_add(panel.entries.borrow().len())
                                 < panel.total_entries;
+                            let snapshot = panel.entries.borrow().clone();
+                            panel.rebuild_heatmap_from_entries(&snapshot);
                         }
                         ClipboardPageRequest::Replace => {
                             panel.open_targets.clear();
@@ -1632,6 +2305,8 @@ impl ClipboardPanel {
                             panel.list_is_scrolled = false;
                             panel.query_error = None;
                             panel.status = PanelStatus::Ready(String::new());
+                            let snapshot = panel.entries.borrow().clone();
+                            panel.rebuild_heatmap_from_entries(&snapshot);
                         }
                     },
                     Err(ClipboardHistoryError::QuerySuperseded) => {
@@ -1656,6 +2331,7 @@ impl ClipboardPanel {
                             panel.total_entries = 0;
                             panel.has_more_entries = false;
                             panel.list_scroll.reset(0);
+                            panel.rebuild_heatmap_from_entries(&[]);
                         }
                         panel.status = PanelStatus::Error(if replacing {
                             "查询失败，请查看日志".into()
@@ -1731,6 +2407,9 @@ impl ClipboardPanel {
             None,
             cx,
         );
+        if self.panel_prefs.ui_prefs.list_layout != nxtools_core::ClipboardListLayout::Single {
+            self.refresh_favorites_split_pane(cx);
+        }
         cx.notify();
     }
 
@@ -1742,7 +2421,19 @@ impl ClipboardPanel {
         {
             return;
         }
+        if self.active_view_tab == tab_bar::ClipboardViewTab::Materials {
+            self.materials.clear_twemoji_resources(None, cx);
+            self.materials.creating_gallery_group = false;
+        }
         self.active_category_id = category_id;
+        self.active_view_tab = if self.active_category_id
+            == nxtools_clipboard::BUILTIN_FAVORITE_CATEGORY_ID
+            && self.panel_prefs.ui_prefs.list_layout == nxtools_core::ClipboardListLayout::Single
+        {
+            tab_bar::ClipboardViewTab::Favorites
+        } else {
+            tab_bar::ClipboardViewTab::History
+        };
         self.dismiss_preview_for_input("category_changed", cx);
         self.query_dispatch_generation = self.query_dispatch_generation.wrapping_add(1).max(1);
         self.search_pending = false;
@@ -2081,6 +2772,9 @@ impl ClipboardPanel {
             None,
             cx,
         );
+        if self.panel_prefs.ui_prefs.list_layout != nxtools_core::ClipboardListLayout::Single {
+            self.refresh_favorites_split_pane(cx);
+        }
     }
 
     fn handle_item_action(
@@ -2090,7 +2784,11 @@ impl ClipboardPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.smart_paste.is_some() {
+            return;
+        }
         match action {
+            ClipboardItemAction::SmartPaste => self.open_smart_paste(entry.id, window, cx),
             ClipboardItemAction::RunExtension { action } => {
                 if self.summary_counts.contains_key(&entry.id) {
                     self.load_full_item_for_management(
@@ -2126,6 +2824,9 @@ impl ClipboardPanel {
                 });
             }
             ClipboardItemAction::Edit => self.begin_edit(entry, window, cx),
+            ClipboardItemAction::RestoreOriginalText => {
+                self.restore_original_text_item(entry.id, window, cx);
+            }
             ClipboardItemAction::TogglePasteQueue => {
                 if self.summary_counts.contains_key(&entry.id) {
                     self.load_full_item_for_management(
@@ -2142,6 +2843,36 @@ impl ClipboardPanel {
                     self.application.clone(),
                     move |application, cx| {
                         application.toggle_paste_queue_item(entry, Some(panel), cx);
+                    },
+                    cx,
+                );
+            }
+            ClipboardItemAction::ToggleMultiSelect => {
+                self.toggle_multi_select_item(entry.id, cx);
+            }
+            ClipboardItemAction::SelectMultiSelectRange => {
+                self.select_multi_select_range(entry.id, cx);
+            }
+            ClipboardItemAction::ToggleTag { tag_id } => {
+                self.toggle_item_tag(entry.id, tag_id, cx);
+            }
+            ClipboardItemAction::OpenTagManager => {
+                self.open_tag_manager(window, cx);
+            }
+            ClipboardItemAction::EditNote => {
+                self.begin_note_edit(entry.id, window, cx);
+            }
+            ClipboardItemAction::PinToScreen | ClipboardItemAction::WordSplit => {
+                let start_word_split = action == ClipboardItemAction::WordSplit;
+                if self.summary_counts.contains_key(&entry.id) {
+                    self.load_full_item_for_management(entry.id, action, window, cx);
+                    return;
+                }
+                let entry = entry.clone();
+                schedule_entity_update(
+                    self.application.clone(),
+                    move |application, cx| {
+                        application.open_sticky_note(entry, start_word_split, cx);
                     },
                     cx,
                 );
@@ -2163,6 +2894,11 @@ impl ClipboardPanel {
                     cx,
                 );
             }
+            ClipboardItemAction::SaveToGallery => {
+                if entry.kind == ClipboardKind::Image && !entry.image_path.is_empty() {
+                    self.save_clipboard_image_to_gallery(&entry.image_path, cx);
+                }
+            }
             ClipboardItemAction::QuickAction(quick_action) => {
                 if self.summary_counts.contains_key(&entry.id) {
                     self.load_full_item_for_management(
@@ -2178,12 +2914,7 @@ impl ClipboardPanel {
                 schedule_entity_update(
                     self.application.clone(),
                     move |application, cx| {
-                        application.execute_text_quick_action(
-                            entry,
-                            quick_action,
-                            Some(panel),
-                            cx,
-                        );
+                        application.execute_text_quick_action(entry, quick_action, Some(panel), cx);
                     },
                     cx,
                 );
@@ -2314,6 +3045,7 @@ impl ClipboardPanel {
                         match result {
                             Ok(()) => {
                                 panel.last_deleted_item_id = Some(item_id);
+                                panel.multi_select.prune_item(item_id);
                                 schedule_entity_update(
                                     panel.application.clone(),
                                     move |application, cx| {
@@ -2476,7 +3208,7 @@ impl ClipboardPanel {
         info!(event = "clipboard.edit.save.accepted", correlation_id = %operation_id, mode = if self.edit_source_mode { "source" } else { "rich" }, "clipboard edit save accepted");
         self.set_operation_status_for(operation_id, PanelStatus::Pending("正在保存文本…"), cx);
         cx.spawn(async move |_, cx| {
-            let result = worker.update_text_async(item_id, &text).await;
+            let result = worker.set_edited_text_async(item_id, &text).await;
             info!(event = "clipboard.edit.save.completed", correlation_id = %operation_id, success = result.is_ok(), elapsed_ms = started.elapsed().as_millis(), "clipboard edit save completed");
             let _ = panel.update(cx, |panel, cx| {
                 if panel.edit_generation != edit_generation || panel.edit_save_pending != Some(operation_id) || panel.editing_item_id != Some(item_id) {
@@ -2485,6 +3217,9 @@ impl ClipboardPanel {
                 panel.edit_save_pending = None;
                 match result {
                     Ok(_) => {
+                        panel.edited_overlay_items.insert(item_id);
+                        panel.html_previews.remove(&item_id);
+                        panel.html_preview_pending.remove(&item_id);
                         // An accepted write may finish after the user has continued typing.
                         // Keep that newer draft open; only the submitted value is durable.
                         let draft_unchanged = panel.markdown_edit_value(cx) == text;
@@ -2497,7 +3232,7 @@ impl ClipboardPanel {
                         panel.editing_item_id = None;
                         panel.set_operation_status_for(
                             operation_id,
-                            PanelStatus::Notice("文本已保存为纯文本".into()),
+                            PanelStatus::Notice("文本已保存（保留原格式，可随时还原）".into()),
                             cx,
                         );
                         panel.refresh_entries(cx);
@@ -2520,6 +3255,367 @@ impl ClipboardPanel {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn restore_original_text_item(
+        &mut self,
+        item_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worker = self.history_worker.clone();
+        let panel = cx.entity().downgrade();
+        let window_handle = window.window_handle();
+        let operation_id = uuid::Uuid::new_v4();
+        let started = Instant::now();
+        info!(event = "clipboard.edit.restore.accepted", correlation_id = %operation_id, item_id);
+        self.set_operation_status_for(
+            operation_id,
+            PanelStatus::Pending("正在还原原文与原格式…"),
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            let result = worker.restore_original_text_async(item_id).await;
+            info!(
+                event = "clipboard.edit.restore.completed",
+                correlation_id = %operation_id,
+                item_id,
+                success = result.is_ok(),
+                elapsed_ms = started.elapsed().as_millis()
+            );
+            let _ = panel.update(cx, |panel, cx| {
+                match result {
+                    Ok(_) => {
+                        panel.edited_overlay_items.remove(&item_id);
+                        panel.html_previews.remove(&item_id);
+                        panel.html_preview_pending.remove(&item_id);
+                        if panel.editing_item_id == Some(item_id) {
+                            panel.editing_item_id = None;
+                        }
+                        panel.set_operation_status_for(
+                            operation_id,
+                            PanelStatus::Notice("已还原原文与原始格式".into()),
+                            cx,
+                        );
+                        panel.refresh_entries(cx);
+                        let panel_for_focus = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = window_handle.update(cx, |_, window, app| {
+                                let _ = panel_for_focus.update(app, |panel, cx| {
+                                    panel.search_input.focus_handle(cx).focus(window, cx);
+                                });
+                            });
+                        });
+                    }
+                    Err(error) => {
+                        panel.set_operation_status_for(
+                            operation_id,
+                            PanelStatus::Error(format!("还原失败：{error}")),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn preview_and_confirm_cleanup_rule(
+        &mut self,
+        rule: nxtools_core::ClipboardCleanupRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worker = self.history_worker.clone();
+        let panel = cx.entity().downgrade();
+        let win = window.window_handle();
+        let spec = crate::clipboard::quick_paste::cleanup_rule_to_spec(&rule);
+        let now = nxtools_ipc::unix_time_ms();
+        let operation_id = uuid::Uuid::new_v4();
+        self.set_operation_status_for(
+            operation_id,
+            PanelStatus::Pending("正在预览清理命中数…"),
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            let preview = worker.preview_cleanup_rule_async(spec.clone(), now).await;
+            let _ = win.update(cx, |_, window, app| {
+                let _ = panel.update(app, |panel, cx| {
+                    if !panel.is_open {
+                        return;
+                    }
+                    match preview {
+                    Ok(report) => {
+                        if report.eligible_ids.is_empty() {
+                            panel.set_operation_status_for(
+                                operation_id,
+                                PanelStatus::Notice(format!(
+                                    "「{}」命中 {} 条，受保护跳过后无可清理条目",
+                                    report.rule_name, report.total_matched
+                                )),
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        panel.status = PanelStatus::Ready(String::new());
+                        let eligible_count = report.eligible_ids.len();
+                        let protected_total = report.total_matched.saturating_sub(eligible_count);
+                        let summary = format!(
+                            "规则「{}」共命中 {} 条记录，其中 {} 条将被移入回收站，{} 条受保护保留（置顶 {} / 收藏 {} / 标签 {} / 备注 {}）。",
+                            report.rule_name,
+                            report.total_matched,
+                            eligible_count,
+                            protected_total,
+                            report.protected_pinned,
+                            report.protected_favorites,
+                            report.protected_tagged,
+                            report.protected_noted,
+                        );
+                        let eligible_ids = report.eligible_ids;
+                        let worker_apply = panel.history_worker.clone();
+                        let panel_apply = cx.entity().downgrade();
+                        let app_apply = panel.application.clone();
+                        let rule_name = report.rule_name;
+                        window.open_dialog(cx, move |dialog, _, cx| {
+                            let spec_apply = spec.clone();
+                            let eligible_ids = eligible_ids.clone();
+                            let worker_apply = worker_apply.clone();
+                            let panel_apply = panel_apply.clone();
+                            let app_apply = app_apply.clone();
+                            let rule_name = rule_name.clone();
+                            dialog
+                                .bg(crate::theme::overlay_background(cx))
+                                .title(format!("确认执行清理 · {rule_name}"))
+                                .child(div().text_sm().child(summary.clone()))
+                                .footer(
+                                    gpui_kit::component::dialog::DialogFooter::new()
+                                        .child(
+                                            gpui_kit::component::dialog::DialogClose::new()
+                                                .trigger(|b| b.label("取消")),
+                                        )
+                                        .child(
+                                            gpui_kit::component::dialog::DialogAction::new().child(
+                                                Button::new("clipboard-confirm-rule-cleanup")
+                                                    .danger()
+                                                    .label("确认清理")
+                                                    .on_click(move |_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                        let spec_apply = spec_apply.clone();
+                                                        let eligible_ids = eligible_ids.clone();
+                                                        let worker_apply = worker_apply.clone();
+                                                        let panel_apply = panel_apply.clone();
+                                                        let app_apply = app_apply.clone();
+                                                        let rule_name = rule_name.clone();
+                                                        let apply_now = nxtools_ipc::unix_time_ms();
+                                                        cx.spawn(async move |cx| {
+                                                            let res = worker_apply
+                                                                .apply_cleanup_rule_async(
+                                                                    spec_apply,
+                                                                    eligible_ids,
+                                                                    apply_now,
+                                                                )
+                                                                .await;
+                                                            let _ = panel_apply.update(cx, |panel, cx| {
+                                                                match res {
+                                                                    Ok(done) => {
+                                                                        if !done.deleted_ids.is_empty() {
+                                                                            let deleted = done.deleted_ids;
+                                                                            schedule_entity_update(
+                                                                                app_apply.clone(),
+                                                                                move |app, cx| {
+                                                                                    app.prune_deleted_items(&deleted, cx);
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        panel.set_operation_status(
+                                                                            PanelStatus::Notice(format!(
+                                                                                "「{rule_name}」已清理 {} 条{}",
+                                                                                done.soft_deleted,
+                                                                                if done.skipped_changed > 0 {
+                                                                                    format!(
+                                                                                        "（跳过 {} 条变动项）",
+                                                                                        done.skipped_changed
+                                                                                    )
+                                                                                } else {
+                                                                                    String::new()
+                                                                                }
+                                                                            )),
+                                                                            cx,
+                                                                        );
+                                                                        panel.refresh_entries(cx);
+                                                                    }
+                                                                    Err(err) => {
+                                                                        panel.set_operation_status(
+                                                                            PanelStatus::Error(format!(
+                                                                                "清理失败：{err}"
+                                                                            )),
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }),
+                                            ),
+                                        ),
+                                )
+                        });
+                    }
+                    Err(error) => {
+                        panel.set_operation_status_for(
+                            operation_id,
+                            PanelStatus::Error(format!("规则预览失败：{error}")),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn preview_and_confirm_invalid_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worker = self.history_worker.clone();
+        let panel = cx.entity().downgrade();
+        let win = window.window_handle();
+        let operation_id = uuid::Uuid::new_v4();
+        self.set_operation_status_for(
+            operation_id,
+            PanelStatus::Pending("正在扫描失效文件项…"),
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            let preview = worker.preview_invalid_file_items_async(true, true).await;
+            let _ = win.update(cx, |_, window, app| {
+                let _ = panel.update(app, |panel, cx| {
+                    if !panel.is_open {
+                        return;
+                    }
+                    match preview {
+                    Ok(report) => {
+                        if report.invalid_ids.is_empty() {
+                            panel.set_operation_status_for(
+                                operation_id,
+                                PanelStatus::Notice(format!(
+                                    "共扫描 {} 条文件记录，未发现可清理的失效文件项（受保护 {} 条）",
+                                    report.total_file_items, report.protected_count
+                                )),
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        panel.status = PanelStatus::Ready(String::new());
+                        let invalid_count = report.invalid_ids.len();
+                        let summary = format!(
+                            "共扫描 {} 条文件记录，发现 {} 条源路径已全部失效的条目（另有 {} 条置顶/收藏项受保护保留）。确认移入回收站？",
+                            report.total_file_items, invalid_count, report.protected_count
+                        );
+                        let invalid_ids = report.invalid_ids;
+                        let worker_apply = panel.history_worker.clone();
+                        let panel_apply = cx.entity().downgrade();
+                        let app_apply = panel.application.clone();
+                        window.open_dialog(cx, move |dialog, _, cx| {
+                            let invalid_ids = invalid_ids.clone();
+                            let worker_apply = worker_apply.clone();
+                            let panel_apply = panel_apply.clone();
+                            let app_apply = app_apply.clone();
+                            dialog
+                                .bg(crate::theme::overlay_background(cx))
+                                .title("清理失效文件项")
+                                .child(div().text_sm().child(summary.clone()))
+                                .footer(
+                                    gpui_kit::component::dialog::DialogFooter::new()
+                                        .child(
+                                            gpui_kit::component::dialog::DialogClose::new()
+                                                .trigger(|b| b.label("取消")),
+                                        )
+                                        .child(
+                                            gpui_kit::component::dialog::DialogAction::new().child(
+                                                Button::new("clipboard-confirm-invalid-files")
+                                                    .danger()
+                                                    .label("确认清理")
+                                                    .on_click(move |_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                        let invalid_ids = invalid_ids.clone();
+                                                        let worker_apply = worker_apply.clone();
+                                                        let panel_apply = panel_apply.clone();
+                                                        let app_apply = app_apply.clone();
+                                                        let now = nxtools_ipc::unix_time_ms();
+                                                        cx.spawn(async move |cx| {
+                                                            let res = worker_apply
+                                                                .cleanup_invalid_file_items_async(
+                                                                    invalid_ids,
+                                                                    true,
+                                                                    true,
+                                                                    now,
+                                                                )
+                                                                .await;
+                                                            let _ = panel_apply.update(cx, |panel, cx| {
+                                                                match res {
+                                                                    Ok(done) => {
+                                                                        if !done.deleted_ids.is_empty() {
+                                                                            let deleted = done.deleted_ids;
+                                                                            schedule_entity_update(
+                                                                                app_apply.clone(),
+                                                                                move |app, cx| {
+                                                                                    app.prune_deleted_items(&deleted, cx);
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        panel.set_operation_status(
+                                                                            PanelStatus::Notice(format!(
+                                                                                "已清理 {} 条失效文件项",
+                                                                                done.soft_deleted
+                                                                            )),
+                                                                            cx,
+                                                                        );
+                                                                        panel.refresh_entries(cx);
+                                                                    }
+                                                                    Err(err) => {
+                                                                        panel.set_operation_status(
+                                                                            PanelStatus::Error(format!(
+                                                                                "清理失败：{err}"
+                                                                            )),
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }),
+                                            ),
+                                        ),
+                                )
+                        });
+                    }
+                    Err(error) => {
+                        panel.set_operation_status_for(
+                            operation_id,
+                            PanelStatus::Error(format!("扫描失效文件失败：{error}")),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    }
+                });
             });
         })
         .detach();
@@ -2593,6 +3689,10 @@ impl ClipboardPanel {
             cx.notify();
             return;
         }
+        let smart = self.smart_dispatch(action_operation_id);
+        if self.smart_paste.is_some() && smart.is_none() {
+            return;
+        }
         self.dismiss_preview_for_input("item_action", cx);
         if action == ClipboardAction::WithoutLineBreaks && entry.kind != ClipboardKind::Text {
             self.set_operation_status(PanelStatus::Error("去换行仅适用于文本条目".into()), cx);
@@ -2606,7 +3706,9 @@ impl ClipboardPanel {
         }
         let worker = self.history_worker.clone();
         let action_query_generation = self.query_dispatch_generation;
-        let hydrate_full_item = self.summary_counts.contains_key(&entry.id);
+        // Smart Paste has already hydrated and transformed the source. Recheck its
+        // identity without replacing the previewed text with the original row.
+        let hydrate_full_item = smart.is_none() && self.summary_counts.contains_key(&entry.id);
         let application = self.application.clone();
         let panel = cx.entity().downgrade();
         let entry = entry.clone();
@@ -2644,6 +3746,7 @@ impl ClipboardPanel {
                     let elapsed_ms = panel
                         .pending_action_started_at
                         .map(|(_, started_at)| started_at.elapsed().as_millis());
+                    panel.end_smart_paste("timeout", cx);
                     panel.pending_action = None;
                     panel.pending_action_started_at = None;
                     panel.set_operation_status_for(
@@ -2667,6 +3770,9 @@ impl ClipboardPanel {
         .detach();
         cx.spawn(async move |_, cx| {
             let result = async {
+                if let Some(route) = &smart {
+                    route.recheck(&worker).await?;
+                }
                 let (entry, native_formats) = if hydrate_full_item {
                     let (item, formats) = worker
                         .action_item_async(entry.id)
@@ -2704,6 +3810,8 @@ impl ClipboardPanel {
                                 && panel.is_open
                                 && panel.query_dispatch_generation == action_query_generation
                                 && !panel.search_pending
+                                && (smart.is_none() || (panel.smart_current(action_operation_id)
+                                    && panel.smart_paste_text() == Some(entry.text.as_str())))
                                 && panel.pending_action_started_at.is_some_and(
                                     |(operation_id, _)| operation_id == action_operation_id,
                                 )
@@ -2714,6 +3822,9 @@ impl ClipboardPanel {
                 }
                 application
                     .update(cx, |application, _| {
+                        if let Some(route) = &smart {
+                            application.validate_smart_paste(route.session, &route.queue, route.ocr)?;
+                        }
                         application.send_clipboard_action_with_native_formats(
                             &entry,
                             &target,
@@ -2736,11 +3847,13 @@ impl ClipboardPanel {
                 match result {
                     Ok(Some(command_id)) => {
                         debug_assert_eq!(command_id, action_operation_id);
+                        panel.smart_sent(command_id);
                     }
                     Ok(None) => {
                         info!(event = "clipboard.action.cancelled", correlation_id = %action_operation_id,
                             session_id = %panel.session_id, reason = "route_superseded",
                             elapsed_ms = panel.pending_action_started_at.map(|(_, at)| at.elapsed().as_millis() as u64).unwrap_or_default());
+                        panel.end_smart_paste("route_superseded", cx);
                         panel.pending_action = None;
                         panel.pending_action_started_at = None;
                         panel.status = PanelStatus::Ready(String::new());
@@ -2750,6 +3863,7 @@ impl ClipboardPanel {
                             .pending_action_started_at
                             .map(|(_, started_at)| started_at.elapsed().as_millis())
                             .unwrap_or_default();
+                        panel.end_smart_paste("preparation_or_dispatch_failed", cx);
                         panel.pending_action = None;
                         panel.pending_action_started_at = None;
                         warn!(
@@ -2795,6 +3909,14 @@ impl ClipboardPanel {
             .take()
             .map(|(_, started_at)| started_at.elapsed().as_millis());
         self.pending_action = None;
+        self.end_smart_paste(
+            if result.success {
+                "success"
+            } else {
+                "platform_failed"
+            },
+            cx,
+        );
         if result.success {
             info!(
                 event = "clipboard.action.completed",
@@ -2902,6 +4024,9 @@ impl ClipboardPanel {
                 && foreground.window_handle != 0
                 && !is_transient_foreground_host(&foreground.process_name)
             {
+                if &self.target != foreground {
+                    self.invalidate_smart_route(cx);
+                }
                 self.target = foreground.clone();
                 self.dismiss_preview_for_input("fixed_focus_left", cx);
             }
@@ -2936,6 +4061,24 @@ impl ClipboardPanel {
                     });
                 });
             });
+            return;
+        }
+        if self
+            .panel_prefs
+            .is_edge_hide_disabled_for(&foreground.process_name)
+        {
+            if foreground.window_handle != popup_window_handle
+                && foreground.window_handle != preview_window_handle
+                && foreground.process_id != std::process::id()
+                && foreground.window_handle != 0
+                && !is_transient_foreground_host(&foreground.process_name)
+            {
+                if &self.target != foreground {
+                    self.invalidate_smart_route(cx);
+                }
+                self.target = foreground.clone();
+                self.dismiss_preview_for_input("edge_hide_disabled_focus_left", cx);
+            }
             return;
         }
         let dismiss = PopupDismissContext {
@@ -2989,7 +4132,11 @@ impl ClipboardPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.fixed_display {
+        if self.fixed_display
+            || self
+                .panel_prefs
+                .is_edge_hide_disabled_for(&self.target.process_name)
+        {
             return;
         }
         if crate::notifications::screen::owns_native_window(press.pressed_root_window_handle, cx) {
@@ -3032,7 +4179,7 @@ impl ClipboardPanel {
         }
     }
 
-    fn close_with_reason(
+    pub(crate) fn close_with_reason(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3058,9 +4205,17 @@ impl ClipboardPanel {
         let session_id = self.session_id;
         let final_viewport = window.viewport_size();
         self.is_open = false;
+        self.end_smart_paste("panel_closed", cx);
         self.fixed_display = false;
         self.active_ocr_operation = None;
         self.full_item_request = None;
+        self.new_favorite_open = false;
+        self.reorder_state.cancel();
+        self.info_row_state.reset();
+        self.list_smooth_scroll.reset();
+        self.heat_scrollbar.clear_on_exit();
+        self.materials.creating_gallery_group = false;
+        self.materials.clear_twemoji_resources(Some(window), cx);
         self.extension_feedback.clear();
         if let Some(center) = crate::notifications::current(cx) {
             cx.defer(move |cx| {
@@ -3108,14 +4263,86 @@ impl ClipboardPanel {
 
 impl Render for ClipboardPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "profiling-tracy")]
+        let _trace_span = tracing::info_span!(
+            "gpui.ClipboardPanel.render",
+            entries = self.entries.borrow().len(),
+            tab = ?self.active_view_tab
+        )
+        .entered();
+        crate::profiling::frame_mark();
         crate::theme::observe_theme(window, cx);
         self.theme = Theme::active(cx);
+        if self.smart_paste.is_some() {
+            return self.render_smart_paste(window, cx);
+        }
         if window.focused(cx).is_none() && self.search_input_ready(window, cx) {
             self.focus_search_input(window, cx);
         }
         let theme = self.theme;
+        let viewport_size = window.viewport_size();
+        let viewport_width = viewport_size.width.as_f32();
+        let layout_mode = self.responsive_layout_mode(window);
+        let horizontal_mode = layout_mode == tab_bar::ResponsiveLayoutMode::HorizontalEdge;
+        let wide_sidebar = layout_mode == tab_bar::ResponsiveLayoutMode::WideSidebar;
+        let split_layout =
+            if horizontal_mode || self.active_view_tab == tab_bar::ClipboardViewTab::Materials {
+                nxtools_core::ClipboardListLayout::Single
+            } else {
+                self.panel_prefs.ui_prefs.list_layout
+            };
+        if split_layout != nxtools_core::ClipboardListLayout::Single
+            && !self.favorites_split_initialized
+        {
+            self.favorites_split_initialized = true;
+            let panel = cx.entity().downgrade();
+            schedule_entity_update(
+                panel,
+                |panel, cx| panel.refresh_favorites_split_pane(cx),
+                cx,
+            );
+        }
+        let split_ratio = self.effective_split_ratio();
+        let animations_enabled = crate::ui::motion::motion_allowed(cx);
+
+        self.list_smooth_scroll.set_axis(if horizontal_mode {
+            gpui_kit::Axis::Horizontal
+        } else {
+            gpui_kit::Axis::Vertical
+        });
+        let smooth_moved = if horizontal_mode {
+            self.list_smooth_scroll
+                .advance(&self.horizontal_scroll, window)
+        } else {
+            self.list_smooth_scroll.advance(&self.list_scroll, window)
+        };
+        if smooth_moved {
+            self.sync_after_programmatic_scroll(horizontal_mode, cx);
+        }
+
+        let frame_now = Instant::now();
+        let (info_row_frame, info_row_animating) = self.info_row_state.frame(frame_now);
+        if !info_row_frame.is_empty() {
+            for &(idx, _) in info_row_frame.values() {
+                self.list_scroll.remeasure_items(idx..idx + 1);
+            }
+            if info_row_animating {
+                window.request_animation_frame();
+            }
+        }
+        if animations_enabled
+            && let Some(target_idx) = self.reorder_state.target_index
+            && self
+                .reorder_state
+                .displacement_for_index(target_idx, 56.0, true, frame_now)
+                .1
+        {
+            window.request_animation_frame();
+        }
+
         let modifier_actions = self.modifier_actions;
         let text_card_max_height = self.text_card_max_height;
+        let item_display_config = self.panel_prefs.ui_prefs.item_display;
         let entries_empty = self.entries.borrow().is_empty();
         let search_query = self.search_input.read(cx).value().trim().to_owned();
         let search_loading = self.search_pending;
@@ -3132,6 +4359,12 @@ impl Render for ClipboardPanel {
         let selected_entry_index = self.selected_entry_index;
         let header_summary = clipboard_header_summary(&summary, self.total_entries);
         let modifier_action = self.active_modifier_action;
+        let extra_header_badges_px = if modifier_action.is_some() { 84.0 } else { 0.0 }
+            + if page_loading { 88.0 } else { 0.0 };
+        let show_header_summary = header_summary_fits(
+            &header_summary,
+            viewport_width - 236.0 - extra_header_badges_px,
+        );
         let is_scrolled = self.list_is_scrolled || self.window_start_offset > 0;
         let is_editing = self.editing_item_id.is_some();
         let is_editing_category = self.category_editor.is_some();
@@ -3153,35 +4386,106 @@ impl Render for ClipboardPanel {
             .map(|editor| editor.selected_sources.clone())
             .unwrap_or_default();
         let can_undo_delete = self.last_deleted_item_id.is_some();
-        let list_width = panel_list_width(window.viewport_size().width.as_f32());
+        let sidebar_width_deduction = if wide_sidebar {
+            if self.sidebar_collapsed { 44.0 } else { 112.0 }
+        } else {
+            0.0
+        };
+        let split_width_factor = if split_layout == nxtools_core::ClipboardListLayout::SideBySide {
+            split_ratio
+        } else {
+            1.0
+        };
+        let list_width = panel_list_width(
+            ((viewport_width - sidebar_width_deduction) * split_width_factor).max(160.0),
+        );
         if self.list_width > 0.0 && (self.list_width - list_width).abs() > 0.5 {
+            let scroll_top = self.list_scroll.logical_scroll_top();
             self.list_scroll.reset(self.entries.borrow().len());
-            self.list_is_scrolled = false;
+            self.list_scroll.scroll_to(scroll_top);
+            self.list_is_scrolled = scroll_top.item_ix > 0 || scroll_top.offset_in_item > px(1.0);
         }
         self.list_width = list_width;
         // The shared result row supplies 7px on each side; image wells also
         // carry 4px inset each side. Keep the aspect-ratio budget aligned.
         let available_image_width = (list_width - 22.0).max(28.0);
-        let panel = cx.entity().downgrade();
+        let mut segmented_nav =
+            Some(self.render_segmented_navigation(layout_mode, viewport_width, cx));
+        let materials_pane = (self.active_view_tab == tab_bar::ClipboardViewTab::Materials)
+            .then(|| self.render_materials_pane(window, cx));
+        let heat_scrollbar_overlay = if materials_pane.is_none() {
+            Some(self.render_heat_scrollbar_overlay(
+                if horizontal_mode {
+                    gpui_kit::Axis::Horizontal
+                } else {
+                    gpui_kit::Axis::Vertical
+                },
+                cx,
+            ))
+        } else {
+            None
+        };
+        let floating_toolbar_overlay = if materials_pane.is_none() {
+            Some(self.render_draggable_floating_toolbar(horizontal_mode, is_scrolled, cx))
+        } else {
+            None
+        };
+        let split_divider_el = match split_layout {
+            nxtools_core::ClipboardListLayout::SideBySide => {
+                Some(self.render_split_divider(true, cx))
+            }
+            nxtools_core::ClipboardListLayout::Stacked => {
+                Some(self.render_split_divider(false, cx))
+            }
+            nxtools_core::ClipboardListLayout::Single => None,
+        };
+        let favorites_split_el = (split_layout != nxtools_core::ClipboardListLayout::Single)
+            .then(|| self.render_favorites_pane_column(available_image_width, cx));
+        let new_favorite_overlay = self
+            .new_favorite_open
+            .then(|| self.render_new_favorite_overlay(cx));
+        let drag_move_panel = cx.entity().downgrade();
+        let drag_up_panel = cx.entity().downgrade();
+        let drag_up_out_panel = cx.entity().downgrade();
         let categories = self.categories.clone();
-        let valid_category_ids: HashSet<&str> = categories
+        let custom_strip_categories: Vec<ClipboardCategory> = if categories
+            .iter()
+            .any(|category| category.kind == ClipboardCategoryKind::Custom)
+        {
+            categories
+                .iter()
+                .filter(|category| {
+                    matches!(
+                        category.kind,
+                        ClipboardCategoryKind::All | ClipboardCategoryKind::Custom
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_custom_category_strip = !custom_strip_categories.is_empty();
+        let valid_category_ids: HashSet<&str> = custom_strip_categories
             .iter()
             .map(|category| category.id.as_str())
             .collect();
         self.category_tab_focus
             .retain(|id, _| valid_category_ids.contains(id.as_str()));
-        let category_tabs_with_focus: Vec<(ClipboardCategory, gpui_kit::FocusHandle)> = categories
-            .iter()
-            .map(|category| {
-                let focus = self
-                    .category_tab_focus
-                    .entry(category.id.clone())
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
-                    .clone();
-                (category.clone(), focus)
-            })
-            .collect();
-        let category_strip_width = category_strip_width(&categories);
+        let category_tabs_with_focus: Vec<(ClipboardCategory, gpui_kit::FocusHandle)> =
+            custom_strip_categories
+                .iter()
+                .map(|category| {
+                    let focus = self
+                        .category_tab_focus
+                        .entry(category.id.clone())
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                        .clone();
+                    (category.clone(), focus)
+                })
+                .collect();
+        let category_strip_width = category_strip_width(&custom_strip_categories);
+        let search_row_visible = self.search_bar_visible(cx);
         let active_category_id = self.active_category_id.clone();
         let category_panel = cx.entity().downgrade();
         let add_category_panel = cx.entity().downgrade();
@@ -3235,6 +4539,57 @@ impl Render for ClipboardPanel {
                 if event.pressed_button.is_none() && !app.has_active_drag() {
                     preview_motion.set(Some(window.bounds().origin + event.position));
                 }
+                let _ = drag_move_panel.update(app, |panel, cx| {
+                    if panel.floating_toolbar_drag.is_some()
+                        && event.pressed_button == Some(MouseButton::Left)
+                    {
+                        panel.update_floating_toolbar_drag(event.position.y, horizontal_mode, cx);
+                    }
+                    if panel.heat_scrollbar.dragging
+                        && event.pressed_button == Some(MouseButton::Left)
+                    {
+                        panel.scrub_heat_scrollbar_at(event.position, horizontal_mode, cx);
+                    }
+                    if panel.split_divider_drag.is_some()
+                        && event.pressed_button == Some(MouseButton::Left)
+                    {
+                        panel.update_split_divider_drag(event.position, cx);
+                    }
+                    if panel.reorder_state.is_active()
+                        && panel
+                            .reorder_state
+                            .cancel_preview_if_outside(event.position, panel.list_viewport_bounds)
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let panel_defer = drag_up_panel.clone();
+                let _ = drag_up_panel.update(app, |panel, cx| {
+                    panel.finish_floating_toolbar_drag(cx);
+                    panel.finish_heat_scrollbar_drag(cx);
+                    panel.finish_split_divider_drag(cx);
+                });
+                // Defer reorder cleanup past Bubble-phase `on_drop` handlers; `cx.active_drag`
+                // is cleared only after Bubble `MouseUp` finishes.
+                app.defer(move |cx| {
+                    let _ = panel_defer.update(cx, |panel, cx| {
+                        if panel.reorder_state.cancel() {
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                let _ = drag_up_out_panel.update(app, |panel, cx| {
+                    panel.finish_floating_toolbar_drag(cx);
+                    panel.finish_heat_scrollbar_drag(cx);
+                    panel.finish_split_divider_drag(cx);
+                    if panel.reorder_state.cancel() {
+                        cx.notify();
+                    }
+                });
             })
             .on_modifiers_changed(move |event, _window, app| {
                 let remaining = reconcile_suppressed_summon_modifiers(
@@ -3275,6 +4630,7 @@ impl Render for ClipboardPanel {
                     })
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -3285,6 +4641,7 @@ impl Render for ClipboardPanel {
                             )
                             .child(
                                 div()
+                                    .whitespace_nowrap()
                                     .text_size(px(TEXT_BODY))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child("剪贴板"),
@@ -3294,10 +4651,12 @@ impl Render for ClipboardPanel {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .text_size(px(TEXT_META))
-                            .text_color(theme.text_muted)
-                            .truncate()
-                            .child(header_summary),
+                            .when(show_header_summary, |slot| {
+                                slot.text_size(px(TEXT_META))
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .child(header_summary)
+                            }),
                     )
                     .when_some(modifier_action, |header, (modifier, action)| {
                         header.child(
@@ -3320,9 +4679,24 @@ impl Render for ClipboardPanel {
                     })
                     .child(capture_controls),
             ))
-            .child(inset_panel_section(
+            .child({
+                let main_body = div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(0.0))
+                    .when(!wide_sidebar, |body| {
+                        body.when_some(segmented_nav.take(), |body, nav| {
+                            body.child(inset_panel_section(div().mb_1().child(nav)))
+                        })
+                    })
+                    .when(materials_pane.is_none() && has_custom_category_strip, |body| {
+                        body.child(inset_panel_section(
                 div()
                     .h(px(CONTROL_HEIGHT_ACTION))
+                    .mb_1()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -3421,121 +4795,312 @@ impl Render for ClipboardPanel {
                         .tooltip(|window, cx| Tooltip::new("新建分类").build(window, cx))
                         .child(Icon::new(MaterialIcon::Add).size(px(14.0))),
                     ),
-            ))
-            .child(inset_panel_section(
-                div()
-                    .h(px(24.0))
-                    .mb(px(crate::ui::metrics::SPACING_8))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                        InputGroup::new("clipboard-search-group")
-                            .small()
-                            .input(Input::new(&self.search_input).aria_label("搜索剪贴板历史"))
-                            .addon(
-                                InputGroupAddon::new("clipboard-search-icon")
-                                    .child(Icon::new(MaterialIcon::Search)),
-                            )
-                            .addon(
-                                InputGroupAddon::new("clipboard-search-actions")
-                                    .align(InputGroupAddonAlignment::InlineEnd)
-                                    .child(
-                                        InputGroupButton::new("search-scope-toggle")
-                                            .xsmall()
-                                            .debug_selector(|| {
-                                                "clipboard-search-scope-control".into()
-                                            })
-                                            .icon(MaterialIcon::ManageSearch)
-                                            .selected(extended_search)
-                                            .tooltip(if extended_search {
-                                                "关闭扩展搜索"
-                                            } else {
-                                                "扩展搜索：图片名、文件路径、来源进程和窗口标题"
-                                            })
-                                            .accessibility_label("搜索范围")
-                                            .on_click(move |_event, _window, app| {
-                                                let _ = search_scope_panel
-                                                    .update(app, |panel, cx| {
-                                                        panel.toggle_search_scope(cx)
-                                                    });
-                                            }),
+                        ))
+                    })
+            .when(search_row_visible, |panel| {
+                panel.child(inset_panel_section(
+                    div()
+                        .debug_selector(|| "clipboard-search-row".into())
+                        .h(px(24.0))
+                        .mb(px(crate::ui::metrics::SPACING_8))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                InputGroup::new("clipboard-search-group")
+                                    .small()
+                                    .input(
+                                        Input::new(&self.search_input)
+                                            .aria_label("搜索剪贴板历史"),
+                                    )
+                                    .addon(
+                                        InputGroupAddon::new("clipboard-search-icon")
+                                            .child(Icon::new(MaterialIcon::Search)),
+                                    )
+                                    .addon(
+                                        InputGroupAddon::new("clipboard-search-actions")
+                                            .align(InputGroupAddonAlignment::InlineEnd)
+                                            .child(
+                                                InputGroupButton::new("search-scope-toggle")
+                                                    .xsmall()
+                                                    .debug_selector(|| {
+                                                        "clipboard-search-scope-control".into()
+                                                    })
+                                                    .icon(MaterialIcon::ManageSearch)
+                                                    .selected(extended_search)
+                                                    .tooltip(if extended_search {
+                                                        "关闭扩展搜索"
+                                                    } else {
+                                                        "扩展搜索（文件名/来源）"
+                                                    })
+                                                    .accessibility_label("搜索范围")
+                                                    .on_click(move |_event, _window, app| {
+                                                        let _ = search_scope_panel.update(
+                                                            app,
+                                                            |panel, cx| {
+                                                                panel.toggle_search_scope(cx)
+                                                            },
+                                                        );
+                                                    }),
+                                            ),
                                     ),
                             ),
-                        ),
-                    )
-                    .child(self.render_history_filter_button(cx)),
-            ))
-            .child(inset_panel_section(self.render_active_history_filters(cx)))
+                        )
+                        .when(materials_pane.is_none(), |row| {
+                            row.child(self.render_history_filter_button(cx)).child({
+                                let multi_active = self.multi_select.is_visible();
+                                let toggle_panel = cx.entity().downgrade();
+                                Button::new("clipboard-multi-select-toggle")
+                                    .debug_selector(|| "clipboard-multi-select-toggle".into())
+                                    .xsmall()
+                                    .outline()
+                                    .selected(multi_active)
+                                    .icon(MaterialIcon::Check)
+                                    .tooltip(if multi_active {
+                                        "退出多选 (Esc)"
+                                    } else {
+                                        "多选模式 (Ctrl+M)"
+                                    })
+                                    .accessibility_label("多选模式")
+                                    .on_click(move |_, _, app| {
+                                        app.stop_propagation();
+                                        schedule_entity_update(
+                                            toggle_panel.clone(),
+                                            |panel, cx| panel.toggle_multi_select_mode(cx),
+                                            app,
+                                        );
+                                    })
+                            })
+                        }),
+                ))
+            })
+            .when(!search_row_visible, |panel| {
+                // Keep the search InputState mounted at zero height so direct typing,
+                // Chinese IME composition, and keyboard focus restoration stay live
+                // while visually preserving the compact 2-row header.
+                panel.child(
+                    div()
+                        .h(px(0.0))
+                        .w(px(0.0))
+                        .overflow_hidden()
+                        .opacity(0.0)
+                        .child(Input::new(&self.search_input).aria_label("搜索剪贴板历史")),
+                )
+            })
+            .when(materials_pane.is_none(), |panel| {
+                panel.child(inset_panel_section(self.render_active_history_filters(cx)))
+            })
             .when(self.paste_queue.len > 0, |panel| {
                 panel.child(inset_panel_section(self.render_paste_queue_bar(cx)))
             })
             .child(inset_panel_section(self.render_capture_failure()))
-            .child(inset_panel_section(
-                div()
-                    .debug_selector(|| "clipboard-history-viewport".into())
-                    .mb(px(PANEL_CONTENT_INSET))
-                    .relative()
-                    .flex_1()
-                    .when(entries_empty && search_loading, |list| {
-                        list.child(progress_state(
-                            theme,
-                            "clipboard-history-loading",
-                            "正在查询剪贴板",
-                            "搜索结果加载中…",
-                        ))
-                    })
-                    .when(
-                        entries_empty && !search_loading && query_failed,
-                        move |list| {
-                            list.child(div().id("clipboard-history-query-error")
-                                .debug_selector(|| "clipboard-kit-query-error".into())
-                                .w_full().max_h_full().overflow_y_scroll()
-                                .child(Alert::error("clipboard-history-query-alert", query_error_message)
-                                    .xsmall().title("查询失败")))
-                        },
-                    )
-                    .when(entries_empty && !search_loading && !query_failed, |list| {
-                        list.child(self.render_history_empty(&search_query, cx))
-                    })
-                    .when(!entries_empty, |container| {
-                        let entries = Rc::clone(&self.entries);
-                        let custom_categories = self
-                            .categories
-                            .iter()
-                            .filter(|category| category.kind == ClipboardCategoryKind::Custom)
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let category_sources = self.category_sources.clone();
-                        let history_panel = cx.entity().downgrade();
-                        let summary_counts = self.summary_counts.clone();
-                        let open_targets = self.open_targets.clone();
-                        let shell_application = self.application.clone();
-                        let preview_session_id = self.session_id;
-                        let preview_query_generation = self.query_dispatch_generation;
-                        let preview_motion_anchor = Rc::clone(&self.preview_motion_anchor);
-                        let scroll_hover_recovery = Rc::clone(&self.scroll_hover_recovery);
-                        let suppressed_summon_modifiers =
-                            Rc::clone(&self.suppressed_summon_modifiers);
-                        let item_feedback = extension_feedback.clone();
-                        let image_resource_cache = Rc::clone(&self.image_resource_cache);
-                        let thumbnails = self.list_thumbnails.clone();
-                        let source_icon_colors = self.source_icon_colors.clone();
-                        let ocr_available = self.ocr_available;
-                        let paste_queue_positions = self.paste_queue.positions.clone();
-                        let theme = self.theme;
-                        container.child(
-                            list(self.list_scroll.clone(), move |index, _window, app| {
-                                let Some(entry) = entries.borrow().get(index).cloned() else {
+            .child(inset_panel_section({
+                if let Some(materials_el) = materials_pane {
+                    div()
+                        .debug_selector(|| "clipboard-materials-viewport".into())
+                        .mb(px(PANEL_CONTENT_INSET))
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(materials_el)
+                } else {
+                    let viewport_bounds_panel = cx.entity().downgrade();
+                    let wheel_panel = cx.entity().downgrade();
+                    let history_activate_panel = cx.entity().downgrade();
+                    let viewport_drop_panel = cx.entity().downgrade();
+                    let history_viewport = div()
+                        .debug_selector(|| "clipboard-history-viewport".into())
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .when(split_layout != nxtools_core::ClipboardListLayout::Single, |el| {
+                            el.on_mouse_down(MouseButton::Left, move |_, _, app| {
+                                let _ = history_activate_panel.update(app, |panel, cx| {
+                                    if panel.active_split_pane != tab_bar::ClipboardViewTab::History
+                                    {
+                                        panel.active_split_pane = tab_bar::ClipboardViewTab::History;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                        })
+                        .on_drop(move |_drag: &reorder::ClipboardItemDrag, window, app| {
+                            let pointer = window.mouse_position();
+                            let panel = viewport_drop_panel.clone();
+                            app.defer(move |cx| {
+                                let _ = panel.update(cx, |panel, cx| {
+                                    let inside = panel.list_viewport_bounds.size.width <= px(1.0)
+                                        || panel.list_viewport_bounds.contains(&pointer);
+                                    if let Some((src, dst)) = panel.reorder_state.finish(inside) {
+                                        panel.commit_item_reorder(src, dst, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            });
+                        })
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _, app| {
+                                    let _ = viewport_bounds_panel.update(app, |panel, _| {
+                                        panel.list_viewport_bounds = bounds;
+                                    });
+                                    bounds
+                                },
+                                move |bounds, _, window, _| {
+                                    let wheel_panel = wheel_panel.clone();
+                                    window.on_mouse_event::<gpui_kit::ScrollEvent>(
+                                        move |event, phase, window, app| {
+                                            if phase != gpui_kit::DispatchPhase::Capture
+                                                || !bounds.contains(&event.position)
+                                            {
+                                                return;
+                                            }
+                                            let consumed = wheel_panel
+                                                .update(app, |panel, cx| {
+                                                    if panel.has_blocking_overlay(window, cx) {
+                                                        return false;
+                                                    }
+                                                    let animations =
+                                                        crate::ui::motion::motion_allowed(cx);
+                                                    if horizontal_mode {
+                                                        let moved =
+                                                            panel.list_smooth_scroll.handle_wheel(
+                                                                &panel.horizontal_scroll,
+                                                                event,
+                                                                window,
+                                                                animations,
+                                                            );
+                                                        if moved {
+                                                            panel.sync_after_programmatic_scroll(
+                                                                true, cx,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                        moved
+                                                    } else if panel
+                                                        .panel_prefs
+                                                        .ui_prefs
+                                                        .smooth_scroll_enabled
+                                                    {
+                                                        let moved =
+                                                            panel.list_smooth_scroll.handle_wheel(
+                                                                &panel.list_scroll,
+                                                                event,
+                                                                window,
+                                                                animations,
+                                                            );
+                                                        if moved {
+                                                            panel.sync_after_programmatic_scroll(
+                                                                false, cx,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                        moved
+                                                    } else {
+                                                        false
+                                                    }
+                                                })
+                                                .unwrap_or(false);
+                                            if consumed {
+                                                app.stop_propagation();
+                                            }
+                                        },
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .when(entries_empty && search_loading, |list| {
+                            list.child(progress_state(
+                                theme,
+                                "clipboard-history-loading",
+                                "正在查询剪贴板",
+                                "搜索结果加载中…",
+                            ))
+                        })
+                        .when(
+                            entries_empty && !search_loading && query_failed,
+                            move |list| {
+                                list.child(div().id("clipboard-history-query-error")
+                                    .debug_selector(|| "clipboard-kit-query-error".into())
+                                    .w_full().max_h_full().overflow_y_scroll()
+                                    .child(Alert::error("clipboard-history-query-alert", query_error_message)
+                                        .xsmall().title("查询失败")))
+                            },
+                        )
+                        .when(entries_empty && !search_loading && !query_failed, |list| {
+                            list.child(self.render_history_empty(&search_query, cx))
+                        })
+                        .when(!entries_empty, |container| {
+                            let entries = Rc::clone(&self.entries);
+                            let custom_categories = self
+                                .categories
+                                .iter()
+                                .filter(|category| category.kind == ClipboardCategoryKind::Custom)
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            let category_sources = self.category_sources.clone();
+                            let history_panel = cx.entity().downgrade();
+                            let summary_counts = self.summary_counts.clone();
+                            let search_snippets = self.search_snippets.clone();
+                            let open_targets = self.open_targets.clone();
+                            let shell_application = self.application.clone();
+                            let preview_session_id = self.session_id;
+                            let preview_query_generation = self.query_dispatch_generation;
+                            let menu_target = Rc::new(self.target.clone());
+                            let preview_motion_anchor = Rc::clone(&self.preview_motion_anchor);
+                            let scroll_hover_recovery = Rc::clone(&self.scroll_hover_recovery);
+                            let suppressed_summon_modifiers =
+                                Rc::clone(&self.suppressed_summon_modifiers);
+                            let item_feedback = extension_feedback.clone();
+                            let image_resource_cache = Rc::clone(&self.image_resource_cache);
+                            let thumbnails = self.list_thumbnails.clone();
+                            let source_icon_colors = self.source_icon_colors.clone();
+                            let ocr_available = self.ocr_available;
+                            let paste_queue_positions = self.paste_queue.positions.clone();
+                            let all_tags = self.tags.clone();
+                            let item_tags_map = self.item_tags.clone();
+                            let item_notes_map = self.item_notes.clone();
+                            let edited_overlay_snapshot = self.edited_overlay_items.clone();
+                            let use_counts_snapshot = self.use_counts.clone();
+                            let html_format_ids_snapshot = self.html_format_ids.clone();
+                            let html_previews_snapshot = self.html_previews.clone();
+                            let info_row_snapshot = info_row_frame.clone();
+                            let reorder_snapshot = self.reorder_state.clone();
+                            let multi_select_state = self.multi_select.clone();
+                            let multi_select_active = multi_select_state.is_visible();
+                            let theme = self.theme;
+                            let entries_for_row = Rc::clone(&entries);
+                            let build_row = move |index: usize, app: &mut App| -> gpui_kit::AnyElement {
+                                let Some(entry) = entries_for_row.borrow().get(index).cloned() else {
                                     return div().into_any_element();
                                 };
                                 let text_character_count = summary_counts.get(&entry.id).copied();
+                                let search_snippet = search_snippets.get(&entry.id).cloned();
                                 if text_character_count.is_some() && !open_targets.contains_key(&entry.id) {
                                     let panel = history_panel.clone();
                                     let item_id = entry.id;
                                     app.defer(move |cx| {
                                         let _ = panel.update(cx, |panel, cx| panel.request_open_targets(item_id, cx));
+                                    });
+                                }
+                                let row_has_edited_overlay =
+                                    edited_overlay_snapshot.contains(&entry.id);
+                                if html_format_ids_snapshot.contains(&entry.id)
+                                    && !row_has_edited_overlay
+                                    && !html_previews_snapshot.contains_key(&entry.id)
+                                {
+                                    let panel = history_panel.clone();
+                                    let item_id = entry.id;
+                                    app.defer(move |cx| {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            panel.request_html_preview_for_item(item_id, cx);
+                                        });
                                     });
                                 }
                                 if !entry.source.process_icon_path.is_empty() && !source_icon_colors.contains_key(&entry.source.process_icon_path) {
@@ -3608,12 +5173,21 @@ impl Render for ClipboardPanel {
                                     },
                                 );
                                 let management_panel = history_panel.clone();
+                                let source_target = Rc::clone(&menu_target);
                                 let on_management = Rc::new(
                                     move |action: ClipboardItemAction,
                                           _event: &gpui_kit::ClickEvent,
                                           window: &mut Window,
                                           app: &mut App| {
                                         let _ = management_panel.update(app, |this, cx| {
+                                            if action == ClipboardItemAction::SmartPaste
+                                                && (this.session_id != preview_session_id
+                                                    || this.query_dispatch_generation != preview_query_generation
+                                                    || this.target != *source_target)
+                                            {
+                                                this.set_operation_status_error("选择或目标窗口已改变，请重新选择".into(), cx);
+                                                return;
+                                            }
                                             this.handle_item_action(
                                                 &management_entry,
                                                 action,
@@ -3664,6 +5238,11 @@ impl Render for ClipboardPanel {
                                                 return;
                                             }
                                             let current = panel.update(cx, |panel, _| {
+                                                if entered {
+                                                    panel.hovered_item_id = Some(item.id);
+                                                } else if panel.hovered_item_id == Some(item.id) {
+                                                    panel.hovered_item_id = None;
+                                                }
                                                 panel.session_id == preview_session_id
                                                     && panel.query_dispatch_generation == preview_query_generation
                                                     && (!entered || (panel.hover_preview_ready()
@@ -3691,6 +5270,121 @@ impl Render for ClipboardPanel {
                                     bytes: if entry.kind == nxtools_clipboard::ClipboardKind::Text { text_character_count.unwrap_or_else(|| entry.text.chars().count()) } else { entry.file_paths.iter().map(String::len).sum() },
                                 }), app);
                                 let queue_pos = paste_queue_positions.get(&entry.id).copied();
+                                let row_item_tags = item_tags_map
+                                    .get(&entry.id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let row_item_note = item_notes_map.get(&entry.id).cloned();
+                                let multi_select_position =
+                                    multi_select_state.position_of(entry.id);
+                                let row_use_count = use_counts_snapshot.get(&entry.id).copied().unwrap_or(0);
+                                let row_html_preview = (!row_has_edited_overlay
+                                    && html_format_ids_snapshot.contains(&entry.id))
+                                    .then(|| {
+                                        html_previews_snapshot
+                                            .get(&entry.id)
+                                            .and_then(|v| v.clone())
+                                    })
+                                    .flatten();
+                                let row_info_progress = match item_display_config.info_visibility {
+                                    nxtools_core::ClipboardItemRegionVisibility::Always => 1.0,
+                                    nxtools_core::ClipboardItemRegionVisibility::Hidden => 0.0,
+                                    nxtools_core::ClipboardItemRegionVisibility::Hover => {
+                                        info_row_snapshot
+                                            .get(&entry.id)
+                                            .map_or(0.0, |&(_, progress)| progress)
+                                    }
+                                };
+                                let row_extent = if horizontal_mode { 228.0 } else { 58.0 };
+                                let (drag_displacement_px, _) = reorder_snapshot
+                                    .displacement_for_index(
+                                        index,
+                                        row_extent,
+                                        animations_enabled,
+                                        frame_now,
+                                    );
+                                let is_drag_source = reorder_snapshot.source_id == Some(entry.id);
+                                let is_drop_target = reorder_snapshot.target_id == Some(entry.id);
+                                let hover_panel = history_panel.clone();
+                                let hover_item_id = entry.id;
+                                let on_hover_row: history::RowHoverCallback =
+                                    Rc::new(move |hovered, app| {
+                                        let panel = hover_panel.clone();
+                                        app.defer(move |cx| {
+                                            let _ = panel.update(cx, |panel, cx| {
+                                                panel.handle_row_hover_for_info_row(
+                                                    hover_item_id,
+                                                    index,
+                                                    hovered,
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                    });
+                                let drag_start_panel = history_panel.clone();
+                                let on_drag_start: history::RowDragCallback =
+                                    Rc::new(move |drag, app| {
+                                    let panel = drag_start_panel.clone();
+                                    app.defer(move |cx| {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            panel.reorder_state.begin(
+                                                drag.item_id,
+                                                drag.is_pinned,
+                                                drag.source_index,
+                                            );
+                                            panel.dismiss_preview_for_input("drag_reorder", cx);
+                                            cx.notify();
+                                        });
+                                    });
+                                });
+                                let drag_hover_panel = history_panel.clone();
+                                let drag_row_id = entry.id;
+                                let drag_row_pinned = entry.is_pinned;
+                                let on_drag_hover: history::RowDragCallback =
+                                    Rc::new(move |_drag, app| {
+                                    let panel = drag_hover_panel.clone();
+                                    app.defer(move |cx| {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            let pins: Vec<(i64, bool)> = panel
+                                                .entries
+                                                .borrow()
+                                                .iter()
+                                                .map(|item| (item.id, item.is_pinned))
+                                                .collect();
+                                            if panel.reorder_state.hover_target(
+                                                drag_row_id,
+                                                drag_row_pinned,
+                                                index,
+                                                &pins,
+                                                Instant::now(),
+                                            ) {
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                });
+                                let drag_drop_panel = history_panel.clone();
+                                let on_drag_drop: history::RowDropCallback =
+                                    Rc::new(move |_drag, window, app| {
+                                    let pointer = window.mouse_position();
+                                    let panel = drag_drop_panel.clone();
+                                    app.defer(move |cx| {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            let inside = panel
+                                                .list_viewport_bounds
+                                                .size
+                                                .width
+                                                <= px(1.0)
+                                                || panel.list_viewport_bounds.contains(&pointer);
+                                            if let Some((src, dst)) =
+                                                panel.reorder_state.finish(inside)
+                                            {
+                                                panel.commit_item_reorder(src, dst, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                });
                                 history_row(
                                     theme,
                                     entry,
@@ -3706,6 +5400,7 @@ impl Render for ClipboardPanel {
                                         source_icon_color,
                                         list_image,
                                         text_character_count,
+                                        search_snippet,
                                         text_card_max_height,
                                         open_targets: resolved_targets,
                                         action: on_action,
@@ -3716,6 +5411,26 @@ impl Render for ClipboardPanel {
                                         extension_feedback: feedback,
                                         ocr_available,
                                         paste_queue_position: queue_pos,
+                                        multi_select_active,
+                                        multi_select_position,
+                                        all_tags: all_tags.clone(),
+                                        item_tags: row_item_tags,
+                                        item_note: row_item_note,
+                                        has_edited_overlay: row_has_edited_overlay,
+                                        display: history::HistoryRowDisplay {
+                                            config: item_display_config,
+                                            info_row_progress: row_info_progress,
+                                            use_count: row_use_count,
+                                            html_preview: row_html_preview,
+                                            horizontal: horizontal_mode,
+                                            drag_displacement_px,
+                                            is_drag_source,
+                                            is_drop_target,
+                                            on_hover_row: Some(on_hover_row),
+                                            on_drag_start: Some(on_drag_start),
+                                            on_drag_hover: Some(on_drag_hover),
+                                            on_drag_drop: Some(on_drag_drop),
+                                        },
                                         suppressed_summon_modifiers: Rc::clone(
                                             &suppressed_summon_modifiers,
                                         ),
@@ -3723,55 +5438,133 @@ impl Render for ClipboardPanel {
                                     },
                                 )
                                 .into_any_element()
-                            })
-                            .w_full()
-                            .h_full(),
-                        )
-                    })
-                    .when(is_scrolled, |list| {
-                        list.child(
-                            div()
+                            };
+
+                            if horizontal_mode {
+                                let visible_count = entries.borrow().len().min(64);
+                                let cards: Vec<_> = (0..visible_count)
+                                    .map(|index| build_row(index, cx))
+                                    .collect();
+                                container.child(
+                                    div()
+                                        .id("clipboard-horizontal-strip")
+                                        .debug_selector(|| "clipboard-horizontal-strip".into())
+                                        .size_full()
+                                        .overflow_x_scroll()
+                                        .track_scroll(&self.horizontal_scroll)
+                                        .flex()
+                                        .flex_row()
+                                        .items_stretch()
+                                        .gap_2()
+                                        .pb_3()
+                                        .children(cards),
+                                )
+                            } else {
+                                container.child(
+                                    list(self.list_scroll.clone(), move |index, _window, app| {
+                                        build_row(index, app)
+                                    })
+                                    .w_full()
+                                    .h_full(),
+                                )
+                            }
+                        })
+                        .when_some(heat_scrollbar_overlay, |viewport, heat| viewport.child(heat))
+                        .when_some(floating_toolbar_overlay, |viewport, toolbar| {
+                            viewport.child(toolbar)
+                        })
+                        .when(can_undo_delete, |list| {
+                            list.child(
+                                div()
+                                    .absolute()
+                                    .bottom_2()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        Button::new("undo-clipboard-delete")
+                                            .small().outline().icon(MaterialIcon::Undo).label("撤销删除")
+                                            .on_click(move |_event, _window, app| {
+                                                app.stop_propagation();
+                                                let _ = undo_panel.update(app, |panel, cx| {
+                                                    panel.restore_last_deleted(cx);
+                                                });
+                                            }),
+                                    ),
+                            )
+                        });
+
+                    if split_layout != nxtools_core::ClipboardListLayout::Single {
+                        let split_bounds_panel = cx.entity().downgrade();
+                        let side_by_side =
+                            split_layout == nxtools_core::ClipboardListLayout::SideBySide;
+                        div()
+                            .debug_selector(|| "clipboard-split-workspace".into())
+                            .mb(px(PANEL_CONTENT_INSET))
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .when(side_by_side, |el| el.flex_row())
+                            .when(!side_by_side, |el| el.flex_col())
+                            .child(
+                                gpui_kit::canvas(
+                                    move |bounds, _, app| {
+                                        let _ = split_bounds_panel.update(app, |panel, _| {
+                                            panel.split_container_bounds = bounds;
+                                        });
+                                    },
+                                    |_, _, _, _| {},
+                                )
                                 .absolute()
-                                .bottom(px(if can_undo_delete { 44.0 } else { 8.0 }))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    Button::new("back-to-top")
-                                        .debug_selector(|| "clipboard-back-to-top".into())
-                                        .small().outline().icon(MaterialIcon::ArrowUpward).label("回到开头")
-                                        .on_click(move |_event, window, app| {
-                                            app.stop_propagation();
-                                            let _ = panel.update(app, |panel, cx| {
-                                                panel.scroll_to_top_entry(window, cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                    })
-                    .when(can_undo_delete, |list| {
-                        list.child(
-                            div()
-                                .absolute()
-                                .bottom_2()
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    Button::new("undo-clipboard-delete")
-                                        .small().outline().icon(MaterialIcon::Undo).label("撤销删除")
-                                        .on_click(move |_event, _window, app| {
-                                            app.stop_propagation();
-                                            let _ = undo_panel.update(app, |panel, cx| {
-                                                panel.restore_last_deleted(cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                    }),
-            ))
+                                .inset_0(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .when(side_by_side, |el| {
+                                        el.w(gpui_kit::relative(split_ratio)).h_full()
+                                    })
+                                    .when(!side_by_side, |el| {
+                                        el.h(gpui_kit::relative(split_ratio)).w_full()
+                                    })
+                                    .child(history_viewport),
+                            )
+                            .when_some(split_divider_el, |el, divider| el.child(divider))
+                            .when_some(favorites_split_el, |el, fav_pane| el.child(fav_pane))
+                    } else {
+                        history_viewport.mb(px(PANEL_CONTENT_INSET))
+                    }
+                }
+            }))
+            .when(self.multi_select.is_visible(), |panel| {
+                panel.child(inset_panel_section(self.render_multi_select_bar(cx)))
+            });
+                if wide_sidebar {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .when_some(segmented_nav.take(), |row, nav| row.child(nav))
+                        .child(main_body)
+                } else {
+                    main_body
+                }
+            })
+            .when_some(new_favorite_overlay, |panel, overlay| panel.child(overlay))
+            .when(self.tag_manager_open, |panel| {
+                panel.child(self.render_tag_manager_overlay(cx))
+            })
+            .when(self.note_editor_item_id.is_some(), |panel| {
+                panel.child(self.render_note_editor_overlay(cx))
+            })
             .when(is_editing, |panel| {
                 panel.child(
                     div()
@@ -3815,6 +5608,25 @@ impl Render for ClipboardPanel {
                                         .flex().flex_wrap().items_center().gap_2()
                                         .child(crate::ui::components::shortcut::hint("ctrl-enter", "保存"))
                                         .child(crate::ui::components::shortcut::hint("escape", "取消")),
+                                )
+                                .when_some(
+                                    self.editing_item_id
+                                        .filter(|id| self.edited_overlay_items.contains(id)),
+                                    |footer, restore_id| {
+                                        let restore_panel = cx.entity().downgrade();
+                                        footer.child(dialog_button(
+                                            theme,
+                                            "还原原格式",
+                                            false,
+                                            move |_event, window, app| {
+                                                let _ = restore_panel.update(app, |panel, cx| {
+                                                    panel.restore_original_text_item(
+                                                        restore_id, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ))
+                                    },
                                 )
                                 .child(dialog_button(
                                     theme,
@@ -4066,8 +5878,18 @@ impl Render for ClipboardPanel {
                 center, false, 92.0, window, cx,
             ))
         });
+        let pointer_panel = cx.entity().downgrade();
         div()
+            .id("clipboard-panel-root")
             .size_full()
+            .on_hover(move |hovered, _, cx| {
+                let _ = pointer_panel.update(cx, |panel, cx| {
+                    panel.pointer_inside_panel = *hovered;
+                    if !*hovered && panel.heat_scrollbar.clear_on_exit() {
+                        cx.notify();
+                    }
+                });
+            })
             .capture_key_down(
                 cx.listener(|panel, event, window, cx| panel.number_key_down(event, window, cx)),
             )
@@ -4260,9 +6082,7 @@ fn modifier_from_modifiers(modifiers: gpui_kit::Modifiers) -> Option<ClipboardCl
     }
 }
 
-pub(crate) fn modifiers_from_hotkey(
-    hotkey: &nxtools_core::ClipboardHotKey,
-) -> gpui_kit::Modifiers {
+pub(crate) fn modifiers_from_hotkey(hotkey: &nxtools_core::ClipboardHotKey) -> gpui_kit::Modifiers {
     let mut modifiers = gpui_kit::Modifiers::default();
     for modifier in &hotkey.modifiers {
         match modifier {
@@ -4332,6 +6152,23 @@ fn modifier_action_label(modifier: ClipboardClickModifier, action: ClipboardClic
 
 fn clipboard_header_summary(category: &str, total_entries: usize) -> String {
     format!("{category} · {total_entries} 条")
+}
+
+fn header_summary_fits(summary: &str, available_width_px: f32) -> bool {
+    if summary.is_empty() || available_width_px <= 0.0 {
+        return false;
+    }
+    let estimated_px: f32 = summary
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() || ch == '·' {
+                6.5
+            } else {
+                12.0
+            }
+        })
+        .sum();
+    estimated_px + 6.0 <= available_width_px
 }
 
 fn modifier_label(modifier: ClipboardClickModifier) -> &'static str {
@@ -4617,13 +6454,7 @@ fn clamp_pixels(
 }
 
 #[cfg(test)]
-mod polish_tests;
-#[cfg(test)]
-#[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod kit_migration_tests;
 
 #[cfg(test)]
 mod notification_tests;

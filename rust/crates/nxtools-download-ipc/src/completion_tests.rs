@@ -157,6 +157,7 @@ fn queue_only_request(file_name: &str) -> DownloadRequest {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: None,
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,

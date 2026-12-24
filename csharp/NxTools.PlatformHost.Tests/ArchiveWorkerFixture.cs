@@ -69,7 +69,12 @@ internal static class ArchiveWorkerFixture
             await Send(output, id, "accepted");
         }
         else if (mode == "missing") { await Send(output, id, "accepted"); return 0; }
-        else if (mode == "failure") { await Send(output, id, "failure"); return 0; }
+        else if (mode == "failure") {
+            var failure = JsonSerializer.SerializeToUtf8Bytes(new { schema = 1, operation_id = id, op = "failure", error_code = "CorruptArchive" });
+            BinaryPrimitives.WriteUInt32LittleEndian(header, (uint)failure.Length);
+            await output.WriteAsync(header); await output.WriteAsync(failure); await output.FlushAsync();
+            return 0;
+        }
         else await Send(output, id, "accepted", new { operation });
         if (mode is "sleep" or "marker")
         {

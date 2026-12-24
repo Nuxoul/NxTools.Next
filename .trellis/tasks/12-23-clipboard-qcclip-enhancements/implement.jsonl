@@ -1,0 +1,10 @@
+{"file": "docs/reference-code/clipboard.md", "reason": "Legacy and current NxTools.Next clipboard behavioral, popup, preview, native-format, and worker invariants"}
+{"file": "docs/reference-code/clipboard-qcclip.md", "reason": "Verified QcClip source/UI index, transferable designs, and explicit do-not-copy boundaries"}
+{"file": "docs/reference-code/gpui-kit-0120.md", "reason": "Current locked GPUI Kit 0.12.0 / default gpui-pre 0.3.15 release APIs and patch limits"}
+{"file": ".trellis/spec/shared/ui-component-selection.md", "reason": "Mandatory GPUI Kit component-first selection rules before any Desktop UI edits"}
+{"file": ".trellis/spec/shared/ui-design.md", "reason": "Approved Default Light/Dark theme, focus-visible, passive HWND, and reduced-motion contracts"}
+{"file": ".trellis/spec/nxtools-clipboard/backend/index.md", "reason": "Clipboard SQLite, query cursor, archive, retention, and worker ownership contracts"}
+{"file": ".trellis/spec/nxtools-core/backend/index.md", "reason": "Core settings schema, backward-compatible defaults, and locked section persistence"}
+{"file": ".trellis/spec/nxtools-protocol/backend/index.md", "reason": "Typed versioned PlatformHost wire contracts"}
+{"file": ".trellis/spec/nxtools-desktop/backend/index.md", "reason": "Desktop entity ownership, deferred cross-entity dispatch, and GPUI surface boundaries"}
+{"file": ".trellis/spec/platformhost/index.md", "reason": "C# PlatformHost STA/UIA/paste coordinator boundaries, diagnostics, and fixture isolation"}

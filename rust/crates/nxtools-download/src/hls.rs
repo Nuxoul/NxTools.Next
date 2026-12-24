@@ -312,7 +312,10 @@ pub(crate) fn parse_hls_media_playlist(
             let byte_range = bounded_attribute(&attributes, "BYTERANGE")?
                 .map(|raw| parse_hls_byte_range(raw, previous_same_range))
                 .transpose()?;
-            if let HlsSegmentEncryption::Aes128 { explicit_iv: None, .. } = &encryption {
+            if let HlsSegmentEncryption::Aes128 {
+                explicit_iv: None, ..
+            } = &encryption
+            {
                 return Err(HlsProbeError::InvalidManifest(
                     "encrypted initialization map requires an explicit IV",
                 ));

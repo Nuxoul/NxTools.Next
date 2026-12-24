@@ -14,11 +14,14 @@ mod heading_flash_motion_tests;
 mod history;
 #[cfg(test)]
 mod history_tests;
+mod image_loader;
 #[cfg(test)]
 mod link_tests;
 mod material;
 #[cfg(test)]
 mod material_tests;
+mod math;
+mod media;
 mod outline;
 #[cfg(test)]
 mod outline_pointer_tests;
@@ -72,6 +75,10 @@ pub(super) const LARGE_DOCUMENT_BYTES: usize = 32 * 1024;
 #[derive(Default)]
 pub(crate) struct ReaderWindow(Option<AnyWindowHandle>);
 impl gpui_kit::Global for ReaderWindow {}
+
+pub(crate) fn install_image_network(policy: nxtools_network::NetworkPolicy, cx: &mut App) {
+    cx.set_global(media::ImageNetwork(policy));
+}
 
 pub(crate) fn show(platform: Option<Rc<PlatformBridge>>, cx: &mut App) -> Option<AnyWindowHandle> {
     let operation = Uuid::new_v4();
@@ -231,6 +238,7 @@ pub(crate) fn platform_notification(event: &PlatformNotification, cx: &mut App) 
 struct TabDocument {
     id: usize,
     document: Document,
+    media: media::Media,
     watch_stamp: document::Stamp,
     view: Entity<TextViewState>,
     outline: Entity<TreeState>,
@@ -672,6 +680,7 @@ impl Reader {
         self.tabs.push(TabDocument {
             id,
             watch_stamp: document.stamp,
+            media: media::Media::new(document.images.clone()),
             document,
             view,
             outline,
@@ -798,6 +807,7 @@ impl Reader {
                                     view.list_state().scroll_to(position);
                                 });
                                 tab.outline.update(cx, |outline, cx| outline.set_items(outline_items(&document.headings), cx));
+                                tab.media = media::Media::new(document.images.clone());
                                 tab.document = document;
                                 tab.problem = (!recorded).then_some("文档已刷新，但未能写入版本历史。");
                                 tracing::info!(event = "markdown.watch.changed", correlation_id = %correlation, outcome = "reloaded");
@@ -1260,10 +1270,40 @@ impl Render for Reader {
                     div()
                         .px_2()
                         .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(
+                            tab.media.remote_available() && tab.source_preview.is_none(),
+                            |footer| {
+                                footer.child(
+                                    Button::new("markdown-remote-images")
+                                        .debug_selector(|| "markdown-remote-images".into())
+                                        .small()
+                                        .outline()
+                                        .label(if tab.media.allow_remote {
+                                            "停用本页网络图片"
+                                        } else {
+                                            "允许本页加载网络图片"
+                                        })
+                                        .tooltip(
+                                            "仅对当前标签页生效。加载时会向图片所在网站发出请求。",
+                                        )
+                                        .on_click(cx.listener(|reader, _, _, cx| {
+                                            reader.toggle_network_images(cx)
+                                        })),
+                                )
+                            },
+                        )
                         .text_xs()
                         .text_color(page.muted)
-                        .truncate()
-                        .child(tab.document.path.to_string_lossy().into_owned()),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(tab.document.path.to_string_lossy().into_owned()),
+                        ),
                 )
             })
     }
@@ -1385,8 +1425,9 @@ impl Reader {
         let prose = presentation::prose_style(self.font, cx);
         let id = tab.id;
         let document_path = tab.document.path.clone();
-        let images = Arc::clone(&tab.document.images);
+        let extensions = tab.media.extensions(tab.id, f32::from(layout.width));
         let hovered_code = tab.navigation.hovered_code;
+        let right_pad = (width - layout.left - layout.width).max(px(0.));
         div()
             .relative()
             .flex()
@@ -1416,9 +1457,12 @@ impl Reader {
             .child(
                 div()
                     .id("markdown-prose-column")
+                    .debug_selector(|| "markdown-prose-scroll-surface".into())
                     .absolute()
                     .top_0()
                     .bottom_0()
+                    .left(layout.left)
+                    .right_0()
                     .on_mouse_move(cx.listener(
                         |reader, event: &gpui_kit::MouseMoveEvent, _, cx| {
                             reader.update_code_hover(Some(event.position), cx);
@@ -1429,15 +1473,13 @@ impl Reader {
                             reader.update_code_hover(None, cx);
                         }
                     }))
-                    .left(layout.left)
-                    .w(layout.width)
-                    .debug_selector(|| "markdown-prose-viewport".into())
                     .child(
                         gpui_kit::base::TextView::new(&tab.view)
                             .w_full()
                             .h_full()
                             .min_w_0()
                             .py(layout.inset)
+                            .pr(right_pad)
                             .text_size(px(self.font))
                             .line_height(gpui_kit::relative(1.5))
                             .style(prose)
@@ -1446,15 +1488,10 @@ impl Reader {
                             })
                             .selectable(true)
                             .scrollable(true)
-                            .image_source(move |uri| {
-                                images.get(uri.as_ref()).map_or_else(
-                                    || {
-                                        gpui_kit::ImageSource::from(
-                                            |_: &mut Window, _: &mut App| None,
-                                        )
-                                    },
-                                    |path| path.clone().into(),
-                                )
+                            .markdown_extensions(extensions)
+                            // Never fall through to GPUI's default network image loader.
+                            .image_source(|_| {
+                                gpui_kit::ImageSource::from(|_: &mut Window, _: &mut App| None)
                             })
                             .on_link_click(move |link, event, window, cx| {
                                 if event.is_right_click() {
@@ -1500,6 +1537,15 @@ impl Reader {
                                 });
                             }),
                     ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(layout.left)
+                    .w(layout.width)
+                    .debug_selector(|| "markdown-prose-viewport".into()),
             )
             .child(self.heading_flash(tab, cx))
             .child(self.preview_probe(tab, cx))

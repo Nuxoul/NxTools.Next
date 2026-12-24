@@ -12,8 +12,9 @@ pub(super) const STANDARD_MEASURE: f32 = 880.;
 pub(super) const WIDE_MEASURE: f32 = 1240.;
 pub(super) const SIDEBAR_WIDTH: f32 = 194.;
 pub(super) const RAIL_WIDTH: f32 = 26.;
-const RAIL_GAP: f32 = 32.;
-const PIN_GAP: f32 = 8.;
+const RAIL_GAP: f32 = 44.;
+const RAIL_MIN_GAP: f32 = 16.;
+const PIN_GAP: f32 = 28.;
 
 pub(super) fn can_pin_outline(width: Pixels) -> bool {
     width >= px(560. + SIDEBAR_WIDTH + PIN_GAP + 44.)
@@ -39,7 +40,7 @@ pub(super) fn article_layout(
     let clearance = if pinned {
         px(12. + SIDEBAR_WIDTH + PIN_GAP)
     } else if outline {
-        px(10. + RAIL_WIDTH)
+        px(10. + RAIL_WIDTH + RAIL_MIN_GAP)
     } else {
         inset
     };

@@ -8,6 +8,7 @@ use std::{
     time::SystemTime,
 };
 
+use super::media::Index;
 use markdown::{ParseOptions, mdast::Node};
 
 const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -46,7 +47,7 @@ pub(super) struct Document {
     bom: bool,
     pub stamp: Stamp,
     pub headings: Vec<Heading>,
-    pub images: Arc<HashMap<String, PathBuf>>,
+    pub images: Arc<Index>,
 }
 
 impl Document {
@@ -159,7 +160,7 @@ fn prepare_text(
     let (headings, images) = if markdown {
         project(&path, &text)
     } else {
-        (Vec::new(), HashMap::new())
+        (Vec::new(), Index::default())
     };
     Ok(Document {
         path,
@@ -230,10 +231,7 @@ pub(super) fn save_as_new(path: PathBuf, bom: bool, draft: &str) -> Result<Docum
     if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err(ReadError::TooLarge);
     }
-    let mut file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut file = File::options().write(true).create_new(true).open(&path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
@@ -288,79 +286,77 @@ pub(super) fn replace(
     result
 }
 
-pub(super) fn project(path: &Path, text: &str) -> (Vec<Heading>, HashMap<String, PathBuf>) {
+pub(super) fn project(path: &Path, text: &str) -> (Vec<Heading>, Index) {
+    let Some(root) = media_ast(text) else {
+        return (Vec::new(), Index::default());
+    };
+    project_root(path, &root)
+}
+
+pub(super) fn project_root(path: &Path, root: &Node) -> (Vec<Heading>, Index) {
     let mut headings = Vec::new();
-    let mut images = HashMap::new();
     let mut used = std::collections::HashSet::new();
     let mut counters = HashMap::<String, usize>::new();
-    let mut options = ParseOptions::gfm();
-    // Headings and local images do not require GFM table resolution; skipping `gfm_table`
-    // avoids `markdown-rs` v1.0 `EditMap::add_impl` O(cells^2) blowup on multi-thousand-row tables.
-    options.constructs.gfm_table = false;
-    let Ok(root) = markdown::to_mdast(text, &options) else {
-        return (headings, images);
-    };
-    let mut nodes = vec![&root];
+    let images = Index::collect(path, root);
+    let mut nodes = vec![root];
     while let Some(node) = nodes.pop() {
-        match node {
-            Node::Heading(heading) => {
-                if let Some(position) = &heading.position {
-                    let title = node.to_string();
-                    let base: String = title
-                        .trim()
-                        .to_lowercase()
-                        .chars()
-                        .filter_map(|c| {
-                            if c.is_whitespace() {
-                                Some('-')
-                            } else if c.is_alphanumeric() || matches!(c, '-' | '_') {
-                                Some(c)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let base = if base.is_empty() {
-                        "section".to_owned()
+        if let Node::Heading(heading) = node
+            && let Some(position) = &heading.position
+        {
+            let title = node.to_string();
+            let base: String = title
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter_map(|c| {
+                    if c.is_whitespace() {
+                        Some('-')
+                    } else if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                        Some(c)
                     } else {
-                        base
-                    };
-                    let next = counters.entry(base.clone()).or_default();
-                    let mut anchor;
-                    loop {
-                        anchor = if *next == 0 {
-                            base.clone()
-                        } else {
-                            format!("{base}-{next}")
-                        };
-                        *next += 1;
-                        if used.insert(anchor.clone()) {
-                            break;
-                        }
+                        None
                     }
-                    headings.push(Heading {
-                        title,
-                        level: heading.depth,
-                        source: position.start.offset..position.end.offset,
-                        anchor,
-                    });
+                })
+                .collect();
+            let base = if base.is_empty() {
+                "section".to_owned()
+            } else {
+                base
+            };
+            let next = counters.entry(base.clone()).or_default();
+            let mut anchor;
+            loop {
+                anchor = if *next == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}-{next}")
+                };
+                *next += 1;
+                if used.insert(anchor.clone()) {
+                    break;
                 }
             }
-            Node::Image(image) => {
-                if let Some(local) = relative_path(path, &image.url)
-                    && let Ok(metadata) = fs::metadata(&local)
-                    && metadata.is_file()
-                {
-                    images.insert(image.url.clone(), local);
-                }
-            }
-            _ => {}
+            headings.push(Heading {
+                title,
+                level: heading.depth,
+                source: position.start.offset..position.end.offset,
+                anchor,
+            });
         }
         if let Some(children) = node.children() {
             nodes.extend(children.iter().rev());
         }
     }
     (headings, images)
+}
+
+pub(super) fn media_ast(text: &str) -> Option<Node> {
+    let mut options = ParseOptions::gfm();
+    // The separate table renderer handles large tables without quadratic edit maps.
+    options.constructs.gfm_table = false;
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    markdown::to_mdast(text, &options).ok()
 }
 
 pub(super) fn link_location(document: &Path, target: &str) -> Option<(PathBuf, Option<usize>)> {
@@ -445,7 +441,7 @@ mod tests {
         fs::write(&path, text).expect("synthetic source syntax");
         let source = read_source(path.clone()).expect("read source snapshot");
         assert_eq!(source.text, text);
-        assert!(source.headings.is_empty() && source.images.is_empty());
+        assert!(source.headings.is_empty() && source.images.sources.is_empty());
         assert!(matches!(read(path.clone()), Err(ReadError::Unsupported)));
         fs::write(&path, [0xff, 0xfe]).expect("owned unsupported encoding");
         assert!(matches!(
@@ -465,7 +461,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn markdown_reader_drive_document_links_decode_without_expanding_image_policy() {
+    fn markdown_reader_drive_document_links_do_not_change_relative_path_semantics() {
         let source = Path::new(r"D:\Design\总卷.md");
         let expected = PathBuf::from(r"D:\Design\技能 扩展.md");
         for target in [
@@ -477,7 +473,7 @@ mod tests {
             assert_eq!(
                 relative_path(source, target),
                 None,
-                "images remain relative-only"
+                "the relative path helper must reject drive URLs"
             );
         }
         assert_eq!(
@@ -514,8 +510,12 @@ mod tests {
             ]
         );
         assert_eq!(&doc.text[doc.headings[1].source.clone()], "## **章节**");
-        assert_eq!(doc.images.len(), 1);
-        assert!(doc.images["sample%20image.png"].ends_with("sample image.png"));
+        use super::super::{image_loader::Source, media::Key};
+        assert_eq!(doc.images.sources.len(), 2);
+        assert!(
+            matches!(doc.images.sources[&Key::Url("sample%20image.png".into())].as_ref(),
+            Source::Local(path) if path.ends_with("sample image.png"))
+        );
     }
 
     #[test]

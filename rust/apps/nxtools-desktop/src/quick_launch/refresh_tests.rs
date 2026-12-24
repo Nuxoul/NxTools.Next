@@ -1224,7 +1224,8 @@ fn quick_launch_navigation_supports_page_keys_ctrl_c_and_tab_action_toggle(
     let (_dir, application, endpoint) = quick_launch_application_fixture(cx);
     let results = (0..15)
         .map(|idx| {
-            let mut item = search_result(&format!("file-{idx}.txt"), ApplicationSource::IndexedFile);
+            let mut item =
+                search_result(&format!("file-{idx}.txt"), ApplicationSource::IndexedFile);
             item.entry.target = format!(r"C:\Work\file-{idx}.txt");
             item
         })
@@ -1244,20 +1245,13 @@ fn quick_launch_navigation_supports_page_keys_ctrl_c_and_tab_action_toggle(
             !panel.handle_navigation_key("tab", Default::default(), window, cx),
             "Tab remains available for native GPUI focus traversal"
         );
-        assert!(panel.handle_navigation_key(
-            "k",
-            gpui_kit::Modifiers::control(),
-            window,
-            cx
-        ));
+        assert!(panel.handle_navigation_key("k", gpui_kit::Modifiers::control(), window, cx));
         assert!(panel.action_mode.is_some(), "Ctrl+K enters action mode");
-        assert!(panel.handle_navigation_key(
-            "k",
-            gpui_kit::Modifiers::control(),
-            window,
-            cx
-        ));
-        assert!(panel.action_mode.is_none(), "second Ctrl+K exits action mode");
+        assert!(panel.handle_navigation_key("k", gpui_kit::Modifiers::control(), window, cx));
+        assert!(
+            panel.action_mode.is_none(),
+            "second Ctrl+K exits action mode"
+        );
 
         // Ctrl+C with non-empty text selection inside search input must NOT hijack copy.
         panel.search_input.update(cx, |input, cx| {
@@ -1266,12 +1260,7 @@ fn quick_launch_navigation_supports_page_keys_ctrl_c_and_tab_action_toggle(
             input.set_selected_text_range(0..5, window, cx);
         });
         assert!(
-            !panel.handle_navigation_key(
-                "c",
-                gpui_kit::Modifiers::control(),
-                window,
-                cx
-            ),
+            !panel.handle_navigation_key("c", gpui_kit::Modifiers::control(), window, cx),
             "Ctrl+C must leave text copy alone when search input has a selection"
         );
 
@@ -1280,12 +1269,7 @@ fn quick_launch_navigation_supports_page_keys_ctrl_c_and_tab_action_toggle(
             use gpui_kit::EntityInputHandler as _;
             input.set_selected_text_range(5..5, window, cx);
         });
-        assert!(panel.handle_navigation_key(
-            "c",
-            gpui_kit::Modifiers::control(),
-            window,
-            cx
-        ));
+        assert!(panel.handle_navigation_key("c", gpui_kit::Modifiers::control(), window, cx));
     });
     window.run_until_parked();
     let mut saw_copy = false;
@@ -1305,9 +1289,7 @@ fn quick_launch_navigation_supports_page_keys_ctrl_c_and_tab_action_toggle(
 }
 
 #[gpui_kit::test]
-fn request_catalog_refresh_respects_cooldown_window_for_repeated_summons(
-    cx: &mut TestAppContext,
-) {
+fn request_catalog_refresh_respects_cooldown_window_for_repeated_summons(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_dir, application, endpoint) = quick_launch_application_fixture(cx);
     // Drain any initial commands.
@@ -1325,7 +1307,10 @@ fn request_catalog_refresh_respects_cooldown_window_for_repeated_summons(
             first_queries += 1;
         }
     }
-    assert_eq!(first_queries, 1, "first summon triggers QueryInstalledApplications");
+    assert_eq!(
+        first_queries, 1,
+        "first summon triggers QueryInstalledApplications"
+    );
 
     // Simulate completion of the first refresh and summon again immediately within cooldown.
     application.update(cx, |app, cx| {

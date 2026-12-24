@@ -599,24 +599,8 @@ fn source_revision(
     path: &Path,
     control: &OperationControl,
 ) -> Result<([u8; 32], u64, std::time::SystemTime)> {
-    use sha2::Digest;
     let mut file = File::open(path)?;
-    let before = file.metadata()?;
-    let mut digest = sha2::Sha256::new();
-    let mut block = [0; 65536];
-    loop {
-        control.checkpoint()?;
-        let n = file.read(&mut block)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&block[..n]);
-    }
-    let after = file.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ArchiveError::SourceChanged);
-    }
-    Ok((digest.finalize().into(), before.len(), before.modified()?))
+    crate::source_digest::compute_file_digest(&mut file, control)
 }
 fn validate_entries(
     entries: &mut [ArchiveEntry],

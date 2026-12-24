@@ -1431,7 +1431,9 @@ impl OperationForm {
         };
         if !within_limit {
             self.error = Some(if matches!(self.draft, Draft::Create(_)) {
-                format!("最多选择 {max_sources} 个来源；本次未添加任何来源，未静默截断。请分批选择。")
+                format!(
+                    "最多选择 {max_sources} 个来源；本次未添加任何来源，未静默截断。请分批选择。"
+                )
             } else {
                 "替换内容只能选择一个普通文件；未更改任何来源。".into()
             });

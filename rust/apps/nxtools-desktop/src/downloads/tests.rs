@@ -26,6 +26,7 @@ fn extensionless_unfinished_tasks_request_the_shared_generic_shell_icon(cx: &mut
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -197,6 +198,7 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
                         referrer: None,
                         source_page: None,
                         certificate_policy: Default::default(),
+                        route_override: Default::default(),
                         connection_limit: Some(1),
                         speed_limit_bytes_per_second: None,
                         expected_total_bytes: None,
@@ -223,6 +225,7 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
                         referrer: None,
                         source_page: None,
                         certificate_policy: Default::default(),
+                        route_override: Default::default(),
                         connection_limit: Some(1),
                         speed_limit_bytes_per_second: None,
                         expected_total_bytes: None,
@@ -241,9 +244,7 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
         })
     });
 
-    let envelope = platform_endpoint
-        .try_receive_command_for_contract_test()
-        .expect("typed Shell icon command");
+    let envelope = receive_task_icon_command(&platform_endpoint).expect("typed Shell icon command");
     match &envelope.message {
         nxtools_protocol::Message::PlatformCommand(PlatformCommand::ExtractShellIcon(
             ExtractShellIconCommand { target, size },
@@ -254,9 +255,7 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
         message => panic!("unexpected platform message: {message:?}"),
     }
     assert!(
-        platform_endpoint
-            .try_receive_command_for_contract_test()
-            .is_err(),
+        receive_task_icon_command(&platform_endpoint).is_none(),
         "tasks with the same extension must share one bounded Shell request"
     );
     let icon_path = directory.join("archive-icon.png");
@@ -293,7 +292,19 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
                 .task_icon_path(sibling_task_id)
                 .map(Path::to_path_buf)
         }),
-        Some(icon_path)
+        Some(icon_path.clone())
+    );
+    // If the cached icon PNG is removed from disk (e.g. cache eviction),
+    // the next refresh must evict the dead path and request extraction again.
+    std::fs::remove_file(&icon_path).expect("evict cached icon file");
+    cx.update(|cx| {
+        application.update(cx, |application, cx| {
+            application.request_task_icons(cx);
+        });
+    });
+    assert!(
+        receive_task_icon_command(&platform_endpoint).is_some(),
+        "evicted icon PNG must trigger a fresh Shell icon extraction"
     );
     let _ = std::fs::remove_dir_all(directory);
 }
@@ -310,6 +321,7 @@ fn completed_icon_fixture(directory: &Path, name: &str) -> DownloadEngineTask {
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -344,6 +356,7 @@ fn completed_icon_fixture(directory: &Path, name: &str) -> DownloadEngineTask {
         queue_eligible: false,
         has_final_artifact: true,
         scheduled: false,
+        waiting_for_space_bytes: None,
     }
 }
 
@@ -862,6 +875,7 @@ fn live_progress_updates_the_cached_selected_segment_without_requerying_sqlite()
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(2),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -1225,6 +1239,7 @@ fn taskbar_overlay_is_absent_when_idle_and_opens_lazily_on_active_download(
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -1258,6 +1273,7 @@ fn taskbar_overlay_is_absent_when_idle_and_opens_lazily_on_active_download(
         queue_eligible: true,
         has_final_artifact: false,
         scheduled: false,
+        waiting_for_space_bytes: None,
     };
 
     application.update(cx, |app, cx| {
@@ -1294,6 +1310,7 @@ fn taskbar_overlay_destroys_window_and_clears_platform_placement_after_exit(
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,
@@ -1327,6 +1344,7 @@ fn taskbar_overlay_destroys_window_and_clears_platform_placement_after_exit(
         queue_eligible: true,
         has_final_artifact: false,
         scheduled: false,
+        waiting_for_space_bytes: None,
     };
 
     application.update(cx, |app, cx| {
@@ -2170,6 +2188,7 @@ fn browser_download_window_starts_at_compact_probe_height() {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(4),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -2222,6 +2241,7 @@ fn browser_download_window_shrinks_to_compact_height_while_probe_is_unconfirmed(
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(4),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -2545,11 +2565,8 @@ fn production_probe_summary_uses_narrow_inspector_and_bounded_stage_geometry(
         .update(cx, |_, native_window, _| native_window.bounds().size)
         .expect("read confirmed new-download bounds");
     assert_eq!(confirmed_size, new_download_window_size(true));
-    assert_eq!(
-        confirmed_size.width.as_f32(),
-        compact_size.width.as_f32(),
-        "probe confirmation must not change the dialog width"
-    );
+    assert_eq!(compact_size.width, px(560.0));
+    assert_eq!(confirmed_size.width, px(640.0));
     assert!(
         confirmed_size.height.as_f32() >= NEW_DOWNLOAD_CONFIRMED_HEIGHT,
         "confirmed probe must use the generous client-height floor"
@@ -2817,6 +2834,7 @@ fn confirmed_new_download_submit_error_keeps_the_footer_inside_the_window(cx: &m
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(default_connection_limit),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -2998,6 +3016,7 @@ fn confirmed_new_download_schedule_and_actions_stay_inside_the_footer(cx: &mut T
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(default_connection_limit),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -3341,6 +3360,7 @@ fn confirmed_hls_master_submits_the_selected_quality_as_typed_media(cx: &mut Tes
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(default_connection_limit),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -3648,6 +3668,7 @@ fn dash_probe_renders_track_choices_and_builds_a_typed_selection(cx: &mut TestAp
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(default_connection_limit),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -3794,6 +3815,7 @@ fn browser_prefilled_download_window_preserves_private_request_context(cx: &mut 
         referrer: Some("https://example.test/page".into()),
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(4),
         speed_limit_bytes_per_second: Some(512_000),
         expected_total_bytes: Some(8_192),
@@ -4111,6 +4133,7 @@ fn delete_dialog_uses_shared_danger_semantics_and_closes_only_after_a_decision(
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -4460,6 +4483,7 @@ fn production_task_window_reuses_one_skeleton_and_generation_across_phases(
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: Some(4096),
@@ -4650,13 +4674,14 @@ fn production_task_window_reuses_one_skeleton_and_generation_across_phases(
     });
     cx.run_until_parked();
     window.refresh().expect("render completed task skeleton");
+    let completed_body = window
+        .debug_bounds("download-task-window-body")
+        .expect("completed shared body");
     assert_eq!(
         window
             .debug_bounds("download-task-window-phase-completed")
             .expect("completed phase body"),
-        window
-            .debug_bounds("download-task-window-body")
-            .expect("completed shared body")
+        completed_body
     );
     let completed_summary = window
         .debug_bounds("download-complete-summary")
@@ -4670,14 +4695,25 @@ fn production_task_window_reuses_one_skeleton_and_generation_across_phases(
     let completed_path = window
         .debug_bounds("download-complete-path")
         .expect("completed destination");
-    for item in [completed_name, completed_size, completed_path] {
+    let copy_path = window
+        .debug_bounds("download-complete-copy-path")
+        .expect("copy destination");
+    for item in [completed_summary, completed_path, copy_path] {
+        assert!(item.size.width > px(0.0) && item.size.height > px(0.0));
+        assert!(item.left() >= completed_body.left() && item.right() <= completed_body.right());
+        assert!(item.top() >= completed_body.top() && item.bottom() <= completed_body.bottom());
+    }
+    for item in [completed_name, completed_size] {
         assert!(item.left() >= completed_summary.left());
         assert!(item.right() <= completed_summary.right());
         assert!(item.top() >= completed_summary.top());
         assert!(item.bottom() <= completed_summary.bottom());
     }
     assert!(completed_name.top() <= completed_size.top());
-    assert!(completed_size.bottom() <= completed_path.top());
+    assert!(completed_summary.bottom() <= completed_path.top());
+    assert!(completed_path.left() < completed_summary.left());
+    assert!(completed_path.right() <= copy_path.left());
+    assert_eq!(completed_path.center().y, copy_path.center().y);
     assert!(
         completed_path.bottom()
             <= window
@@ -5169,6 +5205,7 @@ fn task_window_arms_and_cancels_the_real_shutdown_countdown(cx: &mut TestAppCont
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -5283,6 +5320,7 @@ fn a_native_task_window_close_releases_the_keyed_lifecycle_registration(cx: &mut
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -5417,6 +5455,7 @@ fn stale_shutdown_arm_click_cannot_arm_a_task_that_already_terminated(cx: &mut T
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: None,
@@ -7277,6 +7316,7 @@ fn settings_persistence_failure_rolls_back_engine_values(cx: &mut TestAppContext
                 referrer: None,
                 source_page: None,
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -7863,7 +7903,7 @@ fn new_download_window_expands_only_after_probe_confirmation() {
     );
     assert_eq!(
         (confirmed.width.as_f32(), confirmed.height.as_f32()),
-        (560.0, NEW_DOWNLOAD_CONFIRMED_HEIGHT)
+        (640.0, NEW_DOWNLOAD_CONFIRMED_HEIGHT)
     );
 }
 
@@ -7941,6 +7981,7 @@ fn confirmed_probe_keeps_destination_and_filename_editable() {
             title: "Original page".into(),
         }),
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -8114,6 +8155,7 @@ fn retrying_an_expanded_task_window_resets_details_and_native_progress_height(
                     referrer: None,
                     source_page: None,
                     certificate_policy: Default::default(),
+                    route_override: Default::default(),
                     connection_limit: Some(1),
                     speed_limit_bytes_per_second: None,
                     expected_total_bytes: Some(4096),
@@ -9369,6 +9411,7 @@ fn p0_failed_task_url_refresh_captures_clipboard_and_browser_handoff(cx: &mut Te
                     title: "Download Page".into(),
                 }),
                 certificate_policy: Default::default(),
+                route_override: Default::default(),
                 connection_limit: Some(1),
                 speed_limit_bytes_per_second: None,
                 expected_total_bytes: None,
@@ -9415,7 +9458,9 @@ fn p0_failed_task_url_refresh_captures_clipboard_and_browser_handoff(cx: &mut Te
         (entry.window, entry.view.clone())
     });
     let mut surface = VisualTestContext::from_window(handle, cx);
-    surface.refresh().expect("render failed task refresh dialog");
+    surface
+        .refresh()
+        .expect("render failed task refresh dialog");
     surface.run_until_parked();
 
     let root = surface
@@ -9429,7 +9474,9 @@ fn p0_failed_task_url_refresh_captures_clipboard_and_browser_handoff(cx: &mut Te
         "refresh URL button must fit within fixed task window bounds"
     );
     assert!(
-        surface.debug_bounds("download-replace-url-open-source").is_some(),
+        surface
+            .debug_bounds("download-replace-url-open-source")
+            .is_some(),
         "URL refresh dialog must show open-source-page button"
     );
     assert!(
@@ -9489,6 +9536,7 @@ fn p0_failed_task_url_refresh_captures_clipboard_and_browser_handoff(cx: &mut Te
         referrer: Some("https://portal.example.test/download/42".into()),
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -9730,7 +9778,10 @@ fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
     };
     let occupied_listener =
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied port");
-    let occupied_port = occupied_listener.local_addr().expect("occupied addr").port();
+    let occupied_port = occupied_listener
+        .local_addr()
+        .expect("occupied addr")
+        .port();
 
     // 1. Open DownloadSettingsView on narrow width, navigate to Request page,
     //    verify toggling aria2 RPC on auto-generates >= 24-char secret & no control clips.
@@ -9924,7 +9975,10 @@ fn audit3_second_browser_handoff_queues_and_opens_after_first_window_closes(
 
     let (second_window, second_name, remaining_queued) = cx.read(|cx| {
         let app = application.read(cx);
-        let view = app.new_download_view.as_ref().expect("dequeued second view");
+        let view = app
+            .new_download_view
+            .as_ref()
+            .expect("dequeued second view");
         (
             app.new_download_window.expect("dequeued second window"),
             view.read(cx).file_name.read(cx).value().to_string(),
@@ -9978,7 +10032,9 @@ fn audit3_probe_failure_keeps_bypass_and_skip_probe_direct_download_working(
         view.finish_probe_failure("HTTP status 403".into(), cx);
     });
     surface.run_until_parked();
-    surface.refresh().expect("render compact footer after probe failure");
+    surface
+        .refresh()
+        .expect("render compact footer after probe failure");
 
     let footer = surface
         .debug_bounds("download-new-footer")
@@ -10005,7 +10061,11 @@ fn audit3_probe_failure_keeps_bypass_and_skip_probe_direct_download_working(
     surface.run_until_parked();
 
     let tasks = application.read_with(&surface, |app, _| app.tasks().to_vec());
-    assert_eq!(tasks.len(), 1, "skip-probe submit must create one download task");
+    assert_eq!(
+        tasks.len(),
+        1,
+        "skip-probe submit must create one download task"
+    );
     assert_eq!(
         tasks[0].task.request().source_url,
         "https://synthetic.invalid/releases/nxtools-bundle.zip?token=1"
@@ -10112,6 +10172,7 @@ fn audit3_controlled_handoff_probe_failure_skip_probe_downloads_via_single_strea
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(4),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -10164,8 +10225,7 @@ fn audit3_controlled_handoff_probe_failure_skip_probe_downloads_via_single_strea
             cx.run_until_parked();
             let pair = cx.read(|cx| {
                 let app = application.read(cx);
-                app.new_download_window
-                    .zip(app.new_download_view.clone())
+                app.new_download_window.zip(app.new_download_view.clone())
             });
             if let Some(pair) = pair {
                 ready = Some(pair);
@@ -10251,22 +10311,26 @@ fn audit3_controlled_handoff_probe_failure_skip_probe_downloads_via_single_strea
                 .tasks()
                 .expect("read engine tasks")
         });
-        if let Some(task) = tasks.into_iter().find(|t| t.task.request().source_url == source_url) {
+        if let Some(task) = tasks
+            .into_iter()
+            .find(|t| t.task.request().source_url == source_url)
+        {
             if task.task.status() == DownloadStatus::Completed {
                 completed_path = task.final_path;
                 break;
             }
             if task.task.status() == DownloadStatus::Failed {
-                panic!(
-                    "skip-probe download unexpectedly failed: {:?}",
-                    task.error
-                );
+                panic!("skip-probe download unexpectedly failed: {:?}", task.error);
             }
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    let final_path = completed_path.expect("skip-probe download must complete via single-stream GET");
-    assert_eq!(std::fs::read(&final_path).expect("read downloaded file"), payload);
+    let final_path =
+        completed_path.expect("skip-probe download must complete via single-stream GET");
+    assert_eq!(
+        std::fs::read(&final_path).expect("read downloaded file"),
+        payload
+    );
     assert_eq!(
         head_hits.load(Ordering::SeqCst),
         head_after_probe,
@@ -10461,6 +10525,7 @@ fn audit3_material_failure_and_app_quit_clean_handoff_and_advance_queue(cx: &mut
             referrer: None,
             source_page: None,
             certificate_policy: Default::default(),
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: None,

@@ -251,7 +251,9 @@ impl CommandRouter {
                 | PlatformCommand::PickExtensionManifest(_)
                 | PlatformCommand::PickExtensionRuntime(_)
                 | PlatformCommand::PickExtensionSettingPath(_)
-                | PlatformCommand::PickBrowserExtensionExportPath(_),
+                | PlatformCommand::PickBrowserExtensionExportPath(_)
+                | PlatformCommand::PickDownloadLinksExportPath(_)
+                | PlatformCommand::PickDownloadLinksImportPath(_),
             ) => None,
             // The native PDF STA has a 30-second deadline; allow the result to return after it.
             Message::PlatformCommand(PlatformCommand::PrintMarkdownPdf(_)) => {
@@ -856,6 +858,64 @@ impl PlatformBridge {
         let mut envelope = Envelope::new(Message::PlatformCommand(command));
         envelope.correlation_id = Some(correlation_id);
         self.send_command_envelope(envelope)
+    }
+
+    pub async fn request_command_correlated(
+        &self,
+        command: PlatformCommand,
+        correlation_id: uuid::Uuid,
+        timeout: Duration,
+    ) -> Result<PlatformCommandResult, PlatformBridgeError> {
+        if matches!(
+            &command,
+            PlatformCommand::RawNumberedJoin(_)
+                | PlatformCommand::ArchiveVirtualDrag(_)
+                | PlatformCommand::ArchiveVirtualDragSpike(_)
+        ) {
+            return Err(PlatformBridgeError::Disconnected);
+        }
+        if matches!(
+            &command,
+            PlatformCommand::ArchiveEntry(entry)
+                if matches!(
+                    entry.action,
+                    nxtools_protocol::archive_browser::ArchiveEntryAction::Authorize
+                        | nxtools_protocol::archive_browser::ArchiveEntryAction::Revoke
+                )
+        ) {
+            return Err(PlatformBridgeError::Disconnected);
+        }
+        let mut envelope = Envelope::new(Message::PlatformCommand(command));
+        envelope.correlation_id = Some(correlation_id);
+        let command_id = envelope.id;
+        let (reply_sender, reply_receiver) = async_channel::bounded(1);
+        {
+            let mut router = self
+                .router
+                .lock()
+                .map_err(|_| PlatformBridgeError::Disconnected)?;
+            if router.pending.contains_key(&command_id) {
+                return Err(PlatformBridgeError::DuplicateCommandId);
+            }
+            router
+                .enqueue(envelope, Some(reply_sender))
+                .map_err(|error| match error {
+                    QueueAdmissionError::Full => PlatformBridgeError::Busy,
+                    QueueAdmissionError::Disconnected | QueueAdmissionError::Closed => {
+                        PlatformBridgeError::Disconnected
+                    }
+                })?;
+        }
+        match tokio::time::timeout(timeout, reply_receiver.recv()).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err(PlatformBridgeError::Disconnected),
+            Err(_) => {
+                if let Ok(mut router) = self.router.lock() {
+                    router.pending.remove(&command_id);
+                }
+                Ok(failed_platform_result("platform command timed out"))
+            }
+        }
     }
 
     /// Passive archive demand is bound to the original read connection, under the same router lock.
@@ -1650,11 +1710,23 @@ mod tests {
             ClipboardArchivePickerMode, ExportBrowserExtensionCommand, MarkdownExportFormat,
             PickArchivePathCommand, PickBrowserExtensionExportPathCommand,
             PickClipboardArchivePathCommand, PickClipboardStorageDirectoryCommand,
-            PickDirectoryCommand, PickExtensionManifestCommand, PickExtensionRuntimeCommand,
-            PickExtensionSettingPathCommand, PickMarkdownDocumentCommand,
-            PickMarkdownExportCommand, PickProgramCommand,
+            PickDirectoryCommand, PickDownloadLinksExportPathCommand,
+            PickDownloadLinksImportPathCommand, PickExtensionManifestCommand,
+            PickExtensionRuntimeCommand, PickExtensionSettingPathCommand,
+            PickMarkdownDocumentCommand, PickMarkdownExportCommand, PickProgramCommand,
         };
         let pickers = [
+            PlatformCommand::PickDownloadLinksExportPath(PickDownloadLinksExportPathCommand {
+                source_window_handle: 1,
+                source_process_id: 2,
+                suggested_file_name: "downloads.txt".into(),
+                current_directory: String::new(),
+            }),
+            PlatformCommand::PickDownloadLinksImportPath(PickDownloadLinksImportPathCommand {
+                source_window_handle: 1,
+                source_process_id: 2,
+                current_directory: String::new(),
+            }),
             PlatformCommand::PickDirectory(PickDirectoryCommand {
                 current_directory: String::new(),
                 title: String::new(),
@@ -2651,5 +2723,82 @@ mod desktop_management_tests {
             panic!("hello acknowledgement")
         };
         assert_eq!(ack.accepted_capabilities, capabilities);
+    }
+}
+
+#[cfg(test)]
+mod request_command_correlated_tests {
+    use super::*;
+    use nxtools_protocol::system_proxy::ResolveSystemProxyForUrlCommand;
+
+    #[tokio::test]
+    async fn request_command_correlated_delivers_result_disconnect_and_timeout() {
+        let (bridge, server) = platform_bridge(4);
+        let disconnected = bridge
+            .request_command_correlated(
+                PlatformCommand::ResolveSystemProxyForUrl(ResolveSystemProxyForUrlCommand {
+                    target_url: "https://example.com/a".into(),
+                }),
+                uuid::Uuid::new_v4(),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(disconnected, Err(PlatformBridgeError::Disconnected));
+
+        server.set_connected_for_contract_test(true);
+        let correlation_id = uuid::Uuid::new_v4();
+        let reply_bridge = bridge.archive_client_bridge();
+        let fut = tokio::spawn(async move {
+            reply_bridge
+                .request_command_correlated(
+                    PlatformCommand::ResolveSystemProxyForUrl(ResolveSystemProxyForUrlCommand {
+                        target_url: "https://example.com/b".into(),
+                    }),
+                    correlation_id,
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+
+        let envelope = loop {
+            if let Ok(env) = server.try_receive_command_for_contract_test() {
+                break env;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(envelope.correlation_id, Some(correlation_id));
+        let expected = PlatformCommandResult {
+            success: true,
+            error: None,
+            native_error_code: None,
+            data: Some(r#"{"decision":"proxy","endpoints":["socks5h://127.0.0.1:1080"],"fallback_direct":false,"source":"pac_url"}"#.into()),
+        };
+        server
+            .route_command_result_for_contract_test(envelope.id, expected.clone())
+            .expect("route correlated result");
+        let received = fut.await.expect("join").expect("correlated result");
+        assert_eq!(received, expected);
+        assert!(bridge.notification_receiver().try_recv().is_err());
+
+        // Caller timeout cleans pending entry and returns timeout result.
+        let timeout_result = bridge
+            .request_command_correlated(
+                PlatformCommand::ResolveSystemProxyForUrl(ResolveSystemProxyForUrlCommand {
+                    target_url: "https://example.com/timeout".into(),
+                }),
+                uuid::Uuid::new_v4(),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect("timeout returns result");
+        assert!(!timeout_result.success);
+        assert_eq!(
+            timeout_result.error.as_deref(),
+            Some("platform command timed out")
+        );
+        let timed_out_env = server
+            .try_receive_command_for_contract_test()
+            .expect("queued timed-out command");
+        assert!(!server.command_pending_for_contract_test(timed_out_env.id));
     }
 }

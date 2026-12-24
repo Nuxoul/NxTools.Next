@@ -384,8 +384,26 @@ pub(super) async fn run(
         }
     }
     // No future/physical writer remains when this final checkpoint and publication are attempted.
-    run.checkpoint().await?;
-    run.publish_progress()?;
+    // After a storage I/O fault, never trust the artifact handle or persist unconfirmed progress;
+    // preserve the original fault so the runner rolls visible progress back to the last synced plan.
+    if first_fatal
+        .as_ref()
+        .is_some_and(|error| error.io_error().is_some())
+    {
+        warn!(
+            event = "download.segment_checkpoint.skipped_after_io_fault",
+            %correlation_id,
+            ?task_id,
+            native_error = first_fatal
+                .as_ref()
+                .and_then(DownloadEngineError::native_os_error)
+                .unwrap_or_default(),
+            "skipping final segment checkpoint after storage I/O fault to preserve last synced plan"
+        );
+    } else {
+        run.checkpoint().await?;
+        run.publish_progress()?;
+    }
     if let Some(error) = first_fatal {
         return match error {
             DownloadEngineError::Http(error) => Ok(Some(error)),
@@ -436,5 +454,140 @@ mod tests {
             ),
             Duration::from_secs(7)
         );
+    }
+
+    #[tokio::test]
+    async fn storage_disconnect_preserves_original_fault_and_last_synced_checkpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let total = 512 * 1024_usize;
+        let payload: Vec<u8> = (0..total).map(|index| (index % 251) as u8).collect();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind range server");
+        let address = listener.local_addr().expect("range server addr");
+        let server_payload = payload.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept range request");
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                server_payload.len(),
+                server_payload.len() - 1,
+                server_payload.len(),
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&server_payload);
+            let _ = stream.flush();
+        });
+
+        let directory = tempfile::tempdir().expect("create segment disconnect dir");
+        let artifact_path = directory.path().join("disconnect.nxtools-part");
+        let engine = DownloadEngine::open_in_memory().expect("open engine");
+        let request = DownloadRequest {
+            source_url: format!("http://{address}/disconnect.bin"),
+            save_directory: directory.path().to_path_buf(),
+            save_directory_explicit: true,
+            file_name: Some("disconnect.bin".into()),
+            headers: Vec::new(),
+            cookie: None,
+            referrer: None,
+            source_page: None,
+            certificate_policy: Default::default(),
+            route_override: Default::default(),
+            connection_limit: Some(1),
+            speed_limit_bytes_per_second: None,
+            expected_total_bytes: Some(total as u64),
+            scheduled_at_unix_ms: None,
+            adaptive_segment_policy: None,
+            media: None,
+            category_id: None,
+            category_name: None,
+            duplicate_strategy: Default::default(),
+        };
+        let task_id = engine
+            .enqueue(request.clone(), RequestOrigin::Internal)
+            .expect("enqueue disconnect task");
+        let probe = DownloadProbe {
+            final_url: request.source_url.clone(),
+            file_name: Some("disconnect.bin".into()),
+            total_bytes: Some(total as u64),
+            supports_ranges: true,
+            content_type: Some("application/octet-stream".into()),
+            validator: crate::ResourceValidator::default(),
+            media: None,
+            resolution: None,
+            server_observation: None,
+        };
+        let initial_segment =
+            DownloadSegment::new(0, 0, total as u64 - 1, 0, DownloadSegmentState::Waiting)
+                .expect("segment");
+        let plan = TransferPlan::new(
+            TransferProtocol::Http,
+            probe.final_url.clone(),
+            Some(total as u64),
+            true,
+            probe.validator.clone(),
+            vec![initial_segment.clone()],
+        )
+        .expect("plan");
+        engine
+            .inner
+            .store
+            .save_transfer_plan(task_id, &plan)
+            .expect("save initial plan");
+
+        let artifact = SegmentedArtifact::create(&artifact_path, total as u64)
+            .await
+            .expect("create artifact");
+        #[cfg(windows)]
+        let disconnect_os_error = 55; // ERROR_DEV_NOT_EXIST
+        #[cfg(not(windows))]
+        let disconnect_os_error = 19; // ENODEV
+        // Inject a storage-disconnect error on write and delete the backing file so a
+        // redundant final checkpoint() would fail with NotFound and mask the original fault.
+        artifact.inject_next_write_os_error(disconnect_os_error, true);
+
+        let control = DownloadTransferControl::new();
+        let http = HttpDownloadClient::new().expect("http client");
+        let progress = Arc::new(Mutex::new(HashMap::from([(0_u32, 0_u64)])));
+        let ranges = Arc::new(Mutex::new(HashMap::from([(0_u32, (0_u64, total as u64))])));
+        let outcome = run(
+            &engine.inner,
+            &http,
+            task_id,
+            uuid::Uuid::new_v4(),
+            &request,
+            &probe,
+            &control,
+            &artifact,
+            &[initial_segment],
+            &progress,
+            &ranges,
+            false,
+        )
+        .await
+        .expect(
+            "storage disconnect returns typed HttpDownloadError instead of masking via checkpoint",
+        );
+
+        let err = outcome.expect("expected fatal storage disconnect error");
+        assert_eq!(err.kind(), "storage_disconnected");
+        assert_eq!(
+            DownloadEngineError::Http(err).fault().code,
+            DownloadFaultCode::StorageDisconnected
+        );
+        let persisted_plan = engine
+            .inner
+            .store
+            .load_transfer_plan(task_id)
+            .expect("load persisted plan")
+            .expect("plan still exists");
+        assert_eq!(
+            persisted_plan.segments()[0].downloaded_bytes(),
+            0,
+            "unconfirmed bytes must never enter SQLite after storage disconnect"
+        );
+        let _ = server.join();
     }
 }

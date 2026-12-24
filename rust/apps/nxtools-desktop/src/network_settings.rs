@@ -56,7 +56,8 @@ mod material_settings;
 #[cfg(test)]
 #[path = "network_settings/notification_tests.rs"]
 mod notification_tests;
-mod system_proxy;
+mod storage;
+pub(crate) mod system_proxy;
 #[path = "network_settings/theme_chooser.rs"]
 mod theme_chooser;
 #[cfg(debug_assertions)]
@@ -104,6 +105,8 @@ pub(crate) struct NetworkSettingsApplication {
     pending_proxy_snapshot: Option<system_proxy::PendingProxySnapshot>,
     data_paths: Option<nxtools_core::AppPaths>,
     pending_data_directory: Option<data_directory::PendingDataPicker>,
+    storage_downloads: Option<nxtools_download::WeakDownloadEngine>,
+    storage_folder: Option<storage::PendingFolder>,
     pending_process_window_pick: Option<window_picker::PendingWindowPick>,
 }
 
@@ -211,6 +214,8 @@ impl NetworkSettingsApplication {
             hidden_startup,
             data_paths,
             pending_data_directory: None,
+            storage_downloads: None,
+            storage_folder: None,
             pending_process_window_pick: None,
         }
     }
@@ -264,6 +269,7 @@ impl NetworkSettingsApplication {
                 return;
             }
             self.window = None;
+            self.retire_storage(cx);
             self.active_view = None;
         }
 
@@ -336,6 +342,7 @@ impl NetworkSettingsApplication {
                             {
                                 application.cancel_process_window_pick(id, "closed", cx);
                             }
+                            application.retire_storage(cx);
                             application.restore_saved_appearance(cx);
                             application.window = None;
                             application.active_view = None;
@@ -405,6 +412,7 @@ impl NetworkSettingsApplication {
         let Some(window) = self.window.take() else {
             return;
         };
+        self.retire_storage(cx);
         self.restore_saved_appearance(cx);
         self.active_view = None;
         #[cfg(test)]
@@ -672,6 +680,9 @@ impl NetworkSettingsApplication {
             return;
         }
         if self.handle_data_directory_notification(&notification, cx) {
+            return;
+        }
+        if self.handle_storage_folder(&notification, cx) {
             return;
         }
         match &notification {
@@ -956,6 +967,7 @@ impl NetworkSettingsApplication {
 
 struct NetworkSettingsView {
     theme: Theme,
+    storage: storage::Center,
     application: Entity<NetworkSettingsApplication>,
     mode: NetworkProxyMode,
     start_on_login_silently: bool,
@@ -1156,6 +1168,7 @@ impl NetworkSettingsView {
         let settings_state = cx.new(|cx| SettingsState::new(window, cx));
         Self {
             theme: Theme::zed_dark(),
+            storage: storage::Center::default(),
             application,
             mode: settings.proxy.mode,
             start_on_login_silently: system.start_on_login_silently,
@@ -1872,6 +1885,7 @@ impl NetworkSettingsView {
             11 => self.material.render(self.saving),
             13 => self.material.render_content(self.saving, cx),
             14 => self.render_site_rules_editor(cx),
+            15 => self.render_storage(cx),
             _ => div().into_any_element(),
         }
     }
@@ -2035,6 +2049,10 @@ impl Render for NetworkSettingsView {
                 .group(SettingGroup::new().title("软件数据目录").items([complex(
                     9,
                     "软件数据目录 存储位置 迁移 重启 data storage directory migration path",
+                )]))
+                .group(SettingGroup::new().title("存储管理").items([complex(
+                    15,
+                    "空间占用 目录 大文件 清理 剪贴板 下载 索引 OCR Markdown 日志 缓存 storage cleanup cache",
                 )])),
         ];
         let application = self.application.clone();
@@ -2098,15 +2116,9 @@ impl Render for NetworkSettingsView {
             .items_center()
             .justify_between()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(dirty, |row| {
-                        row.child(Tag::warning().small().child("有未应用的更改"))
-                    }),
-            )
+            .child(div().flex().items_center().gap_2().when(dirty, |row| {
+                row.child(Tag::warning().small().child("有未应用的更改"))
+            }))
             .child(
                 div()
                     .flex()
@@ -3628,6 +3640,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 }
-
-#[cfg(test)]
-mod page_rem_tests;

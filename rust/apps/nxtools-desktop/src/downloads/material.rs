@@ -104,6 +104,151 @@ impl DownloadApplication {
         );
     }
 
+    pub(super) fn prepare_batch_import_material(
+        &self,
+        window: AnyWindowHandle,
+        first_show: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_download_material(
+            window,
+            MaterialSurface::Backdrop,
+            DOWNLOAD_MATERIAL_TIMEOUT,
+            move |app, result, cx| {
+                if app.batch_import_window != Some(window) || !cx.windows().contains(&window) {
+                    return;
+                }
+                if let Err(reason) = result {
+                    if reason == "material_window_handle" {
+                        let _ = window.update(cx, |_, window, _| {
+                            window.activate_window();
+                            window.refresh();
+                        });
+                        return;
+                    }
+                    if !first_show {
+                        app.download_material_failed("batch_import", reason, cx);
+                        return;
+                    }
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                    app.batch_import_window = None;
+                    app.batch_import_view = None;
+                    app.download_material_failed("batch_import", reason, cx);
+                    return;
+                }
+                let native = window
+                    .update(cx, |_, window, _cx| {
+                        window.activate_window();
+                        window.refresh();
+                        #[cfg(test)]
+                        let test_hwnd = crate::ui::material::runtime::test_window_handle(
+                            window.window_handle(),
+                            _cx,
+                        );
+                        #[cfg(not(test))]
+                        let test_hwnd = None;
+                        test_hwnd
+                            .or_else(|| native_window_handle(window))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                if native != 0 {
+                    let correlation_id = uuid::Uuid::new_v4();
+                    let _ = app.platform.send_command_correlated(
+                        PlatformCommand::ActivateWindow(ActivateWindowCommand {
+                            window_handle: native,
+                        }),
+                        correlation_id,
+                    );
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn prepare_remote_zip_material(
+        &self,
+        window: AnyWindowHandle,
+        owner: gpui_kit::WeakEntity<super::new_download_view::NewDownloadView>,
+        owner_probe_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_download_material(
+            window,
+            MaterialSurface::Backdrop,
+            DOWNLOAD_MATERIAL_TIMEOUT,
+            move |app, result, cx| {
+                let still_owned = owner
+                    .read_with(cx, |view, _| {
+                        view.probe_generation == owner_probe_generation
+                            && view.remote_zip_preview_window == Some(window)
+                    })
+                    .unwrap_or(false);
+                if !still_owned || !cx.windows().contains(&window) {
+                    return;
+                }
+                if let Err(reason) = result {
+                    if reason == "material_window_handle" {
+                        let _ = window.update(cx, |_, window, _| {
+                            window.activate_window();
+                            window.refresh();
+                        });
+                        return;
+                    }
+                    let _ = owner.update(cx, |view, _| {
+                        if view.remote_zip_preview_window == Some(window) {
+                            view.remote_zip_preview_window = None;
+                        }
+                    });
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                    app.download_material_failed("remote_zip_preview", reason, cx);
+                    return;
+                }
+                let native = window
+                    .update(cx, |_, window, _cx| {
+                        window.activate_window();
+                        window.refresh();
+                        #[cfg(test)]
+                        let test_hwnd = crate::ui::material::runtime::test_window_handle(
+                            window.window_handle(),
+                            _cx,
+                        );
+                        #[cfg(not(test))]
+                        let test_hwnd = None;
+                        test_hwnd
+                            .or_else(|| native_window_handle(window))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                if native != 0 {
+                    let correlation_id = uuid::Uuid::new_v4();
+                    let topmost = app.platform.send_command_correlated(
+                        PlatformCommand::SetWindowTopmost(SetWindowTopmostCommand {
+                            window_handle: native,
+                            enabled: true,
+                        }),
+                        correlation_id,
+                    );
+                    let activation = app.platform.send_command_correlated(
+                        PlatformCommand::ActivateWindow(ActivateWindowCommand {
+                            window_handle: native,
+                        }),
+                        correlation_id,
+                    );
+                    info!(
+                        event = "download.remote_zip.foreground_requested",
+                        %correlation_id,
+                        window_handle = native,
+                        topmost_accepted = topmost.is_ok(),
+                        activation_accepted = activation.is_ok(),
+                        "raised remote ZIP preview window above topmost new download dialog"
+                    );
+                }
+            },
+            cx,
+        );
+    }
+
     pub(super) fn prepare_delete_material(
         &self,
         task_id: DownloadTaskId,

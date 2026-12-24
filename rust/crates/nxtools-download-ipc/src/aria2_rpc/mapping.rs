@@ -412,6 +412,7 @@ fn build_download_request(
         referrer,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit,
         speed_limit_bytes_per_second,
         expected_total_bytes: None,

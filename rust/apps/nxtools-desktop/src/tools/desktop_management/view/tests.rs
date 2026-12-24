@@ -867,18 +867,47 @@ fn drawer_outgoing_page_is_passive_and_settings_retirement_cancel_its_timer(
 
 #[gpui_kit::test]
 fn drawer_shell_icon_demand_follows_visible_page_not_directory_prefix(cx: &mut TestAppContext) {
-    let (_view, _owner, directory, _basket, endpoint, surface) = mount(cx);
+    let (_view, owner, directory, _basket, endpoint, surface) = mount(cx);
     endpoint.set_connected_for_contract_test(true);
     wheel(surface, 0., -1.);
-    let mut targets = Vec::new();
-    while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
-        if let nxtools_protocol::Message::PlatformCommand(
-            nxtools_protocol::PlatformCommand::ExtractShellIcon(command),
-        ) = envelope.message
-        {
-            targets.push(command.target);
+    let drain_icons = || {
+        let mut requests = Vec::new();
+        while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
+            if let nxtools_protocol::Message::PlatformCommand(
+                nxtools_protocol::PlatformCommand::ExtractShellIcon(command),
+            ) = envelope.message
+            {
+                requests.push((envelope.id, command.target));
+            }
         }
+        requests
+    };
+    let mut requests = drain_icons();
+    assert_eq!(requests.len(), 4, "initial Shell icon extraction slots");
+    let icon = directory.path().join("owned-icon.png");
+    std::fs::write(&icon, crate::icons::ONE_PIXEL_PNG).expect("icon fixture");
+    for correlation_id in [requests[0].0, requests[1].0] {
+        owner.update(surface, |app, cx| {
+            app.handle(
+                nxtools_ipc::PlatformNotification::CommandResult {
+                    correlation_id,
+                    result: nxtools_protocol::PlatformCommandResult {
+                        success: true,
+                        error: None,
+                        native_error_code: None,
+                        data: Some(icon.to_string_lossy().into_owned()),
+                    },
+                },
+                cx,
+            );
+        });
+        surface.run_until_parked();
+        surface.refresh().expect("refill visible icon demand");
+        let refill = drain_icons();
+        assert_eq!(refill.len(), 1, "one request per released slot");
+        requests.extend(refill);
     }
+    let targets: Vec<_> = requests.into_iter().map(|(_, target)| target).collect();
     assert_eq!(
         targets,
         (6..12)

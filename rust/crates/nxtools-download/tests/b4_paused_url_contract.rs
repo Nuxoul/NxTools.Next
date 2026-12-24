@@ -25,6 +25,7 @@ fn request(source_url: String, directory: &Path) -> DownloadRequest {
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: Some(64 * 1024),
         expected_total_bytes: None,

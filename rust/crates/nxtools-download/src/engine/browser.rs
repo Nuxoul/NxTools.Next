@@ -227,6 +227,7 @@ impl DownloadEngine {
                 paused_url_replacement: None,
                 completion_batch_id: None,
                 accepted_revision,
+                waiting_for_space_bytes: None,
             },
         );
         drop(tasks);
@@ -361,6 +362,7 @@ impl DownloadEngine {
             referrer: None,
             source_page: None,
             certificate_policy: crate::DownloadCertificatePolicy::Strict,
+            route_override: Default::default(),
             connection_limit: Some(1),
             speed_limit_bytes_per_second: None,
             expected_total_bytes: Some(blob.size),
@@ -518,6 +520,7 @@ impl DownloadEngine {
                 paused_url_replacement: None,
                 completion_batch_id: None,
                 accepted_revision,
+                waiting_for_space_bytes: None,
             },
         );
         drop(tasks);

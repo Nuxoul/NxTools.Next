@@ -71,6 +71,7 @@ fn base_request(source_url: String, directory: &Path, file_name: Option<&str>) -
         referrer: None,
         source_page: None,
         certificate_policy: Default::default(),
+        route_override: Default::default(),
         connection_limit: Some(1),
         speed_limit_bytes_per_second: None,
         expected_total_bytes: None,
@@ -561,7 +562,9 @@ fn encrypt_aes128_cbc_pkcs7(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c3_encrypted_ext_x_map_decrypts_init_segment_and_uses_mp4_filename() {
     let key: [u8; 16] = *b"0123456789abcdef";
-    let iv: [u8; 16] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 9, 10, 11, 12, 13, 14, 15, 16];
+    let iv: [u8; 16] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
     let init_plain = b"FTYP_MOOV_INIT_PLAIN_BYTES_";
     let seg_plain = b"MOOF_MDAT_SEG0_PLAIN_BYTES";
     let init_cipher = Arc::new(encrypt_aes128_cbc_pkcs7(&key, &iv, init_plain));
@@ -634,7 +637,12 @@ async fn c3_encrypted_ext_x_map_decrypts_init_segment_and_uses_mp4_filename() {
         .wait_for_terminal(task_id, Duration::from_secs(10))
         .await
         .expect("terminal");
-    assert_eq!(terminal.task.status(), DownloadStatus::Completed, "{:?}", terminal.error);
+    assert_eq!(
+        terminal.task.status(),
+        DownloadStatus::Completed,
+        "{:?}",
+        terminal.error
+    );
     let saved_path = directory.path().join("movie.mp4");
     assert!(
         saved_path.is_file(),
@@ -804,7 +812,12 @@ async fn c3_paused_hls_master_refresh_preserves_selected_720p_variant() {
         .wait_for_terminal(task_id, Duration::from_secs(10))
         .await
         .expect("terminal");
-    assert_eq!(terminal.task.status(), DownloadStatus::Completed, "{:?}", terminal.error);
+    assert_eq!(
+        terminal.task.status(),
+        DownloadStatus::Completed,
+        "{:?}",
+        terminal.error
+    );
     assert_eq!(
         std::fs::read(directory.path().join("clip.ts")).expect("read output"),
         b"720P_SEG0_720P_SEG1"
@@ -901,7 +914,11 @@ async fn c3_weak_rotating_etag_resumes_after_byte_continuity_check() {
     let directory = tempfile::tempdir().expect("dir");
     let database = directory.path().join("downloads.sqlite3");
     let engine = DownloadEngine::open(&database).expect("engine");
-    let req = base_request(format!("http://{address}/archive.bin"), directory.path(), Some("archive.bin"));
+    let req = base_request(
+        format!("http://{address}/archive.bin"),
+        directory.path(),
+        Some("archive.bin"),
+    );
     let task_id = engine.submit(req, RequestOrigin::Ui).expect("submit");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !paused_once.load(Ordering::Acquire) {
@@ -914,12 +931,19 @@ async fn c3_weak_rotating_etag_resumes_after_byte_continuity_check() {
     rotated.store(true, Ordering::Release);
     gate_released.store(true, Ordering::Release);
 
-    engine.resume(task_id).expect("resume with rotated weak etag");
+    engine
+        .resume(task_id)
+        .expect("resume with rotated weak etag");
     let terminal = engine
         .wait_for_terminal(task_id, Duration::from_secs(10))
         .await
         .expect("terminal");
-    assert_eq!(terminal.task.status(), DownloadStatus::Completed, "{:?}", terminal.error);
+    assert_eq!(
+        terminal.task.status(),
+        DownloadStatus::Completed,
+        "{:?}",
+        terminal.error
+    );
     assert_eq!(
         std::fs::read(directory.path().join("archive.bin")).expect("read output"),
         *payload

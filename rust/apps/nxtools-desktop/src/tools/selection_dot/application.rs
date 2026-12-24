@@ -5,16 +5,16 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gpui_kit::base::Root;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, Styled as _,
-    Subscription, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowKind, WindowOptions, point, px, size, transparent_black,
+    AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, Subscription, Task,
+    WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    WindowOptions, point, px, size,
 };
 use nxtools_core::{
-    AppConfig, SelectionDotBrowserMode, SelectionDotSettings, normalize_excluded_process,
+    AppConfig, ClipboardHotKeyModifier, SelectionDotBrowserMode, SelectionDotClickAction,
+    SelectionDotSettings, normalize_excluded_process,
 };
 use nxtools_ipc::{PlatformBridge, PlatformNotification};
 use nxtools_protocol::process_window_pick::{
@@ -38,11 +38,16 @@ use crate::network_settings::window_picker_overlay::WindowPickerOverlay;
 use crate::notifications::NotificationCenter;
 use crate::quick_launch::QuickLaunchApplication;
 use crate::tools::selection_dot::placement::{
-    DOT_WINDOW_SIZE_DIP, DeviceBounds, ExpandDirection, LogicalRect, MonitorWorkArea,
-    compute_dot_placement, compute_toolbar_placement, estimate_toolbar_sizes,
+    DeviceBounds, ExpandDirection, LogicalRect, MonitorWorkArea, SUB_LIST_ENGINE_MIN_WIDTH_DIP,
+    SUB_LIST_EXTRA_PADDING_DIP, SUB_LIST_MAX_ROWS, SUB_LIST_ROW_HEIGHT_DIP,
+    SUB_LIST_TARGET_MIN_WIDTH_DIP, SUB_LIST_TRANSLATION_MIN_WIDTH_DIP, compute_dot_placement,
+    compute_toolbar_placement, estimate_toolbar_sizes_with_panel,
+    estimate_translation_panel_height,
 };
+use crate::tools::selection_dot::translate;
 use crate::tools::selection_dot::view::{
-    ExpandedSubList, SelectionDotView, SurfaceStage, ToolbarSnapshot,
+    ExpandedSubList, MAX_OPEN_ALL_TARGETS, SelectionDotView, SurfaceStage, ToolbarSnapshot,
+    TranslationPanelState,
 };
 use crate::tools::text_intelligence::{
     CurrencyContext, SmartTarget, SmartTargetKind, TextIntelligenceResult, analyze_text,
@@ -78,6 +83,9 @@ pub(crate) struct SelectionDotApplication {
     platform: Rc<PlatformBridge>,
     settings: SelectionDotSettings,
     config_path: PathBuf,
+    network_policy: nxtools_network::NetworkPolicy,
+    paused_until: Option<Instant>,
+    pause_timer: Option<Task<()>>,
     error: Option<String>,
     hook_warning: Option<String>,
     last_picked_process: Option<String>,
@@ -99,6 +107,7 @@ impl SelectionDotApplication {
         platform: Rc<PlatformBridge>,
         config: AppConfig,
         config_path: PathBuf,
+        network_policy: nxtools_network::NetworkPolicy,
         clipboard: WeakEntity<ClipboardApplication>,
         downloads: WeakEntity<DownloadApplication>,
         quick_launch: WeakEntity<QuickLaunchApplication>,
@@ -108,6 +117,9 @@ impl SelectionDotApplication {
             platform,
             settings: config.selection_dot,
             config_path,
+            network_policy,
+            paused_until: None,
+            pause_timer: None,
             error: None,
             hook_warning: None,
             last_picked_process: None,
@@ -126,6 +138,62 @@ impl SelectionDotApplication {
 
     pub(crate) fn settings(&self) -> &SelectionDotSettings {
         &self.settings
+    }
+
+    pub(crate) fn is_temporarily_paused(&self) -> bool {
+        self.paused_until
+            .is_some_and(|deadline| deadline > Instant::now())
+    }
+
+    pub(crate) fn paused_remaining_minutes(&self) -> Option<u32> {
+        let deadline = self.paused_until?;
+        let now = Instant::now();
+        if deadline <= now {
+            return None;
+        }
+        let secs = deadline.saturating_duration_since(now).as_secs();
+        Some(secs.div_ceil(60).max(1) as u32)
+    }
+
+    pub(crate) fn pause_for_minutes(&mut self, minutes: u64, cx: &mut Context<Self>) {
+        if !self.settings.enabled || minutes == 0 {
+            return;
+        }
+        let duration = Duration::from_secs(minutes.saturating_mul(60));
+        let deadline = Instant::now() + duration;
+        self.paused_until = Some(deadline);
+        self.dismiss_current("paused", cx);
+        self.sync_native_configuration(cx);
+        info!(
+            event = "tools.selection_dot.pause.started",
+            duration_minutes = minutes,
+            "temporarily paused selection dot"
+        );
+        self.pause_timer = Some(cx.spawn(async move |owner, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = owner.update(cx, |app, cx| {
+                if app
+                    .paused_until
+                    .is_some_and(|current| current <= Instant::now())
+                {
+                    app.resume_from_pause(cx);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn resume_from_pause(&mut self, cx: &mut Context<Self>) {
+        let was_paused = self.paused_until.take().is_some();
+        self.pause_timer = None;
+        if was_paused {
+            info!(
+                event = "tools.selection_dot.pause.resumed",
+                "resumed selection dot from temporary pause"
+            );
+            self.sync_native_configuration(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn error(&self) -> Option<&str> {
@@ -179,6 +247,8 @@ impl SelectionDotApplication {
                 self.settings = updated.selection_dot;
                 self.error = None;
                 if !self.settings.enabled {
+                    self.paused_until = None;
+                    self.pause_timer = None;
                     self.dismiss_current("disabled", cx);
                 }
                 self.sync_native_configuration(cx);
@@ -335,8 +405,12 @@ impl SelectionDotApplication {
             PlatformNotification::Event(PlatformEvent::ProcessWindowPickChanged(event)) => {
                 self.handle_window_pick_event(event, cx);
             }
-            PlatformNotification::Event(PlatformEvent::ForegroundChanged(_))
-                if self.active.is_some() =>
+            PlatformNotification::Event(PlatformEvent::ForegroundChanged(foreground))
+                if self.active.as_ref().is_some_and(|active| {
+                    foreground.window_handle == 0
+                        || active.captured.source_window_handle == 0
+                        || foreground.window_handle != active.captured.source_window_handle
+                }) =>
             {
                 self.dismiss_current("foreground_changed", cx);
             }
@@ -416,7 +490,7 @@ impl SelectionDotApplication {
         captured: SelectionCapturedEvent,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.enabled || !captured.is_valid() {
+        if !self.settings.enabled || self.is_temporarily_paused() || !captured.is_valid() {
             return;
         }
         self.generation = self.generation.wrapping_add(1).max(1);
@@ -473,8 +547,12 @@ impl SelectionDotApplication {
         }
         let correlation_id = captured.correlation_id;
         let monitor = MonitorWorkArea::from_snapshot(captured.cursor_monitor);
-        let (dot_logical, dot_device) =
-            compute_dot_placement(captured.anchor_x, captured.anchor_y, monitor);
+        let (dot_logical, dot_device) = compute_dot_placement(
+            captured.anchor_x,
+            captured.anchor_y,
+            self.settings.dot_size_px as f32,
+            monitor,
+        );
 
         let persistent_actions = self
             .settings
@@ -482,6 +560,12 @@ impl SelectionDotApplication {
             .iter()
             .filter(|a| a.enabled)
             .map(|a| a.kind)
+            .collect();
+        let custom_actions = self
+            .settings
+            .enabled_custom_actions()
+            .into_iter()
+            .cloned()
             .collect();
         let snapshot = ToolbarSnapshot {
             generation,
@@ -492,6 +576,7 @@ impl SelectionDotApplication {
             show_download_action: self.settings.show_download_action,
             show_inline_results: self.settings.show_inline_results,
             persistent_actions,
+            custom_actions,
             default_engine: self.settings.effective_default_engine().cloned(),
             enabled_engines: self
                 .settings
@@ -500,6 +585,8 @@ impl SelectionDotApplication {
                 .cloned()
                 .collect(),
             dot_auto_hide_seconds: self.settings.dot_auto_hide_seconds,
+            dot_size_px: self.settings.dot_size_px,
+            translation: TranslationPanelState::Idle,
         };
 
         info!(
@@ -526,6 +613,89 @@ impl SelectionDotApplication {
         self.present_active_surface(dot_device, cx);
     }
 
+    pub(crate) fn handle_dot_click(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        if active.generation != generation || !self.settings.enabled {
+            return;
+        }
+        match self.settings.dot_click_action {
+            SelectionDotClickAction::Expand => self.request_expand(generation, cx),
+            SelectionDotClickAction::SmartOpenOrExpand => {
+                if let Some(md_path) = active.snapshot.primary_markdown_path().map(str::to_owned) {
+                    self.execute_open_markdown(generation, md_path, cx);
+                } else if let Some(target) = active.snapshot.primary_smart_target().cloned() {
+                    self.execute_smart_target(generation, target, cx);
+                } else {
+                    self.request_expand(generation, cx);
+                }
+            }
+            SelectionDotClickAction::Search => self.execute_search(generation, None, cx),
+            SelectionDotClickAction::Translate => self.execute_translate(generation, cx),
+            SelectionDotClickAction::Copy => self.execute_copy_selection(generation, cx),
+        }
+    }
+
+    fn compute_active_toolbar_placement(
+        active: &ActiveSelectionSession,
+        direction_pref: nxtools_core::SelectionDotDirection,
+    ) -> crate::tools::selection_dot::placement::ToolbarPlacement {
+        let (buttons, pills, switcher, divider) = active.snapshot.measure_labels();
+        let (sub_height, min_sub_width) = match active.sub_list {
+            ExpandedSubList::None => (0.0, 0.0),
+            ExpandedSubList::SearchEngines => {
+                let rows = active.snapshot.enabled_engines.len().min(SUB_LIST_MAX_ROWS);
+                let h = if rows > 0 {
+                    rows as f32 * SUB_LIST_ROW_HEIGHT_DIP + SUB_LIST_EXTRA_PADDING_DIP
+                } else {
+                    0.0
+                };
+                (h, SUB_LIST_ENGINE_MIN_WIDTH_DIP)
+            }
+            ExpandedSubList::SmartTargets => {
+                let total = active.snapshot.intelligence.targets.len();
+                let rows = (total + usize::from(total > 1)).min(SUB_LIST_MAX_ROWS);
+                let h = if rows > 0 {
+                    rows as f32 * SUB_LIST_ROW_HEIGHT_DIP + SUB_LIST_EXTRA_PADDING_DIP
+                } else {
+                    0.0
+                };
+                (h, SUB_LIST_TARGET_MIN_WIDTH_DIP)
+            }
+            ExpandedSubList::Translation => {
+                let h = match &active.snapshot.translation {
+                    TranslationPanelState::Idle | TranslationPanelState::Loading => {
+                        estimate_translation_panel_height(None, false)
+                    }
+                    TranslationPanelState::Ready {
+                        translated_text, ..
+                    } => estimate_translation_panel_height(Some(translated_text), false),
+                    TranslationPanelState::Error(_) => {
+                        estimate_translation_panel_height(None, true)
+                    }
+                };
+                (h, SUB_LIST_TRANSLATION_MIN_WIDTH_DIP)
+            }
+        };
+        let (h_size, v_size) = estimate_toolbar_sizes_with_panel(
+            &buttons,
+            &pills,
+            switcher,
+            divider,
+            active.snapshot.button_style,
+            sub_height,
+            min_sub_width,
+        );
+        compute_toolbar_placement(
+            active.dot_logical,
+            direction_pref,
+            h_size,
+            v_size,
+            active.monitor,
+        )
+    }
+
     pub(crate) fn request_expand(&mut self, generation: u64, cx: &mut Context<Self>) {
         let Some(active) = self.active.as_mut() else {
             return;
@@ -533,19 +703,10 @@ impl SelectionDotApplication {
         if active.generation != generation || !self.settings.enabled {
             return;
         }
-        let (buttons, pills, switcher) = active.snapshot.measure_labels();
-        let (h_size, v_size) =
-            estimate_toolbar_sizes(&buttons, &pills, switcher, active.snapshot.button_style, 0);
-        let placed = compute_toolbar_placement(
-            active.dot_logical,
-            self.settings.direction,
-            h_size,
-            v_size,
-            active.monitor,
-        );
         active.stage = SurfaceStage::Expanded;
-        active.direction = placed.direction;
         active.sub_list = ExpandedSubList::None;
+        let placed = Self::compute_active_toolbar_placement(active, self.settings.direction);
+        active.direction = placed.direction;
         let correlation_id = active.correlation_id;
         info!(
             event = "tools.selection_dot.expanded",
@@ -569,28 +730,204 @@ impl SelectionDotApplication {
             return;
         }
         active.sub_list = sub_list;
-        let rows = match sub_list {
-            ExpandedSubList::None => 0,
-            ExpandedSubList::SearchEngines => active.snapshot.enabled_engines.len(),
-            ExpandedSubList::SmartTargets => active.snapshot.intelligence.targets.len(),
-        };
-        let (buttons, pills, switcher) = active.snapshot.measure_labels();
-        let (h_size, v_size) = estimate_toolbar_sizes(
-            &buttons,
-            &pills,
-            switcher,
-            active.snapshot.button_style,
-            rows,
-        );
-        let placed = compute_toolbar_placement(
-            active.dot_logical,
-            self.settings.direction,
-            h_size,
-            v_size,
-            active.monitor,
-        );
+        let placed = Self::compute_active_toolbar_placement(active, self.settings.direction);
         active.direction = placed.direction;
         self.present_active_surface(placed.device, cx);
+    }
+
+    pub(crate) fn execute_translate(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let (text, correlation_id, device) = {
+            let Some(active) = self.active.as_mut() else {
+                return;
+            };
+            if active.generation != generation || !self.settings.enabled {
+                return;
+            }
+            active.stage = SurfaceStage::Expanded;
+            active.sub_list = ExpandedSubList::Translation;
+            active.snapshot.translation = TranslationPanelState::Loading;
+            let placed = Self::compute_active_toolbar_placement(active, self.settings.direction);
+            active.direction = placed.direction;
+            (
+                active.snapshot.selected_text.clone(),
+                active.correlation_id,
+                placed.device,
+            )
+        };
+        self.present_active_surface(device, cx);
+
+        let engine = self.settings.translate_engine;
+        let target = self.settings.translate_target;
+        let route_result = self.network_policy.snapshot();
+        let bg = cx.background_executor().clone();
+        info!(
+            event = "tools.selection_dot.translate.started",
+            %correlation_id,
+            generation,
+            text_len = text.len()
+        );
+        cx.spawn(async move |owner, cx| {
+            let outcome = bg
+                .spawn(async move {
+                    let route = route_result
+                        .map_err(|_| "网络代理配置无效，无法发起翻译请求。".to_owned())?;
+                    translate::translate_text_blocking(&text, engine, target, route, correlation_id)
+                })
+                .await;
+            let _ = owner.update(cx, |app, cx| {
+                let device = {
+                    let Some(active) = app.active.as_mut() else {
+                        return;
+                    };
+                    if active.generation != generation {
+                        return;
+                    }
+                    active.snapshot.translation = match outcome {
+                        Ok(ok) => TranslationPanelState::Ready {
+                            translated_text: ok.translated_text,
+                            provider_label: ok.provider_label,
+                            direction_badge: ok.direction_badge,
+                        },
+                        Err(err) => TranslationPanelState::Error(err),
+                    };
+                    active.sub_list = ExpandedSubList::Translation;
+                    let placed =
+                        Self::compute_active_toolbar_placement(active, app.settings.direction);
+                    active.direction = placed.direction;
+                    placed.device
+                };
+                app.present_active_surface(device, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn execute_open_web_translate(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(active) = self.take_active_matching(generation) else {
+            return;
+        };
+        let url = translate::build_web_translate_url(
+            &active.snapshot.selected_text,
+            self.settings.translate_target,
+        );
+        let correlation_id = active.correlation_id;
+        let custom_browser_path = match &self.settings.browser_mode {
+            SelectionDotBrowserMode::SystemDefault => None,
+            SelectionDotBrowserMode::CustomExecutable { path } => Some(path.clone()),
+        };
+        self.hide_surface_after_action(cx);
+        self.dispatch_browser_open(url, custom_browser_path, correlation_id);
+    }
+
+    pub(crate) fn execute_custom_action(
+        &mut self,
+        generation: u64,
+        action_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.take_active_matching(generation) else {
+            return;
+        };
+        let action = self
+            .settings
+            .custom_actions
+            .iter()
+            .find(|a| a.enabled && a.id == action_id)
+            .cloned();
+        let Some(action) = action else {
+            self.hide_surface_after_action(cx);
+            return;
+        };
+        let url = action.build_url(active.snapshot.selected_text.trim());
+        let correlation_id = active.correlation_id;
+        let custom_browser_path = match &self.settings.browser_mode {
+            SelectionDotBrowserMode::SystemDefault => None,
+            SelectionDotBrowserMode::CustomExecutable { path } => Some(path.clone()),
+        };
+        self.hide_surface_after_action(cx);
+        self.dispatch_browser_open(url, custom_browser_path, correlation_id);
+        info!(
+            event = "tools.selection_dot.action_completed",
+            %correlation_id,
+            action = "custom_action"
+        );
+    }
+
+    pub(crate) fn execute_open_markdown(
+        &mut self,
+        generation: u64,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.take_active_matching(generation) else {
+            return;
+        };
+        let correlation_id = active.correlation_id;
+        let platform = Rc::clone(&self.platform);
+        let notifications = self.notifications.clone();
+        self.hide_surface_after_action(cx);
+        cx.defer(move |cx| {
+            let opened = crate::tools::markdown_reader::open_external(
+                PathBuf::from(&path),
+                correlation_id,
+                Some(platform),
+                cx,
+            );
+            if !opened {
+                notifications.update(cx, |n, cx| {
+                    n.show_error(
+                        format!("selection-dot-md-{correlation_id}"),
+                        "无法打开 Markdown 文件",
+                        "请确认文件存在且为有效的 .md / .markdown 文档。",
+                        cx,
+                    );
+                });
+            }
+            info!(
+                event = "tools.selection_dot.action_completed",
+                %correlation_id,
+                action = "markdown_open",
+                success = opened
+            );
+        });
+    }
+
+    pub(crate) fn execute_open_all_smart_targets(
+        &mut self,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.take_active_matching(generation) else {
+            return;
+        };
+        let correlation_id = active.correlation_id;
+        let custom_browser_path = match &self.settings.browser_mode {
+            SelectionDotBrowserMode::SystemDefault => None,
+            SelectionDotBrowserMode::CustomExecutable { path } => Some(path.clone()),
+        };
+        let targets: Vec<SmartTarget> = active
+            .snapshot
+            .intelligence
+            .targets
+            .into_iter()
+            .take(MAX_OPEN_ALL_TARGETS)
+            .collect();
+        self.hide_surface_after_action(cx);
+        let opened_count = targets.len();
+        for target in targets {
+            self.dispatch_smart_target_inner(
+                target,
+                custom_browser_path.clone(),
+                correlation_id,
+                cx,
+            );
+        }
+        info!(
+            event = "tools.selection_dot.action_completed",
+            %correlation_id,
+            action = "smart_open_all",
+            count = opened_count
+        );
     }
 
     pub(crate) fn dismiss_current(&mut self, reason: &'static str, cx: &mut Context<Self>) {
@@ -806,7 +1143,21 @@ impl SelectionDotApplication {
             SelectionDotBrowserMode::CustomExecutable { path } => Some(path.clone()),
         };
         self.hide_surface_after_action(cx);
+        self.dispatch_smart_target_inner(target, custom_browser_path, correlation_id, cx);
+        info!(
+            event = "tools.selection_dot.action_completed",
+            %correlation_id,
+            action = "smart_open"
+        );
+    }
 
+    fn dispatch_smart_target_inner(
+        &self,
+        target: SmartTarget,
+        custom_browser_path: Option<String>,
+        correlation_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
         match target.kind {
             SmartTargetKind::CloudDrive {
                 provider,
@@ -875,11 +1226,6 @@ impl SelectionDotApplication {
                 );
             }
         }
-        info!(
-            event = "tools.selection_dot.action_completed",
-            %correlation_id,
-            action = "smart_open"
-        );
     }
 
     fn dispatch_browser_open(
@@ -957,8 +1303,10 @@ impl SelectionDotApplication {
         }
         self.surface_opening = true;
         let owner = cx.entity().downgrade();
+        let platform = Rc::clone(&self.platform);
+        let initial_dot_size = self.settings.dot_size_px as f32;
         cx.defer(move |cx| {
-            let opened = open_passive_surface(owner.clone(), cx);
+            let opened = open_passive_surface(owner.clone(), platform, initial_dot_size, cx);
             let _ = owner.update(cx, |app, cx| {
                 app.surface_opening = false;
                 match opened {
@@ -1004,7 +1352,9 @@ impl SelectionDotApplication {
         cx.defer(move |cx| {
             view.update(cx, |view, cx| match stage {
                 SurfaceStage::Dot => view.show_dot(snapshot, window, cx),
-                SurfaceStage::Expanded => view.set_expanded(direction, sub_list, window, cx),
+                SurfaceStage::Expanded => {
+                    view.set_expanded(snapshot, direction, sub_list, window, cx)
+                }
                 SurfaceStage::Hidden => view.set_hidden(cx),
             });
             let _ = window.update(cx, |_, window, _| window.refresh());
@@ -1033,13 +1383,38 @@ impl SelectionDotApplication {
     fn sync_native_configuration(&self, _cx: &mut Context<Self>) {
         let dot_window_handle = self.surface.as_ref().map_or(0, |s| s.hwnd);
         let surface_active = self.active.is_some();
+        let effective_enabled = self.settings.enabled && !self.is_temporarily_paused();
+        let (summon_hotkey_modifiers, summon_hotkey_key, summon_hotkey_display) =
+            if let Some(hk) = &self.settings.summon_hotkey {
+                let mods = hk
+                    .modifiers
+                    .iter()
+                    .map(|m| {
+                        match m {
+                            ClipboardHotKeyModifier::Control => "control",
+                            ClipboardHotKeyModifier::Alt => "alt",
+                            ClipboardHotKeyModifier::Shift => "shift",
+                            ClipboardHotKeyModifier::Win => "win",
+                        }
+                        .to_owned()
+                    })
+                    .collect();
+                (mods, hk.key.clone(), hk.display.clone())
+            } else {
+                (Vec::new(), String::new(), String::new())
+            };
         let command = SelectionDotConfigureCommand {
-            enabled: self.settings.enabled,
+            enabled: effective_enabled,
             trigger_on_drag: self.settings.trigger_on_drag,
             trigger_on_double_click: self.settings.trigger_on_double_click,
+            trigger_modifier: self.settings.trigger_modifier.wire_value().into(),
             clipboard_fallback_enabled: self.settings.clipboard_fallback_enabled,
             suppress_in_fullscreen: self.settings.suppress_in_fullscreen,
+            process_filter_mode: self.settings.process_filter_mode.wire_value().into(),
             excluded_processes: self.settings.excluded_processes.clone(),
+            summon_hotkey_modifiers,
+            summon_hotkey_key,
+            summon_hotkey_display,
             dot_window_handle,
             surface_active,
         };
@@ -1080,15 +1455,21 @@ impl SelectionDotApplication {
 
 fn open_passive_surface(
     owner: WeakEntity<SelectionDotApplication>,
+    platform: Rc<PlatformBridge>,
+    initial_dot_size_dip: f32,
     cx: &mut gpui_kit::App,
 ) -> Result<PassiveSurface, ()> {
     let mut hwnd: i64 = 0;
     let mut view_slot: Option<Entity<SelectionDotView>> = None;
+    let initial_size = initial_dot_size_dip.clamp(
+        nxtools_core::SELECTION_DOT_MIN_SIZE_PX as f32,
+        nxtools_core::SELECTION_DOT_MAX_SIZE_PX as f32,
+    );
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(-32_000.0), px(-32_000.0)),
-                size(px(DOT_WINDOW_SIZE_DIP), px(DOT_WINDOW_SIZE_DIP)),
+                size(px(initial_size), px(initial_size)),
             ))),
             titlebar: None,
             kind: WindowKind::PopUp,
@@ -1114,28 +1495,29 @@ fn open_passive_surface(
             }
             let content = cx.new(|_| SelectionDotView::new(owner));
             view_slot = Some(content.clone());
-            let handle = window.window_handle();
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    if let Some(root) = window.root::<Root>().flatten() {
-                        root.update(cx, |root, cx| {
-                            root.style().background = Some(transparent_black().into());
-                            cx.notify();
-                        });
-                    }
-                });
-            });
-            cx.new(|cx| Root::new(content, window, cx).bg(transparent_black()))
+            cx.new(|cx| crate::ui::popup_surface::root(content, window, cx))
         },
     );
     match (opened, view_slot) {
-        (Ok(window), Some(view)) if hwnd != 0 => Ok(PassiveSurface {
-            window: window.into(),
-            view,
-            hwnd,
-            visible: false,
-            last_bounds: None,
-        }),
+        (Ok(window), Some(view)) if hwnd != 0 => {
+            let handle: AnyWindowHandle = window.into();
+            #[cfg(test)]
+            crate::ui::material::runtime::set_test_window_handle(handle, hwnd, cx);
+            crate::ui::material::runtime::watch(
+                handle,
+                platform,
+                hwnd,
+                nxtools_protocol::window_material::MaterialSurface::Transient,
+                cx,
+            );
+            Ok(PassiveSurface {
+                window: handle,
+                view,
+                hwnd,
+                visible: false,
+                last_bounds: None,
+            })
+        }
         (Ok(window), _) => {
             let _ = window.update(cx, |_, window, _| window.remove_window());
             Err(())

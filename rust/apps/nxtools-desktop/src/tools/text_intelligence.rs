@@ -75,10 +75,23 @@ pub(crate) struct SmartTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InlineResultKind {
-    Arithmetic { formatted: String },
-    Currency { formatted: String },
-    Color { rgba: [u8; 4], alternate: String },
-    Timestamp { formatted_local: String },
+    Arithmetic {
+        formatted: String,
+    },
+    Currency {
+        formatted: String,
+    },
+    Color {
+        rgba: [u8; 4],
+        alternate: String,
+    },
+    Timestamp {
+        formatted_local: String,
+    },
+    Decoded {
+        encoding: &'static str,
+        decoded: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,13 +99,13 @@ pub(crate) struct InlineResult {
     pub kind: InlineResultKind,
     pub pill_label: String,
     pub copy_value: String,
-    pub tooltip: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TextIntelligenceResult {
     pub targets: Vec<SmartTarget>,
     pub download_urls: Vec<String>,
+    pub markdown_paths: Vec<String>,
     pub inline_results: Vec<InlineResult>,
 }
 
@@ -158,6 +171,12 @@ pub(crate) fn analyze_text_with_path_probe(
         }
     }
 
+    fn push_markdown_path(result: &mut TextIntelligenceResult, path: &str) {
+        if is_markdown_file_path(path) && !result.markdown_paths.iter().any(|p| p == path) {
+            result.markdown_paths.push(path.to_owned());
+        }
+    }
+
     // 1. Cloud-drive share links + passcode extraction (highest priority, supersedes plain Web URL).
     let mut cloud_urls = HashSet::new();
     if toggles.cloud_drive
@@ -201,12 +220,15 @@ pub(crate) fn analyze_text_with_path_probe(
                 },
                 "打开文件夹",
             ),
-            _ => (
-                SmartTargetKind::LocalFile {
-                    path: decoded.clone(),
-                },
-                "定位文件",
-            ),
+            _ => {
+                push_markdown_path(&mut result, &decoded);
+                (
+                    SmartTargetKind::LocalFile {
+                        path: decoded.clone(),
+                    },
+                    "定位文件",
+                )
+            }
         };
         push_target(
             &mut result,
@@ -269,6 +291,7 @@ pub(crate) fn analyze_text_with_path_probe(
                     );
                 }
                 DetectedLinkKind::LocalFile if toggles.local_path => {
+                    push_markdown_path(&mut result, &item.copy_value);
                     push_target(
                         &mut result,
                         &mut seen_targets,
@@ -398,7 +421,6 @@ pub(crate) fn analyze_text_with_path_probe(
                 },
                 pill_label: format!("= {formatted}"),
                 copy_value: formatted.clone(),
-                tooltip: format!("点击复制计算结果：{formatted}"),
             });
         }
 
@@ -421,6 +443,13 @@ pub(crate) fn analyze_text_with_path_probe(
             && let Some(ts) = parse_unix_timestamp(trimmed)
         {
             result.inline_results.push(ts);
+        }
+
+        // 13b. Offline encoding auto-decode (URL percent / Unicode escape / readable Base64).
+        if toggles.encoding_decode
+            && let Some(decoded) = try_decode_encoded_text(trimmed)
+        {
+            result.inline_results.push(decoded);
         }
 
         // Opt-in 14: Courier tracking number.
@@ -489,6 +518,260 @@ fn probe_local_path(path: &str) -> Option<DetectedLinkKind> {
     } else {
         DetectedLinkKind::LocalFile
     })
+}
+
+fn is_markdown_file_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+fn format_decode_pill(encoding: &str, decoded: &str) -> String {
+    let compact: String = decoded
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = compact.trim();
+    let mut preview = String::new();
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if count >= 14 {
+            preview.push('…');
+            break;
+        }
+        preview.push(ch);
+        count += 1;
+    }
+    format!("{encoding}: {preview}")
+}
+
+fn is_readable_decoded_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut printable = 0usize;
+    for ch in trimmed.chars() {
+        if ch == '\0' || ch == '\u{FFFD}' {
+            return false;
+        }
+        total += 1;
+        if !ch.is_control() || matches!(ch, '\n' | '\r' | '\t') {
+            printable += 1;
+        }
+    }
+    total > 0 && printable * 100 >= total * 95
+}
+
+fn try_decode_encoded_text(input: &str) -> Option<InlineResult> {
+    if let Some(decoded) = try_decode_url_percent(input) {
+        return Some(InlineResult {
+            pill_label: format_decode_pill("URL", &decoded),
+            kind: InlineResultKind::Decoded {
+                encoding: "URL",
+                decoded: decoded.clone(),
+            },
+            copy_value: decoded,
+        });
+    }
+    if let Some(decoded) = try_decode_unicode_escapes(input) {
+        return Some(InlineResult {
+            pill_label: format_decode_pill("Unicode", &decoded),
+            kind: InlineResultKind::Decoded {
+                encoding: "Unicode",
+                decoded: decoded.clone(),
+            },
+            copy_value: decoded,
+        });
+    }
+    if let Some(decoded) = try_decode_base64(input) {
+        return Some(InlineResult {
+            pill_label: format_decode_pill("Base64", &decoded),
+            kind: InlineResultKind::Decoded {
+                encoding: "Base64",
+                decoded: decoded.clone(),
+            },
+            copy_value: decoded,
+        });
+    }
+    None
+}
+
+fn try_decode_url_percent(input: &str) -> Option<String> {
+    if !input.contains('%') || input.len() > 4096 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut decoded_sequences = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            decoded_sequences += 1;
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if decoded_sequences == 0 {
+        return None;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded == input || !is_readable_decoded_text(&decoded) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn try_decode_unicode_escapes(input: &str) -> Option<String> {
+    if (!input.contains("\\u") && !input.contains("\\U")) || input.len() > 4096 {
+        return None;
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut decoded_count = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == 'u' {
+            // \u{1F600} form
+            if i + 2 < chars.len() && chars[i + 2] == '{' {
+                if let Some(end_rel) = chars[i + 3..].iter().position(|&c| c == '}') {
+                    let hex_slice: String = chars[i + 3..i + 3 + end_rel].iter().collect();
+                    if (1..=6).contains(&hex_slice.len())
+                        && let Ok(cp) = u32::from_str_radix(&hex_slice, 16)
+                        && let Some(ch) = char::from_u32(cp)
+                    {
+                        out.push(ch);
+                        decoded_count += 1;
+                        i = i + 3 + end_rel + 1;
+                        continue;
+                    }
+                }
+            } else if i + 6 <= chars.len() {
+                let hex4: String = chars[i + 2..i + 6].iter().collect();
+                if let Ok(unit1) = u16::from_str_radix(&hex4, 16) {
+                    if (0xD800..=0xDBFF).contains(&unit1)
+                        && i + 12 <= chars.len()
+                        && chars[i + 6] == '\\'
+                        && chars[i + 7] == 'u'
+                    {
+                        let hex4_low: String = chars[i + 8..i + 12].iter().collect();
+                        if let Ok(unit2) = u16::from_str_radix(&hex4_low, 16)
+                            && (0xDC00..=0xDFFF).contains(&unit2)
+                        {
+                            let cp = 0x10000
+                                + (((unit1 as u32) - 0xD800) << 10)
+                                + ((unit2 as u32) - 0xDC00);
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                                decoded_count += 1;
+                                i += 12;
+                                continue;
+                            }
+                        }
+                    } else if let Some(ch) = char::from_u32(unit1 as u32) {
+                        out.push(ch);
+                        decoded_count += 1;
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if decoded_count == 0 || out == input || !is_readable_decoded_text(&out) {
+        return None;
+    }
+    Some(out)
+}
+
+fn try_decode_base64(input: &str) -> Option<String> {
+    use base64::Engine as _;
+    let len = input.len();
+    if !(8..=4096).contains(&len) || input.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    // Reject obvious URLs, paths, hex strings, or plain words/identifiers without padding/structure.
+    if input.contains("://") || input.contains('\\') || input.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let has_padding = input.ends_with('=');
+    let is_standard = input
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    let is_urlsafe = !is_standard
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='));
+    if !is_standard && !is_urlsafe {
+        return None;
+    }
+    let has_upper = input.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = input.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit_or_sym = input
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'-' | b'_'));
+    // Without '=' padding, require strong Base64 entropy (length % 4 == 0, >= 12 chars, mixed classes).
+    if !has_padding
+        && (len < 12 || !len.is_multiple_of(4) || !(has_upper && has_lower && has_digit_or_sym))
+    {
+        return None;
+    }
+    let bytes = if is_standard {
+        base64::engine::general_purpose::STANDARD
+            .decode(input)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(input))
+            .ok()?
+    } else {
+        base64::engine::general_purpose::URL_SAFE
+            .decode(input)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(input))
+            .ok()?
+    };
+    if bytes.len() < 3 {
+        return None;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded == input || !is_readable_decoded_text(&decoded) {
+        return None;
+    }
+    // Without '=' padding, also require decoded text to look meaningfully structured (space, CJK, or punctuation)
+    // so arbitrary CamelCase identifiers like "MyService1234" never falsely decode to gibberish.
+    if !has_padding
+        && !decoded.chars().any(|c| {
+            c.is_whitespace()
+                || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                || matches!(c, ':' | '/' | '{' | '[' | '=' | '@' | '.' | ',' | '!' | '?')
+        })
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn strip_scheme_and_query(url: &str) -> String {
@@ -1099,10 +1382,6 @@ fn evaluate_currency(text: &str, ctx: &CurrencyContext) -> Option<InlineResult> 
         },
         pill_label: format!("≈ {formatted}"),
         copy_value,
-        tooltip: format!(
-            "{} {} ≈ {formatted}（点击复制，参考汇率 {}）",
-            amount.value, amount.currency, rates.date
-        ),
     })
 }
 
@@ -1142,7 +1421,6 @@ fn parse_color(text: &str) -> Option<InlineResult> {
             },
             pill_label: alt.clone(),
             copy_value: alt.clone(),
-            tooltip: format!("颜色预览，点击复制 {alt}"),
         });
     }
 
@@ -1161,7 +1439,6 @@ fn parse_color(text: &str) -> Option<InlineResult> {
                 },
                 pill_label: hex.clone(),
                 copy_value: hex.clone(),
-                tooltip: format!("颜色预览，点击复制 {hex}"),
             });
         }
     }
@@ -1193,7 +1470,6 @@ fn parse_unix_timestamp(text: &str) -> Option<InlineResult> {
         },
         pill_label: formatted.clone(),
         copy_value: formatted.clone(),
-        tooltip: format!("Unix 时间戳转换（本地时间），点击复制 {formatted}"),
     })
 }
 
@@ -1537,5 +1813,60 @@ mod tests {
             no_fs_probe,
         );
         assert!(disabled_calc.targets.is_empty());
+    }
+
+    #[test]
+    fn offline_encoding_decoders_and_markdown_file_detection() {
+        let toggles = SmartRecognitionToggles::default();
+        let currency = CurrencyContext::default();
+
+        // URL percent decoding
+        let url_dec = analyze_text_with_path_probe(
+            "%E4%BD%A0%E5%A5%BD%E4%B8%96%E7%95%8C",
+            &toggles,
+            &currency,
+            no_fs_probe,
+        );
+        assert!(url_dec.inline_results.iter().any(|r| {
+            matches!(&r.kind, InlineResultKind::Decoded { encoding: "URL", decoded } if decoded == "你好世界")
+        }));
+
+        // Unicode escapes (including surrogate pair emoji)
+        let uni_dec = analyze_text_with_path_probe(
+            r"\u4f60\u597d\uD83D\uDE00",
+            &toggles,
+            &currency,
+            no_fs_probe,
+        );
+        assert!(uni_dec.inline_results.iter().any(|r| {
+            matches!(&r.kind, InlineResultKind::Decoded { encoding: "Unicode", decoded } if decoded == "你好😀")
+        }));
+
+        // Base64 padded & unpadded readable UTF-8
+        let b64_dec =
+            analyze_text_with_path_probe("SGVsbG8gTnhUb29scyE=", &toggles, &currency, no_fs_probe);
+        assert!(b64_dec.inline_results.iter().any(|r| {
+            matches!(&r.kind, InlineResultKind::Decoded { encoding: "Base64", decoded } if decoded == "Hello NxTools!")
+        }));
+
+        // False-positive guard: ordinary CamelCase word / hex must NOT decode as Base64
+        let plain_word =
+            analyze_text_with_path_probe("SelectionDotSettings", &toggles, &currency, no_fs_probe);
+        assert!(
+            plain_word
+                .inline_results
+                .iter()
+                .all(|r| !matches!(r.kind, InlineResultKind::Decoded { .. }))
+        );
+
+        // Local .md file populates markdown_paths alongside LocalFile target
+        let md_res = analyze_text_with_path_probe(r"D:\Docs\README.md", &toggles, &currency, |p| {
+            p.ends_with(".md").then_some(DetectedLinkKind::LocalFile)
+        });
+        assert_eq!(md_res.markdown_paths, vec![r"D:\Docs\README.md"]);
+        assert!(matches!(
+            md_res.targets.first().map(|t| &t.kind),
+            Some(SmartTargetKind::LocalFile { path }) if path == r"D:\Docs\README.md"
+        ));
     }
 }

@@ -18,7 +18,8 @@ internal sealed record PasteImageCommand(
     long TargetWindowHandle,
     long TargetFocusWindowHandle,
     bool IncludeFileDropFallback = true,
-    bool PasteAfterWrite = true);
+    bool PasteAfterWrite = true,
+    string? ImageFallbackTextPath = null);
 internal sealed record ClipboardNativeFormatData(
     uint FormatId,
     string FormatName,
@@ -30,7 +31,24 @@ internal sealed record PasteNativeFormatsCommand(
     bool PasteAfterWrite,
     long TargetWindowHandle,
     long TargetFocusWindowHandle,
-    string? ImagePathFallback = null);
+    string? ImagePathFallback = null,
+    string? ImageFallbackTextPath = null);
+internal sealed record ClipboardQueueHotKeySpec(
+    IReadOnlyList<string> Modifiers,
+    string Key,
+    string Display);
+internal sealed record ClipboardDoubleTapSpec(
+    string Key,
+    uint IntervalMs);
+internal sealed record ClipboardMiddleMouseSpec(
+    string? Modifier,
+    uint HoldThresholdMs);
+internal sealed record ClipboardAppRuleSpec(
+    string Process,
+    bool DisableCapture = false,
+    bool DisableHotkeys = false,
+    bool DisableEdgeHide = false,
+    bool ImagePasteAsPath = false);
 internal sealed record ConfigureClipboardCommand(
     IReadOnlyList<string> HotkeyModifiers,
     string HotkeyKey,
@@ -40,7 +58,19 @@ internal sealed record ConfigureClipboardCommand(
     ulong MaxImageBytes = 64UL * 1024 * 1024,
     ulong MaxImagePixels = 100_000_000,
     bool SuppressInFullscreen = true,
-    bool Enabled = true);
+    bool Enabled = true,
+    ClipboardQueueHotKeySpec? QueueCollectHotkey = null,
+    ClipboardQueueHotKeySpec? QueuePasteNextHotkey = null,
+    ClipboardQueueHotKeySpec? QueuePastePreviousHotkey = null,
+    string PasteKeyMode = "auto",
+    string ImagePasteFallbackMode = "auto",
+    bool CtrlVHotkeyConflict = false,
+    bool ShiftInsertHotkeyConflict = false,
+    ClipboardDoubleTapSpec? DoubleTap = null,
+    ClipboardMiddleMouseSpec? MiddleMouse = null,
+    ClipboardQueueHotKeySpec? QuickPasteHotkey = null,
+    IReadOnlyList<ClipboardAppRuleSpec>? AppRules = null,
+    bool GlobalNumberKeysEnabled = false);
 internal sealed record SetClipboardCapturePausedCommand(bool Paused);
 internal sealed record SetClipboardHotKeyRecordingCommand(bool Recording);
 internal sealed record ConfigureQuickLaunchCommand(
@@ -117,7 +147,7 @@ internal sealed record ActivateWindowCommand(long WindowHandle);
 internal sealed record QuerySwitchableWindowsCommand;
 internal sealed record SwitchToWindowCommand(long WindowHandle, bool RestoreMinimized = false);
 internal sealed record PickClipboardImageSavePathCommand(long SourceWindowHandle, uint SourceProcessId, string SuggestedFileName = "");
-internal sealed record BeginWindowResizeCommand(long WindowHandle);
+internal sealed record BeginWindowResizeCommand(long WindowHandle, string? Edge = null);
 internal sealed record BeginWindowMoveCommand(long WindowHandle);
 internal sealed record BeginFileDragCommand(string Path, long SourceWindowHandle, string[]? Paths = null, bool PreferMove = false);
 internal sealed record NativeContextMenuItem(uint Id, string Label, bool Enabled, bool Checked, bool Separator,
@@ -161,6 +191,8 @@ internal sealed record InvokeShellActionCommand(
 internal sealed record ExtractShellIconCommand(string Target, uint Size);
 internal sealed record PickClipboardArchivePathCommand(string Mode, string SuggestedFileName, long SourceWindowHandle, uint SourceProcessId);
 internal sealed record PickClipboardStorageDirectoryCommand(string CurrentDirectory, long SourceWindowHandle, uint SourceProcessId);
+internal sealed record PickDownloadLinksExportPathCommand(string SuggestedFileName, string CurrentDirectory, long SourceWindowHandle, uint SourceProcessId);
+internal sealed record PickDownloadLinksImportPathCommand(string CurrentDirectory, long SourceWindowHandle, uint SourceProcessId);
 internal sealed record PickDirectoryCommand(string CurrentDirectory, string Title, long SourceWindowHandle, uint SourceProcessId);
 internal sealed record PickProgramCommand(string CurrentPath, long SourceWindowHandle, uint SourceProcessId);
 internal sealed record PickMarkdownDocumentCommand(ulong SourceWindowHandle, uint SourceProcessId);
@@ -176,6 +208,7 @@ internal sealed record EnsureBrowserNativeMessagingCommand(
     bool Enabled,
     string ChromiumExtensionId,
     string FirefoxExtensionId);
+internal sealed record ResolveSystemProxyForUrlCommand(string TargetUrl);
 
 internal static class PlatformCommandParser
 {
@@ -632,6 +665,14 @@ public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envel
         ProtocolEnvelope envelope) =>
         ParsePicker<PickClipboardImageSavePathCommand>(envelope, "pick_clipboard_image_save_path");
 
+    public static PickDownloadLinksExportPathCommand ParsePickDownloadLinksExportPath(
+        ProtocolEnvelope envelope) =>
+        ParsePicker<PickDownloadLinksExportPathCommand>(envelope, "pick_download_links_export_path");
+
+    public static PickDownloadLinksImportPathCommand ParsePickDownloadLinksImportPath(
+        ProtocolEnvelope envelope) =>
+        ParsePicker<PickDownloadLinksImportPathCommand>(envelope, "pick_download_links_import_path");
+
     public static PickClipboardStorageDirectoryCommand ParsePickClipboardStorageDirectory(
         ProtocolEnvelope envelope) =>
         ParsePicker<PickClipboardStorageDirectoryCommand>(envelope, "pick_clipboard_storage_directory");
@@ -745,6 +786,26 @@ public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envel
         try { Windows.Archive.ArchiveIntegrationPlan.NormalizeIntent(parsed.ToIntent()); }
         catch (ArgumentException) { throw new InvalidDataException("Invalid archive association configuration."); }
         return parsed;
+    }
+
+    public static ResolveSystemProxyForUrlCommand ParseResolveSystemProxyForUrl(ProtocolEnvelope envelope)
+    {
+        try
+        {
+            if (GetCommandName(envelope) != "resolve_system_proxy_for_url" ||
+                !envelope.Payload.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+                data.EnumerateObject().Count() != 1 ||
+                !data.TryGetProperty("target_url", out var targetUrl) ||
+                targetUrl.ValueKind != JsonValueKind.String)
+            {
+                throw new InvalidDataException("Invalid resolve_system_proxy_for_url payload.");
+            }
+            return new ResolveSystemProxyForUrlCommand(targetUrl.GetString() ?? string.Empty);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new InvalidDataException("Invalid resolve_system_proxy_for_url payload.");
+        }
     }
 
     public static string GetCommandName(ProtocolEnvelope envelope)

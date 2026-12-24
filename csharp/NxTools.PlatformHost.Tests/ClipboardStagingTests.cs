@@ -35,25 +35,20 @@ internal static class ClipboardStagingTests
 
     public static Task PartialImageWrite()
     {
-        var root = Path.Combine(Environment.GetEnvironmentVariable("PI_SCRATCH_DIR") ?? Path.GetTempPath(),
-            "clipboard-staging-" + Guid.NewGuid().ToString("N"));
-        var staging = Path.Combine(root, "staging");
-        Directory.CreateDirectory(root);
-        try
+        using var fixture = new Fixture(content => content with
         {
-            var source = Path.Combine(root, "source.png");
-            using (var image = new System.Drawing.Bitmap(2, 2)) image.Save(source, System.Drawing.Imaging.ImageFormat.Png);
-            var result = ClipboardImagePromotion.TryPromote([source], null, staging,
-                (_, path, _) =>
-                {
-                    File.WriteAllBytes(path, [1, 2]);
-                    throw new IOException("fixture partial PNG");
-                });
-            Assert(result is null, "failed PNG must not be handed to the consumer");
-            Assert(!Directory.EnumerateFiles(staging).Any(), "partial PNG must be removed");
-            Assert(File.Exists(source), "borrowed source must remain");
-        }
-        finally { Directory.Delete(root, recursive: true); }
+            SaveImage = (_, path, _) =>
+            {
+                File.WriteAllBytes(path, [1, 2]);
+                throw new IOException("fixture partial PNG");
+            }
+        });
+        var failed = false;
+        try { fixture.Capture(); }
+        catch (IOException) { failed = true; }
+        Assert(failed, "partial PNG failure must reach the capture boundary");
+        Assert(!fixture.PayloadFiles().Any(), "partial PNG must be removed");
+        Assert(!fixture.Events.Reader.TryRead(out _), "failed PNG must not be handed to the consumer");
         return Task.CompletedTask;
     }
 

@@ -9,7 +9,8 @@ internal sealed record ElevatedInputConfiguration(
 internal sealed record ElevatedPasteInput(
     long TargetWindowHandle,
     long TargetFocusWindowHandle,
-    Guid CorrelationId);
+    Guid CorrelationId,
+    ClipboardPasteKey PasteKey = ClipboardPasteKey.CtrlV);
 
 internal sealed record ElevatedWindowActivation(long WindowHandle, Guid CorrelationId);
 

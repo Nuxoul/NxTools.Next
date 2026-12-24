@@ -1,7 +1,23 @@
 use super::{
     ArchiveEntry, ArchiveError, EntryId, EntryKind, OperationControl, ResourceLimits, Result,
 };
+use crate::{ArchiveCorruptSpan, ArchiveFormat};
 use std::{fs::File, mem::size_of};
+
+pub(super) enum ZipVerifyFailure {
+    Corrupt {
+        span: Option<ArchiveCorruptSpan>,
+        error: ArchiveError,
+    },
+    Error(ArchiveError),
+}
+impl ZipVerifyFailure {
+    pub(super) fn into_archive_error(self) -> ArchiveError {
+        match self {
+            Self::Corrupt { error, .. } | Self::Error(error) => error,
+        }
+    }
+}
 
 pub(crate) struct ValidatedRecord {
     pub id: EntryId,
@@ -29,19 +45,30 @@ impl<'a> ValidatedZip<'a> {
         retain_headers: bool,
     ) -> Result<Self> {
         let central = super::directory(file, limits)?;
+        Self::new_from_directory(file, &central, entries, limits, control, retain_headers)
+            .map_err(ZipVerifyFailure::into_archive_error)
+    }
+    pub(super) fn new_from_directory(
+        file: &'a mut File,
+        central: &super::Directory,
+        entries: &'a [ArchiveEntry],
+        limits: &ResourceLimits,
+        control: &OperationControl,
+        retain_headers: bool,
+    ) -> std::result::Result<Self, ZipVerifyFailure> {
         if central.count != entries.len() as u64 {
-            return Err(ArchiveError::SourceChanged);
+            return Err(ZipVerifyFailure::Error(ArchiveError::SourceChanged));
         }
         let record_bytes = (entries.len() as u64)
             .checked_mul(size_of::<ValidatedRecord>() as u64)
-            .ok_or(ArchiveError::ResourceLimit)?;
+            .ok_or(ZipVerifyFailure::Error(ArchiveError::ResourceLimit))?;
         let range_bytes = (entries.len() as u64)
             .checked_mul(size_of::<(u64, u64)>() as u64)
-            .ok_or(ArchiveError::ResourceLimit)?;
+            .ok_or(ZipVerifyFailure::Error(ArchiveError::ResourceLimit))?;
         let mut metadata_bytes = central
             .retained
             .checked_add(record_bytes)
-            .ok_or(ArchiveError::ResourceLimit)?;
+            .ok_or(ZipVerifyFailure::Error(ArchiveError::ResourceLimit))?;
         let mut working_bytes = record_bytes;
         if metadata_bytes
             .checked_add(range_bytes)
@@ -50,35 +77,114 @@ impl<'a> ValidatedZip<'a> {
                 .checked_add(range_bytes)
                 .is_none_or(|bytes| bytes > limits.max_working_bytes)
         {
-            return Err(ArchiveError::ResourceLimit);
+            return Err(ZipVerifyFailure::Error(ArchiveError::ResourceLimit));
         }
+        let next_entry_boundary = |start: u64| -> u64 {
+            entries
+                .iter()
+                .filter_map(|other| other.zip.as_ref().map(|z| z.header_offset))
+                .filter(|&offset| offset > start)
+                .min()
+                .unwrap_or(central.offset)
+                .min(central.offset)
+        };
+        let entry_corrupt_span =
+            |entry: &ArchiveEntry, end_excl: u64| -> Option<ArchiveCorruptSpan> {
+                let start_byte = entry.zip.as_ref()?.header_offset;
+                if central.file_len == 0 || start_byte >= central.file_len {
+                    return None;
+                }
+                let end_byte_inclusive = end_excl
+                    .saturating_sub(1)
+                    .min(central.file_len - 1)
+                    .max(start_byte);
+                Some(ArchiveCorruptSpan {
+                    format: ArchiveFormat::Zip,
+                    start_byte,
+                    end_byte_inclusive,
+                    entry_ordinal: Some(entry.id.ordinal),
+                })
+            };
         let mut records = Vec::with_capacity(entries.len());
         let mut extents = Vec::with_capacity(entries.len());
         for (ordinal, entry) in entries.iter().enumerate() {
-            control.checkpoint()?;
+            control.checkpoint().map_err(ZipVerifyFailure::Error)?;
             if entry.id.ordinal != ordinal as u64
                 || entries
                     .first()
                     .is_some_and(|first| first.id.session != entry.id.session)
             {
-                return Err(ArchiveError::SourceChanged);
+                return Err(ZipVerifyFailure::Error(ArchiveError::SourceChanged));
             }
             let credit = (limits.max_metadata_bytes - metadata_bytes - range_bytes)
                 .min(limits.max_working_bytes - working_bytes - range_bytes);
             let (data, header) =
-                super::local_record(file, entry, control, Some((credit, retain_headers)))?;
-            let location = entry.zip.as_ref().ok_or(ArchiveError::CorruptArchive)?;
-            let packed = entry.compressed_size.ok_or(ArchiveError::CorruptArchive)?;
-            let end = super::validate_descriptor(file, entry, data, control)?;
+                match super::local_record(file, entry, control, Some((credit, retain_headers))) {
+                    Ok(pair) => pair,
+                    Err(
+                        error @ (ArchiveError::CorruptArchive
+                        | ArchiveError::AuthenticationOrDataError),
+                    ) => {
+                        let start = entry.zip.as_ref().map_or(0, |z| z.header_offset);
+                        let end_excl = next_entry_boundary(start);
+                        return Err(ZipVerifyFailure::Corrupt {
+                            span: entry_corrupt_span(entry, end_excl),
+                            error,
+                        });
+                    }
+                    Err(error) => return Err(ZipVerifyFailure::Error(error)),
+                };
+            let location = entry.zip.as_ref().ok_or(ZipVerifyFailure::Corrupt {
+                span: None,
+                error: ArchiveError::CorruptArchive,
+            })?;
+            let packed = entry
+                .compressed_size
+                .ok_or_else(|| ZipVerifyFailure::Corrupt {
+                    span: entry_corrupt_span(entry, next_entry_boundary(location.header_offset)),
+                    error: ArchiveError::CorruptArchive,
+                })?;
+            let end = match super::validate_descriptor(file, entry, data, control) {
+                Ok(end) => end,
+                Err(
+                    error
+                    @ (ArchiveError::CorruptArchive | ArchiveError::AuthenticationOrDataError),
+                ) => {
+                    let descriptor_max = if location.flags & 8 != 0 {
+                        let size64 = location.zip64_sizes
+                            || entry.size.is_some_and(|size| size > u64::from(u32::MAX))
+                            || packed > u64::from(u32::MAX);
+                        if size64 { 24 } else { 16 }
+                    } else {
+                        0
+                    };
+                    let estimated_end = data
+                        .saturating_add(packed)
+                        .saturating_add(descriptor_max)
+                        .min(central.offset);
+                    let end_excl = estimated_end
+                        .min(next_entry_boundary(location.header_offset))
+                        .max(data.saturating_add(packed).min(central.offset));
+                    return Err(ZipVerifyFailure::Corrupt {
+                        span: entry_corrupt_span(entry, end_excl),
+                        error,
+                    });
+                }
+                Err(error) => return Err(ZipVerifyFailure::Error(error)),
+            };
             if end > central.offset || entry.kind == EntryKind::Directory && entry.size != Some(0) {
-                return Err(ArchiveError::CorruptArchive);
+                let end_excl = end.min(central.offset);
+                return Err(ZipVerifyFailure::Corrupt {
+                    span: entry_corrupt_span(entry, end_excl),
+                    error: ArchiveError::CorruptArchive,
+                });
             }
             metadata_bytes = metadata_bytes
                 .checked_add(header.len() as u64)
-                .ok_or(ArchiveError::ResourceLimit)?;
+                .ok_or(ZipVerifyFailure::Error(ArchiveError::ResourceLimit))?;
             working_bytes = working_bytes
                 .checked_add(header.capacity() as u64)
-                .ok_or(ArchiveError::ResourceLimit)?;
+                .ok_or(ZipVerifyFailure::Error(ArchiveError::ResourceLimit))?;
             extents.push((location.header_offset, end));
             records.push(ValidatedRecord {
                 id: entry.id,
@@ -92,9 +198,24 @@ impl<'a> ValidatedZip<'a> {
         let mut previous_end = 0;
         let mut contiguous = true;
         for (start, end) in extents {
-            control.checkpoint()?;
+            control.checkpoint().map_err(ZipVerifyFailure::Error)?;
             if start < previous_end {
-                return Err(ArchiveError::CorruptArchive);
+                let offending = entries
+                    .iter()
+                    .zip(records.iter())
+                    .rfind(|(entry, record)| {
+                        entry
+                            .zip
+                            .as_ref()
+                            .is_some_and(|location| location.header_offset == start)
+                            && record.end == end
+                    })
+                    .map(|(entry, _)| entry);
+                let span = offending.and_then(|entry| entry_corrupt_span(entry, end));
+                return Err(ZipVerifyFailure::Corrupt {
+                    span,
+                    error: ArchiveError::CorruptArchive,
+                });
             }
             contiguous &= start == previous_end;
             previous_end = end;

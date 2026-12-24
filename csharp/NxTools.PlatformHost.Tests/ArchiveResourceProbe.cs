@@ -3,8 +3,6 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using Microsoft.Win32.SafeHandles;
-using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Windows.Archive;
 using NxTools.PlatformHost.Windows.Extensions;
 
@@ -208,35 +206,16 @@ internal static class ArchiveResourceProbe
         internal void Dispatch() { origin = now(); SetupMs = origin - entered; }
         internal double OperationMs => now() - origin;
     }
-    // ZIP has no source-data checkpoint. This test-only stream is installed at the existing
-    // BeginFile diagnostic boundary, on the original output pump, before its first native write.
-    // No alternate output writer, codec, runtime, cancellation or publication path is introduced.
-    private sealed class DataBarrier : IPlatformLog, IDisposable
+    // tool-stop-small holds the original output pump immediately after its first native write.
+    private sealed class DataBarrier : IDisposable
     {
         internal readonly ManualResetEventSlim Reached = new(), Release = new();
-        internal Func<ArchiveOutputSession>? Session;
         internal long Bytes;
-        private bool installed;
-        public void Write(string level, string eventName, Guid? correlationId = null, IReadOnlyDictionary<string, object?>? fields = null)
+        internal void AfterWrite(int count)
         {
-            if (eventName != "archive.output.started" || installed) return;
-            var session = Session!();
-            var entries = (System.Collections.IDictionary)Field(session, "entries");
-            var entry = entries.Values.Cast<object>().Single();
-            var file = (SafeFileHandle)Field(entry, "File");
-            entry.GetType().GetField("Stream", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(entry, new BarrierStream(file, this));
-            installed = true;
-        }
-        private sealed class BarrierStream(SafeFileHandle handle, DataBarrier barrier) : FileStream(handle, FileAccess.ReadWrite, 65536, false)
-        {
-            private bool held;
-            public override void Write(ReadOnlySpan<byte> buffer)
-            {
-                base.Write(buffer); Flush();
-                if (held) return;
-                held = true; Interlocked.Exchange(ref barrier.Bytes, Length); barrier.Reached.Set();
-                if (!barrier.Release.Wait(10000)) throw new IOException("tool data barrier deadline");
-            }
+            if (Interlocked.CompareExchange(ref Bytes, count, 0) != 0) return;
+            Reached.Set();
+            if (!Release.Wait(10000)) throw new IOException("tool data barrier deadline");
         }
         public void Dispose() { Release.Set(); Reached.Dispose(); Release.Dispose(); }
     }
@@ -318,8 +297,8 @@ internal static class ArchiveResourceProbe
                     }
                     if (item.Kind == "exited") { terminal = item; terminalAt = clock.OperationMs; terminalReached.Set(); }
                 } catch (Exception failure) { Interlocked.CompareExchange(ref callbackFailure, failure, null); }
-            }, scenario == "tool-stop-small" ? barrier : null);
-            barrier.Session = () => ((ArchiveWorkerOutputBridge)Field(Run(runner, id), "Output")).CreationOutput;
+            });
+            if (scenario == "tool-stop-small") runner.OutputWriteCheckpointProbe = barrier.AfterWrite;
             runner.CleanupCheckpointProbe = () => {
                 cleanupAt = clock.OperationMs;
                 if (scenario == "cancel1gib-hold") { cleanupReached.Set(); releaseCleanup.Wait(10000); }
@@ -347,7 +326,8 @@ internal static class ArchiveResourceProbe
                 if (scenario == "tool-stop-small" && barrier.Reached.IsSet && partialBytes == 0) {
                     partialBytes = Interlocked.Read(ref barrier.Bytes);
                     heldSlot = runner.ActiveCount == 1; heldSource = !SourceWritable(path);
-                    Check(partialBytes is > 0 and < 262144 && heldSlot && heldSource, "small native data barrier");
+                    Check(partialBytes == 32768 && new FileInfo(Path.Combine(output, "synthetic.bin")).Length == partialBytes &&
+                        heldSlot && heldSource, "small native data barrier");
                     control.Barrier = new { partial_bytes = partialBytes, source_held = heldSource, slot_held = heldSlot };
                     control.Publish();
                 }

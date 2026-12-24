@@ -1,16 +1,28 @@
-use nxtools_core::{AppConfig, DownloadSettings, default_download_request_headers};
+use nxtools_core::{
+    AppConfig, DEFAULT_DOWNLOAD_USER_AGENT, DownloadSettings, LEGACY_DOWNLOAD_USER_AGENT,
+    default_download_request_headers,
+};
 
-const EXPECTED_HEADERS: &str =
-    "User-Agent: Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko";
+fn expected_headers() -> String {
+    format!("User-Agent: {DEFAULT_DOWNLOAD_USER_AGENT}")
+}
 
 #[test]
 fn b4_download_defaults_and_legacy_load_are_effective_and_read_only() {
-    assert_eq!(default_download_request_headers(), EXPECTED_HEADERS);
+    let expected = expected_headers();
+    let legacy = format!("User-Agent: {LEGACY_DOWNLOAD_USER_AGENT}");
+    assert_eq!(default_download_request_headers(), expected);
     assert_eq!(
         DownloadSettings::default().default_request_headers,
-        EXPECTED_HEADERS
+        expected
     );
-    for headers in [None, Some(""), Some(" \r\n\t "), Some("X-Custom: retained")] {
+    for headers in [
+        None,
+        Some(""),
+        Some(" \r\n\t "),
+        Some(legacy.as_str()),
+        Some("X-Custom: retained"),
+    ] {
         let directory = tempfile::tempdir().expect("owned configuration directory");
         let path = directory.path().join("config.json");
         let mut raw = serde_json::to_value(AppConfig::default()).expect("configuration");
@@ -28,9 +40,9 @@ fn b4_download_defaults_and_legacy_load_are_effective_and_read_only() {
         assert_eq!(
             loaded.download.default_request_headers,
             if headers == Some("X-Custom: retained") {
-                "X-Custom: retained"
+                "X-Custom: retained".to_owned()
             } else {
-                EXPECTED_HEADERS
+                expected.clone()
             }
         );
         assert_eq!(std::fs::read(&path).expect("load is read only"), before);
@@ -61,7 +73,7 @@ fn b4_download_merge_uses_open_baseline_and_original_locked_writer() {
     let merged = AppConfig::merge_download_settings(&path, &baseline, desired)
         .expect("original locked merge");
     let mut expected = concurrent;
-    expected.download.default_request_headers = EXPECTED_HEADERS.into();
+    expected.download.default_request_headers = expected_headers();
     expected.download.taskbar_progress_overlay.offset_x = 24;
     assert_eq!(merged.download, expected.download);
     assert_eq!(
