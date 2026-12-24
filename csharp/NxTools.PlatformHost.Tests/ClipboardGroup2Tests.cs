@@ -293,7 +293,8 @@ internal static class ClipboardGroup2Tests
             if (string.IsNullOrEmpty(fallbackResult.Data) || !fallbackResult.Data.Contains("\"delayed_unconsumed\"", StringComparison.Ordinal))
                 throw new InvalidOperationException($"Expected delayed_unconsumed marker, got: {fallbackResult.Data}");
 
-            // 5. Safety guard: foreground changed during probe window must NOT paste fallback into wrong window.
+            // 5. Safety guard: foreground changed during probe window must NOT paste fallback into wrong window,
+            //    and restores the original image to the clipboard so a manual paste still works after probe retirement.
             var fgChangedOps = new FakeImageFallbackPasteOperations
             {
                 ProbeContext = new("mystery-app.exe", 400, 0, "MysteryWnd", false),
@@ -307,8 +308,10 @@ internal static class ClipboardGroup2Tests
                 ClipboardImagePasteFallbackMode.Auto,
                 appRuleForceImagePath: false,
                 targetProcessName: "mystery-app.exe");
-            if (!fgResult.Success || fgChangedOps.PasteCount != 1 || fgChangedOps.WrittenPayloads.Count != 0 || fgResult.Data is not null)
-                throw new InvalidOperationException("Foreground change during probe must skip fallback paste.");
+            if (!fgResult.Success || fgChangedOps.PasteCount != 1 || fgResult.Data is not null ||
+                fgChangedOps.WrittenPayloads.SingleOrDefault() is not ImageClipboardPastePayload restoredImage ||
+                restoredImage.ImagePath != imagePath)
+                throw new InvalidOperationException("Foreground change during probe must skip fallback paste and restore the original image.");
 
             // 6. Safety guard: external clipboard modification during probe window must skip fallback.
             var seqChangedOps = new FakeImageFallbackPasteOperations
