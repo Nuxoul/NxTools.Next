@@ -18,8 +18,7 @@ pub fn init_file_logging(paths: &AppPaths, process_name: &str) -> Result<LogGuar
     );
     let appender = tracing_appender::rolling::daily(&paths.log_dir, format!("{process_name}.log"));
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     #[cfg(feature = "profiling-tracy")]
     {
         use tracing_subscriber::layer::SubscriberExt as _;

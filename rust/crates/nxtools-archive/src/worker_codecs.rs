@@ -391,9 +391,7 @@ fn open_sevenz_header<R: Read + Seek>(
 }
 
 fn sevenz_password(secret: Option<&str>) -> sevenz_rust2::Password {
-    secret
-        .map(sevenz_rust2::Password::from)
-        .unwrap_or_default()
+    secret.map(sevenz_rust2::Password::from).unwrap_or_default()
 }
 
 /// Unlock the listing. A plain listing says nothing about any password, so none is proven by it.
@@ -457,7 +455,11 @@ fn prove_sevenz_blocks(
     for block in 0..block_members.len() {
         control.checkpoint()?;
         let members = sevenz_block_span(archive, block_members, block, entries.len())?;
-        let Some(first) = members.clone().map(original).find(|ordinal| needed(*ordinal)) else {
+        let Some(first) = members
+            .clone()
+            .map(original)
+            .find(|ordinal| needed(*ordinal))
+        else {
             continue;
         };
         let member = entries.get(first).ok_or(ArchiveError::CorruptArchive)?;
@@ -487,13 +489,13 @@ fn prove_sevenz_blocks(
                 BlockFailure::Payload { verified: true, .. } => {
                     Refusal::Data(ArchiveError::AuthenticationOrDataError)
                 }
-                BlockFailure::Payload { error, .. } => Refusal::Password(
-                    match password.map(|password| keyring.proven(password)) {
+                BlockFailure::Payload { error, .. } => {
+                    Refusal::Password(match password.map(|password| keyring.proven(password)) {
                         // Typing the archive's working password again means damage, not a typo.
                         Some(Ok(true)) => ArchiveError::AuthenticationOrDataError,
                         _ => error,
-                    },
-                ),
+                    })
+                }
                 BlockFailure::Stop(error) => Refusal::Stop(error),
             })
         };
@@ -597,7 +599,10 @@ fn sevenz_block_span(
 
 enum BlockFailure {
     /// Decoder or CRC failure; `verified` tells whether an earlier member already matched.
-    Payload { error: ArchiveError, verified: bool },
+    Payload {
+        error: ArchiveError,
+        verified: bool,
+    },
     Stop(ArchiveError),
 }
 #[allow(clippy::too_many_arguments)]
@@ -1525,7 +1530,7 @@ fn run_rar<W: Write + Send>(
             }),
             None => Ok(vec![(None, None)]),
         };
-        let result: Result<()> = (|| {
+        let result: Result<()> = {
             files = 0;
             bytes = 0;
             let mut pending = Vec::new();
@@ -1573,7 +1578,7 @@ fn run_rar<W: Write + Send>(
                 native.abort_file(token);
             }
             result
-        })();
+        };
         native.extraction_summary(
             result.is_ok()
                 && entries

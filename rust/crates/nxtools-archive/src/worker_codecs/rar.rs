@@ -393,9 +393,9 @@ pub(super) fn prove(
         };
         return Ok((files, bytes));
     }
-    let declared = needed
-        .iter()
-        .fold(0u64, |total, entry| total.saturating_add(entry.size.unwrap_or(0)));
+    let declared = needed.iter().fold(0u64, |total, entry| {
+        total.saturating_add(entry.size.unwrap_or(0))
+    });
     if declared > limits.max_output_bytes {
         return Err(ArchiveError::ResourceLimit);
     }
@@ -438,7 +438,9 @@ pub(super) fn prove(
         }
         if let Err(error) = result {
             // An encrypted member may still open with another password; the next round asks for it.
-            if !open.get(verified.len()).is_some_and(|entry| entry.encrypted)
+            if !open
+                .get(verified.len())
+                .is_some_and(|entry| entry.encrypted)
                 || matches!(Refusal::member(error, authenticated), Refusal::Stop(_))
             {
                 return Err(error);
@@ -457,13 +459,15 @@ pub(super) fn prove(
     }
     Ok((files, bytes))
 }
+/// One extraction pass: the proof that opens it, and its members when it is not the whole archive.
+pub(super) type ProvenPass = (Option<Proof>, Option<HashSet<u64>>);
 /// Extraction passes with proven passwords: one per distinct password, or one over a solid chain.
 pub(super) fn passes(
     keyring: &Keyring,
     entries: &[ArchiveEntry],
     solid: bool,
     requested: impl Fn(&ArchiveEntry) -> bool,
-) -> Result<Vec<(Option<Proof>, Option<HashSet<u64>>)>> {
+) -> Result<Vec<ProvenPass>> {
     let proven = |entry: &ArchiveEntry| {
         keyring
             .proof(entry.id().ordinal)?
@@ -493,9 +497,9 @@ pub(super) fn passes(
             continue;
         }
         let proof = proven(entry)?;
-        let known = passes.iter_mut().find(|(known, _)| {
-            known.as_ref().and_then(Proof::password) == proof.password()
-        });
+        let known = passes
+            .iter_mut()
+            .find(|(known, _)| known.as_ref().and_then(Proof::password) == proof.password());
         match known {
             Some((_, members)) => {
                 members.insert(ordinal);

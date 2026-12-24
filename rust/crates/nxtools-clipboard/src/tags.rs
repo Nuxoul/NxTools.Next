@@ -351,8 +351,10 @@ impl ClipboardHistory {
              ORDER BY t.sort_order ASC, t.name COLLATE NOCASE ASC"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            item_ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let params_refs: Vec<&dyn rusqlite::ToSql> = item_ids
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
         let rows = statement.query_map(params_refs.as_slice(), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -385,8 +387,10 @@ impl ClipboardHistory {
             "SELECT id, note FROM clipboard_items WHERE id IN ({placeholders}) AND note != ''"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            item_ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let params_refs: Vec<&dyn rusqlite::ToSql> = item_ids
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
         let rows = statement.query_map(params_refs.as_slice(), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -546,7 +550,8 @@ mod tests {
 
     #[test]
     fn parse_search_query_splits_tag_note_and_free_text() {
-        let parsed = parse_clipboard_search_query(r#"tag:work tag:"前端 样式" note:发票 hello world"#);
+        let parsed =
+            parse_clipboard_search_query(r#"tag:work tag:"前端 样式" note:发票 hello world"#);
         assert_eq!(parsed.tag_names, vec!["work", "前端 样式"]);
         assert_eq!(parsed.note_query.as_deref(), Some("发票"));
         assert_eq!(parsed.text_query, "hello world");
@@ -583,12 +588,29 @@ mod tests {
             other => panic!("unexpected capture outcome: {other:?}"),
         };
 
-        let tag_work = history.create_tag("工作", "#3b82f6", 3_000).expect("tag work");
-        let tag_urgent = history.create_tag("紧急", "#ef4444", 3_001).expect("tag urgent");
-        assert!(history.toggle_item_tag(item_a.id, &tag_work.id, 3_010).expect("add tag"));
-        assert!(history.toggle_item_tag(item_a.id, &tag_urgent.id, 3_011).expect("add urgent"));
-        history.set_item_note(item_a.id, "报销发票 2026-12").expect("set note");
-        assert_eq!(history.item_note(item_a.id).expect("read note"), "报销发票 2026-12");
+        let tag_work = history
+            .create_tag("工作", "#3b82f6", 3_000)
+            .expect("tag work");
+        let tag_urgent = history
+            .create_tag("紧急", "#ef4444", 3_001)
+            .expect("tag urgent");
+        assert!(
+            history
+                .toggle_item_tag(item_a.id, &tag_work.id, 3_010)
+                .expect("add tag")
+        );
+        assert!(
+            history
+                .toggle_item_tag(item_a.id, &tag_urgent.id, 3_011)
+                .expect("add urgent")
+        );
+        history
+            .set_item_note(item_a.id, "报销发票 2026-12")
+            .expect("set note");
+        assert_eq!(
+            history.item_note(item_a.id).expect("read note"),
+            "报销发票 2026-12"
+        );
 
         // Filter by tag via ClipboardHistoryFilter
         let filter = ClipboardHistoryFilter {
@@ -648,7 +670,10 @@ mod tests {
             other => panic!("unexpected revive outcome: {other:?}"),
         };
         assert_eq!(revived.id, item_a.id);
-        assert_eq!(history.item_tags(item_a.id).expect("tags preserved").len(), 2);
+        assert_eq!(
+            history.item_tags(item_a.id).expect("tags preserved").len(),
+            2
+        );
         assert_eq!(
             history.item_note(item_a.id).expect("note preserved"),
             "报销发票 2026-12"
@@ -662,6 +687,9 @@ mod tests {
             1
         );
         assert!(history.delete_tag(&tag_urgent.id).expect("delete tag"));
-        assert_eq!(history.item_tags(item_a.id).expect("remaining tags").len(), 1);
+        assert_eq!(
+            history.item_tags(item_a.id).expect("remaining tags").len(),
+            1
+        );
     }
 }

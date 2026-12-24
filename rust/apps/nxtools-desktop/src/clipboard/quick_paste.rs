@@ -202,9 +202,7 @@ pub(crate) fn compute_quick_paste_frame(
     let max_x = (area_right - width).max(area_left);
     let max_y = (area_bottom - height).max(area_top);
 
-    let (x, y) = if keep_last_position
-        && let Some((lx, ly)) = last_origin
-    {
+    let (x, y) = if keep_last_position && let Some((lx, ly)) = last_origin {
         (lx.clamp(area_left, max_x), ly.clamp(area_top, max_y))
     } else {
         let gap_x = (QUICK_PASTE_CURSOR_GAP_X * scale).round() as i32;
@@ -785,15 +783,15 @@ impl ClipboardApplication {
                 window_handle: native,
                 enabled: true,
             }));
-        if let Err(error) = self
-            .platform
-            .send_command(PlatformCommand::SetWindowBounds(SetWindowBoundsCommand {
-                window_handle: native,
-                x: frame.x,
-                y: frame.y,
-                width: frame.width,
-                height: frame.height,
-            }))
+        if let Err(error) =
+            self.platform
+                .send_command(PlatformCommand::SetWindowBounds(SetWindowBoundsCommand {
+                    window_handle: native,
+                    x: frame.x,
+                    y: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                }))
         {
             warn!(
                 event = "clipboard.quick_paste.bounds_failed",
@@ -1155,13 +1153,15 @@ mod tests {
         ];
 
         // Normal center-left cursor -> placed strictly to the right of cursor.
-        let center = compute_quick_paste_frame(500, 400, 336.0, &items, 96, Some(monitor), None, false);
+        let center =
+            compute_quick_paste_frame(500, 400, 336.0, &items, 96, Some(monitor), None, false);
         assert!(center.x > 500, "expected popup right of cursor: {center:?}");
         assert!(center.x - 500 <= 16);
         assert!(center.y < 400 && center.y + center.height > 400);
 
         // Near right & bottom edges -> flips strictly left AND above cursor so pointer is never covered.
-        let corner = compute_quick_paste_frame(1880, 990, 336.0, &items, 96, Some(monitor), None, false);
+        let corner =
+            compute_quick_paste_frame(1880, 990, 336.0, &items, 96, Some(monitor), None, false);
         assert!(
             corner.x + corner.width < 1880,
             "near right edge must flip left of cursor: {corner:?}"
@@ -1342,7 +1342,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(pasted_path(&cmds), "Shift must paste the image path: {cmds:?}");
+        assert!(
+            pasted_path(&cmds),
+            "Shift must paste the image path: {cmds:?}"
+        );
         shutdown.shutdown().expect("stop worker");
     }
 }

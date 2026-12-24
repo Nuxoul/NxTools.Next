@@ -424,7 +424,10 @@ fn is_single_spreadsheet_cell(text: &str, formats: &[ClipboardNativeFormat]) -> 
         && xml.matches("<Worksheet").count() == 1
 }
 
-fn is_text_merge_eligible(formats: &[ClipboardNativeFormat], single_spreadsheet_cell: bool) -> bool {
+fn is_text_merge_eligible(
+    formats: &[ClipboardNativeFormat],
+    single_spreadsheet_cell: bool,
+) -> bool {
     for format in formats {
         if is_file_list_format(format) {
             return false;
@@ -502,7 +505,12 @@ mod tests {
 
         let text_plan = explain(
             TEXT_CANDIDATE_QUERY,
-            &[&"hello world", &"hello world\r\n", &"hello world", &"hello world\r\n"],
+            &[
+                &"hello world",
+                &"hello world\r\n",
+                &"hello world",
+                &"hello world\r\n",
+            ],
         );
         assert!(
             text_plan
@@ -511,7 +519,9 @@ mod tests {
             "text candidate lookup must use 128-char prefix index: {text_plan:?}"
         );
         assert!(
-            !text_plan.iter().any(|line| line.starts_with("SCAN clipboard_items")),
+            !text_plan
+                .iter()
+                .any(|line| line.starts_with("SCAN clipboard_items")),
             "text candidate lookup must not full-scan clipboard_items: {text_plan:?}"
         );
 
@@ -523,7 +533,10 @@ mod tests {
             "image candidate lookup must use image dedup index: {image_plan:?}"
         );
 
-        let files_plan = explain(FILES_CANDIDATE_QUERY, &[&"[\"C:/a.txt\"]", &"[\"C:/a.txt\"]"]);
+        let files_plan = explain(
+            FILES_CANDIDATE_QUERY,
+            &[&"[\"C:/a.txt\"]", &"[\"C:/a.txt\"]"],
+        );
         assert!(
             files_plan
                 .iter()
@@ -895,7 +908,9 @@ mod tests {
         let xml_99 = write_fmt_file(
             dir.path(),
             "excel99.xml",
-            &String::from_utf8_lossy(xml_1x1).replace("42", "99").into_bytes(),
+            &String::from_utf8_lossy(xml_1x1)
+                .replace("42", "99")
+                .into_bytes(),
         );
         let CaptureOutcome::Inserted(plain_99) = history
             .capture(TextCapture {
@@ -927,7 +942,10 @@ mod tests {
         };
         assert_eq!(excel_99.id, plain_99.id);
         assert_eq!(
-            history.native_formats(plain_99.id).expect("xml attached").len(),
+            history
+                .native_formats(plain_99.id)
+                .expect("xml attached")
+                .len(),
             1
         );
     }
@@ -985,7 +1003,10 @@ mod tests {
                 samples.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
             samples.sort_by(f64::total_cmp);
-            (samples[samples.len() / 2], samples[(samples.len() * 95) / 100])
+            (
+                samples[samples.len() / 2],
+                samples[(samples.len() * 95) / 100],
+            )
         }
 
         let (new_p50, new_p95) = measure(|i| {
@@ -1011,7 +1032,10 @@ mod tests {
         println!(
             "50k capture benchmark: new_text P50={new_p50:.2}ms P95={new_p95:.2}ms | plain_after_rich_merge P50={merge_p50:.2}ms P95={merge_p95:.2}ms"
         );
-        assert!(new_p50 < 100.0, "50k new capture P50 too slow: {new_p50:.2}ms");
+        assert!(
+            new_p50 < 100.0,
+            "50k new capture P50 too slow: {new_p50:.2}ms"
+        );
         assert!(
             merge_p50 < 100.0,
             "50k merge capture P50 too slow: {merge_p50:.2}ms"

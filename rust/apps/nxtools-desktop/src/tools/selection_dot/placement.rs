@@ -155,8 +155,8 @@ fn estimate_xs_text_width(text: &str) -> f32 {
         .sum()
 }
 
-/// Estimates tight horizontal and vertical toolbar logical sizes from rendered items.
-#[allow(clippy::too_many_arguments)]
+/// Toolbar sizes with the sub-panel height derived from a row count.
+#[cfg(test)]
 pub(crate) fn estimate_toolbar_sizes(
     button_labels: &[String],
     inline_pills: &[String],
@@ -187,6 +187,7 @@ pub(crate) fn estimate_toolbar_sizes(
     )
 }
 
+/// Estimates tight horizontal and vertical toolbar logical sizes from rendered items.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_toolbar_sizes_with_panel(
     button_labels: &[String],

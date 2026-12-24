@@ -3617,10 +3617,9 @@ fn command_for_action(
     let paste_after_write = action != ClipboardAction::CopyOnly;
     let image_profile = (entry.kind == ClipboardKind::Image)
         .then(|| clipboard_image_paste_profile(&target.process_name));
-    let image_fallback_text_path = (entry.kind == ClipboardKind::Image
-        && paste_after_write
-        && !entry.image_path.is_empty())
-    .then(|| entry.image_path.clone());
+    let image_fallback_text_path =
+        (entry.kind == ClipboardKind::Image && paste_after_write && !entry.image_path.is_empty())
+            .then(|| entry.image_path.clone());
     let native_formats = if entry.kind == ClipboardKind::Image {
         native_formats
             .into_iter()
@@ -6968,13 +6967,9 @@ mod asset_tests {
             }) if path == "C:/my shots/screen 1.png"
         ));
 
-        let copy_only_native = command_for_action(
-            &image,
-            &terminal,
-            ClipboardAction::CopyOnly,
-            vec![dib],
-        )
-        .expect("native copy only");
+        let copy_only_native =
+            command_for_action(&image, &terminal, ClipboardAction::CopyOnly, vec![dib])
+                .expect("native copy only");
         assert!(matches!(
             copy_only_native,
             PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
@@ -7044,7 +7039,10 @@ mod asset_tests {
     ) {
         cx.executor().allow_parking();
         assert_eq!(parse_image_fallback_result_marker(None), None);
-        assert_eq!(parse_image_fallback_result_marker(Some("C:/file.png")), None);
+        assert_eq!(
+            parse_image_fallback_result_marker(Some("C:/file.png")),
+            None
+        );
         let parsed = parse_image_fallback_result_marker(Some(
             r#"{"image_fallback_path":true,"reason":"delayed_unconsumed","process":"customapp.exe"}"#,
         ))

@@ -3403,6 +3403,7 @@ impl ClipboardPanel {
                         let app_apply = panel.application.clone();
                         let rule_name = report.rule_name;
                         window.open_dialog(cx, move |dialog, _, cx| {
+                            let dialog = dialog.bg(crate::theme::overlay_background(cx));
                             let spec_apply = spec.clone();
                             let eligible_ids = eligible_ids.clone();
                             let worker_apply = worker_apply.clone();
@@ -3410,7 +3411,6 @@ impl ClipboardPanel {
                             let app_apply = app_apply.clone();
                             let rule_name = rule_name.clone();
                             dialog
-                                .bg(crate::theme::overlay_background(cx))
                                 .title(format!("确认执行清理 · {rule_name}"))
                                 .child(div().text_sm().child(summary.clone()))
                                 .footer(
@@ -3551,12 +3551,12 @@ impl ClipboardPanel {
                         let panel_apply = cx.entity().downgrade();
                         let app_apply = panel.application.clone();
                         window.open_dialog(cx, move |dialog, _, cx| {
+                            let dialog = dialog.bg(crate::theme::overlay_background(cx));
                             let invalid_ids = invalid_ids.clone();
                             let worker_apply = worker_apply.clone();
                             let panel_apply = panel_apply.clone();
                             let app_apply = app_apply.clone();
                             dialog
-                                .bg(crate::theme::overlay_background(cx))
                                 .title("清理失效文件项")
                                 .child(div().text_sm().child(summary.clone()))
                                 .footer(

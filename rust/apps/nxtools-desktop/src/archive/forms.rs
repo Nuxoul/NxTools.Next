@@ -225,7 +225,12 @@ impl OperationForm {
     }
     pub(super) fn extract_with_strategy(
         settings: ArchiveSettings,
-        extract: (PathBuf, Option<DraftSelection>, Option<ArchiveDestination>, Option<PathBuf>),
+        extract: (
+            PathBuf,
+            Option<DraftSelection>,
+            Option<ArchiveDestination>,
+            Option<PathBuf>,
+        ),
         owner: WeakEntity<ArchiveApplication>,
         window: &mut Window,
         cx: &mut Context<Self>,

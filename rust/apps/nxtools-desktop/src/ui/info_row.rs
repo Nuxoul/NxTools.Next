@@ -113,6 +113,7 @@ impl InfoRowState {
         affected
     }
 
+    #[cfg(test)]
     pub(crate) fn progress_for(&self, id: i64, now: Instant) -> f32 {
         self.transitions
             .get(&id)

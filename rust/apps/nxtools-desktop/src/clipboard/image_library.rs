@@ -122,6 +122,7 @@ impl ImageLibraryService {
         Ok(group)
     }
 
+    #[cfg(test)]
     pub(crate) fn rename_group(
         &self,
         group: &ImageLibraryGroup,
@@ -167,6 +168,7 @@ impl ImageLibraryService {
         Ok(updated)
     }
 
+    #[cfg(test)]
     pub(crate) fn delete_group(&self, group: &ImageLibraryGroup) -> Result<(), String> {
         let mut groups = self.load_groups()?;
         groups.retain(|g| g.id != group.id);

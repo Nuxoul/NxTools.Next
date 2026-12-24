@@ -2894,14 +2894,12 @@ fn run_coordinator<W: Write>(
                 journal_schedule.record(&JournalMaintenance::NoChange, Instant::now());
             }
         }
-        let wait = if active_build.is_some()
-            || active_poll.is_some()
-            || !active_compactions.is_empty()
-        {
-            JOURNAL_POLL_MIN_DELAY
-        } else {
-            journal_schedule.remaining(Instant::now())
-        };
+        let wait =
+            if active_build.is_some() || active_poll.is_some() || !active_compactions.is_empty() {
+                JOURNAL_POLL_MIN_DELAY
+            } else {
+                journal_schedule.remaining(Instant::now())
+            };
         let event = match runtime.recv_timeout(wait) {
             Ok(event) => event,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,

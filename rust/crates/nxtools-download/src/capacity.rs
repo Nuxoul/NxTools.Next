@@ -88,8 +88,7 @@ pub(crate) struct StorageVolumeCapacity {
     pub(crate) available_bytes: u64,
 }
 
-pub(crate) type StorageVolumeLookup<'a> =
-    Box<dyn Fn(&Path) -> Option<StorageVolumeCapacity> + 'a>;
+pub(crate) type StorageVolumeLookup<'a> = Box<dyn Fn(&Path) -> Option<StorageVolumeCapacity> + 'a>;
 
 pub(crate) trait StorageCapacityProbe: Send + Sync {
     fn available_space(&self, path: &Path) -> Option<u64>;

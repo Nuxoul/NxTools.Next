@@ -494,8 +494,9 @@ fn merge_command(
                 staging_files,
             )
             .map_err(|_| FAILURE)?;
-            let text_path = write_merge_staging_file(command_id, "text", &text_bytes, staging_files)
-                .map_err(|_| FAILURE)?;
+            let text_path =
+                write_merge_staging_file(command_id, "text", &text_bytes, staging_files)
+                    .map_err(|_| FAILURE)?;
             let formats = vec![
                 ProtocolClipboardNativeFormat {
                     format_id: CF_HDROP,
@@ -540,8 +541,9 @@ fn merge_command(
             let html_path =
                 write_merge_staging_file(command_id, "html", &cf_html_bytes, staging_files)
                     .map_err(|_| FAILURE)?;
-            let text_path = write_merge_staging_file(command_id, "text", &text_bytes, staging_files)
-                .map_err(|_| FAILURE)?;
+            let text_path =
+                write_merge_staging_file(command_id, "text", &text_bytes, staging_files)
+                    .map_err(|_| FAILURE)?;
             let formats = vec![
                 ProtocolClipboardNativeFormat {
                     format_id: REGISTERED_HTML_FORMAT_HINT,
@@ -618,9 +620,9 @@ impl ClipboardApplication {
             }
             let prepared = cx
                 .background_executor()
-                .spawn(async move {
-                    prepare_merge(command_id, &hydrated, &target, paste_after_write)
-                })
+                .spawn(
+                    async move { prepare_merge(command_id, &hydrated, &target, paste_after_write) },
+                )
                 .await;
             let _ = application.update(cx, |app, cx| {
                 app.dispatch_prepared_merge(

@@ -540,14 +540,12 @@ fn format_decode_pill(encoding: &str, decoded: &str) -> String {
         .collect();
     let trimmed = compact.trim();
     let mut preview = String::new();
-    let mut count = 0usize;
-    for ch in trimmed.chars() {
+    for (count, ch) in trimmed.chars().enumerate() {
         if count >= 14 {
             preview.push('…');
             break;
         }
         preview.push(ch);
-        count += 1;
     }
     format!("{encoding}: {preview}")
 }
@@ -728,10 +726,11 @@ fn try_decode_base64(input: &str) -> Option<String> {
         .bytes()
         .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'-' | b'_'));
     // Without '=' padding, require strong Base64 entropy (length % 4 == 0, >= 12 chars, mixed classes).
-    if !has_padding
-        && (len < 12 || !len.is_multiple_of(4) || !(has_upper && has_lower && has_digit_or_sym))
-    {
-        return None;
+    if !has_padding {
+        let mixed_classes = has_upper && has_lower && has_digit_or_sym;
+        if len < 12 || !len.is_multiple_of(4) || !mixed_classes {
+            return None;
+        }
     }
     let bytes = if is_standard {
         base64::engine::general_purpose::STANDARD

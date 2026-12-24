@@ -399,7 +399,14 @@ fn parse_named_color(raw: &str) -> Option<ParsedColor> {
         return None;
     }
     let rgb = match raw.to_ascii_lowercase().as_str() {
-        "transparent" => return Some(ParsedColor { r: 0, g: 0, b: 0, a: 0 }),
+        "transparent" => {
+            return Some(ParsedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            });
+        }
         "black" => (0, 0, 0),
         "white" => (255, 255, 255),
         "red" => (255, 0, 0),
@@ -461,50 +468,105 @@ mod tests {
     fn parses_hex_rgb_hsl_hwb_oklch_named_and_triplets() {
         assert_eq!(
             parse_color_literal("#09f"),
-            Some(ParsedColor { r: 0, g: 153, b: 255, a: 255 })
+            Some(ParsedColor {
+                r: 0,
+                g: 153,
+                b: 255,
+                a: 255
+            })
         );
         assert_eq!(
             parse_color_literal("#10203080"),
-            Some(ParsedColor { r: 16, g: 32, b: 48, a: 128 })
+            Some(ParsedColor {
+                r: 16,
+                g: 32,
+                b: 48,
+                a: 128
+            })
         );
         assert_eq!(
             parse_color_literal("rgb(12, 34, 56)"),
-            Some(ParsedColor { r: 12, g: 34, b: 56, a: 255 })
+            Some(ParsedColor {
+                r: 12,
+                g: 34,
+                b: 56,
+                a: 255
+            })
         );
         assert_eq!(
             parse_color_literal("rgb(12 34 56 / 50%)"),
-            Some(ParsedColor { r: 12, g: 34, b: 56, a: 128 })
+            Some(ParsedColor {
+                r: 12,
+                g: 34,
+                b: 56,
+                a: 128
+            })
         );
         assert_eq!(
             parse_color_literal("hsl(120, 100%, 50%)"),
-            Some(ParsedColor { r: 0, g: 255, b: 0, a: 255 })
+            Some(ParsedColor {
+                r: 0,
+                g: 255,
+                b: 0,
+                a: 255
+            })
         );
         assert_eq!(
             parse_color_literal("hsl(240 100 50 / 0.5)"),
-            Some(ParsedColor { r: 0, g: 0, b: 255, a: 128 })
+            Some(ParsedColor {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 128
+            })
         );
         assert_eq!(
             parse_color_literal("hwb(0 0% 0%)"),
-            Some(ParsedColor { r: 255, g: 0, b: 0, a: 255 })
+            Some(ParsedColor {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            })
         );
         let oklch = parse_color_literal("oklch(0.65 0.15 240)").expect("oklch color");
         assert_eq!(oklch.a, 255);
         assert!(oklch.b > oklch.r);
         assert_eq!(
             parse_color_literal("RebeccaPurple"),
-            Some(ParsedColor { r: 102, g: 51, b: 153, a: 255 })
+            Some(ParsedColor {
+                r: 102,
+                g: 51,
+                b: 153,
+                a: 255
+            })
         );
         assert_eq!(
             parse_color_literal("transparent"),
-            Some(ParsedColor { r: 0, g: 0, b: 0, a: 0 })
+            Some(ParsedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0
+            })
         );
         assert_eq!(
             parse_color_literal("255, 128, 0"),
-            Some(ParsedColor { r: 255, g: 128, b: 0, a: 255 })
+            Some(ParsedColor {
+                r: 255,
+                g: 128,
+                b: 0,
+                a: 255
+            })
         );
         assert_eq!(
             parse_color_literal("10 20 30"),
-            Some(ParsedColor { r: 10, g: 20, b: 30, a: 255 })
+            Some(ParsedColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 255
+            })
         );
     }
 

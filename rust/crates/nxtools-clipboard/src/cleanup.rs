@@ -110,16 +110,40 @@ struct CandidateRow {
 }
 
 enum CompiledCondition {
-    Kind { is: bool, expected: String },
-    Time { before: bool, cutoff_unix_ms: i64 },
-    TextContains { negate: bool, needle_lower: String },
+    Kind {
+        is: bool,
+        expected: String,
+    },
+    Time {
+        before: bool,
+        cutoff_unix_ms: i64,
+    },
+    TextContains {
+        negate: bool,
+        needle_lower: String,
+    },
     TextRegex(regex::Regex),
-    NoteContains { negate: bool, needle_lower: String },
+    NoteContains {
+        negate: bool,
+        needle_lower: String,
+    },
     NoteRegex(regex::Regex),
-    SourceExact { negate: bool, stem_lower: String },
-    SourceContains { negate: bool, needle_lower: String },
-    Pastes { op: CleanupRuleOp, threshold: u64 },
-    Tag { negate: bool, resolved_tag_ids: HashSet<String> },
+    SourceExact {
+        negate: bool,
+        stem_lower: String,
+    },
+    SourceContains {
+        negate: bool,
+        needle_lower: String,
+    },
+    Pastes {
+        op: CleanupRuleOp,
+        threshold: u64,
+    },
+    Tag {
+        negate: bool,
+        resolved_tag_ids: HashSet<String>,
+    },
 }
 
 impl CompiledCondition {
@@ -255,9 +279,13 @@ fn compile_conditions(
                 });
             }
             CleanupRuleField::Time => {
-                let amount = value.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                    ClipboardHistoryError::InvalidCleanupRule("时间条件数值必须为正整数".into())
-                })?;
+                let amount = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        ClipboardHistoryError::InvalidCleanupRule("时间条件数值必须为正整数".into())
+                    })?;
                 let unit = cond.unit.unwrap_or(CleanupRuleTimeUnit::Days);
                 let span_ms = (amount as i64).saturating_mul(unit.millis());
                 let cutoff_unix_ms = now_unix_ms.saturating_sub(span_ms);
@@ -362,10 +390,12 @@ fn compile_conditions(
                         negate: false,
                         needle_lower: value.to_lowercase(),
                     }),
-                    CleanupRuleOp::NotContains => compiled.push(CompiledCondition::SourceContains {
-                        negate: true,
-                        needle_lower: value.to_lowercase(),
-                    }),
+                    CleanupRuleOp::NotContains => {
+                        compiled.push(CompiledCondition::SourceContains {
+                            negate: true,
+                            needle_lower: value.to_lowercase(),
+                        })
+                    }
                     _ => {
                         return Err(ClipboardHistoryError::InvalidCleanupRule(
                             "来源应用条件仅支持「等于 / 不等于 / 包含 / 不包含」".into(),
@@ -439,7 +469,9 @@ fn evaluate_cleanup_rule(
     let mut tags_by_item: HashMap<i64, HashSet<String>> = HashMap::new();
     {
         let mut stmt = connection.prepare("SELECT item_id, tag_id FROM clipboard_item_tags")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
         for row in rows {
             let (item_id, tag_id) = row?;
             tags_by_item.entry(item_id).or_default().insert(tag_id);
@@ -791,7 +823,9 @@ mod tests {
         assert_eq!(preview.protected_noted, 1);
 
         // Pinning old_plain AFTER preview must prevent deletion on apply.
-        history.set_pinned(old_plain.id, true).expect("pin after preview");
+        history
+            .set_pinned(old_plain.id, true)
+            .expect("pin after preview");
         let skipped = history
             .apply_cleanup_rule(&rule, &preview.eligible_ids, now)
             .expect("apply");
@@ -858,7 +892,12 @@ mod tests {
         };
         let CaptureOutcome::Inserted(invalid_fav) = history
             .capture_files(FilesCapture {
-                paths: vec![dir.path().join("gone-fav.txt").to_string_lossy().into_owned()],
+                paths: vec![
+                    dir.path()
+                        .join("gone-fav.txt")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
                 native_formats: vec![],
                 source: test_source("explorer.exe"),
                 captured_at_unix_ms: 3000,

@@ -255,9 +255,9 @@ impl DownloadApplication {
         let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let resolved = background
-                .spawn(async move {
-                    resolve_task_artifact(&engine, cached_detail, task_id, action)
-                })
+                .spawn(
+                    async move { resolve_task_artifact(&engine, cached_detail, task_id, action) },
+                )
                 .await;
             let _ = this.update(cx, |application, cx| {
                 application.finish_artifact_resolution(pending, resolved, cx);

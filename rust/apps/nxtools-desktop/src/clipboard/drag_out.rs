@@ -14,16 +14,16 @@ fn drag_content(item: ClipboardItem) -> Option<ClipboardDragContent> {
         ClipboardKind::Text => {
             (!item.text.is_empty()).then_some(ClipboardDragContent::Text { text: item.text })
         }
-        ClipboardKind::Image => (!item.image_path.is_empty()).then_some(
-            ClipboardDragContent::Image {
+        ClipboardKind::Image => {
+            (!item.image_path.is_empty()).then_some(ClipboardDragContent::Image {
                 path: item.image_path,
-            },
-        ),
-        ClipboardKind::Files => (!item.file_paths.is_empty()).then_some(
-            ClipboardDragContent::Files {
+            })
+        }
+        ClipboardKind::Files => {
+            (!item.file_paths.is_empty()).then_some(ClipboardDragContent::Files {
                 paths: item.file_paths,
-            },
-        ),
+            })
+        }
     }
 }
 
@@ -51,12 +51,14 @@ impl ClipboardApplication {
                     app.notify_drag_out_failed(cx);
                     return;
                 };
-                match app.platform.send_command(PlatformCommand::BeginClipboardDrag(
-                    BeginClipboardDragCommand {
-                        source_window_handle,
-                        content,
-                    },
-                )) {
+                match app
+                    .platform
+                    .send_command(PlatformCommand::BeginClipboardDrag(
+                        BeginClipboardDragCommand {
+                            source_window_handle,
+                            content,
+                        },
+                    )) {
                     Ok(correlation_id) => {
                         info!(
                             event = "clipboard.drag_out.requested",

@@ -113,11 +113,7 @@ pub fn split_words(input: &str, granularity: SplitGranularity) -> Vec<WordSplitT
                     break;
                 }
                 if mat.start() > cursor {
-                    push_segmented_gap(
-                        &input[cursor..mat.start()],
-                        word_segmenter,
-                        &mut tokens,
-                    );
+                    push_segmented_gap(&input[cursor..mat.start()], word_segmenter, &mut tokens);
                 }
                 if tokens.len() >= MAX_WORD_SPLIT_TOKENS {
                     break;
@@ -187,11 +183,16 @@ fn push_segmented_gap(
 }
 
 fn classify_piece(piece: &str) -> TokenKind {
-    if piece.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    if piece
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
         && piece.chars().any(|c| c.is_ascii_digit())
     {
         TokenKind::Number
-    } else if piece.chars().all(|c| c.is_ascii_punctuation() || is_cjk_punctuation(c)) {
+    } else if piece
+        .chars()
+        .all(|c| c.is_ascii_punctuation() || is_cjk_punctuation(c))
+    {
         TokenKind::Punctuation
     } else {
         TokenKind::Word

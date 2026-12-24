@@ -8,8 +8,7 @@ use super::{
     ClipboardKind, ClipboardNativeFormat, ClipboardPageCursor, ClipboardSearchScope,
     ClipboardSummaryPage, SEARCH_SNIPPET_MAX_HIGHLIGHTS, SearchSnippet, SearchSnippetSource,
     find_highlight_ranges, map_item, map_native_format,
-    search_snippet::extract_search_snippet_text,
-    tags::parse_clipboard_search_query,
+    search_snippet::extract_search_snippet_text, tags::parse_clipboard_search_query,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,8 +116,11 @@ fn map_summary(
         } else {
             text_query
         };
-        let highlight_ranges =
-            find_highlight_ranges(&snippet, effective_note_query, SEARCH_SNIPPET_MAX_HIGHLIGHTS);
+        let highlight_ranges = find_highlight_ranges(
+            &snippet,
+            effective_note_query,
+            SEARCH_SNIPPET_MAX_HIGHLIGHTS,
+        );
         Some(SearchSnippet {
             snippet,
             highlight_ranges,
@@ -1722,6 +1724,10 @@ mod summary_seam_tests {
 
         // Cross-partition reorder (pinned vs unpinned) is rejected.
         history.set_pinned(plain.id, true).expect("pin plain");
-        assert!(!history.reorder_item(plain.id, fav.id).expect("reject cross partition"));
+        assert!(
+            !history
+                .reorder_item(plain.id, fav.id)
+                .expect("reject cross partition")
+        );
     }
 }

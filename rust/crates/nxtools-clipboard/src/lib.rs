@@ -641,7 +641,11 @@ impl ClipboardHistory {
         )?;
         ensure_column(&connection, "note", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&connection, "original_text", "TEXT")?;
-        ensure_column(&connection, "has_edited_overlay", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &connection,
+            "has_edited_overlay",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(&connection, "content_type", "TEXT NOT NULL DEFAULT 'text'")?;
         ensure_column(&connection, "image_path", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&connection, "image_width", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1535,11 +1539,8 @@ impl ClipboardHistory {
             return Ok(None);
         };
         let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
-        if std::io::Read::read_to_end(
-            &mut std::io::Read::take(file, max_bytes as u64),
-            &mut bytes,
-        )
-        .is_err()
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, max_bytes as u64), &mut bytes)
+            .is_err()
         {
             return Ok(None);
         }
@@ -4845,7 +4846,12 @@ mod tests {
             .expect("first edit");
         assert_eq!(edited1.text, "First Edit");
         assert!(history.has_edited_overlay(item.id).expect("overlay true"));
-        assert!(history.native_formats(item.id).expect("active formats").is_empty());
+        assert!(
+            history
+                .native_formats(item.id)
+                .expect("active formats")
+                .is_empty()
+        );
         assert_eq!(
             history
                 .stored_native_formats(item.id)
@@ -4880,8 +4886,18 @@ mod tests {
             .restore_original_text(item.id)
             .expect("restore original");
         assert_eq!(restored.text, "Original Rich Text");
-        assert!(!history.has_edited_overlay(item.id).expect("overlay cleared"));
-        assert_eq!(history.native_formats(item.id).expect("restored formats").len(), 2);
+        assert!(
+            !history
+                .has_edited_overlay(item.id)
+                .expect("overlay cleared")
+        );
+        assert_eq!(
+            history
+                .native_formats(item.id)
+                .expect("restored formats")
+                .len(),
+            2
+        );
         assert!(history.restore_original_text(item.id).is_err());
     }
 }

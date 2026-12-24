@@ -808,8 +808,8 @@ pub(crate) fn schedule_gallery_thumbnails<T: 'static>(
                             derived
                                 .into_iter()
                                 .map(|(path, thumbnail)| {
-                                    let image = thumbnail
-                                        .and_then(|file| decode_thumbnail(&file, side));
+                                    let image =
+                                        thumbnail.and_then(|file| decode_thumbnail(&file, side));
                                     (path, image)
                                 })
                                 .collect()

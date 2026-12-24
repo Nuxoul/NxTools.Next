@@ -295,6 +295,7 @@ impl SequentialPasteQueue {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub(crate) fn peek_next(&self) -> Option<&ClipboardItem> {
         self.target_entry(QueueStepDirection::Next)
             .map(|(_, entry)| &entry.item)

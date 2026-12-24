@@ -499,8 +499,14 @@ pub(crate) fn test(
         } else if let Some(keyring) = context.keyring.filter(|_| entry.encrypted) {
             prove(&mut records, entry, limits, control, keyring, total)?;
         } else {
-            let bytes =
-                records.stream(ordinal, limits, control, context.password, total, |_| Ok(()))?;
+            let bytes = records.stream(
+                ordinal,
+                limits,
+                control,
+                context.password,
+                total,
+                |_| Ok(()),
+            )?;
             if let Some(keyring) = context.keyring {
                 keyring.record_plain(ordinal, bytes)?;
             }

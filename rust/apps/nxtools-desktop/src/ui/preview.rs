@@ -335,7 +335,9 @@ impl Render for ClipboardPreview {
                                 )
                             }),
                     )
-                    .when(image_missing, |viewport| viewport.child("原图片文件已不存在"))
+                    .when(image_missing, |viewport| {
+                        viewport.child("原图片文件已不存在")
+                    })
                     .into_any_element()
             }
             ClipboardKind::Files => {

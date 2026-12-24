@@ -787,6 +787,7 @@ impl ClipboardCaptureWorkerHandle {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn update_text_async(
         &self,
         item_id: i64,
@@ -1185,6 +1186,7 @@ impl ClipboardCaptureWorkerHandle {
         self.async_request_inner(None, operation).await
     }
 
+    #[cfg(test)]
     async fn async_state_request<T, F>(&self, operation: F) -> Result<T, ClipboardHistoryError>
     where
         T: Send + 'static,

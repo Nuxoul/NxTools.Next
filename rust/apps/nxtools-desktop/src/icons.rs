@@ -56,6 +56,7 @@ macro_rules! app_icons {
         }
 
         impl MaterialIcon {
+            #[cfg(test)]
             pub(crate) const ALL: &'static [Self] = &[
                 $( Self::$variant, )+
             ];

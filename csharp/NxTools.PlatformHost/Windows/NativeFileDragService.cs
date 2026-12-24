@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using NxTools.PlatformHost.Protocol;
 using ComDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
 
 namespace NxTools.PlatformHost.Windows;

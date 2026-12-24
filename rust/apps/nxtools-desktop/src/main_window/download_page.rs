@@ -1456,11 +1456,8 @@ impl MainWindow {
         let counts = download_filter_counts(tasks.iter().map(|task| task.task.status()));
         let visible_tasks = {
             #[cfg(feature = "profiling-tracy")]
-            let _span = tracing::info_span!(
-                "gpui.downloads.filter_and_sort",
-                total = total_count
-            )
-            .entered();
+            let _span = tracing::info_span!("gpui.downloads.filter_and_sort", total = total_count)
+                .entered();
             download_tasks_for_view(
                 &tasks,
                 self.download_filter,

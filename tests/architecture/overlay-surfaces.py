@@ -34,6 +34,7 @@ OWNERS = {
     "tools/markdown_reader/edit.rs": (2, 0),
     "tools/markdown_reader/media/zoom.rs": (1, 0),
     "tools/mouse_gestures/management/dialog.rs": (1, 0),
+    "ui/mod.rs": (2, 0),
 }
 CALL = re.compile(r"(?<!self)\.open_(dialog|sheet)\s*\(")
 CLOSURE = re.compile(
@@ -76,7 +77,7 @@ class OverlaySurfaces(unittest.TestCase):
             actual[relative] = (calls.count('dialog'), calls.count('sheet'))
             self.assertTrue(covered(text), f"{relative}: set the outer Styled background at every closure entry")
         self.assertEqual(actual, OWNERS, "production overlay ownership changed; review the inventory")
-        self.assertEqual(tuple(map(sum, zip(*actual.values()))), (37, 1))
+        self.assertEqual(tuple(map(sum, zip(*actual.values()))), (39, 1))
 
     def test_released_components_refine_actual_outer_background(self):
         for component, path in [

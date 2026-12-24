@@ -226,7 +226,10 @@ mod tests {
         assert!(!result.snippet.starts_with('…'));
         assert!(result.snippet.ends_with('…'));
         assert_eq!(result.snippet.chars().count(), SEARCH_SNIPPET_MAX_CHARS);
-        assert_eq!(&result.snippet[result.highlight_ranges[0].clone()], "命中词");
+        assert_eq!(
+            &result.snippet[result.highlight_ranges[0].clone()],
+            "命中词"
+        );
     }
 
     #[test]
@@ -248,6 +251,8 @@ mod tests {
     fn returns_none_for_empty_or_unmatched_query() {
         assert!(extract_search_snippet("some text", "", SearchSnippetSource::Body).is_none());
         assert!(extract_search_snippet("some text", "   ", SearchSnippetSource::Body).is_none());
-        assert!(extract_search_snippet("some text", "missing", SearchSnippetSource::Body).is_none());
+        assert!(
+            extract_search_snippet("some text", "missing", SearchSnippetSource::Body).is_none()
+        );
     }
 }

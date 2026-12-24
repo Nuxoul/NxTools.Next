@@ -393,15 +393,13 @@ impl Render for QuickPasteOverlayView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        Icon::new(IconName::CircleX)
-                            .size(px(13.0))
-                            .text_color(if cancel_selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            }),
-                    )
+                    .child(Icon::new(IconName::CircleX).size(px(13.0)).text_color(
+                        if cancel_selected {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        },
+                    ))
                     .child(
                         div()
                             .text_size(px(TEXT_BODY))
@@ -581,15 +579,13 @@ impl Render for QuickPasteOverlayView {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .child(
-                                Icon::new(IconName::Folder)
-                                    .size(px(14.0))
-                                    .text_color(if is_selected {
-                                        theme.accent_foreground
-                                    } else {
-                                        theme.text_secondary
-                                    }),
-                            )
+                            .child(Icon::new(IconName::Folder).size(px(14.0)).text_color(
+                                if is_selected {
+                                    theme.accent_foreground
+                                } else {
+                                    theme.text_secondary
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -702,11 +698,9 @@ impl Render for QuickPasteOverlayView {
                                 .text_color(theme.text)
                                 .hover(move |s| s.bg(theme.surface_hover))
                         })
-                        .on_mouse_move(cx.listener(
-                            move |view, event: &MouseMoveEvent, _, cx| {
-                                view.row_pointer_moved(index, event, cx);
-                            },
-                        ))
+                        .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                            view.row_pointer_moved(index, event, cx);
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |view, event: &MouseDownEvent, _, cx| {

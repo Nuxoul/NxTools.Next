@@ -369,7 +369,10 @@ pub fn parse_html_preview(raw_html: &str, max_chars: usize) -> Option<ParsedHtml
                 current = next_style;
             }
         } else {
-            let next_tag = capped[pos..].find('<').map(|rel| pos + rel).unwrap_or(capped.len());
+            let next_tag = capped[pos..]
+                .find('<')
+                .map(|rel| pos + rel)
+                .unwrap_or(capped.len());
             let raw_text = &capped[pos..next_tag];
             pos = next_tag;
             if ignored_depth > 0 {
@@ -485,7 +488,10 @@ fn find_tag_end(slice: &str) -> Option<usize> {
 }
 
 fn is_ignored_tag(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "head" | "title" | "meta" | "link" | "noscript")
+    matches!(
+        tag,
+        "script" | "style" | "head" | "title" | "meta" | "link" | "noscript"
+    )
 }
 
 fn is_void_tag(tag: &str) -> bool {
@@ -499,11 +505,7 @@ fn is_block_tag(tag: &str) -> bool {
     )
 }
 
-fn push_line_break(
-    plain_text: &mut String,
-    char_count: &mut usize,
-    runs: &mut Vec<StyledHtmlRun>,
-) {
+fn push_line_break(plain_text: &mut String, char_count: &mut usize, runs: &mut Vec<StyledHtmlRun>) {
     let mut popped = false;
     while plain_text.ends_with(' ') {
         plain_text.pop();
@@ -555,10 +557,7 @@ fn apply_element_style(parent: ActiveStyle, tag: &str, attrs: &str) -> ActiveSty
                 continue;
             };
             let prop = prop.trim().to_ascii_lowercase();
-            let val = val
-                .trim()
-                .trim_end_matches("!important")
-                .trim();
+            let val = val.trim().trim_end_matches("!important").trim();
             match prop.as_str() {
                 "color" => {
                     if let Some(c) = parse_css_color(val) {
@@ -571,11 +570,12 @@ fn apply_element_style(parent: ActiveStyle, tag: &str, attrs: &str) -> ActiveSty
                         style.background_color = None;
                     } else if let Some(bg) = parse_css_color(val).or_else(|| parse_css_color(token))
                     {
-                        style.background_color = Some(if let Some(prev) = parent.background_color {
-                            bg.blend_over(prev)
-                        } else {
-                            bg
-                        });
+                        style.background_color =
+                            Some(if let Some(prev) = parent.background_color {
+                                bg.blend_over(prev)
+                            } else {
+                                bg
+                            });
                     }
                 }
                 "font-weight" => {
@@ -692,7 +692,9 @@ fn unescape_html_entities(input: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = replacement {
@@ -731,7 +733,10 @@ mod tests {
     fn truncated_cf_html_and_trailing_spaces_before_cjk_keep_clean_utf8_runs() {
         let truncated = "Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00999999\r\nStartFragment:00000120\r\nEndFragment:00999999\r\n<html><body><!--StartFragment--><b>Hello truncated</b>";
         let frag = extract_cf_html_fragment(truncated);
-        assert!(!frag.contains("StartHTML:"), "must not leak CF_HTML header: {frag}");
+        assert!(
+            !frag.contains("StartHTML:"),
+            "must not leak CF_HTML header: {frag}"
+        );
         assert!(frag.contains("Hello truncated"));
 
         let parsed = parse_html_preview("<pre><b>a   </b></pre><p><i>你好世界</i></p>", 200)

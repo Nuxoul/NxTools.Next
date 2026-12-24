@@ -208,8 +208,7 @@ impl Keyring {
         let mut state = self.state()?;
         // A password that already opened something else was never an answer for this member.
         let answered = secrets.last().is_none_or(|secret| {
-            state.asked == Some(key)
-                || state.asked.is_none() && !state.proven(secret.expose())
+            state.asked == Some(key) || state.asked.is_none() && !state.proven(secret.expose())
         });
         state.blocked = Some(Blocked {
             key,
