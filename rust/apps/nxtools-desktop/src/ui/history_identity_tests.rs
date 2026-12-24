@@ -746,7 +746,7 @@ fn history_identity_unmount_and_new_session_do_not_reuse_focus_or_armed_release(
         });
     let counts = f
         .panel
-        .read_with(&surface, |panel, _| panel.summary_counts.clone());
+        .read_with(&surface, |panel, _| (*panel.summary_counts).clone());
     let worker = f.worker.clone();
     let application = f._application.downgrade();
     let slot = Rc::new(RefCell::new(None));

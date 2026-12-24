@@ -2,12 +2,15 @@
 use crate::{
     ArchiveError, OperationControl, Result,
     interaction::{InteractionPort, Prompt, PromptResponse, PromptTicket, SecretPassword},
+    keyring::Keyring,
     worker::{WorkerFrame, WorkerRequest, write_frame},
+    worker_job::Preparation,
     worker_metadata::MetadataCredit,
     worker_output::ReplyPort,
 };
+use nxtools_protocol::archive_password::ArchivePasswordMember;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::{io::Write, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -52,6 +55,9 @@ pub struct PasswordState {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<PromptTicket>,
+    /// Private UI name of the member waiting for its password; absent for an encrypted listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<ArchivePasswordMember>,
 }
 fn emit<W: Write>(
     output: &mut W,
@@ -60,8 +66,9 @@ fn emit<W: Write>(
     attempt: u32,
     attempt_id: Uuid,
     error: Option<ArchiveError>,
-    ticket: Option<PromptTicket>,
+    prompt: Option<(PromptTicket, Option<ArchivePasswordMember>)>,
 ) -> Result<()> {
+    let (ticket, member) = prompt.map_or((None, None), |(ticket, member)| (Some(ticket), member));
     let mut frame = WorkerFrame::state(operation, "password_state");
     frame.password_state = Some(PasswordState {
         state: state.into(),
@@ -69,6 +76,7 @@ fn emit<W: Write>(
         attempt,
         error_code: error.map(|e| format!("{e:?}")),
         ticket,
+        member,
     });
     write_frame(output, &frame).map_err(|_| ArchiveError::IoFailure)
 }
@@ -81,7 +89,7 @@ pub(crate) fn execute<W: Write + Send>(
     interaction: &InteractionPort,
     source_lease: Option<&crate::worker::NativeReadLease>,
 ) -> Result<(u64, u64)> {
-    // One original source acquisition/Job. Only the password changes; all request intent stays.
+    // One original source acquisition/Job. Only the passwords change; all request intent stays.
     let mut password = request.password.take().map(SecretPassword::from_owned);
     let extracting = matches!(
         request.operation.as_str(),
@@ -134,9 +142,25 @@ pub(crate) fn execute<W: Write + Send>(
             read.limits.max_entry_bytes = original.max_entry_bytes;
             read.limits.max_output_bytes = original.max_output_bytes;
         }
+        // An edit re-reads its complete source, whatever members it changes.
+        read.prepared = (request.operation == "extract").then(|| Preparation::of(request));
         read
     });
-    for number in 1..=3 {
+    // An edit encrypts new members with THE archive password, and a drag grant retains exactly one
+    // proven secret. Only a plain read may combine several passwords.
+    let keyring = (!matches!(request.operation.as_str(), "modify_zip" | "modify_7z")
+        && request.browser_authorize.is_none())
+    .then(|| Arc::new(Keyring::default()));
+    if let Some(keyring) = &keyring
+        && let Some(preset) = password.take()
+    {
+        keyring.offer(preset, None)?;
+    }
+    // Attempts are finite for the member that is currently stuck, not for the whole archive: an
+    // answer that opened its member is progress, so the next locked member starts at one again.
+    let mut stuck = None;
+    let mut number = 1;
+    loop {
         control.checkpoint()?;
         let attempt = control.attempt();
         emit(
@@ -150,6 +174,7 @@ pub(crate) fn execute<W: Write + Send>(
         )?;
         let read = preparation.as_mut().unwrap_or(&mut *request);
         read.password = password.as_ref().map(|value| value.expose().to_owned());
+        read.keyring = keyring.clone();
         let result = super::worker::execute_attempt(
             read,
             if read.browser_authorize.is_some()
@@ -196,6 +221,7 @@ pub(crate) fn execute<W: Write + Send>(
                     None,
                 )?;
                 request.password = password.as_ref().map(|value| value.expose().to_owned());
+                request.keyring = keyring;
                 // Native output MUST retain the runner's original ID, never a preparation ID.
                 let extracted = super::worker::execute_attempt(
                     request,
@@ -206,14 +232,26 @@ pub(crate) fn execute<W: Write + Send>(
                     interaction,
                     source_lease,
                 );
+                request.keyring = None;
                 if let Some(mut value) = request.password.take() {
                     value.zeroize();
                 }
                 return extracted; // No extract error, cancellation or publication can restart preparation.
             }
-            Err(error @ (ArchiveError::PasswordRequired | ArchiveError::WrongPassword))
-                if number < 3 =>
-            {
+            Err(error @ (ArchiveError::PasswordRequired | ArchiveError::WrongPassword)) => {
+                let blocked = match &keyring {
+                    Some(keyring) => keyring.blocked()?,
+                    None => None,
+                };
+                let (key, member) =
+                    blocked.map_or((None, None), |(key, member)| (Some(key), member));
+                if key != stuck {
+                    stuck = key;
+                    number = 1;
+                }
+                if number >= 3 {
+                    return Err(error);
+                }
                 drop(password.take());
                 let response = interaction.request_notified(
                     Prompt::Password {
@@ -228,17 +266,23 @@ pub(crate) fn execute<W: Write + Send>(
                             number,
                             attempt.operation_id(),
                             Some(error),
-                            Some(pending.ticket),
+                            Some((
+                                pending.ticket,
+                                member.as_deref().and_then(ArchivePasswordMember::new),
+                            )),
                         )
                     },
                 )?;
                 let PromptResponse::Password(value) = response else {
                     return Err(ArchiveError::Cancelled);
                 };
-                password = Some(value);
+                match &keyring {
+                    Some(keyring) => keyring.offer(value, key)?,
+                    None => password = Some(value),
+                }
+                number += 1;
             }
             other => return other,
         }
     }
-    unreachable!("finite password attempts return on third result")
 }

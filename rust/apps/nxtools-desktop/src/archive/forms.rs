@@ -225,24 +225,20 @@ impl OperationForm {
     }
     pub(super) fn extract_with_strategy(
         settings: ArchiveSettings,
-        extract: (PathBuf, Option<DraftSelection>, Option<ArchiveDestination>),
+        extract: (PathBuf, Option<DraftSelection>, Option<ArchiveDestination>, Option<PathBuf>),
         owner: WeakEntity<ArchiveApplication>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (source, selection, strategy) = extract;
-        if strategy.is_none() {
+        let (source, selection, strategy, home) = extract;
+        if strategy.is_none() && home.is_none() {
             return Self::extract(settings, source, selection, owner, window, cx);
         }
-        let mut draft = ExtractDraft::new(&settings, source, selection);
+        let mut draft = ExtractDraft::new(&settings, source, selection).with_home(home);
         if let Some(strategy) = strategy {
             draft.strategy = strategy;
             if strategy == ArchiveDestination::Here {
-                draft.destination = draft
-                    .source
-                    .parent()
-                    .map(|parent| parent.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                draft.destination = draft.here();
             }
         }
         Self::new(settings, Draft::Extract(draft), owner, window, cx)
@@ -563,12 +559,7 @@ impl OperationForm {
                                 .unwrap_or(0),
                         );
                         if draft.strategy == ArchiveDestination::Here {
-                            let parent = draft
-                                .source
-                                .parent()
-                                .and_then(|p| p.to_str())
-                                .unwrap_or("")
-                                .to_owned();
+                            let parent = draft.here();
                             this.destination
                                 .update(cx, |state, cx| state.set_value(parent, window, cx));
                         }
@@ -1358,14 +1349,11 @@ impl OperationForm {
                         self.error = Some("解压表单一次只接受一个压缩包；本次未更改来源。".into());
                     } else {
                         draft.source = PathBuf::from(&result.paths[0]);
+                        draft.home = None;
                         draft.selection = None;
                         draft.selected_only = false;
                         if draft.strategy == ArchiveDestination::Here {
-                            let parent = draft
-                                .source
-                                .parent()
-                                .map(|parent| parent.to_string_lossy().into_owned())
-                                .unwrap_or_default();
+                            let parent = draft.here();
                             self.destination
                                 .update(cx, |input, cx| input.set_value(parent, window, cx));
                         }

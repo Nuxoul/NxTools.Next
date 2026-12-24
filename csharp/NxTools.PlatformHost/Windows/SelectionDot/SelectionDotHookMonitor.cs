@@ -293,14 +293,27 @@ internal sealed class SelectionDotHookMonitor : IDisposable
 
     private volatile SelectionDotConfigureRequest _config = SelectionDotConfigureRequest.Disabled;
     private volatile HashSet<string> _excludedSet = new(StringComparer.OrdinalIgnoreCase);
-    private Thread? _hookThread;
-    private uint _hookThreadId;
-    private IntPtr _mouseHook;
-    private IntPtr _keyboardHook;
-    private ClipboardHotKeyBinding? _registeredHotkey;
+    private HookRun? _hookRun;
     private int _disposed;
 
     private delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    /// <summary>
+    /// One hook thread and everything it installed. A thread that outlives its stop timeout
+    /// releases only its own hooks, never those of the run that replaced it.
+    /// </summary>
+    private sealed class HookRun
+    {
+        // The hook thread can signal after the starter stopped waiting, so the event is left to
+        // the GC: it owns no kernel handle.
+        internal readonly ManualResetEventSlim Started = new(false);
+        internal Thread Thread = null!;
+        internal volatile uint ThreadId;
+        internal volatile bool StopRequested;
+        internal IntPtr MouseHook;
+        internal IntPtr KeyboardHook;
+        internal ClipboardHotKeyBinding? RegisteredHotkey;
+    }
 
     public SelectionDotHookMonitor(
         uint desktopProcessId,
@@ -339,19 +352,19 @@ internal sealed class SelectionDotHookMonitor : IDisposable
                 _stateMachine.Reset();
                 return;
             }
-            if (_hookThread is null)
+            if (_hookRun is not { } run)
             {
                 StartHookThreadLocked();
             }
-            else if (_hookThreadId != 0)
+            else if (run.ThreadId != 0)
             {
                 if (previous.SurfaceActive != request.SurfaceActive)
                 {
-                    _ = PostThreadMessageW(_hookThreadId, WmAppSyncKeyboard, UIntPtr.Zero, IntPtr.Zero);
+                    _ = PostThreadMessageW(run.ThreadId, WmAppSyncKeyboard, UIntPtr.Zero, IntPtr.Zero);
                 }
                 if (!HotkeySpecEquals(previous, request))
                 {
-                    _ = PostThreadMessageW(_hookThreadId, WmAppSyncHotkey, UIntPtr.Zero, IntPtr.Zero);
+                    _ = PostThreadMessageW(run.ThreadId, WmAppSyncHotkey, UIntPtr.Zero, IntPtr.Zero);
                 }
             }
         }
@@ -373,63 +386,64 @@ internal sealed class SelectionDotHookMonitor : IDisposable
 
     private void StartHookThreadLocked()
     {
-        var started = new ManualResetEventSlim(false);
-        var thread = new Thread(() => HookThreadMain(started))
+        var run = new HookRun();
+        run.Thread = new Thread(() => HookThreadMain(run))
         {
             IsBackground = true,
             Name = "NxTools.SelectionDot.Hook"
         };
-        _hookThread = thread;
-        thread.Start();
-        started.Wait(TimeSpan.FromSeconds(2));
-        started.Dispose();
+        _hookRun = run;
+        run.Thread.Start();
+        run.Started.Wait(TimeSpan.FromSeconds(2));
     }
 
     private void StopHookThreadLocked()
     {
-        var thread = _hookThread;
-        var tid = _hookThreadId;
-        _hookThread = null;
-        _hookThreadId = 0;
-        if (tid != 0)
+        if (Interlocked.Exchange(ref _hookRun, null) is not { } run) return;
+        run.StopRequested = true;
+        if (run.ThreadId != 0)
         {
-            _ = PostThreadMessageW(tid, WmQuit, UIntPtr.Zero, IntPtr.Zero);
+            _ = PostThreadMessageW(run.ThreadId, WmQuit, UIntPtr.Zero, IntPtr.Zero);
         }
-        if (thread is not null && thread.IsAlive)
+        if (run.Thread.IsAlive)
         {
-            thread.Join(TimeSpan.FromSeconds(2));
+            run.Thread.Join(TimeSpan.FromSeconds(2));
         }
     }
 
-    private void HookThreadMain(ManualResetEventSlim started)
+    private void HookThreadMain(HookRun run)
     {
-        _hookThreadId = GetCurrentThreadId();
-        var module = GetModuleHandleW(null);
-        _mouseHook = SetWindowsHookExW(WhMouseLl, _mouseProc, module, 0);
-        if (_mouseHook == IntPtr.Zero)
-        {
-            var err = Marshal.GetLastWin32Error();
-            started.Set();
-            _onHealth(false, "mouse_hook_install_failed", err);
-            return;
-        }
-        SyncKeyboardHookOnThread(module);
-        SyncSummonHotkeyOnThread();
-        started.Set();
-        _onHealth(true, null, null);
-
         try
         {
+            // The message queue must exist before the thread id is published, otherwise a posted
+            // WM_QUIT is lost.
+            _ = PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
+            run.ThreadId = GetCurrentThreadId();
+            if (run.StopRequested) return;
+
+            var module = GetModuleHandleW(null);
+            run.MouseHook = SetWindowsHookExW(WhMouseLl, _mouseProc, module, 0);
+            if (run.MouseHook == IntPtr.Zero)
+            {
+                var err = Marshal.GetLastWin32Error();
+                if (!run.StopRequested) _onHealth(false, "mouse_hook_install_failed", err);
+                return;
+            }
+            SyncKeyboardHookOnThread(run, module);
+            SyncSummonHotkeyOnThread(run);
+            run.Started.Set();
+            _onHealth(true, null, null);
+
             while (GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
             {
                 if (msg.message == WmAppSyncKeyboard)
                 {
-                    SyncKeyboardHookOnThread(module);
+                    SyncKeyboardHookOnThread(run, module);
                     continue;
                 }
                 if (msg.message == WmAppSyncHotkey)
                 {
-                    SyncSummonHotkeyOnThread();
+                    SyncSummonHotkeyOnThread(run);
                     continue;
                 }
                 if (msg.message == WmHotkey && msg.wParam == new UIntPtr(SelectionDotHotkeyId))
@@ -441,37 +455,49 @@ internal sealed class SelectionDotHookMonitor : IDisposable
                 _ = DispatchMessageW(ref msg);
             }
         }
+        catch (Exception error)
+        {
+            _log.Write("error", "selection_dot.hook.failed", null, new Dictionary<string, object?>
+            {
+                ["exception_type"] = error.GetType().Name,
+                ["hresult"] = $"0x{error.HResult:X8}"
+            });
+        }
         finally
         {
-            UnregisterSummonHotkeyOnThread();
-            if (_keyboardHook != IntPtr.Zero)
+            UnregisterSummonHotkeyOnThread(run);
+            if (run.KeyboardHook != IntPtr.Zero)
             {
-                _ = UnhookWindowsHookEx(_keyboardHook);
-                _keyboardHook = IntPtr.Zero;
+                _ = UnhookWindowsHookEx(run.KeyboardHook);
+                run.KeyboardHook = IntPtr.Zero;
             }
-            if (_mouseHook != IntPtr.Zero)
+            if (run.MouseHook != IntPtr.Zero)
             {
-                _ = UnhookWindowsHookEx(_mouseHook);
-                _mouseHook = IntPtr.Zero;
+                _ = UnhookWindowsHookEx(run.MouseHook);
+                run.MouseHook = IntPtr.Zero;
             }
+            // A run that ended without being stopped is retired here so the next Configure starts
+            // a new one. The hook thread must not take _lifecycle: Stop holds it while joining.
+            _ = Interlocked.CompareExchange(ref _hookRun, null, run);
+            run.Started.Set();
         }
     }
 
-    private void SyncKeyboardHookOnThread(IntPtr module)
+    private void SyncKeyboardHookOnThread(HookRun run, IntPtr module)
     {
         var wantKeyboard = _config.Enabled && _config.SurfaceActive;
-        if (wantKeyboard && _keyboardHook == IntPtr.Zero)
+        if (wantKeyboard && run.KeyboardHook == IntPtr.Zero)
         {
-            _keyboardHook = SetWindowsHookExW(WhKeyboardLl, _keyboardProc, module, 0);
+            run.KeyboardHook = SetWindowsHookExW(WhKeyboardLl, _keyboardProc, module, 0);
         }
-        else if (!wantKeyboard && _keyboardHook != IntPtr.Zero)
+        else if (!wantKeyboard && run.KeyboardHook != IntPtr.Zero)
         {
-            _ = UnhookWindowsHookEx(_keyboardHook);
-            _keyboardHook = IntPtr.Zero;
+            _ = UnhookWindowsHookEx(run.KeyboardHook);
+            run.KeyboardHook = IntPtr.Zero;
         }
     }
 
-    private void SyncSummonHotkeyOnThread()
+    private void SyncSummonHotkeyOnThread(HookRun run)
     {
         var cfg = _config;
         ClipboardHotKeyBinding? desired = null;
@@ -489,16 +515,16 @@ internal sealed class SelectionDotHookMonitor : IDisposable
             desired = parsed;
         }
 
-        if (Equals(_registeredHotkey, desired))
+        if (Equals(run.RegisteredHotkey, desired))
             return;
 
-        UnregisterSummonHotkeyOnThread();
+        UnregisterSummonHotkeyOnThread(run);
         if (desired is null)
             return;
 
         if (RegisterHotKey(IntPtr.Zero, SelectionDotHotkeyId, desired.Modifiers | ModNoRepeat, desired.VirtualKey))
         {
-            _registeredHotkey = desired;
+            run.RegisteredHotkey = desired;
         }
         else
         {
@@ -511,12 +537,12 @@ internal sealed class SelectionDotHookMonitor : IDisposable
         }
     }
 
-    private void UnregisterSummonHotkeyOnThread()
+    private static void UnregisterSummonHotkeyOnThread(HookRun run)
     {
-        if (_registeredHotkey is not null)
+        if (run.RegisteredHotkey is not null)
         {
             _ = UnregisterHotKey(IntPtr.Zero, SelectionDotHotkeyId);
-            _registeredHotkey = null;
+            run.RegisteredHotkey = null;
         }
     }
 
@@ -638,7 +664,7 @@ internal sealed class SelectionDotHookMonitor : IDisposable
                 }
             }
         }
-        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -659,7 +685,7 @@ internal sealed class SelectionDotHookMonitor : IDisposable
                 }
             }
         }
-        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
     private async Task CaptureWorkerLoopAsync(CancellationToken cancellation)
@@ -964,6 +990,9 @@ internal sealed class SelectionDotHookMonitor : IDisposable
     private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern int GetMessageW(out NativeMsg lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekMessageW(out NativeMsg lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TranslateMessage(ref NativeMsg lpMsg);

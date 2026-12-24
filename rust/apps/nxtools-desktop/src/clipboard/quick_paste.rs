@@ -1,5 +1,8 @@
 //! Hold-to-scroll Quick Paste overlay session controller and global number-key paste helper.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -8,28 +11,41 @@ use gpui_kit::{
 };
 use nxtools_clipboard::{
     CleanupRuleCondition, CleanupRuleField, CleanupRuleOp, CleanupRuleSpec, CleanupRuleTimeUnit,
-    ClipboardAction, ClipboardItem,
+    ClipboardAction, ClipboardItem, ClipboardKind,
 };
-use nxtools_core::{CleanupField, CleanupOp, CleanupTimeUnit, ClipboardCleanupRule};
+use nxtools_core::{
+    CleanupField, CleanupOp, CleanupTimeUnit, ClipboardCleanupRule, ClipboardPreviewTrigger,
+};
 use nxtools_protocol::{
     ClipboardNumberKeyEvent, ClipboardQuickPasteAction, ClipboardQuickPasteEvent,
     CursorMonitorSnapshot, ForegroundContext, PlatformCommand, SetWindowBoundsCommand,
-    SetWindowNoActivateCommand, SetWindowTopmostCommand, SetWindowVisibilityCommand,
-    window_material::MaterialSurface,
+    SetWindowNoActivateCommand, SetWindowOpacityCommand, SetWindowTopmostCommand,
+    SetWindowVisibilityCommand, window_material::MaterialSurface,
 };
 use tracing::{info, warn};
 
 use super::{
-    ClipboardApplication, SuppressedWritePayload, command_for_action, native_window_handle,
+    ClipboardApplication, PreviewCandidate, SuppressedWritePayload, command_for_action,
+    native_window_handle,
 };
+use crate::ui::image_release::drop_images_deferred;
+use crate::ui::materials::decode_thumbnail;
 use crate::ui::quick_paste::{
-    QUICK_PASTE_CANCEL_HEIGHT, QUICK_PASTE_HEADER_HEIGHT, QuickPasteOverlayView,
-    quick_paste_logical_height,
+    QUICK_PASTE_CANCEL_HEIGHT, QUICK_PASTE_HEADER_HEIGHT, QUICK_PASTE_THUMB_WIDTH,
+    QuickPasteContent, QuickPasteOverlayView, QuickPasteThumbnails, quick_paste_logical_height,
 };
 
 const QUICK_PASTE_MATERIAL_TIMEOUT: Duration = Duration::from_millis(200);
 const QUICK_PASTE_CURSOR_GAP_X: f32 = 10.0;
 const QUICK_PASTE_CURSOR_GAP_Y: f32 = 8.0;
+/// Opacity while the pointer is away from the overlay, so the text beneath stays readable.
+const QUICK_PASTE_DIMMED_PERCENT: u8 = 25;
+const QUICK_PASTE_PREVIEW_DELAY: Duration = Duration::from_millis(200);
+/// The native drag takes over the pressed button before its source window disappears.
+const QUICK_PASTE_DRAG_HIDE_DELAY: Duration = Duration::from_millis(250);
+/// Lets the native hide finish before the thumbnails go, so no row flashes its fallback icon.
+const QUICK_PASTE_RELEASE_DELAY: Duration = Duration::from_millis(300);
+const QUICK_PASTE_THUMBNAIL_BATCH: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum QuickPasteTab {
@@ -84,6 +100,13 @@ impl QuickPasteSelection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickPasteCommit {
+    Paste,
+    /// Pastes the file path of an image; other records paste as usual.
+    ImagePath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QuickPasteFrame {
     pub(crate) x: i32,
     pub(crate) y: i32,
@@ -101,24 +124,46 @@ pub(crate) struct QuickPasteSession {
     pub(crate) native_hwnd: i64,
     pub(crate) tab: QuickPasteTab,
     pub(crate) items: Vec<ClipboardItem>,
+    pub(crate) used_ids: HashSet<i64>,
+    pub(crate) thumbnails: QuickPasteThumbnails,
     pub(crate) selection: QuickPasteSelection,
     pub(crate) target: Option<ForegroundContext>,
     pub(crate) cursor_x: i32,
     pub(crate) cursor_y: i32,
     pub(crate) cursor_dpi: u32,
     pub(crate) cursor_monitor: Option<CursorMonitorSnapshot>,
-    pub(crate) last_origin: Option<(i32, i32)>,
+    pub(crate) last_frame: Option<QuickPasteFrame>,
+    pub(crate) dimmed: bool,
+    /// The image shown in the shared side preview on behalf of this overlay.
+    pub(crate) preview_item_id: Option<i64>,
     pub(crate) generation: u64,
     pub(crate) correlation_id: uuid::Uuid,
     pub(crate) loading: bool,
     pub(crate) pending_steps: isize,
-    pub(crate) pending_commit: bool,
+    pub(crate) pending_commit: Option<QuickPasteCommit>,
 }
 
 impl QuickPasteSession {
     fn next_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.generation
+    }
+
+    fn selected_item(&self) -> Option<&ClipboardItem> {
+        match self.selection {
+            QuickPasteSelection::Cancel => None,
+            QuickPasteSelection::Item(index) => self.items.get(index),
+        }
+    }
+
+    fn content(&self) -> QuickPasteContent {
+        QuickPasteContent {
+            tab: self.tab,
+            items: self.items.clone(),
+            used_ids: self.used_ids.clone(),
+            thumbnails: Rc::clone(&self.thumbnails),
+            selection: self.selection,
+        }
     }
 }
 
@@ -274,7 +319,7 @@ impl ClipboardApplication {
                 self.quick_paste.selection = QuickPasteSelection::Cancel;
                 self.quick_paste.loading = true;
                 self.quick_paste.pending_steps = 0;
-                self.quick_paste.pending_commit = false;
+                self.quick_paste.pending_commit = None;
                 self.quick_paste.target = Some(event.target.clone());
                 self.quick_paste.cursor_x = event.cursor_x;
                 self.quick_paste.cursor_y = event.cursor_y;
@@ -304,14 +349,10 @@ impl ClipboardApplication {
                 self.quick_paste_set_tab(next_tab, cx);
             }
             ClipboardQuickPasteAction::Commit => {
-                if !self.quick_paste.active {
-                    return;
-                }
-                if self.quick_paste.loading {
-                    self.quick_paste.pending_commit = true;
-                    return;
-                }
-                self.quick_paste_commit_now(cx);
+                self.quick_paste_commit(QuickPasteCommit::Paste, cx);
+            }
+            ClipboardQuickPasteAction::CommitImagePath => {
+                self.quick_paste_commit(QuickPasteCommit::ImagePath, cx);
             }
             ClipboardQuickPasteAction::Cancel => {
                 self.hide_quick_paste("cancelled", cx);
@@ -323,6 +364,7 @@ impl ClipboardApplication {
         if !self.quick_paste.active || delta == 0 {
             return;
         }
+        self.set_quick_paste_dimmed(false);
         if self.quick_paste.loading {
             self.quick_paste.pending_steps = self.quick_paste.pending_steps.saturating_add(delta);
             return;
@@ -331,22 +373,32 @@ impl ClipboardApplication {
             .quick_paste
             .selection
             .step(delta, self.quick_paste.items.len());
-        if self.quick_paste.selection != next {
-            self.quick_paste.selection = next;
+        self.apply_quick_paste_selection(next, cx);
+    }
+
+    fn apply_quick_paste_selection(
+        &mut self,
+        selection: QuickPasteSelection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quick_paste.selection != selection {
+            self.quick_paste.selection = selection;
             self.push_quick_paste_view(cx);
         }
+        self.sync_quick_paste_preview(cx);
     }
 
     pub(crate) fn quick_paste_set_tab(&mut self, tab: QuickPasteTab, cx: &mut Context<Self>) {
         if !self.quick_paste.active {
             return;
         }
+        self.set_quick_paste_dimmed(false);
         self.quick_paste.tab = tab;
         self.quick_paste.items.clear();
         self.quick_paste.selection = QuickPasteSelection::Cancel;
         self.quick_paste.loading = true;
         self.quick_paste.pending_steps = 0;
-        self.quick_paste.pending_commit = false;
+        self.quick_paste.pending_commit = None;
         self.reload_quick_paste_items(cx);
     }
 
@@ -359,26 +411,120 @@ impl ClipboardApplication {
             return;
         }
         let clamped = selection.clamp(self.quick_paste.items.len());
-        if self.quick_paste.selection != clamped {
-            self.quick_paste.selection = clamped;
-            self.push_quick_paste_view(cx);
+        self.apply_quick_paste_selection(clamped, cx);
+    }
+
+    /// Follows the pointer entering or leaving the overlay window.
+    pub(crate) fn quick_paste_pointer_changed(&mut self, inside: bool, cx: &mut Context<Self>) {
+        if !self.quick_paste.active || !self.quick_paste.visible {
+            return;
         }
+        self.set_quick_paste_dimmed(!inside);
+        self.sync_quick_paste_preview(cx);
+    }
+
+    fn set_quick_paste_dimmed(&mut self, dimmed: bool) {
+        if self.quick_paste.dimmed == dimmed || self.quick_paste.native_hwnd == 0 {
+            return;
+        }
+        self.quick_paste.dimmed = dimmed;
+        let _ = self
+            .platform
+            .send_command(PlatformCommand::SetWindowOpacity(SetWindowOpacityCommand {
+                window_handle: self.quick_paste.native_hwnd,
+                percent: if dimmed {
+                    QUICK_PASTE_DIMMED_PERCENT
+                } else {
+                    100
+                },
+            }));
+    }
+
+    /// Shows the selected image in the shared side preview and withdraws the previous one.
+    fn sync_quick_paste_preview(&mut self, cx: &mut Context<Self>) {
+        let session = &self.quick_paste;
+        let wanted = (session.active
+            && session.visible
+            && !session.dimmed
+            && self.config.clipboard.preview_trigger != ClipboardPreviewTrigger::Off)
+            .then(|| session.selected_item())
+            .flatten()
+            .filter(|item| item.kind == ClipboardKind::Image)
+            .cloned();
+        if wanted.as_ref().map(|item| item.id) == session.preview_item_id {
+            return;
+        }
+        if self.quick_paste.preview_item_id.take().is_some() {
+            self.dismiss_preview(cx);
+        }
+        let (Some(item), Some(frame)) = (wanted, self.quick_paste.last_frame) else {
+            return;
+        };
+        self.quick_paste.preview_item_id = Some(item.id);
+        let scale = self.quick_paste_scale();
+        let candidate = PreviewCandidate {
+            item,
+            panel_bounds: Bounds::new(
+                point(px(frame.x as f32 / scale), px(frame.y as f32 / scale)),
+                size(
+                    px(frame.width as f32 / scale),
+                    px(frame.height as f32 / scale),
+                ),
+            ),
+            pointer_position: point(
+                px(self.quick_paste.cursor_x as f32 / scale),
+                px(self.quick_paste.cursor_y as f32 / scale),
+            ),
+            panel_scale_factor: scale,
+        };
+        let correlation_id = self.quick_paste.correlation_id;
+        self.request_preview(candidate, correlation_id, QUICK_PASTE_PREVIEW_DELAY, cx);
+    }
+
+    fn quick_paste_scale(&self) -> f32 {
+        let dpi = self
+            .quick_paste
+            .cursor_monitor
+            .map_or(self.quick_paste.cursor_dpi, |monitor| monitor.dpi);
+        dpi.max(96) as f32 / 96.0
+    }
+
+    /// Hands the pressed row to a native drag. The session ends here, so releasing the modifier
+    /// during the drag does not paste as well.
+    pub(crate) fn begin_quick_paste_drag(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.quick_paste.active || self.quick_paste.native_hwnd == 0 {
+            return;
+        }
+        let Some(item_id) = self.quick_paste.items.get(index).map(|item| item.id) else {
+            return;
+        };
+        self.quick_paste.active = false;
+        let generation = self.quick_paste.next_generation();
+        self.sync_quick_paste_preview(cx);
+        self.begin_clipboard_drag(item_id, self.quick_paste.native_hwnd, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(QUICK_PASTE_DRAG_HIDE_DELAY)
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.quick_paste.generation == generation {
+                    app.hide_quick_paste("dragged_out", cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn quick_paste_cancel_now(&mut self, cx: &mut Context<Self>) {
         self.hide_quick_paste("cancelled_by_slot_zero", cx);
     }
 
-    pub(crate) fn quick_paste_commit_now(&mut self, cx: &mut Context<Self>) {
-        self.quick_paste_commit_with_action(ClipboardAction::OriginalPaste, cx);
-    }
-
-    pub(crate) fn quick_paste_commit_with_action(
-        &mut self,
-        action: ClipboardAction,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn quick_paste_commit(&mut self, commit: QuickPasteCommit, cx: &mut Context<Self>) {
         if !self.quick_paste.active {
+            return;
+        }
+        if self.quick_paste.loading {
+            self.quick_paste.pending_commit = Some(commit);
             return;
         }
         let QuickPasteSelection::Item(index) = self.quick_paste.selection else {
@@ -386,6 +532,14 @@ impl ClipboardApplication {
             return;
         };
         let selected = self.quick_paste.items.get(index).cloned();
+        let action = match &selected {
+            Some(item)
+                if commit == QuickPasteCommit::ImagePath && item.kind == ClipboardKind::Image =>
+            {
+                ClipboardAction::PlainText
+            }
+            _ => ClipboardAction::OriginalPaste,
+        };
         let target = self
             .quick_paste
             .target
@@ -414,8 +568,9 @@ impl ClipboardApplication {
         self.quick_paste.active = false;
         self.quick_paste.loading = false;
         self.quick_paste.pending_steps = 0;
-        self.quick_paste.pending_commit = false;
+        self.quick_paste.pending_commit = None;
         self.quick_paste.selection = QuickPasteSelection::Cancel;
+        self.sync_quick_paste_preview(cx);
         if self.quick_paste.visible {
             self.quick_paste.visible = false;
             let native = self.quick_paste.native_hwnd;
@@ -435,8 +590,80 @@ impl ClipboardApplication {
                 reason,
                 window_handle = native
             );
+            self.set_quick_paste_dimmed(false);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(QUICK_PASTE_RELEASE_DELAY)
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.quick_paste.generation == generation {
+                        app.release_quick_paste_thumbnails(cx);
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
+    }
+
+    fn release_quick_paste_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let thumbnails = std::mem::take(&mut self.quick_paste.thumbnails);
+        if thumbnails.is_empty() {
+            return;
+        }
+        self.push_quick_paste_view(cx);
+        drop_images_deferred(thumbnails.values().cloned().collect(), cx);
+    }
+
+    /// Fills in the image rows after the overlay is on screen; decoding never delays it.
+    fn load_quick_paste_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let missing: Vec<PathBuf> = self
+            .quick_paste
+            .items
+            .iter()
+            .filter(|item| item.kind == ClipboardKind::Image && !item.image_path.is_empty())
+            .map(|item| PathBuf::from(&item.image_path))
+            .filter(|path| !self.quick_paste.thumbnails.contains_key(path))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let generation = self.quick_paste.generation;
+        let side = (QUICK_PASTE_THUMB_WIDTH * self.quick_paste_scale()).ceil() as u32;
+        let worker = self.history_worker.clone();
+        cx.spawn(async move |this, cx| {
+            for batch in missing.chunks(QUICK_PASTE_THUMBNAIL_BATCH) {
+                let Ok(derived) = worker.list_thumbnails_async(batch.to_vec()).await else {
+                    return;
+                };
+                let images = cx
+                    .background_executor()
+                    .spawn(async move {
+                        derived
+                            .into_iter()
+                            .filter_map(|(path, file)| {
+                                let image = decode_thumbnail(&file?, side)?;
+                                Some((path, image))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let current = this
+                    .update(cx, |app, cx| {
+                        if app.quick_paste.generation != generation {
+                            return false;
+                        }
+                        Rc::make_mut(&mut app.quick_paste.thumbnails).extend(images);
+                        app.push_quick_paste_view(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     fn reload_quick_paste_items(&mut self, cx: &mut Context<Self>) {
@@ -446,7 +673,7 @@ impl ClipboardApplication {
         let worker = self.history_worker.clone();
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let items = worker
+            let (items, used_ids) = worker
                 .quick_paste_items_async(favorites_only, limit)
                 .await
                 .unwrap_or_default();
@@ -456,14 +683,16 @@ impl ClipboardApplication {
                 }
                 app.quick_paste.loading = false;
                 app.quick_paste.items = items;
+                app.quick_paste.used_ids = used_ids;
                 let steps = std::mem::take(&mut app.quick_paste.pending_steps);
-                let should_commit = std::mem::take(&mut app.quick_paste.pending_commit);
+                let pending_commit = app.quick_paste.pending_commit.take();
                 app.quick_paste.selection =
                     QuickPasteSelection::Cancel.step(steps, app.quick_paste.items.len());
-                if should_commit {
-                    app.quick_paste_commit_now(cx);
+                if let Some(commit) = pending_commit {
+                    app.quick_paste_commit(commit, cx);
                 } else {
                     app.present_quick_paste_window(cx);
+                    app.load_quick_paste_thumbnails(cx);
                 }
             });
         })
@@ -479,10 +708,10 @@ impl ClipboardApplication {
             &self.quick_paste.items,
             self.quick_paste.cursor_dpi,
             self.quick_paste.cursor_monitor,
-            self.quick_paste.last_origin,
+            self.quick_paste.last_frame.map(|frame| (frame.x, frame.y)),
             settings.keep_last_position,
         );
-        self.quick_paste.last_origin = Some((frame.x, frame.y));
+        self.quick_paste.last_frame = Some(frame);
         self.ensure_quick_paste_window(frame, cx);
         self.push_quick_paste_view(cx);
 
@@ -523,6 +752,10 @@ impl ClipboardApplication {
             return;
         }
 
+        self.reveal_quick_paste_window(native, cx);
+    }
+
+    fn reveal_quick_paste_window(&mut self, native: i64, cx: &mut Context<Self>) {
         if !self.quick_paste.visible {
             self.quick_paste.visible = true;
             let _ = self
@@ -534,6 +767,7 @@ impl ClipboardApplication {
                     },
                 ));
         }
+        self.sync_quick_paste_preview(cx);
     }
 
     fn apply_quick_paste_native_geometry(&self, native: i64, frame: QuickPasteFrame) {
@@ -603,17 +837,7 @@ impl ClipboardApplication {
             return;
         }
         self.apply_quick_paste_native_geometry(native, frame);
-        if !self.quick_paste.visible {
-            self.quick_paste.visible = true;
-            let _ = self
-                .platform
-                .send_command(PlatformCommand::SetWindowVisibility(
-                    SetWindowVisibilityCommand {
-                        window_handle: native,
-                        visible: true,
-                    },
-                ));
-        }
+        self.reveal_quick_paste_window(native, cx);
     }
 
     fn ensure_quick_paste_window(&mut self, frame: QuickPasteFrame, cx: &mut Context<Self>) {
@@ -624,6 +848,7 @@ impl ClipboardApplication {
             self.quick_paste.view = None;
             self.quick_paste.native_hwnd = 0;
             self.quick_paste.visible = false;
+            self.quick_paste.dimmed = false;
             self.quick_paste.material_registered = false;
         }
         if self.quick_paste.window.is_some() && self.quick_paste.view.is_some() {
@@ -648,9 +873,7 @@ impl ClipboardApplication {
                 px(frame.height as f32 / scale),
             ),
         );
-        let tab = self.quick_paste.tab;
-        let items = self.quick_paste.items.clone();
-        let selection = self.quick_paste.selection;
+        let content = self.quick_paste.content();
         let application = cx.entity().downgrade();
         let view_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let hwnd_slot = std::rc::Rc::new(std::cell::RefCell::new(0_i64));
@@ -680,8 +903,7 @@ impl ClipboardApplication {
             },
             move |window, cx| {
                 *opened_hwnd.borrow_mut() = native_window_handle(window).unwrap_or(0);
-                let view =
-                    cx.new(|_| QuickPasteOverlayView::new(tab, items, selection, application));
+                let view = cx.new(|_| QuickPasteOverlayView::new(content, application));
                 *opened_view.borrow_mut() = Some(view.clone());
                 cx.new(|cx| crate::ui::popup_surface::root(view, window, cx))
             },
@@ -704,13 +926,9 @@ impl ClipboardApplication {
         let Some(view) = self.quick_paste.view.clone() else {
             return;
         };
-        let tab = self.quick_paste.tab;
-        let items = self.quick_paste.items.clone();
-        let selection = self.quick_paste.selection;
+        let content = self.quick_paste.content();
         cx.defer(move |cx| {
-            view.update(cx, |view, cx| {
-                view.sync_state(tab, items, selection, cx);
-            });
+            view.update(cx, |view, cx| view.set_content(content, cx));
         });
     }
 
@@ -761,7 +979,7 @@ impl ClipboardApplication {
         let worker = self.history_worker.clone();
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let items = worker
+            let (items, _) = worker
                 .quick_paste_items_async(false, 10)
                 .await
                 .unwrap_or_default();
@@ -844,7 +1062,7 @@ impl ClipboardApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxtools_clipboard::{CaptureSource, ClipboardKind};
+    use nxtools_clipboard::CaptureSource;
 
     fn empty_source() -> CaptureSource {
         CaptureSource {
@@ -986,8 +1204,6 @@ mod tests {
     fn quick_paste_commit_on_cancel_slot_emits_zero_paste_commands_and_step_pastes_first_item(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use std::rc::Rc;
-
         cx.update(gpui_kit::init);
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1049,7 +1265,7 @@ mod tests {
             app.quick_paste.items = vec![text_item(1, "first-snippet"), text_item(2, "second")];
             app.quick_paste.selection = QuickPasteSelection::Cancel;
             app.quick_paste.target = Some(target.clone());
-            app.quick_paste_commit_now(cx);
+            app.quick_paste_commit(QuickPasteCommit::Paste, cx);
         });
         cx.run_until_parked();
         let cmds = drain_commands();
@@ -1074,10 +1290,10 @@ mod tests {
             app.quick_paste.loading = false;
             app.quick_paste.items = vec![text_item(1, "first-snippet"), text_item(2, "second")];
             app.quick_paste.selection = QuickPasteSelection::Cancel;
-            app.quick_paste.target = Some(target);
+            app.quick_paste.target = Some(target.clone());
             app.quick_paste_step(1, cx);
             assert_eq!(app.quick_paste.selection, QuickPasteSelection::Item(0));
-            app.quick_paste_commit_now(cx);
+            app.quick_paste_commit(QuickPasteCommit::Paste, cx);
         });
         let mut cmds = Vec::new();
         for _ in 0..80 {
@@ -1098,6 +1314,35 @@ mod tests {
             )),
             "committing after StepNext must paste first item: {cmds:?}"
         );
+
+        // 3. Releasing with Shift held pastes the path of the selected image.
+        app.update(cx, |app, cx| {
+            app.quick_paste.active = true;
+            app.quick_paste.loading = false;
+            app.quick_paste.items = vec![image_item(3)];
+            app.quick_paste.selection = QuickPasteSelection::Item(0);
+            app.quick_paste.target = Some(target);
+            app.quick_paste_commit(QuickPasteCommit::ImagePath, cx);
+        });
+        let mut cmds = Vec::new();
+        let pasted_path = |cmds: &[PlatformCommand]| {
+            cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    PlatformCommand::PasteText(p)
+                        if p.text.contains("sample.png") && p.paste_after_write
+                )
+            })
+        };
+        for _ in 0..80 {
+            cx.run_until_parked();
+            cmds.extend(drain_commands());
+            if pasted_path(&cmds) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(pasted_path(&cmds), "Shift must paste the image path: {cmds:?}");
         shutdown.shutdown().expect("stop worker");
     }
 }

@@ -148,7 +148,7 @@ internal sealed class ArchiveVirtualDragSession : IAsyncDisposable
             try {
                 using var input=prepare(run.Command.SourceWindowHandle);
                 if(!validSource(run.Command.SourceWindowHandle,peer)||!pressed()||run.Stop.IsCancellationRequested)throw new OperationCanceledException();
-                var source=new DropSource(run.Stop.Token,()=>validSource(run.Command.SourceWindowHandle,peer));
+                var source=new DropSource(run.Stop.Token,()=>validSource(run.Command.SourceWindowHandle,peer),pressed);
                 terminal=loop(data,source); // Exactly one native loop. Never restart after cancellation.
             }finally{data.LoopEnded();Diagnostic("ole_return",run);} // Input queues detach before receiver work.
             if(data.AsyncStarted) {
@@ -206,7 +206,7 @@ internal sealed class ArchiveVirtualDragSession : IAsyncDisposable
             try {
                 using var input=prepare(run.Command.SourceWindowHandle);
                 if(!validSource(run.Command.SourceWindowHandle,peer)||!pressed()||run.Stop.IsCancellationRequested)throw new OperationCanceledException();
-                terminal=loop(data,new DropSource(run.Stop.Token,()=>validSource(run.Command.SourceWindowHandle,peer)));
+                terminal=loop(data,new DropSource(run.Stop.Token,()=>validSource(run.Command.SourceWindowHandle,peer),pressed));
             }finally{Diagnostic("ole_return",run);}
             if(terminal.HResult==0x00040101)throw new OperationCanceledException();
             if(terminal.HResult!=0x00040100)
@@ -290,14 +290,15 @@ internal sealed class ArchiveVirtualDragSession : IAsyncDisposable
         catch{lease?.Dispose();throw;}
     }
     internal static (int,int) NativeLoop(System.Runtime.InteropServices.ComTypes.IDataObject data,DropSource source){
-        var keys=(GetAsyncKeyState(1)&0x8000)!=0?1:0;
-        var admission=source.QueryContinueDrag(false,keys);if(admission!=0)return(admission,0);
+        var admission=source.QueryContinueDrag(false,0);if(admission!=0)return(admission,0);
         var hr=DoDragDrop(data,source,1,out var effect);return(hr,effect);
     }
     [ComVisible(true),ClassInterface(ClassInterfaceType.None)]
-    internal sealed class DropSource(CancellationToken stop,Func<bool> alive):IDropSource
+    internal sealed class DropSource(CancellationToken stop,Func<bool> alive,Func<bool> pressed):IDropSource
     {
-        public int QueryContinueDrag(bool escape,int keys)=>escape||stop.IsCancellationRequested||!alive()?0x00040101:(keys&1)==0?0x00040100:0;
+        // AttachThreadInput resets the queue-local key state OLE passes in keys; only the physical
+        // left button decides the drop, as in NativeFileDragService.QueryContinueDrag.
+        public int QueryContinueDrag(bool escape,int keys)=>escape||stop.IsCancellationRequested||!alive()?0x00040101:!pressed()?0x00040100:0;
         public int GiveFeedback(int effect)=>0x00040102;
     }
     [ComImport,Guid("00000121-0000-0000-C000-000000000046"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

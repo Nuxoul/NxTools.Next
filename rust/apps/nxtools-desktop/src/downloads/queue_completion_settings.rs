@@ -168,26 +168,30 @@ impl DownloadSettingsView {
         let application = self.application.clone();
         let owner = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let result = application.update(cx, |application, cx| {
-                application.save_queue_completion_draft(&queue_id, baseline, draft, cx)
+            let saved = application.update(cx, |application, cx| {
+                application.save_queue_completion_draft(queue_id.clone(), baseline, draft, cx)
             });
-            let _ = owner.update(cx, |view, cx| {
-                view.saving = false;
-                match result {
-                    Ok(intention) => {
-                        if let Some((queue, current)) = view
-                            .completion_queues
-                            .iter_mut()
-                            .find(|(queue, _)| queue.id == queue_id)
-                        {
-                            queue.completion_intention = intention;
-                            *current = intention;
+            cx.spawn(async move |cx| {
+                let result = saved.await;
+                let _ = owner.update(cx, |view, cx| {
+                    view.saving = false;
+                    match result {
+                        Ok(intention) => {
+                            if let Some((queue, current)) = view
+                                .completion_queues
+                                .iter_mut()
+                                .find(|(queue, _)| queue.id == queue_id)
+                            {
+                                queue.completion_intention = intention;
+                                *current = intention;
+                            }
                         }
+                        Err(message) => view.error = Some(message),
                     }
-                    Err(message) => view.error = Some(message),
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
+            })
+            .detach();
         });
     }
 }
@@ -195,28 +199,37 @@ impl DownloadSettingsView {
 impl DownloadApplication {
     pub(super) fn save_queue_completion_draft(
         &mut self,
-        queue_id: &str,
+        queue_id: String,
         baseline: DownloadCompletionIntention,
         draft: DownloadCompletionIntention,
         cx: &mut Context<Self>,
-    ) -> Result<DownloadCompletionIntention, String> {
-        let correlation_id = uuid::Uuid::new_v4();
-        match self.execute_correlated(
-            DownloadCommand::Queue {
-                action: DownloadQueueAction::SetCompletionIntention {
-                    queue_id: queue_id.into(),
-                    intention: draft,
-                    baseline: Some(baseline),
-                },
-            },
-            correlation_id,
-        ) {
-            DownloadCommandOutcome::QueueChanged { queue } => {
-                self.refresh(cx);
-                Ok(queue.completion_intention)
+    ) -> Task<Result<DownloadCompletionIntention, String>> {
+        let engine = self.engine.clone();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = background
+                .spawn(async move {
+                    execute_engine_command(
+                        &engine,
+                        DownloadCommand::Queue {
+                            action: DownloadQueueAction::SetCompletionIntention {
+                                queue_id,
+                                intention: draft,
+                                baseline: Some(baseline),
+                            },
+                        },
+                        uuid::Uuid::new_v4(),
+                    )
+                })
+                .await;
+            match outcome {
+                DownloadCommandOutcome::QueueChanged { queue } => {
+                    let _ = this.update(cx, |application, cx| application.refresh(cx));
+                    Ok(queue.completion_intention)
+                }
+                DownloadCommandOutcome::Rejected { fault } => Err(fault.message),
+                _ => Err("下载引擎未确认队列完成动作".into()),
             }
-            DownloadCommandOutcome::Rejected { fault } => Err(fault.message),
-            _ => Err("下载引擎未确认队列完成动作".into()),
-        }
+        })
     }
 }

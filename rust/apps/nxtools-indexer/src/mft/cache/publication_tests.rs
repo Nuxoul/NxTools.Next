@@ -471,13 +471,13 @@ fn streaming_compaction_matches_eager_v3_bytes_and_skips_throwaway_search_data()
         MappedSnapshot::open(&base_path, r"C:\").expect("mapped base");
     let mut input =
         MftSnapshot::from_mapped(r"C:\".into(), journal, cursor, visible, mapped, base_path);
-    input.overlay.deleted.insert(1000);
-    input.overlay.deleted.insert(1005);
-    input.overlay.replacements.insert(
+    input.overlay_mut().deleted.insert(1000);
+    input.overlay_mut().deleted.insert(1005);
+    input.overlay_mut().replacements.insert(
         1001,
         entry(1001, 100, r"C:\Dir00\renamed-01.txt", false).into(),
     );
-    input.overlay.replacements.insert(
+    input.overlay_mut().replacements.insert(
         9000,
         entry(9000, 101, r"C:\Dir01\created-extra.txt", false).into(),
     );
@@ -570,13 +570,13 @@ fn streaming_compaction_avoids_entry_clones_and_throwaway_search_data_allocation
     let mut input =
         MftSnapshot::from_mapped(r"C:\".into(), journal, cursor, visible, mapped, base_path);
     for deleted in 1_000..1_016_u64 {
-        input.overlay.deleted.insert(deleted);
+        input.overlay_mut().deleted.insert(deleted);
     }
-    input.overlay.replacements.insert(
+    input.overlay_mut().replacements.insert(
         1_100,
         entry(1_100, 5, r"C:\Work\replaced-document.txt", false).into(),
     );
-    input.overlay.replacements.insert(
+    input.overlay_mut().replacements.insert(
         99_000,
         entry(99_000, 5, r"C:\Work\added-document.txt", false).into(),
     );

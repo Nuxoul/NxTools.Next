@@ -440,8 +440,26 @@ pub(super) struct ExtractDraft {
     pub reclamation: bool,
     pub continue_reclamation: bool,
     pub recovery_id: String,
+    /// Folder of the outermost archive when `source` is a nested one in the temporary cache.
+    pub home: Option<PathBuf>,
 }
 impl ExtractDraft {
+    /// The folder next to the archive the user sees.
+    pub fn here(&self) -> String {
+        self.home
+            .as_deref()
+            .or_else(|| self.source.parent())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        let beside_source = self.destination == self.here();
+        self.home = home;
+        if beside_source {
+            self.destination = self.here();
+        }
+        self
+    }
     pub fn new(
         settings: &ArchiveSettings,
         source: PathBuf,
@@ -475,6 +493,7 @@ impl ExtractDraft {
             reclamation: false,
             continue_reclamation: false,
             recovery_id: Uuid::new_v4().to_string(),
+            home: None,
         }
     }
     pub fn continue_reclamation(settings: &ArchiveSettings, source: PathBuf) -> Self {

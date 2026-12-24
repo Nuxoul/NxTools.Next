@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
 
@@ -42,8 +43,24 @@ internal static class SystemProxySnapshotReader
     private const uint WinHttpAutoProxyConfigUrl = 0x00000002;
     private const uint WinHttpAutoDetectTypeDhcp = 0x00000001;
     private const uint WinHttpAutoDetectTypeDnsA = 0x00000002;
+    private const int ErrorTimeout = 1460;
+    private const int ErrorWinHttpTimeout = 12002;
+    private const int ErrorWinHttpLoginFailure = 12015;
+    private const int ErrorWinHttpAutoProxyServiceError = 12178;
     private const int MaxTargetUrlLength = 4096;
     private const int MaxAutoConfigUrlLength = 2048;
+    private const int MaxConcurrentResolutions = 4;
+    // WinHTTP keeps one detected URL and script per session until the local address changes. The
+    // bound picks up a script edited in place, like the desktop's own per-host result cache.
+    private const int AutoProxySessionLifetimeMilliseconds = 60_000;
+    // The desktop stops waiting for one resolution after this long and uses its static route.
+    private static readonly TimeSpan ResolutionQueueTimeout = TimeSpan.FromSeconds(4);
+    private static readonly SemaphoreSlim ResolutionSlots =
+        new(MaxConcurrentResolutions, MaxConcurrentResolutions);
+    private static readonly object AutoProxySessionGate = new();
+    private static WinHttpSession? _autoProxySession;
+    private static long _autoProxySessionOpenedAt;
+    private static SystemIeProxyConfig? _autoProxySessionConfig;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -85,16 +102,41 @@ internal static class SystemProxySnapshotReader
         return result;
     }
 
-    internal static WindowsCommandResult ResolveForUrl(
+    // Detection and script download block inside WinHTTP; callers over the limit wait here
+    // without holding a thread.
+    internal static async Task<WindowsCommandResult> ResolveForUrlAsync(
         ResolveSystemProxyForUrlCommand command,
         Guid correlation,
-        IPlatformLog log) =>
-        ResolveForUrlWithBackend(
-            command,
-            correlation,
-            log,
-            ReadCurrentUserIeConfigNative,
-            EvaluateAutoProxyNative);
+        IPlatformLog log,
+        CancellationToken cancellationToken)
+    {
+        if (!await ResolutionSlots.WaitAsync(ResolutionQueueTimeout, cancellationToken))
+        {
+            SafeLog(log, "warning", "system_proxy.resolve_pac", correlation,
+                new Dictionary<string, object?>
+                {
+                    ["source"] = "busy",
+                    ["decision"] = "direct",
+                    ["endpoint_count"] = 0,
+                    ["native_error_code"] = ErrorTimeout,
+                    ["elapsed_ms"] = ResolutionQueueTimeout.TotalMilliseconds
+                });
+            return new(false, "system_proxy_resolve_busy", NativeErrorCode: ErrorTimeout);
+        }
+        try
+        {
+            return ResolveForUrlWithBackend(
+                command,
+                correlation,
+                log,
+                ReadAutoProxyConfig,
+                EvaluateAutoProxyNative);
+        }
+        finally
+        {
+            ResolutionSlots.Release();
+        }
+    }
 
     internal static WindowsCommandResult ResolveForUrlWithBackend(
         ResolveSystemProxyForUrlCommand command,
@@ -224,21 +266,68 @@ internal static class SystemProxySnapshotReader
         }
     }
 
+    private static SystemIeProxyConfig ReadAutoProxyConfig()
+    {
+        var config = ReadCurrentUserIeConfigNative();
+        lock (AutoProxySessionGate)
+        {
+            if (config != _autoProxySessionConfig)
+            {
+                RetireAutoProxySessionLocked();
+                _autoProxySessionConfig = config;
+            }
+        }
+        return config;
+    }
+
+    // The caller owns one reference and must DangerousRelease it, so retiring the shared session
+    // never closes the native handle under a call in progress.
+    private static WinHttpSession? LeaseAutoProxySession(out int nativeErrorCode)
+    {
+        lock (AutoProxySessionGate)
+        {
+            nativeErrorCode = 0;
+            var age = Environment.TickCount64 - _autoProxySessionOpenedAt;
+            if (_autoProxySession is null || age >= AutoProxySessionLifetimeMilliseconds)
+            {
+                RetireAutoProxySessionLocked();
+                var opened = WinHttpOpen(
+                    "NxTools.PlatformHost/1.0", WinHttpAccessTypeNoProxy, null, null, 0);
+                if (opened.IsInvalid)
+                {
+                    nativeErrorCode = Marshal.GetLastWin32Error();
+                    opened.Dispose();
+                    return null;
+                }
+                _autoProxySession = opened;
+                _autoProxySessionOpenedAt = Environment.TickCount64;
+            }
+            var referenced = false;
+            _autoProxySession.DangerousAddRef(ref referenced);
+            return _autoProxySession;
+        }
+    }
+
+    private static void RetireAutoProxySessionLocked()
+    {
+        _autoProxySession?.Dispose();
+        _autoProxySession = null;
+    }
+
     private static WinHttpPacOutcome EvaluateAutoProxyNative(
         string targetUrl,
         bool useAutoDetect,
         string? autoConfigUrl)
     {
-        var session = IntPtr.Zero;
+        var session = LeaseAutoProxySession(out var nativeErrorCode);
+        if (session is null)
+        {
+            return new WinHttpPacOutcome(
+                false, WinHttpAccessTypeNoProxy, null, null, nativeErrorCode);
+        }
         WinHttpProxyInfo proxyInfo = default;
         try
         {
-            session = WinHttpOpen("NxTools.PlatformHost/1.0", WinHttpAccessTypeNoProxy, null, null, 0);
-            if (session == IntPtr.Zero)
-            {
-                return new WinHttpPacOutcome(false, WinHttpAccessTypeNoProxy, null, null, Marshal.GetLastWin32Error());
-            }
-
             var autoOptions = new WinHttpAutoProxyOptions
             {
                 Flags = useAutoDetect ? WinHttpAutoProxyAutoDetect : WinHttpAutoProxyConfigUrl,
@@ -246,12 +335,36 @@ internal static class SystemProxySnapshotReader
                 AutoConfigUrl = useAutoDetect ? null : autoConfigUrl,
                 ReservedPointer = IntPtr.Zero,
                 ReservedDword = 0,
-                AutoLogonIfChallenged = true
+                AutoLogonIfChallenged = false
             };
 
-            if (!WinHttpGetProxyForUrl(session, targetUrl, ref autoOptions, out proxyInfo))
+            // WinHTTP caches the detected URL and script only without automatic logon, so
+            // credentials are offered only when the script host asks for them.
+            var succeeded = WinHttpGetProxyForUrl(
+                session, targetUrl, ref autoOptions, out proxyInfo);
+            nativeErrorCode = succeeded ? 0 : Marshal.GetLastWin32Error();
+            if (nativeErrorCode == ErrorWinHttpLoginFailure)
             {
-                return new WinHttpPacOutcome(false, WinHttpAccessTypeNoProxy, null, null, Marshal.GetLastWin32Error());
+                autoOptions.AutoLogonIfChallenged = true;
+                succeeded = WinHttpGetProxyForUrl(
+                    session, targetUrl, ref autoOptions, out proxyInfo);
+                nativeErrorCode = succeeded ? 0 : Marshal.GetLastWin32Error();
+            }
+            if (!succeeded)
+            {
+                if (nativeErrorCode is ErrorWinHttpTimeout or ErrorWinHttpAutoProxyServiceError)
+                {
+                    // A session whose resolver call timed out keeps failing later calls.
+                    lock (AutoProxySessionGate)
+                    {
+                        if (ReferenceEquals(_autoProxySession, session))
+                        {
+                            RetireAutoProxySessionLocked();
+                        }
+                    }
+                }
+                return new WinHttpPacOutcome(
+                    false, WinHttpAccessTypeNoProxy, null, null, nativeErrorCode);
             }
 
             var proxy = Marshal.PtrToStringUni(proxyInfo.Proxy);
@@ -262,7 +375,7 @@ internal static class SystemProxySnapshotReader
         {
             if (proxyInfo.Proxy != IntPtr.Zero) _ = GlobalFree(proxyInfo.Proxy);
             if (proxyInfo.ProxyBypass != IntPtr.Zero) _ = GlobalFree(proxyInfo.ProxyBypass);
-            if (session != IntPtr.Zero) _ = WinHttpCloseHandle(session);
+            session.DangerousRelease();
         }
     }
 
@@ -541,11 +654,16 @@ internal static class SystemProxySnapshotReader
         var endpoints = new List<SystemProxyEndpoint>();
         foreach (var raw in (proxy ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (endpoints.Count >= 8) throw new InvalidDataException("too_many_proxy_endpoints");
             var pair = raw.Split('=', 2, StringSplitOptions.TrimEntries);
             var protocol = pair.Length == 2 ? pair[0].ToLowerInvariant() : "all";
             var address = pair[^1];
-            if (protocol is not ("all" or "http" or "https" or "socks")) throw new InvalidDataException("unsupported_proxy_endpoint");
+            if (protocol is not ("all" or "http" or "https" or "socks"))
+            {
+                // Windows lists one entry per protocol, including ones no route here uses (ftp=).
+                if (Uri.CheckSchemeName(protocol)) continue;
+                throw new InvalidDataException("unsupported_proxy_endpoint");
+            }
+            if (endpoints.Count >= 8) throw new InvalidDataException("too_many_proxy_endpoints");
             if (!Uri.TryCreate(address.Contains("://", StringComparison.Ordinal) ? address : "http://" + address, UriKind.Absolute, out var uri)
                 || uri.Scheme is not ("http" or "https" or "socks" or "socks4" or "socks5")
                 || uri.UserInfo.Length != 0 || uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0
@@ -588,8 +706,14 @@ internal static class SystemProxySnapshotReader
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WinHttpGetIEProxyConfigForCurrentUser(out NativeConfiguration configuration);
 
+    private sealed class WinHttpSession : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        private WinHttpSession() : base(true) { }
+        protected override bool ReleaseHandle() => WinHttpCloseHandle(handle);
+    }
+
     [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr WinHttpOpen(
+    private static extern WinHttpSession WinHttpOpen(
         string? agent,
         uint accessType,
         string? proxy,
@@ -599,7 +723,7 @@ internal static class SystemProxySnapshotReader
     [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WinHttpGetProxyForUrl(
-        IntPtr session,
+        WinHttpSession session,
         string url,
         ref WinHttpAutoProxyOptions autoProxyOptions,
         out WinHttpProxyInfo proxyInfo);

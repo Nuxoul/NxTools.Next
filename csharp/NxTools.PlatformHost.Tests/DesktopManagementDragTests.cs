@@ -50,6 +50,24 @@ internal static class DesktopManagementDragTests
         Require(Directory.Exists(fixture.DirectoryPath) && File.Exists(fixture.FilePath),
             "The source deleted an item after the controlled target returned Move.");
 
+        var text = NativeFileDragService.RunDragLoop([], false, IntPtr.Zero, CancellationToken.None,
+            runLoop: (ComDataObject data, NativeFileDragService.IDropSource source, int allowedEffects, out int effect) =>
+            {
+                var files = new FORMATETC { cfFormat = 15, dwAspect = DVASPECT.DVASPECT_CONTENT, lindex = -1, tymed = TYMED.TYMED_HGLOBAL };
+                Require(data.QueryGetData(ref files) != 0, "A text drag offered a file list.");
+                ReadMedium(data, 13, handle =>
+                {
+                    var pointer = GlobalLock(handle);
+                    Require(pointer != IntPtr.Zero, "Text medium could not be locked.");
+                    try { Require(Marshal.PtrToStringUni(pointer) == "正文", "Dragged text changed."); }
+                    finally { _ = GlobalUnlock(handle); }
+                });
+                effect = allowedEffects;
+                return OleDrop;
+            }, readLeftButton: () => unchecked((short)0x8000),
+            payloads: [new(13, () => Encoding.Unicode.GetBytes("正文\0"))]);
+        Require(text.Success, "A text drag did not complete.");
+
         static void Check(string[] paths, bool preferMove, int allowed, int preferred, int returnedEffect)
         {
             var result = NativeFileDragService.RunDragLoop(paths, preferMove, IntPtr.Zero, CancellationToken.None,

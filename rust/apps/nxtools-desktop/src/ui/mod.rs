@@ -10,6 +10,7 @@ mod history;
 mod history_filters;
 mod html_preview;
 mod icon_colors;
+pub(crate) mod image_release;
 mod info_row;
 pub(crate) mod markdown_document;
 mod markdown_edit;
@@ -60,9 +61,9 @@ use gpui_kit::component::tab::Tab;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Selectable, Sizable};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Div, Entity, Focusable, ImageSource, KeystrokeEvent,
-    ListAlignment, ListState, MouseButton, Pixels, Point, Render, ScrollHandle, Subscription,
-    WeakEntity, Window, div, list, point, prelude::*, px, size,
+    App, AppContext, Bounds, Context, Div, Entity, Focusable, KeystrokeEvent, ListAlignment,
+    ListState, MouseButton, Pixels, Point, Render, ScrollHandle, Subscription, WeakEntity, Window,
+    div, list, point, prelude::*, px, size,
 };
 use nxtools_clipboard::{
     BUILTIN_ALL_CATEGORY_ID, ClipboardAction, ClipboardCategory, ClipboardCategoryKind,
@@ -87,7 +88,8 @@ use crate::ui::metrics::{
 };
 use crate::ui::typography::{LINE_HEIGHT_BODY, TEXT_BODY, TEXT_META};
 use history::{
-    CategorySourceMenu, CategorySourceOption, ClipboardItemAction, HistoryRowHandlers, history_row,
+    CategorySourceMenu, CategorySourceOption, ClipboardItemAction, HistoryMenuContext,
+    HistoryRowHandlers, TagMenuOption, history_row,
 };
 pub(crate) use preview::{
     ClipboardPreview, PREVIEW_APPEAR_DURATION, PreviewLayout, preview_layout_with_image_mode,
@@ -383,12 +385,13 @@ pub(crate) struct ClipboardPanel {
     entries: Rc<RefCell<Vec<ClipboardItem>>>,
     window_start_offset: usize,
     next_page_cursor: Option<ClipboardPageCursor>,
-    summary_counts: HashMap<i64, usize>,
-    search_snippets: HashMap<i64, nxtools_clipboard::SearchSnippet>,
-    tags: Vec<nxtools_clipboard::ClipboardTag>,
-    item_tags: HashMap<i64, Vec<nxtools_clipboard::ClipboardTag>>,
-    item_notes: HashMap<i64, String>,
-    edited_overlay_items: HashSet<i64>,
+    // Row metadata shared with each frame's list closure; writers go through `Rc::make_mut`.
+    summary_counts: Rc<HashMap<i64, usize>>,
+    search_snippets: Rc<HashMap<i64, nxtools_clipboard::SearchSnippet>>,
+    tags: Rc<Vec<nxtools_clipboard::ClipboardTag>>,
+    item_tags: Rc<HashMap<i64, Vec<nxtools_clipboard::ClipboardTag>>>,
+    item_notes: Rc<HashMap<i64, String>>,
+    edited_overlay_items: Rc<HashSet<i64>>,
     hovered_item_id: Option<i64>,
     pointer_inside_panel: bool,
     panel_prefs: ClipboardPanelPrefs,
@@ -405,7 +408,7 @@ pub(crate) struct ClipboardPanel {
     capture_pause: crate::clipboard::CapturePauseSnapshot,
     ocr_available: bool,
     active_ocr_operation: Option<uuid::Uuid>,
-    open_targets: HashMap<i64, Vec<nxtools_clipboard::ClipboardOpenTarget>>,
+    open_targets: Rc<HashMap<i64, Vec<nxtools_clipboard::ClipboardOpenTarget>>>,
     open_targets_pending: bool,
     paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot,
     multi_select: crate::clipboard::multi_select::MultiSelectState,
@@ -428,7 +431,7 @@ pub(crate) struct ClipboardPanel {
     active_category_id: String,
     category_scroll: ScrollHandle,
     category_tab_focus: HashMap<String, gpui_kit::FocusHandle>,
-    category_sources: HashMap<String, HashSet<String>>,
+    category_sources: Rc<HashMap<String, HashSet<String>>>,
     category_request_generation: u64,
     modifier_actions: ClipboardModifierActions,
     text_card_max_height: u32,
@@ -438,10 +441,10 @@ pub(crate) struct ClipboardPanel {
     preview_motion_anchor: Rc<std::cell::Cell<Option<Point<Pixels>>>>,
     scroll_hover_recovery: Rc<std::cell::Cell<bool>>,
     image_resource_cache: Rc<RefCell<BoundedImageResourceCache>>,
-    list_thumbnails: HashMap<String, Option<PathBuf>>,
+    list_thumbnails: Rc<HashMap<String, Option<PathBuf>>>,
     thumbnail_pending: HashSet<String>,
     thumbnail_batch_pending: bool,
-    source_icon_colors: HashMap<String, Option<[u8; 3]>>,
+    source_icon_colors: Rc<HashMap<String, Option<[u8; 3]>>>,
     icon_colors_pending: bool,
     list_is_scrolled: bool,
     list_width: f32,
@@ -481,9 +484,9 @@ pub(crate) struct ClipboardPanel {
     list_smooth_scroll: smooth_scroll::SmoothScroll,
     horizontal_scroll: ScrollHandle,
     materials: materials::MaterialsState,
-    use_counts: HashMap<i64, u32>,
-    html_format_ids: HashSet<i64>,
-    html_previews: HashMap<i64, Option<nxtools_clipboard::ParsedHtmlPreview>>,
+    use_counts: Rc<HashMap<i64, u32>>,
+    html_format_ids: Rc<HashSet<i64>>,
+    html_previews: Rc<HashMap<i64, Option<nxtools_clipboard::ParsedHtmlPreview>>>,
     html_preview_pending: HashSet<i64>,
     heat_map: heat_scrollbar::ListHeatmap,
     heat_scrollbar: heat_scrollbar::HeatScrollbarState,
@@ -764,20 +767,19 @@ impl ClipboardPanel {
                     .iter()
                     .map(|item| item.image_path.clone())
                     .collect::<HashSet<_>>();
-                panel
-                    .list_thumbnails
-                    .retain(|path, _| active.contains(path));
+                let list_thumbnails = Rc::make_mut(&mut panel.list_thumbnails);
+                list_thumbnails.retain(|path, _| active.contains(path));
                 if let Ok(results) = result {
                     for (path, thumbnail) in results {
                         let path = path.to_string_lossy().into_owned();
                         if active.contains(&path) {
-                            panel.list_thumbnails.insert(path, thumbnail);
+                            list_thumbnails.insert(path, thumbnail);
                         }
                     }
                 } else {
                     for path in paths {
                         if active.contains(&path) {
-                            panel.list_thumbnails.insert(path, None);
+                            list_thumbnails.insert(path, None);
                         }
                     }
                 }
@@ -785,6 +787,25 @@ impl ClipboardPanel {
             });
         })
         .detach();
+    }
+
+    /// Turns a row reorder into a native drag once the pointer is outside the panel window.
+    fn drag_row_out_of_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item_id) = self.reorder_state.source_id else {
+            return;
+        };
+        let Some(source_window_handle) = native_window_handle(window) else {
+            return;
+        };
+        self.reorder_state.cancel();
+        cx.stop_active_drag(window);
+        cx.notify();
+        let application = self.application.clone();
+        cx.defer(move |cx| {
+            let _ = application.update(cx, |app, cx| {
+                app.begin_clipboard_drag(item_id, source_window_handle, cx);
+            });
+        });
     }
 
     fn activate_selected_from_keyboard(
@@ -870,7 +891,7 @@ impl ClipboardPanel {
         }
         for &item_id in deleted_ids {
             self.multi_select.prune_item(item_id);
-            self.html_previews.remove(&item_id);
+            Rc::make_mut(&mut self.html_previews).remove(&item_id);
             self.html_preview_pending.remove(&item_id);
         }
         if self.is_open {
@@ -1434,7 +1455,7 @@ impl ClipboardPanel {
                 _ => {}
             }
         });
-        let category_sources = category_sources;
+        let category_sources = Rc::new(category_sources);
         let active_category_id = categories
             .iter()
             .find(|category| category.id == BUILTIN_ALL_CATEGORY_ID)
@@ -1454,12 +1475,12 @@ impl ClipboardPanel {
             window_start_offset: 0,
             next_page_cursor,
             total_entries: page.total,
-            summary_counts: HashMap::new(),
-            search_snippets: HashMap::new(),
-            tags: Vec::new(),
-            item_tags: HashMap::new(),
-            item_notes: HashMap::new(),
-            edited_overlay_items: HashSet::new(),
+            summary_counts: Rc::default(),
+            search_snippets: Rc::default(),
+            tags: Rc::default(),
+            item_tags: Rc::default(),
+            item_notes: Rc::default(),
+            edited_overlay_items: Rc::default(),
             hovered_item_id: None,
             pointer_inside_panel: false,
             panel_prefs: ClipboardPanelPrefs::default(),
@@ -1476,7 +1497,7 @@ impl ClipboardPanel {
             capture_pause: crate::clipboard::CapturePauseSnapshot::default(),
             ocr_available: false,
             active_ocr_operation: None,
-            open_targets: HashMap::new(),
+            open_targets: Rc::default(),
             open_targets_pending: false,
             paste_queue: crate::clipboard::paste_queue::PasteQueueSnapshot::default(),
             multi_select: crate::clipboard::multi_select::MultiSelectState::default(),
@@ -1514,10 +1535,10 @@ impl ClipboardPanel {
             image_resource_cache: Rc::new(RefCell::new(BoundedImageResourceCache::new(
                 IMAGE_RESOURCE_CACHE_CAPACITY,
             ))),
-            list_thumbnails: HashMap::new(),
+            list_thumbnails: Rc::default(),
             thumbnail_pending: HashSet::new(),
             thumbnail_batch_pending: false,
-            source_icon_colors: HashMap::new(),
+            source_icon_colors: Rc::default(),
             icon_colors_pending: false,
             list_is_scrolled: false,
             list_width: 0.0,
@@ -1555,9 +1576,9 @@ impl ClipboardPanel {
             list_smooth_scroll: smooth_scroll::SmoothScroll::new(true),
             horizontal_scroll: ScrollHandle::new(),
             materials: materials::MaterialsState::default(),
-            use_counts: HashMap::new(),
-            html_format_ids: HashSet::new(),
-            html_previews: HashMap::new(),
+            use_counts: Rc::default(),
+            html_format_ids: Rc::default(),
+            html_previews: Rc::default(),
             html_preview_pending: HashSet::new(),
             heat_map: heat_scrollbar::ListHeatmap::default(),
             heat_scrollbar: heat_scrollbar::HeatScrollbarState::default(),
@@ -2088,7 +2109,7 @@ impl ClipboardPanel {
         if !prefs.ui_prefs.materials_tab_enabled
             && self.active_view_tab == tab_bar::ClipboardViewTab::Materials
         {
-            self.materials.clear_twemoji_resources(None, cx);
+            self.materials.release_images(None, cx);
             self.materials.creating_gallery_group = false;
             self.active_view_tab = tab_bar::ClipboardViewTab::History;
         }
@@ -2290,7 +2311,7 @@ impl ClipboardPanel {
                             panel.rebuild_heatmap_from_entries(&snapshot);
                         }
                         ClipboardPageRequest::Replace => {
-                            panel.open_targets.clear();
+                            panel.open_targets = Rc::default();
                             let has_entries = !page.items.is_empty();
                             let next_page_cursor = page.items.last().map(ClipboardPageCursor::from);
                             *panel.entries.borrow_mut() = page.items;
@@ -2422,7 +2443,7 @@ impl ClipboardPanel {
             return;
         }
         if self.active_view_tab == tab_bar::ClipboardViewTab::Materials {
-            self.materials.clear_twemoji_resources(None, cx);
+            self.materials.release_images(None, cx);
             self.materials.creating_gallery_group = false;
         }
         self.active_category_id = category_id;
@@ -2731,7 +2752,7 @@ impl ClipboardPanel {
                 match result {
                     Ok((categories, sources, source_process_names)) => {
                         panel.categories = categories;
-                        panel.category_sources = sources;
+                        panel.category_sources = Rc::new(sources);
                         panel.source_process_names = source_process_names;
                         if !panel
                             .categories
@@ -3108,7 +3129,7 @@ impl ClipboardPanel {
                     let _ = panel.update(cx, |panel, cx| {
                         match result {
                             Ok(sources) => {
-                                panel.category_sources.insert(
+                                Rc::make_mut(&mut panel.category_sources).insert(
                                     category_id.clone(),
                                     sources
                                         .into_iter()
@@ -3217,8 +3238,8 @@ impl ClipboardPanel {
                 panel.edit_save_pending = None;
                 match result {
                     Ok(_) => {
-                        panel.edited_overlay_items.insert(item_id);
-                        panel.html_previews.remove(&item_id);
+                        Rc::make_mut(&mut panel.edited_overlay_items).insert(item_id);
+                        Rc::make_mut(&mut panel.html_previews).remove(&item_id);
                         panel.html_preview_pending.remove(&item_id);
                         // An accepted write may finish after the user has continued typing.
                         // Keep that newer draft open; only the submitted value is durable.
@@ -3289,8 +3310,8 @@ impl ClipboardPanel {
             let _ = panel.update(cx, |panel, cx| {
                 match result {
                     Ok(_) => {
-                        panel.edited_overlay_items.remove(&item_id);
-                        panel.html_previews.remove(&item_id);
+                        Rc::make_mut(&mut panel.edited_overlay_items).remove(&item_id);
+                        Rc::make_mut(&mut panel.html_previews).remove(&item_id);
                         panel.html_preview_pending.remove(&item_id);
                         if panel.editing_item_id == Some(item_id) {
                             panel.editing_item_id = None;
@@ -4215,7 +4236,7 @@ impl ClipboardPanel {
         self.list_smooth_scroll.reset();
         self.heat_scrollbar.clear_on_exit();
         self.materials.creating_gallery_group = false;
-        self.materials.clear_twemoji_resources(Some(window), cx);
+        self.materials.release_images(Some(window), cx);
         self.extension_feedback.clear();
         if let Some(center) = crate::notifications::current(cx) {
             cx.defer(move |cx| {
@@ -4321,14 +4342,13 @@ impl Render for ClipboardPanel {
         }
 
         let frame_now = Instant::now();
-        let (info_row_frame, info_row_animating) = self.info_row_state.frame(frame_now);
-        if !info_row_frame.is_empty() {
-            for &(idx, _) in info_row_frame.values() {
-                self.list_scroll.remeasure_items(idx..idx + 1);
-            }
-            if info_row_animating {
-                window.request_animation_frame();
-            }
+        let (info_row_progress, moved_info_rows, info_row_animating) =
+            self.info_row_state.frame(frame_now);
+        for idx in moved_info_rows {
+            self.list_scroll.remeasure_items(idx..idx + 1);
+        }
+        if info_row_animating {
+            window.request_animation_frame();
         }
         if animations_enabled
             && let Some(target_idx) = self.reorder_state.target_index
@@ -4379,7 +4399,11 @@ impl Render for ClipboardPanel {
                 }
             })
             .unwrap_or("新建分类");
-        let category_source_choices = self.category_source_choices();
+        let category_source_choices = if is_editing_category {
+            self.category_source_choices()
+        } else {
+            Vec::new()
+        };
         let selected_category_sources = self
             .category_editor
             .as_ref()
@@ -4447,12 +4471,12 @@ impl Render for ClipboardPanel {
         let drag_move_panel = cx.entity().downgrade();
         let drag_up_panel = cx.entity().downgrade();
         let drag_up_out_panel = cx.entity().downgrade();
-        let categories = self.categories.clone();
-        let custom_strip_categories: Vec<ClipboardCategory> = if categories
+        let custom_strip_categories: Vec<ClipboardCategory> = if self
+            .categories
             .iter()
             .any(|category| category.kind == ClipboardCategoryKind::Custom)
         {
-            categories
+            self.categories
                 .iter()
                 .filter(|category| {
                     matches!(
@@ -4951,6 +4975,27 @@ impl Render for ClipboardPanel {
                                     bounds
                                 },
                                 move |bounds, _, window, _| {
+                                    // Element handlers stop at the window edge; the captured
+                                    // pointer still reports here once a dragged row leaves it.
+                                    let drag_out_panel = wheel_panel.clone();
+                                    window.on_mouse_event::<gpui_kit::MouseMoveEvent>(
+                                        move |event, phase, window, app| {
+                                            if phase != gpui_kit::DispatchPhase::Capture
+                                                || event.pressed_button != Some(MouseButton::Left)
+                                                || !app.has_active_drag()
+                                                || Bounds::new(
+                                                    Point::default(),
+                                                    window.viewport_size(),
+                                                )
+                                                .contains(&event.position)
+                                            {
+                                                return;
+                                            }
+                                            let _ = drag_out_panel.update(app, |panel, cx| {
+                                                panel.drag_row_out_of_window(window, cx);
+                                            });
+                                        },
+                                    );
                                     let wheel_panel = wheel_panel.clone();
                                     window.on_mouse_event::<gpui_kit::ScrollEvent>(
                                         move |event, phase, window, app| {
@@ -5038,17 +5083,20 @@ impl Render for ClipboardPanel {
                         })
                         .when(!entries_empty, |container| {
                             let entries = Rc::clone(&self.entries);
-                            let custom_categories = self
-                                .categories
-                                .iter()
-                                .filter(|category| category.kind == ClipboardCategoryKind::Custom)
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            let category_sources = self.category_sources.clone();
+                            let custom_categories = Rc::new(
+                                self.categories
+                                    .iter()
+                                    .filter(|category| {
+                                        category.kind == ClipboardCategoryKind::Custom
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            );
+                            let category_sources = Rc::clone(&self.category_sources);
                             let history_panel = cx.entity().downgrade();
-                            let summary_counts = self.summary_counts.clone();
-                            let search_snippets = self.search_snippets.clone();
-                            let open_targets = self.open_targets.clone();
+                            let summary_counts = Rc::clone(&self.summary_counts);
+                            let search_snippets = Rc::clone(&self.search_snippets);
+                            let open_targets = Rc::clone(&self.open_targets);
                             let shell_application = self.application.clone();
                             let preview_session_id = self.session_id;
                             let preview_query_generation = self.query_dispatch_generation;
@@ -5057,27 +5105,28 @@ impl Render for ClipboardPanel {
                             let scroll_hover_recovery = Rc::clone(&self.scroll_hover_recovery);
                             let suppressed_summon_modifiers =
                                 Rc::clone(&self.suppressed_summon_modifiers);
-                            let item_feedback = extension_feedback.clone();
+                            let item_feedback = extension_feedback;
                             let image_resource_cache = Rc::clone(&self.image_resource_cache);
-                            let thumbnails = self.list_thumbnails.clone();
-                            let source_icon_colors = self.source_icon_colors.clone();
+                            let thumbnails = Rc::clone(&self.list_thumbnails);
+                            let source_icon_colors = Rc::clone(&self.source_icon_colors);
                             let ocr_available = self.ocr_available;
                             let paste_queue_positions = self.paste_queue.positions.clone();
-                            let all_tags = self.tags.clone();
-                            let item_tags_map = self.item_tags.clone();
-                            let item_notes_map = self.item_notes.clone();
-                            let edited_overlay_snapshot = self.edited_overlay_items.clone();
-                            let use_counts_snapshot = self.use_counts.clone();
-                            let html_format_ids_snapshot = self.html_format_ids.clone();
-                            let html_previews_snapshot = self.html_previews.clone();
-                            let info_row_snapshot = info_row_frame.clone();
+                            let all_tags = Rc::clone(&self.tags);
+                            let item_tags_map = Rc::clone(&self.item_tags);
+                            let item_notes_map = Rc::clone(&self.item_notes);
+                            let edited_overlay_snapshot = Rc::clone(&self.edited_overlay_items);
+                            let use_counts_snapshot = Rc::clone(&self.use_counts);
+                            let html_format_ids_snapshot = Rc::clone(&self.html_format_ids);
+                            let html_previews_snapshot = Rc::clone(&self.html_previews);
                             let reorder_snapshot = self.reorder_state.clone();
                             let multi_select_state = self.multi_select.clone();
                             let multi_select_active = multi_select_state.is_visible();
                             let theme = self.theme;
                             let entries_for_row = Rc::clone(&entries);
                             let build_row = move |index: usize, app: &mut App| -> gpui_kit::AnyElement {
-                                let Some(entry) = entries_for_row.borrow().get(index).cloned() else {
+                                let Some(entry) =
+                                    entries_for_row.borrow().get(index).cloned().map(Rc::new)
+                                else {
                                     return div().into_any_element();
                                 };
                                 let text_character_count = summary_counts.get(&entry.id).copied();
@@ -5131,36 +5180,32 @@ impl Render for ClipboardPanel {
                                         .borrow_mut()
                                         .touch(resource_path)
                                     {
-                                        ImageSource::from(evicted).remove_asset(app);
+                                        image_release::release_image_file(evicted, app);
                                     }
                                 }
                                 let feedback = item_feedback.get(&entry.id).cloned();
-                                let action_entry = entry.clone();
-                                let management_entry = entry.clone();
-                                let process_name = entry.source.process_name.to_lowercase();
-                                let category_hint = if custom_categories.is_empty() {
-                                    Some("请先新建分类".to_owned())
-                                } else if process_name.is_empty() {
-                                    Some("来源未知".to_owned())
-                                } else {
-                                    None
-                                };
-                                let category_options = if category_hint.is_some() {
-                                    Vec::new()
-                                } else {
-                                    custom_categories
-                                        .iter()
-                                        .map(|category| CategorySourceOption {
-                                            category_id: category.id.clone(),
-                                            name: category.name.clone(),
-                                            included: category_sources
-                                                .get(&category.id)
-                                                .is_some_and(|sources| {
-                                                    sources.contains(&process_name)
-                                                }),
-                                        })
-                                        .collect()
-                                };
+                                let action_entry = Rc::clone(&entry);
+                                let management_entry = Rc::clone(&entry);
+                                let menu_entry = Rc::clone(&entry);
+                                let menu_categories = Rc::clone(&custom_categories);
+                                let menu_category_sources = Rc::clone(&category_sources);
+                                let menu_tags = Rc::clone(&all_tags);
+                                let menu_item_tags = Rc::clone(&item_tags_map);
+                                let menu_context: history::HistoryMenuContextHandler =
+                                    Rc::new(move |app| {
+                                        history_menu_context(
+                                            &menu_entry,
+                                            text_character_count,
+                                            &menu_categories,
+                                            &menu_category_sources,
+                                            &menu_tags,
+                                            menu_item_tags
+                                                .get(&menu_entry.id)
+                                                .map(Vec::as_slice)
+                                                .unwrap_or_default(),
+                                            app,
+                                        )
+                                    });
                                 let panel = history_panel.clone();
                                 let on_action = Rc::new(
                                     move |action: ClipboardAction,
@@ -5264,11 +5309,6 @@ impl Render for ClipboardPanel {
                                         });
                                     },
                                 );
-                                let extension_actions = crate::extensions::manual_actions::available_for("clipboard", Some(nxtools_extensions::InputSelection {
-                                    kind: match entry.kind { nxtools_clipboard::ClipboardKind::Text => nxtools_extensions::InputKind::Text, nxtools_clipboard::ClipboardKind::Image => nxtools_extensions::InputKind::Image, nxtools_clipboard::ClipboardKind::Files => nxtools_extensions::InputKind::Files },
-                                    count: if entry.kind == nxtools_clipboard::ClipboardKind::Files { entry.file_paths.len() } else { 1 },
-                                    bytes: if entry.kind == nxtools_clipboard::ClipboardKind::Text { text_character_count.unwrap_or_else(|| entry.text.chars().count()) } else { entry.file_paths.iter().map(String::len).sum() },
-                                }), app);
                                 let queue_pos = paste_queue_positions.get(&entry.id).copied();
                                 let row_item_tags = item_tags_map
                                     .get(&entry.id)
@@ -5290,9 +5330,7 @@ impl Render for ClipboardPanel {
                                     nxtools_core::ClipboardItemRegionVisibility::Always => 1.0,
                                     nxtools_core::ClipboardItemRegionVisibility::Hidden => 0.0,
                                     nxtools_core::ClipboardItemRegionVisibility::Hover => {
-                                        info_row_snapshot
-                                            .get(&entry.id)
-                                            .map_or(0.0, |&(_, progress)| progress)
+                                        info_row_progress.get(&entry.id).copied().unwrap_or(0.0)
                                     }
                                 };
                                 let row_extent = if horizontal_mode { 228.0 } else { 58.0 };
@@ -5392,10 +5430,6 @@ impl Render for ClipboardPanel {
                                     selected_entry_index == Some(index),
                                     available_image_width,
                                     modifier_actions,
-                                    CategorySourceMenu {
-                                        options: category_options,
-                                        unavailable_hint: category_hint,
-                                    },
                                     HistoryRowHandlers {
                                         source_icon_color,
                                         list_image,
@@ -5407,13 +5441,12 @@ impl Render for ClipboardPanel {
                                         management: on_management,
                                         open: on_open,
                                         preview: on_preview,
-                                        extension_actions,
+                                        menu_context,
                                         extension_feedback: feedback,
                                         ocr_available,
                                         paste_queue_position: queue_pos,
                                         multi_select_active,
                                         multi_select_position,
-                                        all_tags: all_tags.clone(),
                                         item_tags: row_item_tags,
                                         item_note: row_item_note,
                                         has_edited_overlay: row_has_edited_overlay,
@@ -6242,6 +6275,76 @@ fn category_tab_width(category: &ClipboardCategory) -> f32 {
         + CATEGORY_ICON_WIDTH
         + CATEGORY_ICON_TEXT_GAP
         + UnicodeWidthStr::width(category.name.as_str()) as f32 * CATEGORY_TEXT_CELL_WIDTH
+}
+
+fn history_menu_context(
+    entry: &ClipboardItem,
+    text_character_count: Option<usize>,
+    custom_categories: &[ClipboardCategory],
+    category_sources: &HashMap<String, HashSet<String>>,
+    all_tags: &[nxtools_clipboard::ClipboardTag],
+    item_tags: &[nxtools_clipboard::ClipboardTag],
+    cx: &App,
+) -> HistoryMenuContext {
+    let process_name = entry.source.process_name.to_lowercase();
+    let unavailable_hint = if custom_categories.is_empty() {
+        Some("请先新建分类".to_owned())
+    } else if process_name.is_empty() {
+        Some("来源未知".to_owned())
+    } else {
+        None
+    };
+    let options = if unavailable_hint.is_some() {
+        Vec::new()
+    } else {
+        custom_categories
+            .iter()
+            .map(|category| CategorySourceOption {
+                category_id: category.id.clone(),
+                name: category.name.clone(),
+                included: category_sources
+                    .get(&category.id)
+                    .is_some_and(|sources| sources.contains(&process_name)),
+            })
+            .collect()
+    };
+    let tags = all_tags
+        .iter()
+        .map(|tag| TagMenuOption {
+            tag_id: tag.id.clone(),
+            name: tag.name.clone(),
+            assigned: item_tags.iter().any(|assigned| assigned.id == tag.id),
+        })
+        .collect();
+    let selection = nxtools_extensions::InputSelection {
+        kind: match entry.kind {
+            ClipboardKind::Text => nxtools_extensions::InputKind::Text,
+            ClipboardKind::Image => nxtools_extensions::InputKind::Image,
+            ClipboardKind::Files => nxtools_extensions::InputKind::Files,
+        },
+        count: if entry.kind == ClipboardKind::Files {
+            entry.file_paths.len()
+        } else {
+            1
+        },
+        bytes: if entry.kind == ClipboardKind::Text {
+            text_character_count.unwrap_or_else(|| entry.text.chars().count())
+        } else {
+            entry.file_paths.iter().map(String::len).sum()
+        },
+    };
+    HistoryMenuContext {
+        category_menu: CategorySourceMenu {
+            options,
+            unavailable_hint,
+        },
+        tags,
+        extension_actions: crate::extensions::manual_actions::available_for(
+            "clipboard",
+            Some(selection),
+            cx,
+        ),
+    }
 }
 
 fn category_strip_width(categories: &[ClipboardCategory]) -> f32 {

@@ -74,11 +74,20 @@ Extract uses no-output TEST preparation,not extraction retries. No ArchiveRead p
 C# `ArchiveWorkerRequest.PasswordInteraction` and `RespondPassword(id, ArchivePasswordTicket,
 string?)` forward private `password_reply {ticket,password}`; null is user Cancel.
 ### 3. Contracts
-Rust owns at most3actual read/preparation attempts (initial+2manual retries), fresh attempt
-OperationControl ID sharing original cancel/lifetime. Frames retain original logical operation_id
+Rust owns at most3actual read/preparation attempts per locked member or encrypted listing (initial+
+2manual retries); a password that opens it is progress,so the next locked member starts at attempt1.
+`keyring::Keyring` keeps every password typed in the operation as a candidate and the password proven
+for each ZIP/ALZ/EGG member,7z block or RAR member; a new answer is added,never a replacement. A
+candidate counts only after a complete CRC/HMAC decode,other candidates are tried after a failure,and
+extraction uses the proven password directly. `password_state.member` names the locked member for the
+private UI (redacted Debug,never logged,absent for a listing). modify_zip/modify_7z and
+browser_authorize keep one password. Solid RAR also needs one password for its whole chain.
+Each attempt has a fresh OperationControl ID sharing original cancel/lifetime. Frames retain original logical operation_id
 plus password_state attempt_id/number. Open/test semantics unchanged. For extract, create fresh
 WorkerRequest::open as operation=test with same path/codepage/limits and only private password;
-no conflict/MOTW/delete/readmission/write options enter preparation. Original extract request
+no conflict/MOTW/delete/readmission/write options enter preparation. Private `prepared` limits it to
+the members the extraction will write (planner-expanded selection,never Link/Special);unselected
+members are decoded only inside a shared 7z block or solid RAR chain. Original extract request
 retains ALL supported options. Success emits extracting then calls original execute_attempt ONCE
 with ORIGINAL control/native operation_id. Its every result is terminal,never restarts password
 preparation,including Required/WrongPassword/corrupt/conflict/cancel/committed outcomes.
@@ -97,7 +106,7 @@ WrongPassword for bounded retries (max3 attempts); post-verifier HMAC/data damag
 BAD_DATA stay AuthenticationOrDataError.
 ### 4. Validation & Error Matrix
 WrongPassword -> awaiting_password retry; AuthenticationOrDataError -> terminal, no loop.
-Third password failure -> same typed failure, no fourth attempt. Cancel/EOF -> original cleanup,
+Third password failure for the same member -> same typed failure, no fourth attempt. Cancel/EOF -> original cleanup,
 no later attempt; old/duplicate ticket -> ignored by existing port, not applied to new prompt.
 Option on schema1/ArchiveRead/create -> reject; extract on nonZIP/7z/RAR signature -> UnsupportedOperation.
 Password<=4096UTF8bytes,noNUL; original typed Cancel/EOF cleans resources without extraction.

@@ -123,7 +123,10 @@ internal sealed record ArchiveJobPromptDisplay(string? IncomingMember,string Tar
     public override string ToString()=>"ArchiveJobPromptDisplay([PRIVATE])";
 }
 internal sealed record ArchiveJobPrompt(ArchiveJobTicket Ticket,string Kind,string? ErrorCode=null,uint Attempt=0,ulong? ExistingBytes=null,ulong? IncomingBytes=null,ulong? ApprovedLimit=null,
-    [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] ArchiveJobPromptDisplay? Display=null);
+    [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] ArchiveJobPromptDisplay? Display=null,
+    [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? Member=null) {
+    public override string ToString()=>$"ArchiveJobPrompt({Ticket}, {Kind}, {ErrorCode}, {Attempt}, [PRIVATE])";
+}
 internal sealed record ArchiveJobCommit(ulong Ordinal,string State,bool Replaced,ulong Bytes,
     [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? NativeIdentity=null,
     [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] bool? Published=null,

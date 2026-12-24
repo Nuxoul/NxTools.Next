@@ -2,6 +2,7 @@
 // transfers, concatenation finalize with stop directives and owned-artifact
 // cleanup.
 use super::*;
+use crate::storage::StoredDashFragment;
 
 pub(crate) async fn run_dash_task(
     inner: Arc<DownloadEngineInner>,
@@ -236,6 +237,7 @@ pub(crate) async fn run_dash_task(
     let mut adopted_fragments = 0_usize;
     let mut reset_fragments = 0_usize;
     let mut downloaded_bytes = 0_u64;
+    let mut reconciled = Vec::with_capacity(resources.len());
     let mut pending_fragments = VecDeque::new();
     for (index, (kind, segment_index, _)) in resources.iter().enumerate() {
         let staging_path = working_directory.join(format!("{index:08}.part"));
@@ -257,13 +259,12 @@ pub(crate) async fn run_dash_task(
                     // An uncheckpointed fragment has no durable measured interval.
                     control.statistics.invalidate();
                 }
-                inner.store.save_dash_fragment_checkpoint(
-                    task_id,
-                    *kind,
-                    *segment_index,
-                    DownloadSegmentState::Completed,
-                    metadata.len(),
-                )?;
+                reconciled.push(StoredDashFragment {
+                    kind: *kind,
+                    segment_index: *segment_index,
+                    downloaded_bytes: metadata.len(),
+                    state: DownloadSegmentState::Completed,
+                });
                 downloaded_bytes = downloaded_bytes
                     .checked_add(metadata.len())
                     .ok_or(HttpDownloadError::LengthOverflow)?;
@@ -276,13 +277,12 @@ pub(crate) async fn run_dash_task(
                     reset_fragments = reset_fragments.saturating_add(1);
                 }
                 remove_async_file_if_exists(&completed_path).await?;
-                inner.store.save_dash_fragment_checkpoint(
-                    task_id,
-                    *kind,
-                    *segment_index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
+                reconciled.push(StoredDashFragment {
+                    kind: *kind,
+                    segment_index: *segment_index,
+                    downloaded_bytes: 0,
+                    state: DownloadSegmentState::Waiting,
+                });
                 pending_fragments.push_back((
                     index,
                     *kind,
@@ -297,13 +297,12 @@ pub(crate) async fn run_dash_task(
                 {
                     reset_fragments = reset_fragments.saturating_add(1);
                 }
-                inner.store.save_dash_fragment_checkpoint(
-                    task_id,
-                    *kind,
-                    *segment_index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
+                reconciled.push(StoredDashFragment {
+                    kind: *kind,
+                    segment_index: *segment_index,
+                    downloaded_bytes: 0,
+                    state: DownloadSegmentState::Waiting,
+                });
                 pending_fragments.push_back((
                     index,
                     *kind,
@@ -314,6 +313,14 @@ pub(crate) async fn run_dash_task(
             Err(error) => return Err(error.into()),
         }
     }
+    let durable_completed_bytes = Arc::new(AtomicU64::new(downloaded_bytes));
+    let mut checkpoints = MediaCheckpointBatch::new(
+        &inner,
+        task_id,
+        &durable_completed_bytes,
+        SqliteDownloadStore::save_dash_fragment_checkpoints,
+    );
+    checkpoints.commit(reconciled).await?;
     if adopted_fragments > 0 || reset_fragments > 0 {
         info!(
             event = "download.dash_checkpoints.reconciled",
@@ -325,7 +332,6 @@ pub(crate) async fn run_dash_task(
             "DASH fragment checkpoints reconciled with durable artifacts"
         );
     }
-    let durable_completed_bytes = Arc::new(AtomicU64::new(downloaded_bytes));
     let active_progress = Arc::new(Mutex::new(HashMap::<u32, u64>::new()));
     let active_connections = Arc::new(AtomicU16::new(0));
     let max_connections = usize::from(request.connection_limit.unwrap_or(1).clamp(1, 64));
@@ -333,13 +339,14 @@ pub(crate) async fn run_dash_task(
     while transfers.len() < max_connections
         && let Some((index, kind, segment_index, resource_url)) = pending_fragments.pop_front()
     {
-        inner.store.save_dash_fragment_checkpoint(
-            task_id,
-            kind,
-            segment_index,
-            DownloadSegmentState::Active,
-            0,
-        )?;
+        checkpoints
+            .record(StoredDashFragment {
+                kind,
+                segment_index,
+                downloaded_bytes: 0,
+                state: DownloadSegmentState::Active,
+            })
+            .await?;
         spawn_dash_fragment_transfer(
             &mut transfers,
             &inner,
@@ -361,100 +368,86 @@ pub(crate) async fn run_dash_task(
     let mut paused = false;
     let mut cancelled = false;
     let mut first_error = None;
-    while let Some(joined) = transfers.join_next().await {
-        let (index, kind, segment_index, staging_path, completed_path, outcome) =
-            joined.map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
-        active_progress
-            .lock()
-            .map_err(|_| DownloadEngineError::LockPoisoned)?
-            .remove(&(index as u32));
-        match outcome {
-            Ok(HlsSegmentDownloadOutcome::Completed {
-                downloaded_bytes: fragment_bytes,
-            }) => {
-                tokio::fs::rename(&staging_path, &completed_path).await?;
-                inner.store.save_dash_fragment_checkpoint(
-                    task_id,
-                    kind,
-                    segment_index,
-                    DownloadSegmentState::Completed,
-                    fragment_bytes,
-                )?;
-                downloaded_bytes = durable_completed_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                        current.checked_add(fragment_bytes)
+    let drained = async {
+        while let Some(joined) = checkpoints.join_next(&mut transfers).await? {
+            let (index, kind, segment_index, staging_path, completed_path, outcome) =
+                joined.map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
+            active_progress
+                .lock()
+                .map_err(|_| DownloadEngineError::LockPoisoned)?
+                .remove(&(index as u32));
+            let mut checkpoint = StoredDashFragment {
+                kind,
+                segment_index,
+                downloaded_bytes: 0,
+                state: DownloadSegmentState::Waiting,
+            };
+            match outcome {
+                Ok(HlsSegmentDownloadOutcome::Completed {
+                    downloaded_bytes: fragment_bytes,
+                }) => {
+                    tokio::fs::rename(&staging_path, &completed_path).await?;
+                    checkpoint.downloaded_bytes = fragment_bytes;
+                    checkpoint.state = DownloadSegmentState::Completed;
+                    let completed_bytes = durable_completed_bytes
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                            current.checked_add(fragment_bytes)
+                        })
+                        .map(|previous| previous + fragment_bytes)
+                        .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                    let mut tasks = inner.lock_tasks()?;
+                    let state = tasks
+                        .get_mut(&task_id)
+                        .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                    state.transfer.downloaded_bytes = completed_bytes;
+                }
+                Ok(HlsSegmentDownloadOutcome::Paused) => paused = true,
+                Ok(HlsSegmentDownloadOutcome::Cancelled) => cancelled = true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+            checkpoints.record(checkpoint).await?;
+            if !paused
+                && !cancelled
+                && first_error.is_none()
+                && let Some((index, kind, segment_index, resource_url)) =
+                    pending_fragments.pop_front()
+            {
+                checkpoints
+                    .record(StoredDashFragment {
+                        kind,
+                        segment_index,
+                        downloaded_bytes: 0,
+                        state: DownloadSegmentState::Active,
                     })
-                    .map(|previous| previous + fragment_bytes)
-                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
-                let mut tasks = inner.lock_tasks()?;
-                let state = tasks
-                    .get_mut(&task_id)
-                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
-                state.transfer.downloaded_bytes = downloaded_bytes;
-                inner.persist(state)?;
-            }
-            Ok(HlsSegmentDownloadOutcome::Paused) => {
-                inner.store.save_dash_fragment_checkpoint(
+                    .await?;
+                spawn_dash_fragment_transfer(
+                    &mut transfers,
+                    &inner,
+                    http,
                     task_id,
+                    correlation_id,
+                    request,
+                    &control,
+                    &working_directory,
+                    &durable_completed_bytes,
+                    &active_progress,
+                    &active_connections,
+                    index,
                     kind,
                     segment_index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                paused = true;
-            }
-            Ok(HlsSegmentDownloadOutcome::Cancelled) => {
-                inner.store.save_dash_fragment_checkpoint(
-                    task_id,
-                    kind,
-                    segment_index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                cancelled = true;
-            }
-            Err(error) => {
-                inner.store.save_dash_fragment_checkpoint(
-                    task_id,
-                    kind,
-                    segment_index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                first_error.get_or_insert(error);
+                    resource_url,
+                );
             }
         }
-        if !paused
-            && !cancelled
-            && first_error.is_none()
-            && let Some((index, kind, segment_index, resource_url)) = pending_fragments.pop_front()
-        {
-            inner.store.save_dash_fragment_checkpoint(
-                task_id,
-                kind,
-                segment_index,
-                DownloadSegmentState::Active,
-                0,
-            )?;
-            spawn_dash_fragment_transfer(
-                &mut transfers,
-                &inner,
-                http,
-                task_id,
-                correlation_id,
-                request,
-                &control,
-                &working_directory,
-                &durable_completed_bytes,
-                &active_progress,
-                &active_connections,
-                index,
-                kind,
-                segment_index,
-                resource_url,
-            );
-        }
+        Ok::<_, DownloadEngineError>(())
     }
+    .await;
+    // Every way out of the loop commits the checkpoints it recorded.
+    let flushed = checkpoints.flush().await;
+    drained?;
+    flushed?;
     downloaded_bytes = durable_completed_bytes.load(Ordering::Acquire);
     if let Some(error) = first_error {
         return Err(error.into());

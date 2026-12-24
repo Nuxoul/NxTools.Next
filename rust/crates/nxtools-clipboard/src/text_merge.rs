@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 
 use super::{ClipboardNativeFormat, read_native_formats};
 
@@ -118,7 +118,7 @@ pub(crate) struct TextMergeMatch {
 /// index, applying cross-app format merging when both incoming and stored captures are eligible
 /// text-only representations (or falling back to exact format matching otherwise).
 pub(crate) fn find_text_match_for_capture(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     incoming_text: &str,
     incoming_formats: &[ClipboardNativeFormat],
     allow_cross_format_merge: bool,
@@ -147,7 +147,7 @@ pub(crate) fn find_text_match_for_capture(
     let prefix_b = prefix_128(query_b);
 
     let candidates: Vec<(i64, String, bool)> = {
-        let mut stmt = transaction.prepare(TEXT_CANDIDATE_QUERY)?;
+        let mut stmt = connection.prepare(TEXT_CANDIDATE_QUERY)?;
         stmt.query_map(params![query_a, query_b, prefix_a, prefix_b], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -162,7 +162,7 @@ pub(crate) fn find_text_match_for_capture(
         if has_edited_overlay {
             continue;
         }
-        let stored_formats = read_native_formats(transaction, candidate_id)?;
+        let stored_formats = read_native_formats(connection, candidate_id)?;
 
         // Fast exact match (same text + same format identities & payloads, independent of order).
         if stored_text == incoming_text && formats_payload_equal(&stored_formats, incoming_formats)

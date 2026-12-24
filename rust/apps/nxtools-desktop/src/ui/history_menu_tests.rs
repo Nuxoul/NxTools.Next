@@ -16,26 +16,11 @@ impl Render for HistoryMenuFixture {
         let management = self.management.clone();
         history_row(
             Theme::zed_dark(),
-            self.item.clone(),
+            Rc::new(self.item.clone()),
             0,
             true,
             246.0,
             ClipboardModifierActions::default(),
-            CategorySourceMenu {
-                options: vec![
-                    CategorySourceOption {
-                        category_id: "included".into(),
-                        name: "已关联分类".into(),
-                        included: true,
-                    },
-                    CategorySourceOption {
-                        category_id: "new".into(),
-                        name: "未关联分类".into(),
-                        included: false,
-                    },
-                ],
-                unavailable_hint: None,
-            },
             HistoryRowHandlers {
                 action: Rc::new(move |action, _, _, _| actions.borrow_mut().push(action)),
                 management: Rc::new(move |action, _, _, _| management.borrow_mut().push(action)),
@@ -48,16 +33,33 @@ impl Render for HistoryMenuFixture {
                 text_card_max_height: nxtools_core::default_clipboard_text_card_max_height(),
                 open_targets: None,
                 extension_feedback: None,
-                extension_actions: vec![crate::extensions::manual_actions::ManualAction {
-                    package_id: "fixture.tools".into(),
-                    handler_id: "unique".into(),
-                    title: "按行去重".into(),
-                }],
+                menu_context: Rc::new(|_| HistoryMenuContext {
+                    category_menu: CategorySourceMenu {
+                        options: vec![
+                            CategorySourceOption {
+                                category_id: "included".into(),
+                                name: "已关联分类".into(),
+                                included: true,
+                            },
+                            CategorySourceOption {
+                                category_id: "new".into(),
+                                name: "未关联分类".into(),
+                                included: false,
+                            },
+                        ],
+                        unavailable_hint: None,
+                    },
+                    tags: Vec::new(),
+                    extension_actions: vec![crate::extensions::manual_actions::ManualAction {
+                        package_id: "fixture.tools".into(),
+                        handler_id: "unique".into(),
+                        title: "按行去重".into(),
+                    }],
+                }),
                 ocr_available: self.ocr_available,
                 paste_queue_position: None,
                 multi_select_active: false,
                 multi_select_position: None,
-                all_tags: Vec::new(),
                 item_tags: Vec::new(),
                 item_note: None,
                 has_edited_overlay: false,

@@ -88,12 +88,12 @@ fn launcher_shared_walk_matches_independent_kind_queries_with_cold_recovery() {
             })
             .collect();
         let mut snapshot = test_snapshot(r"C:\", Some(17), Some(100), entries);
-        snapshot.overlay.deleted.insert(10);
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().deleted.insert(10);
+        snapshot.overlay_mut().replacements.insert(
             11,
             test_entry(r"C:\fixture\renamed-needle", "renamed-needle", true).into(),
         );
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().replacements.insert(
             900,
             test_entry(r"C:\fixture\delta-needle.txt", "delta-needle.txt", false).into(),
         );

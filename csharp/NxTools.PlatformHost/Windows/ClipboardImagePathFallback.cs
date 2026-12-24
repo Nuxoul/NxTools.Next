@@ -357,23 +357,16 @@ internal static class ClipboardImagePathFallback
 /// </summary>
 internal sealed class DelayedImageClipboardSession : IDisposable
 {
-    private const uint QsSendMessage = 0x0040;
-    private const uint PmNoRemove = 0x0000;
-    private const uint PmQsSendMessage = QsSendMessage << 16;
-
     private readonly Dictionary<uint, byte[]> _formatBytes;
     private readonly HashSet<uint> _observedImageFormats;
-    private readonly IntPtr _ownerWindow;
     private long _imageConsumedCount;
     private uint _lastConsumedFormat;
     private int _disposed;
 
     public DelayedImageClipboardSession(
-        IntPtr ownerWindow,
         Dictionary<uint, byte[]> formatBytes,
         HashSet<uint> observedImageFormats)
     {
-        _ownerWindow = ownerWindow;
         _formatBytes = formatBytes;
         _observedImageFormats = observedImageFormats;
     }
@@ -420,39 +413,18 @@ internal sealed class DelayedImageClipboardSession : IDisposable
     }
 
     /// <summary>
-    /// Pumps ONLY inter-thread sent messages (such as WM_RENDERFORMAT) on the owner STA thread
-    /// without dispatching unrelated posted messages (hotkeys, timers, queued commands).
-    /// Returns immediately as soon as any observed image format is consumed.
+    /// Blocks a paste worker while the owner window's thread keeps dispatching WM_RENDERFORMAT.
+    /// Returns as soon as any observed image format is consumed or the session is retired.
     /// </summary>
     public bool WaitForImageConsumption(int timeoutMs)
     {
-        if (WasImageConsumed)
+        var startedAt = Stopwatch.GetTimestamp();
+        while (!WasImageConsumed &&
+               Volatile.Read(ref _disposed) == 0 &&
+               Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds < timeoutMs)
         {
-            return true;
+            Thread.Sleep(5);
         }
-        var deadline = Stopwatch.GetTimestamp() +
-            (long)(Math.Max(1, timeoutMs) * (Stopwatch.Frequency / 1000.0));
-        while (Volatile.Read(ref _disposed) == 0)
-        {
-            // PeekMessage with PM_NOREMOVE | PM_QS_SENDMESSAGE dispatches incoming SendMessage
-            // calls (WM_RENDERFORMAT) directly to WndProc without touching the posted queue.
-            _ = PeekMessageW(out _, _ownerWindow, 0, 0, PmNoRemove | PmQsSendMessage);
-            if (WasImageConsumed)
-            {
-                return true;
-            }
-            var remainingTicks = deadline - Stopwatch.GetTimestamp();
-            if (remainingTicks <= 0)
-            {
-                break;
-            }
-            var remainingMs = (uint)Math.Clamp(
-                (remainingTicks * 1000L) / Stopwatch.Frequency,
-                1L,
-                25L);
-            _ = MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, remainingMs, QsSendMessage, 0);
-        }
-        _ = PeekMessageW(out _, _ownerWindow, 0, 0, PmNoRemove | PmQsSendMessage);
         return WasImageConsumed;
     }
 
@@ -460,33 +432,4 @@ internal sealed class DelayedImageClipboardSession : IDisposable
     {
         Interlocked.Exchange(ref _disposed, 1);
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativeMsg
-    {
-        public IntPtr Hwnd;
-        public uint Message;
-        public IntPtr WParam;
-        public IntPtr LParam;
-        public uint Time;
-        public int PtX;
-        public int PtY;
-    }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PeekMessageW(
-        out NativeMsg lpMsg,
-        IntPtr hwnd,
-        uint msgFilterMin,
-        uint msgFilterMax,
-        uint removeMsg);
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    private static extern uint MsgWaitForMultipleObjectsEx(
-        uint count,
-        IntPtr handles,
-        uint milliseconds,
-        uint wakeMask,
-        uint flags);
 }

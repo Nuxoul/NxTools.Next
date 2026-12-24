@@ -45,12 +45,13 @@ impl fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
-/// RGBA bytes in row-major order, already composited (for GIF) and downscaled.
+/// BGRA bytes in row-major order (the order `RenderImage` uploads), already composited (for GIF)
+/// and downscaled.
 #[derive(Debug)]
 pub(crate) struct MediaFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
+    pub(crate) bgra: Vec<u8>,
     /// The time this frame remains visible before the following frame.
     pub(crate) duration: Duration,
 }
@@ -105,10 +106,14 @@ fn retain_frame(
     } else {
         image::imageops::resize(&image, width, height, FilterType::Triangle)
     };
+    let mut bgra = image.into_raw();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
     Ok(MediaFrame {
         width,
         height,
-        rgba: image.into_raw(),
+        bgra,
         duration,
     })
 }
@@ -270,7 +275,7 @@ mod tests {
         let result = decode_file(asset(&encoded).path(), 1).expect("static PNG");
         assert!(!result.animated);
         assert_eq!((result.frames[0].width, result.frames[0].height), (1, 1));
-        assert_eq!(result.frames[0].rgba.len(), 4);
+        assert_eq!(result.frames[0].bgra.len(), 4);
         assert_eq!(result.frames[0].duration, Duration::ZERO);
     }
     #[test]
@@ -291,7 +296,7 @@ mod tests {
             let media = decode_file(asset(&bytes).path(), 1).expect("static image");
             assert!(!media.animated);
             assert_eq!(media.frames.len(), 1);
-            assert_eq!(media.frames[0].rgba.len(), 4);
+            assert_eq!(media.frames[0].bgra.len(), 4);
         }
     }
 
@@ -321,8 +326,8 @@ mod tests {
         // GIF GCE packed byte: change disposal from Background (2) to Keep (1).
         encoded[gce + 3] = (encoded[gce + 3] & !0x1c) | 0x04;
         let media = decode_file(asset(&encoded).path(), 2).expect("decode");
-        assert_eq!(&media.frames[1].rgba[..4], &[255, 0, 0, 255]);
-        assert_eq!(&media.frames[1].rgba[4..], &[0, 0, 255, 255]);
+        assert_eq!(&media.frames[1].bgra[..4], &[0, 0, 255, 255]);
+        assert_eq!(&media.frames[1].bgra[4..], &[255, 0, 0, 255]);
     }
 
     #[test]
@@ -350,8 +355,8 @@ mod tests {
         assert_eq!(media.frames[0].duration, Duration::from_millis(50));
         assert_eq!(media.frames[1].duration, Duration::from_millis(200));
         // GifEncoder sets Background disposal: the transparent region reveals a cleared canvas.
-        assert_eq!(&media.frames[1].rgba[..4], &[0, 0, 0, 0]);
-        assert_eq!(&media.frames[1].rgba[4..], &[0, 0, 255, 255]);
+        assert_eq!(&media.frames[1].bgra[..4], &[0, 0, 0, 0]);
+        assert_eq!(&media.frames[1].bgra[4..], &[255, 0, 0, 255]);
     }
 
     #[test]

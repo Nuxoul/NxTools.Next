@@ -44,6 +44,7 @@ internal sealed partial class WindowsPlatformAdapter
         private const int WmSyncDesktopDestroyHook = 0x8022;
         private const int WmClipboardDoubleTap = 0x8023;
         private const int WmClipboardQuickPasteHookAction = 0x8024;
+        private const int WmPasteClipboardStep = 0x8025;
         private const int WmRenderFormat = 0x0305;
         private const int WmRenderAllFormats = 0x0306;
         private const int WmDestroyClipboard = 0x0307;
@@ -120,6 +121,14 @@ internal sealed partial class WindowsPlatformAdapter
             new(DirectorySourceRecognitionMaxAttempts);
         private readonly FileDialogGeometryUpdateGate _fileDialogGeometryUpdateGate = new();
         private readonly ConcurrentQueue<PasteRequest> _pasteRequests = new();
+        // The running paste hands its clipboard work back to this thread, one step at a time.
+        private readonly object _pasteStepGate = new();
+        private PasteClipboardStep? _pasteClipboardStep;
+        private bool _pasteStepsStopped;
+        private int _pasteRunning;
+        // The desktop accepts one queue step at a time, so a step pressed during a paste waits here.
+        private string? _queueStepDuringPaste;
+        private sealed record PasteClipboardStep(Action Run, TaskCompletionSource<bool> Completion);
         private readonly ConcurrentQueue<ClipboardConfigurationRequest> _configurationRequests = new();
         private readonly ConcurrentQueue<ClipboardHotKeyRecordingRequest> _hotKeyRecordingRequests = new();
         private readonly ConcurrentQueue<QuickLaunchConfigurationRequest> _quickLaunchConfigurationRequests = new();
@@ -209,6 +218,9 @@ internal sealed partial class WindowsPlatformAdapter
         private ClipboardPasteKeyMode _pasteKeyMode = ClipboardPasteKeyMode.Auto;
         private ClipboardImagePasteFallbackMode _imagePasteFallbackMode = ClipboardImagePasteFallbackMode.Auto;
         private DelayedImageClipboardSession? _delayedClipboardRender;
+        // Event-thread owned: the clipboard holds a running paste's delayed image formats.
+        private bool _delayedImageProbeActive;
+        private bool _clipboardUpdateDeferred;
         private bool _ctrlVHotkeyConflict;
         private bool _shiftInsertHotkeyConflict;
         private ClipboardAppRuleSet _clipboardAppRules = ClipboardAppRuleSet.Empty;
@@ -216,6 +228,7 @@ internal sealed partial class WindowsPlatformAdapter
         private readonly ClipboardMiddleMouseTracker _clipboardMiddleMouse = new();
         private bool _middleMouseTimerActive;
         private readonly ClipboardQuickPasteSessionTracker _quickPasteSession = new();
+        private ClipboardQuickPasteWheelMonitor? _quickPasteWheel;
         private bool _globalNumberKeysEnabled;
         private readonly ClipboardHotKeyDebouncer _clipboardHotKeyDebouncer = new();
         private readonly QuickLaunchKeyboardGesture _quickLaunchKeyboardGesture = new();
@@ -357,6 +370,7 @@ internal sealed partial class WindowsPlatformAdapter
             }
             _quickLaunchGestureWindow = Handle;
             ResetQuickLaunchGesture();
+            _quickPasteWheel = new ClipboardQuickPasteWheelMonitor(OnQuickPasteWheel, _log);
             _quickLaunchKeyboardMonitor = new LowLevelKeyboardMonitor(
                 OnGlobalKeyDown,
                 OnGlobalKeyUp,
@@ -855,6 +869,9 @@ internal sealed partial class WindowsPlatformAdapter
                     return;
                 case WmDestroyClipboard:
                     Interlocked.Exchange(ref _delayedClipboardRender, null)?.Dispose();
+                    // The next owner's content arrives with its own WM_CLIPBOARDUPDATE.
+                    _delayedImageProbeActive = false;
+                    _clipboardUpdateDeferred = false;
                     return;
                 case WmHotKey when message.WParam.ToInt32() == ClipboardHotKeyId:
                     if (_clipboardHotKeyDebouncer.TryAccept(Environment.TickCount64))
@@ -869,10 +886,10 @@ internal sealed partial class WindowsPlatformAdapter
                     PublishClipboardQueueHotKeyRequest("collect_selection");
                     return;
                 case WmHotKey when message.WParam.ToInt32() == QueuePasteNextHotKeyId:
-                    PublishClipboardQueueHotKeyRequest("paste_next");
+                    RequestClipboardQueueStep("paste_next");
                     return;
                 case WmHotKey when message.WParam.ToInt32() == QueuePastePreviousHotKeyId:
-                    PublishClipboardQueueHotKeyRequest("paste_previous");
+                    RequestClipboardQueueStep("paste_previous");
                     return;
                 case WmHotKey when message.WParam.ToInt32() == QuickPasteHotKeyId:
                     HandleQuickPasteTriggerHotKey();
@@ -948,6 +965,9 @@ internal sealed partial class WindowsPlatformAdapter
                     return;
                 case WmExecutePaste:
                     DrainPasteRequests();
+                    return;
+                case WmPasteClipboardStep:
+                    RunPendingPasteClipboardStep();
                     return;
                 case WmConfigureClipboard:
                     DrainClipboardConfigurationRequests();
@@ -3361,6 +3381,12 @@ internal sealed partial class WindowsPlatformAdapter
                     publish: correlationId =>
                     {
                         var action = _quickPasteSession.OnTriggerHotKey(vk => NativeMethods.IsKeyDown((ushort)vk));
+                        if (_quickPasteSession.RetireIfReleased(vk => NativeMethods.IsKeyDown((ushort)vk)))
+                        {
+                            // A tap shorter than the hotkey dispatch ends on the cancel row.
+                            return;
+                        }
+                        _quickPasteWheel?.Start();
                         PublishClipboardQuickPasteEvent(action, correlationId);
                     });
                 return;
@@ -3378,12 +3404,18 @@ internal sealed partial class WindowsPlatformAdapter
                 3 => "switch_tab",
                 4 => "commit",
                 5 => "cancel",
+                6 => "commit_image_path",
                 _ => null
             };
-            if (action is not null)
+            if (action is null)
             {
-                PublishClipboardQuickPasteEvent(action, Guid.NewGuid());
+                return;
             }
+            if (!_quickPasteSession.IsActive)
+            {
+                _quickPasteWheel?.Stop();
+            }
+            PublishClipboardQuickPasteEvent(action, Guid.NewGuid());
         }
 
         private void PublishClipboardQuickPasteEvent(string action, Guid correlationId)
@@ -3554,8 +3586,35 @@ internal sealed partial class WindowsPlatformAdapter
             }
         }
 
+        private bool RetireReleasedQuickPaste()
+        {
+            if (!_quickPasteSession.RetireIfReleased(vk => NativeMethods.IsKeyDown((ushort)vk)))
+            {
+                return false;
+            }
+            PostQuickPasteHookAction("cancel");
+            return true;
+        }
+
+        private bool OnQuickPasteWheel(int delta)
+        {
+            if (RetireReleasedQuickPaste() || !_quickPasteSession.IsActive)
+            {
+                return false;
+            }
+            if (_quickPasteSession.OnWheel(delta) is { } action)
+            {
+                PostQuickPasteHookAction(action);
+            }
+            return true;
+        }
+
         private bool OnGlobalKeyDownSwallow(int virtualKey, uint timestamp)
         {
+            if (RetireReleasedQuickPaste())
+            {
+                return false;
+            }
             var qpAction = _quickPasteSession.OnHookKeyDown(virtualKey);
             if (qpAction is not null)
             {
@@ -3598,6 +3657,7 @@ internal sealed partial class WindowsPlatformAdapter
                 "switch_tab" => 3,
                 "commit" => 4,
                 "cancel" => 5,
+                "commit_image_path" => 6,
                 _ => 0
             };
             if (code != 0)
@@ -3626,6 +3686,12 @@ internal sealed partial class WindowsPlatformAdapter
 
         private void DrainPasteRequests()
         {
+            // A paste owns the clipboard and the target foreground until it ends, so requests run
+            // one at a time in arrival order. Each paste posts WmExecutePaste again when it ends.
+            if (Volatile.Read(ref _pasteRunning) != 0)
+            {
+                return;
+            }
             while (_pasteRequests.TryDequeue(out var request))
             {
                 if (request.CancellationToken.IsCancellationRequested)
@@ -3641,15 +3707,102 @@ internal sealed partial class WindowsPlatformAdapter
                     targetProcessName,
                     _ctrlVHotkeyConflict,
                     _shiftInsertHotkeyConflict);
-                request.Completion.TrySetResult(
-                    new WindowsPasteCoordinator(this, _log,
-                        _elevatedDirectoryNavigation as IElevatedPasteInput).Execute(
-                        request.Command,
-                        request.CorrelationId,
-                        pasteKey,
-                        _imagePasteFallbackMode,
-                        _clipboardAppRules.ShouldPasteImageAsPath(targetProcessName),
-                        targetProcessName));
+                var imageFallbackMode = _imagePasteFallbackMode;
+                var forceImagePath = _clipboardAppRules.ShouldPasteImageAsPath(targetProcessName);
+                Volatile.Write(ref _pasteRunning, 1);
+                // Activation retries, modifier release and the elevated helper can wait for seconds.
+                // Off this thread, hotkeys, tray and clipboard messages keep dispatching meanwhile.
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        request.Completion.TrySetResult(
+                            new WindowsPasteCoordinator(this, _log,
+                                _elevatedDirectoryNavigation as IElevatedPasteInput).Execute(
+                                request.Command,
+                                request.CorrelationId,
+                                pasteKey,
+                                imageFallbackMode,
+                                forceImagePath,
+                                targetProcessName));
+                    }
+                    catch (Exception error)
+                    {
+                        request.Completion.TrySetException(error);
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref _pasteRunning, 0);
+                        _ = NativeMethods.PostMessage(
+                            Handle, WmExecutePaste, IntPtr.Zero, IntPtr.Zero);
+                    }
+                });
+                return;
+            }
+            // A following paste replaces the clipboard, so the listener waits for the last one.
+            _delayedImageProbeActive = false;
+            if (_clipboardUpdateDeferred)
+            {
+                _clipboardUpdateDeferred = false;
+                HandleClipboardUpdate();
+            }
+            if (_queueStepDuringPaste is { } step)
+            {
+                _queueStepDuringPaste = null;
+                PublishClipboardQueueHotKeyRequest(step);
+            }
+        }
+
+        private void RequestClipboardQueueStep(string action)
+        {
+            if (Volatile.Read(ref _pasteRunning) != 0)
+            {
+                _queueStepDuringPaste ??= action;
+                return;
+            }
+            PublishClipboardQueueHotKeyRequest(action);
+        }
+
+        /// <summary>
+        /// Runs one clipboard step of the running paste on this window's thread, which owns the
+        /// clipboard and serves its delayed formats. Called from the paste worker only; false means
+        /// the window stopped before the step could run.
+        /// </summary>
+        private bool RunPasteClipboardStep(Action run)
+        {
+            var step = new PasteClipboardStep(run, new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously));
+            lock (_pasteStepGate)
+            {
+                if (_pasteStepsStopped)
+                {
+                    return false;
+                }
+                Volatile.Write(ref _pasteClipboardStep, step);
+                if (!NativeMethods.PostMessage(
+                        Handle, WmPasteClipboardStep, IntPtr.Zero, IntPtr.Zero))
+                {
+                    Volatile.Write(ref _pasteClipboardStep, null);
+                    return false;
+                }
+            }
+            return step.Completion.Task.GetAwaiter().GetResult();
+        }
+
+        private void RunPendingPasteClipboardStep()
+        {
+            if (Interlocked.Exchange(ref _pasteClipboardStep, null) is not { } step)
+            {
+                return;
+            }
+            try
+            {
+                step.Run();
+                step.Completion.TrySetResult(true);
+            }
+            catch (Exception error)
+            {
+                step.Completion.TrySetException(error);
             }
         }
 
@@ -3795,6 +3948,7 @@ internal sealed partial class WindowsPlatformAdapter
             if (recording)
             {
                 _quickPasteSession.Cancel();
+                _quickPasteWheel?.Stop();
                 _ = _quickPasteHotKeyRegistration?.BeginRecording();
                 _ = _queueCollectHotKeyRegistration?.BeginRecording();
                 _ = _queuePasteNextHotKeyRegistration?.BeginRecording();
@@ -3845,6 +3999,7 @@ internal sealed partial class WindowsPlatformAdapter
 
         private void ApplyClipboardQuickPasteConfiguration(ClipboardQueueHotKeySpec? spec, bool enabled)
         {
+            _quickPasteWheel?.Stop();
             if (_quickPasteHotKeyRegistration is null)
             {
                 return;
@@ -4352,8 +4507,14 @@ internal sealed partial class WindowsPlatformAdapter
         uint IWindowsPasteOperations.GetClipboardSequenceNumber() =>
             NativeMethods.GetClipboardSequenceNumber();
 
-        ClipboardWriteResult IWindowsPasteOperations.WriteClipboard(ClipboardPastePayload payload) =>
-            WriteClipboard(payload);
+        ClipboardWriteResult IWindowsPasteOperations.WriteClipboard(ClipboardPastePayload payload)
+        {
+            ClipboardWriteResult? result = null;
+            var ran = RunPasteClipboardStep(() => result = WriteClipboard(payload));
+            return ran && result is not null
+                ? result
+                : new ClipboardWriteResult(false, "Windows adapter is stopping.", []);
+        }
 
         ImageTargetProbeContext IWindowsPasteOperations.ProbeImagePasteTarget(
             long targetWindowHandle,
@@ -4366,6 +4527,23 @@ internal sealed partial class WindowsPlatformAdapter
                 allowUiaProbe: _imagePasteFallbackMode != ClipboardImagePasteFallbackMode.Off);
 
         ClipboardWriteResult IWindowsPasteOperations.WriteClipboardDelayedProbe(
+            ClipboardPastePayload payload,
+            out IDisposable? probeHandle)
+        {
+            ClipboardWriteResult? result = null;
+            IDisposable? written = null;
+            var ran = RunPasteClipboardStep(() =>
+            {
+                result = WriteClipboardDelayedProbe(payload, out written);
+                _delayedImageProbeActive = written is not null;
+            });
+            probeHandle = written;
+            return ran && result is not null
+                ? result
+                : new ClipboardWriteResult(false, "Windows adapter is stopping.", []);
+        }
+
+        private ClipboardWriteResult WriteClipboardDelayedProbe(
             ClipboardPastePayload payload,
             out IDisposable? probeHandle)
         {
@@ -4432,24 +4610,51 @@ internal sealed partial class WindowsPlatformAdapter
             return new ClipboardWriteResult(false, "Could not open the Windows clipboard.", attempts);
         }
 
-        bool IWindowsPasteOperations.WaitForDelayedImageConsumption(IDisposable probeHandle, int timeoutMs) =>
-            probeHandle is DelayedImageClipboardSession session &&
-            session.WaitForImageConsumption(timeoutMs);
+        bool IWindowsPasteOperations.WaitForDelayedImageConsumption(
+            IDisposable probeHandle,
+            int timeoutMs)
+        {
+            if (probeHandle is not DelayedImageClipboardSession session)
+            {
+                return false;
+            }
+            if (session.WaitForImageConsumption(timeoutMs))
+            {
+                return true;
+            }
+            // Formats render on the window thread. Deciding and retiring there keeps a late request
+            // from still receiving the image after the caller has moved on to pasting the path.
+            var consumed = false;
+            _ = RunPasteClipboardStep(() =>
+            {
+                consumed = session.WasImageConsumed;
+                if (!consumed)
+                {
+                    RetireDelayedImageProbe(session);
+                }
+            });
+            return consumed;
+        }
 
         void IWindowsPasteOperations.ClearDelayedImageProbe(IDisposable probeHandle)
         {
             if (probeHandle is DelayedImageClipboardSession session)
             {
-                if (ReferenceEquals(_delayedClipboardRender, session))
-                {
-                    _delayedClipboardRender = null;
-                }
-                session.Dispose();
+                _ = RunPasteClipboardStep(() => RetireDelayedImageProbe(session));
             }
             else
             {
                 probeHandle.Dispose();
             }
+        }
+
+        private void RetireDelayedImageProbe(DelayedImageClipboardSession session)
+        {
+            if (ReferenceEquals(_delayedClipboardRender, session))
+            {
+                _delayedClipboardRender = null;
+            }
+            session.Dispose();
         }
 
         bool IWindowsPasteOperations.TryActivateWindow(
@@ -4527,6 +4732,7 @@ internal sealed partial class WindowsPlatformAdapter
             _queuePastePreviousHotKeyRegistration?.Stop();
             _quickPasteHotKeyRegistration?.Stop();
             _quickPasteSession.Cancel();
+            _quickPasteWheel?.Dispose();
             foreach (var numReg in _numberKeyHotKeyRegistrations)
             {
                 numReg?.Stop();
@@ -4570,6 +4776,11 @@ internal sealed partial class WindowsPlatformAdapter
             _directoryOpusFocusHook = IntPtr.Zero;
             _directoryOpusSelectionHook = IntPtr.Zero;
             _taskbarOverlayMoveSizeEndHook = IntPtr.Zero;
+            lock (_pasteStepGate)
+            {
+                _pasteStepsStopped = true;
+            }
+            Interlocked.Exchange(ref _pasteClipboardStep, null)?.Completion.TrySetResult(false);
             while (_pasteRequests.TryDequeue(out var request))
             {
                 request.Completion.TrySetResult(new WindowsCommandResult(false, "Windows adapter is stopping."));

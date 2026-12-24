@@ -88,6 +88,9 @@ pub(crate) struct StorageVolumeCapacity {
     pub(crate) available_bytes: u64,
 }
 
+pub(crate) type StorageVolumeLookup<'a> =
+    Box<dyn Fn(&Path) -> Option<StorageVolumeCapacity> + 'a>;
+
 pub(crate) trait StorageCapacityProbe: Send + Sync {
     fn available_space(&self, path: &Path) -> Option<u64>;
 
@@ -97,6 +100,11 @@ pub(crate) trait StorageCapacityProbe: Send + Sync {
             volume_key: fallback_volume_key(path),
             available_bytes,
         })
+    }
+
+    /// Resolves any number of paths against one enumeration of the mounted volumes.
+    fn volume_lookup(&self) -> StorageVolumeLookup<'_> {
+        Box::new(move |path: &Path| self.volume_capacity(path))
     }
 }
 
@@ -110,16 +118,23 @@ impl StorageCapacityProbe for SystemStorageCapacityProbe {
     }
 
     fn volume_capacity(&self, path: &Path) -> Option<StorageVolumeCapacity> {
+        let lookup = self.volume_lookup();
+        lookup(path)
+    }
+
+    fn volume_lookup(&self) -> StorageVolumeLookup<'_> {
         let disks = Disks::new_with_refreshed_list();
-        disks
-            .list()
-            .iter()
-            .filter(|disk| path_starts_with(path, disk.mount_point()))
-            .max_by_key(|disk| disk.mount_point().as_os_str().len())
-            .map(|disk| StorageVolumeCapacity {
-                volume_key: normalize_volume_key(disk.mount_point()),
-                available_bytes: disk.available_space(),
-            })
+        Box::new(move |path: &Path| {
+            disks
+                .list()
+                .iter()
+                .filter(|disk| path_starts_with(path, disk.mount_point()))
+                .max_by_key(|disk| disk.mount_point().as_os_str().len())
+                .map(|disk| StorageVolumeCapacity {
+                    volume_key: normalize_volume_key(disk.mount_point()),
+                    available_bytes: disk.available_space(),
+                })
+        })
     }
 }
 

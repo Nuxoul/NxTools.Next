@@ -2,7 +2,7 @@
 
 Evidence: `repo:rust/crates/nxtools-clipboard/src/lib.rs#ClipboardHistory`, `repo:rust/crates/nxtools-clipboard/src/storage.rs`, `repo:rust/crates/nxtools-clipboard/src/archive.rs`.
 
-History owns Connection/item/format/category SQL; current initialization uses CREATE TABLE/additive ensure_column, not a claimed versioned schema/WAL contract. Serialized worker stays outside GPUI. Assets are referenced resources. Online backup then VACUUM; migration stages/validates then worker commits config before switch. Retention max(7,days); late import Partial cleans only proven new orphans. [Quality](quality-guidelines.md), [verification](../../shared/verification.md); retain cursor contract below.
+History owns Connection/item/format/category SQL; current initialization uses CREATE TABLE/additive ensure_column, not a claimed versioned schema. `open` requests WAL and sets synchronous=NORMAL only when WAL is active; any file-level copy or removal of the database must include `-wal`/`-shm`. Serialized worker stays outside GPUI. Assets are referenced resources. Online backup then VACUUM; migration stages/validates then worker commits config before switch. Retention max(7,days); late import Partial cleans only proven new orphans. [Quality](quality-guidelines.md), [verification](../../shared/verification.md); retain cursor contract below.
 
 ## Scenario: Bounded clipboard history pagination
 

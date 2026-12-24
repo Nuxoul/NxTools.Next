@@ -620,7 +620,7 @@ fn efficiency_summary_targets_use_full_tail_and_recheck_before_open(cx: &mut Tes
             .expect("tail URL");
     }
     f.panel.update_in(&mut surface, |panel, _, cx| {
-        panel.open_targets.remove(&item.id);
+        Rc::make_mut(&mut panel.open_targets).remove(&item.id);
         panel.request_open_targets(item.id, cx);
     });
     for _ in 0..200 {
@@ -1973,7 +1973,7 @@ fn input_repair_activation_restores_search_but_editing_keeps_its_input(cx: &mut 
     f.panel.update_in(&mut surface, |panel, window, cx| {
         assert!(panel.search_input.focus_handle(cx).is_focused(window));
         let item = panel.entries.borrow()[0].clone();
-        panel.summary_counts.remove(&item.id);
+        Rc::make_mut(&mut panel.summary_counts).remove(&item.id);
         panel.begin_edit(&item, window, cx);
     });
     surface.simulate_input("Q");
@@ -2001,7 +2001,7 @@ fn markdown_unified_unchanged_save_and_cancel_preserve_original_bytes(cx: &mut T
             .expect("seed exact bytes");
     }
     f.panel.update_in(&mut surface, |panel, window, cx| {
-        panel.summary_counts.remove(&item.id);
+        Rc::make_mut(&mut panel.summary_counts).remove(&item.id);
         panel.begin_edit(&item, window, cx);
         assert!(!panel.edit_source_mode);
         assert_eq!(panel.markdown_edit_value(cx), item.text);
@@ -2033,7 +2033,7 @@ fn markdown_unified_editor_ime_and_undo_keep_search_and_original_payload(cx: &mu
         .panel
         .read_with(&surface, |panel, _| panel.entries.borrow()[0].clone());
     f.panel.update_in(&mut surface, |panel, window, cx| {
-        panel.summary_counts.remove(&item.id);
+        Rc::make_mut(&mut panel.summary_counts).remove(&item.id);
         panel.begin_edit(&item, window, cx);
     });
     surface.refresh().expect("editor keys and input handler");

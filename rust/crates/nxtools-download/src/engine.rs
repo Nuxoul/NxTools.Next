@@ -325,13 +325,23 @@ struct EngineTaskState {
     paused_url_replacement: Option<paused_url::PausedUrlReplacement>,
     accepted_revision: u64,
     completion_batch_id: Option<uuid::Uuid>,
-    waiting_for_space_bytes: Option<u64>,
+    waiting_for_space: Option<SpaceWait>,
+}
+
+/// The space request of a task deferred by the volume coordinator. Queue admission re-evaluates
+/// these byte counts rather than the probed length, which can be smaller than what the task
+/// writes: selected ZIP entries are probed compressed and stored decompressed.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SpaceWait {
+    total_bytes: u64,
+    durable_downloaded_bytes: u64,
+    shortfall_bytes: u64,
 }
 
 impl EngineTaskState {
     fn occupies_concurrency_slot(&self) -> bool {
         is_active_download_status(self.task.status())
-            && self.waiting_for_space_bytes.is_none()
+            && self.waiting_for_space.is_none()
             && !(self.task.status() == DownloadStatus::Waiting && self.control.is_none())
     }
 
@@ -362,6 +372,7 @@ mod connection_ceiling;
 mod controlled_handoff;
 mod dash_runner;
 mod hls_runner;
+mod media_checkpoints;
 mod paired_tracks_runner;
 mod paused_url;
 mod projection;
@@ -380,6 +391,7 @@ mod connection_experiments;
 mod fault_recovery;
 
 use browser::BrowserBlobImportRequest;
+use media_checkpoints::{MediaCheckpointBatch, SaveMediaCheckpoints};
 use projection::snapshot_from_state;
 pub use queue::daily_schedule_window_contains;
 
@@ -680,7 +692,7 @@ impl DownloadEngine {
                     paused_url_replacement: None,
                     completion_batch_id: None,
                     accepted_revision: 0,
-                    waiting_for_space_bytes: None,
+                    waiting_for_space: None,
                 },
             );
         }
@@ -2246,7 +2258,7 @@ impl DownloadEngine {
                 paused_url_replacement: None,
                 completion_batch_id,
                 accepted_revision,
-                waiting_for_space_bytes: None,
+                waiting_for_space: None,
             },
         );
         drop(tasks);
@@ -2481,14 +2493,14 @@ impl DownloadEngine {
             return Ok(());
         }
         if state.task.status() == DownloadStatus::Waiting
-            && state.waiting_for_space_bytes.is_some()
+            && state.waiting_for_space.is_some()
             && state.control.is_none()
         {
             let mut committed = state.clone();
             committed
                 .task
                 .transition_to(DownloadStatus::Paused, now_unix_ms())?;
-            committed.waiting_for_space_bytes = None;
+            committed.waiting_for_space = None;
             self.inner.store.save_task_with_transfer_and_admission(
                 &committed.task,
                 &committed.transfer,
@@ -2745,7 +2757,7 @@ impl DownloadEngine {
                         paused_url_replacement: None,
                         completion_batch_id: None,
                         accepted_revision: self.inner.next_work_revision()?,
-                        waiting_for_space_bytes: None,
+                        waiting_for_space: None,
                     },
                 );
                 self.inner.bump_work_revision();
@@ -2959,7 +2971,7 @@ impl DownloadEngine {
                 });
             }
             let is_waiting_for_space = state.task.status() == DownloadStatus::Waiting
-                && state.waiting_for_space_bytes.is_some()
+                && state.waiting_for_space.is_some()
                 && state.control.is_none();
             if !matches!(
                 state.task.status(),
@@ -2973,7 +2985,7 @@ impl DownloadEngine {
                 });
             }
             if is_waiting_for_space {
-                state.waiting_for_space_bytes = None;
+                state.waiting_for_space = None;
             }
             if state.task.status() == DownloadStatus::Failed
                 && !state.transfer.error.as_ref().is_some_and(|fault| {
@@ -3081,11 +3093,11 @@ impl DownloadEngine {
         state.cancel_paused_url_candidate();
         let changed = match state.task.status() {
             DownloadStatus::Waiting
-                if state.waiting_for_space_bytes.is_some() && state.control.is_none() =>
+                if state.waiting_for_space.is_some() && state.control.is_none() =>
             {
                 remove_task_temporary_artifact(state);
                 state.transfer.temporary_path = None;
-                state.waiting_for_space_bytes = None;
+                state.waiting_for_space = None;
                 state
                     .task
                     .transition_to(DownloadStatus::Cancelled, now_unix_ms())?;
@@ -3937,7 +3949,7 @@ type HlsKeyCache = Arc<HashMap<u32, Arc<tokio::sync::Mutex<Option<[u8; 16]>>>>>;
 
 pub(super) enum PreflightCapacityOutcome {
     Proceed(Option<VolumeSpaceLease>),
-    WaitingForSpace { shortfall_bytes: u64 },
+    WaitingForSpace(SpaceWait),
 }
 
 pub(super) async fn reserve_volume_capacity(
@@ -4010,7 +4022,11 @@ pub(super) async fn reserve_volume_capacity(
                 shortfall_bytes,
                 "destination volume capacity reserved by active transfers; task deferred waiting for space"
             );
-            Ok(PreflightCapacityOutcome::WaitingForSpace { shortfall_bytes })
+            Ok(PreflightCapacityOutcome::WaitingForSpace(SpaceWait {
+                total_bytes,
+                durable_downloaded_bytes,
+                shortfall_bytes,
+            }))
         }
         VolumeSpaceDecision::Insufficient { assessment } => {
             warn!(
@@ -4037,7 +4053,7 @@ pub(super) fn defer_task_waiting_for_space(
     inner: &DownloadEngineInner,
     task_id: DownloadTaskId,
     probe: DownloadProbe,
-    shortfall_bytes: u64,
+    wait: SpaceWait,
 ) -> Result<(), DownloadEngineError> {
     let mut tasks = inner.lock_tasks()?;
     let state = tasks
@@ -4045,7 +4061,7 @@ pub(super) fn defer_task_waiting_for_space(
         .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
     state.transfer.probe = Some(probe);
     state.transfer.error = None;
-    state.waiting_for_space_bytes = Some(shortfall_bytes);
+    state.waiting_for_space = Some(wait);
     if state.task.status() == DownloadStatus::Probing {
         state
             .task
@@ -5869,7 +5885,7 @@ mod tests {
                 paused_url_replacement: None,
                 accepted_revision: 0,
                 completion_batch_id: None,
-                waiting_for_space_bytes: None,
+                waiting_for_space: None,
             },
         );
         engine
@@ -7265,7 +7281,7 @@ mod tests {
                     paused_url_replacement: None,
                     accepted_revision: 0,
                     completion_batch_id: None,
-                    waiting_for_space_bytes: None,
+                    waiting_for_space: None,
                 },
             );
             task_ids.push(task_id);

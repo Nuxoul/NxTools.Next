@@ -559,6 +559,13 @@ impl ClipboardHistory {
         let database_path = path.as_ref().to_owned();
         let connection = Connection::open(&database_path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        // NORMAL is crash-safe only under WAL; storage that refuses WAL keeps the FULL default.
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            connection.pragma_update(None, "synchronous", "NORMAL")?;
+        }
         query::register_summary_functions(&connection)?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS clipboard_items (
@@ -659,15 +666,16 @@ impl ClipboardHistory {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         connection.execute(
-            "UPDATE clipboard_items
-             SET last_used_at_unix_ms = captured_at_unix_ms
-             WHERE last_used_at_unix_ms = 0",
-            [],
-        )?;
-        connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_clipboard_items_usage
              ON clipboard_items(is_pinned DESC, last_used_at_unix_ms DESC,
                                 captured_at_unix_ms DESC, id DESC)",
+            [],
+        )?;
+        // Naming both pin states lets the usage index find unset rows without a table scan.
+        connection.execute(
+            "UPDATE clipboard_items
+             SET last_used_at_unix_ms = captured_at_unix_ms
+             WHERE is_pinned IN (0, 1) AND last_used_at_unix_ms = 0",
             [],
         )?;
         connection.execute(
@@ -793,6 +801,30 @@ impl ClipboardHistory {
         captured_at_unix_ms: i64,
         restore: Option<RestoreMetadata>,
     ) -> Result<(CaptureOutcome, Vec<String>), ClipboardHistoryError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let persisted = Self::persist_payload_in(
+            &transaction,
+            payload,
+            native_formats,
+            source,
+            captured_at_unix_ms,
+            restore,
+        )?;
+        transaction.commit()?;
+        Ok(persisted)
+    }
+
+    /// Runs inside the caller's transaction or savepoint, which owns commit and rollback.
+    fn persist_payload_in(
+        connection: &Connection,
+        payload: HistoryPayload,
+        native_formats: Vec<ClipboardNativeFormat>,
+        source: CaptureSource,
+        captured_at_unix_ms: i64,
+        restore: Option<RestoreMetadata>,
+    ) -> Result<(CaptureOutcome, Vec<String>), ClipboardHistoryError> {
         let (kind, text, image_path, image_width, image_height, file_paths) = match payload {
             HistoryPayload::Text(text) => {
                 (ClipboardKind::Text, text, String::new(), 0, 0, Vec::new())
@@ -822,27 +854,24 @@ impl ClipboardHistory {
             return Ok((CaptureOutcome::IgnoredEmpty, Vec::new()));
         }
         let file_paths_json = serde_json::to_string(&file_paths)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let matched = match kind {
             ClipboardKind::Text => text_merge::find_text_match_for_capture(
-                &transaction,
+                connection,
                 &text,
                 &native_formats,
                 restore.is_none(),
             )?,
             ClipboardKind::Image => {
                 let candidate_ids: Vec<i64> = {
-                    let mut statement = transaction.prepare(text_merge::IMAGE_CANDIDATE_QUERY)?;
+                    let mut statement = connection.prepare(text_merge::IMAGE_CANDIDATE_QUERY)?;
                     statement
                         .query_map(params![image_path], |row| row.get::<_, i64>(0))?
                         .collect::<Result<Vec<_>, _>>()?
                 };
                 let mut found = None;
                 for id in candidate_ids {
-                    let stored = read_native_formats(&transaction, id)?;
+                    let stored = read_native_formats(connection, id)?;
                     if text_merge::formats_payload_equal(&stored, &native_formats) {
                         found = Some(text_merge::TextMergeMatch {
                             item_id: id,
@@ -859,14 +888,14 @@ impl ClipboardHistory {
             ClipboardKind::Files => {
                 let prefix = text_merge::prefix_128(&file_paths_json);
                 let candidate_ids: Vec<i64> = {
-                    let mut statement = transaction.prepare(text_merge::FILES_CANDIDATE_QUERY)?;
+                    let mut statement = connection.prepare(text_merge::FILES_CANDIDATE_QUERY)?;
                     statement
                         .query_map(params![file_paths_json, prefix], |row| row.get::<_, i64>(0))?
                         .collect::<Result<Vec<_>, _>>()?
                 };
                 let mut found = None;
                 for id in candidate_ids {
-                    let stored = read_native_formats(&transaction, id)?;
+                    let stored = read_native_formats(connection, id)?;
                     if text_merge::formats_payload_equal(&stored, &native_formats) {
                         found = Some(text_merge::TextMergeMatch {
                             item_id: id,
@@ -887,7 +916,7 @@ impl ClipboardHistory {
             if let Some(metadata) = restore {
                 // Capture provenance and use have independent clocks. Equal capture
                 // times keep the local source, including its existing icon.
-                transaction.execute(
+                connection.execute(
                     "UPDATE clipboard_items
                      SET image_width = ?1, image_height = ?2,
                          source_window_handle = ?3, source_process_id = ?4,
@@ -906,7 +935,7 @@ impl ClipboardHistory {
                         id,
                     ],
                 )?;
-                transaction.execute(
+                connection.execute(
                     "UPDATE clipboard_items
                      SET last_used_at_unix_ms = MAX(last_used_at_unix_ms, ?1),
                          is_favorite = MAX(is_favorite, ?2),
@@ -920,11 +949,13 @@ impl ClipboardHistory {
                         id,
                     ],
                 )?;
-                transaction.commit()?;
-                return Ok((CaptureOutcome::Updated(self.item_by_id(id)?), Vec::new()));
+                return Ok((
+                    CaptureOutcome::Updated(read_item(connection, id)?),
+                    Vec::new(),
+                ));
             }
             if let Some(canonical_text) = matched.canonical_text.as_deref() {
-                transaction.execute(
+                connection.execute(
                     "UPDATE clipboard_items
                      SET text = ?1,
                          image_width = ?2,
@@ -953,7 +984,7 @@ impl ClipboardHistory {
                     ],
                 )?;
             } else {
-                transaction.execute(
+                connection.execute(
                     "UPDATE clipboard_items
                      SET image_width = ?1,
                          image_height = ?2,
@@ -981,17 +1012,19 @@ impl ClipboardHistory {
                 )?;
             }
             let reclaimed = if matched.formats_changed {
-                replace_native_formats(&transaction, id, &matched.merged_formats)?;
+                replace_native_formats(connection, id, &matched.merged_formats)?;
                 if matched.replaced_asset_paths.is_empty() {
                     Vec::new()
                 } else {
-                    filter_unreferenced_assets(&transaction, matched.replaced_asset_paths)?
+                    filter_unreferenced_assets(connection, matched.replaced_asset_paths)?
                 }
             } else {
                 Vec::new()
             };
-            transaction.commit()?;
-            return Ok((CaptureOutcome::Updated(self.item_by_id(id)?), reclaimed));
+            return Ok((
+                CaptureOutcome::Updated(read_item(connection, id)?),
+                reclaimed,
+            ));
         }
 
         let metadata = restore.unwrap_or(RestoreMetadata {
@@ -999,7 +1032,7 @@ impl ClipboardHistory {
             is_favorite: false,
             is_pinned: false,
         });
-        transaction.execute(
+        connection.execute(
             "INSERT INTO clipboard_items (
                 content_type, text, image_path, image_width, image_height, file_paths_json,
                 source_window_handle, source_process_id, source_process_name,
@@ -1024,10 +1057,9 @@ impl ClipboardHistory {
                 metadata.is_pinned,
             ],
         )?;
-        let id = transaction.last_insert_rowid();
-        replace_native_formats(&transaction, id, &native_formats)?;
-        transaction.commit()?;
-        let item = self.item_by_id(id)?;
+        let id = connection.last_insert_rowid();
+        replace_native_formats(connection, id, &native_formats)?;
+        let item = read_item(connection, id)?;
         Ok((CaptureOutcome::Inserted(item), Vec::new()))
     }
 
@@ -1047,18 +1079,7 @@ impl ClipboardHistory {
     }
 
     fn item_by_id(&self, id: i64) -> Result<ClipboardItem, ClipboardHistoryError> {
-        self.connection
-            .query_row(
-                "SELECT id, content_type, text, image_path, image_width, image_height,
-                        file_paths_json, source_window_handle, source_process_id,
-                        source_process_name, source_process_icon_path, source_window_title,
-                        captured_at_unix_ms, last_used_at_unix_ms, copy_count, is_favorite, is_pinned,
-                        deleted_at_unix_ms
-                 FROM clipboard_items WHERE id = ?1",
-                [id],
-                map_item,
-            )
-            .map_err(Into::into)
+        read_item(&self.connection, id)
     }
 
     /// Retrieve a full active row by immutable ID; unlike item_by_id, deleted rows are rejected.
@@ -1471,6 +1492,20 @@ impl ClipboardHistory {
         read_native_formats(&self.connection, item_id).map_err(Into::into)
     }
 
+    /// Returns those of `item_ids` that were activated from history at least once.
+    pub fn used_item_ids(&self, item_ids: &[i64]) -> Result<HashSet<i64>, ClipboardHistoryError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT 1 FROM clipboard_items WHERE id = ?1 AND use_count > 0")?;
+        let mut used = HashSet::new();
+        for id in item_ids {
+            if statement.exists([id])? {
+                used.insert(*id);
+            }
+        }
+        Ok(used)
+    }
+
     pub fn stored_native_formats(
         &self,
         item_id: i64,
@@ -1741,8 +1776,23 @@ impl ClipboardHistory {
     }
 }
 
+fn read_item(connection: &Connection, id: i64) -> Result<ClipboardItem, ClipboardHistoryError> {
+    connection
+        .query_row(
+            "SELECT id, content_type, text, image_path, image_width, image_height,
+                    file_paths_json, source_window_handle, source_process_id,
+                    source_process_name, source_process_icon_path, source_window_title,
+                    captured_at_unix_ms, last_used_at_unix_ms, copy_count, is_favorite, is_pinned,
+                    deleted_at_unix_ms
+             FROM clipboard_items WHERE id = ?1",
+            [id],
+            map_item,
+        )
+        .map_err(Into::into)
+}
+
 fn filter_unreferenced_assets(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     mut candidates: HashSet<String>,
 ) -> Result<Vec<String>, rusqlite::Error> {
     if candidates.is_empty() {
@@ -1750,7 +1800,7 @@ fn filter_unreferenced_assets(
     }
     // Single linear scan over remaining rows instead of one unindexed EXISTS scan per candidate.
     {
-        let mut statement = transaction.prepare(
+        let mut statement = connection.prepare(
             "SELECT image_path, source_process_icon_path
              FROM clipboard_items
              WHERE image_path != '' OR source_process_icon_path != ''",
@@ -1771,7 +1821,7 @@ fn filter_unreferenced_assets(
         }
     }
     {
-        let mut statement = transaction
+        let mut statement = connection
             .prepare("SELECT data_path FROM clipboard_item_formats WHERE data_path != ''")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -1788,15 +1838,15 @@ fn filter_unreferenced_assets(
 }
 
 fn replace_native_formats(
-    transaction: &rusqlite::Transaction<'_>,
+    connection: &Connection,
     item_id: i64,
     formats: &[ClipboardNativeFormat],
 ) -> Result<(), rusqlite::Error> {
-    transaction.execute(
+    connection.execute(
         "DELETE FROM clipboard_item_formats WHERE clipboard_item_id = ?1",
         [item_id],
     )?;
-    let mut statement = transaction.prepare(
+    let mut statement = connection.prepare(
         "INSERT INTO clipboard_item_formats (
             clipboard_item_id, format_id, format_name, data_path, size_bytes, sort_order
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2479,7 +2529,13 @@ mod tests {
         assert_eq!(first_use.last_used_at_unix_ms, 300);
         assert_eq!(second_use.use_count, 2);
         assert_eq!(second_use.last_used_at_unix_ms, 400);
-        assert_eq!(history.recent(10).expect("recent")[0].id, first.id);
+        let recent = history.recent(10).expect("recent");
+        assert_eq!(recent[0].id, first.id);
+        let ids = recent.iter().map(|item| item.id).collect::<Vec<_>>();
+        assert_eq!(
+            history.used_item_ids(&ids).expect("used items"),
+            HashSet::from([first.id])
+        );
     }
 
     #[test]

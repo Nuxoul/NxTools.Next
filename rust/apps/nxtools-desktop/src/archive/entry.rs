@@ -417,6 +417,34 @@ impl ArchiveApplication {
             .platform
             .send_command_correlated(PlatformCommand::ArchiveEntry(command), lease.operation);
     }
+    /// A queued or running job reads its source by path, also after that tab was closed.
+    fn job_reads(&self, path: &std::path::Path) -> bool {
+        let path = path.to_string_lossy();
+        self.jobs.records.values().any(|record| {
+            record.terminal.is_none()
+                && record.command.request.as_ref().is_some_and(|request| {
+                    request
+                        .paths
+                        .iter()
+                        .any(|source| source.eq_ignore_ascii_case(&path))
+                })
+        })
+    }
+    /// Retire a closed tab's temporary files, keeping a nested archive until its jobs finish.
+    pub(super) fn retire_leases(&mut self, path: PathBuf, leases: Vec<Lease>) {
+        if !leases.is_empty() && self.job_reads(&path) {
+            self.job_leases.push((path, leases));
+            return;
+        }
+        for lease in leases {
+            self.release(lease);
+        }
+    }
+    pub(super) fn release_job_leases(&mut self) {
+        for (path, leases) in std::mem::take(&mut self.job_leases) {
+            self.retire_leases(path, leases);
+        }
+    }
     pub(super) fn cancel_entries(&mut self, id: Uuid) {
         for pending in self.entries.values_mut().filter(|p| p.window_id == id) {
             pending.cancelled = true;
@@ -512,7 +540,7 @@ fn is_archive(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
         ".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".gz", ".bz2",
-        ".xz", ".zst",
+        ".xz", ".zst", ".alz", ".egg",
     ]
     .iter()
     .any(|ext| name.ends_with(ext))
@@ -1237,6 +1265,12 @@ impl ArchiveApplication {
                         } else {
                             "压缩包预览需要密码"
                         })
+                        .children(
+                            dialog_prompt
+                                .member
+                                .as_ref()
+                                .map(crate::archive::progress::password_member),
+                        )
                         .child(
                             gpui_kit::component::input::Input::new(&input).aria_label("压缩包密码"),
                         )

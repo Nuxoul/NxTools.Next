@@ -13,10 +13,12 @@ use super::{
     DownloadEngine, DownloadEngineError, DownloadScheduleMoment, download_runtime,
     is_active_download_status, now_unix_ms, spawn_download_worker,
 };
+use crate::capacity::{StorageVolumeLookup, VolumeSpaceDecision};
 use crate::{
     DownloadCommandOutcome, DownloadDailySchedule, DownloadEvent, DownloadQueue,
     DownloadQueueAction, DownloadQueuePlacement, DownloadRateLimiter, DownloadSchedule,
-    DownloadStatus, DownloadStorageError, DownloadTaskId, DownloadTransferControl, DownloadWeekday,
+    DownloadSegment, DownloadStatus, DownloadStorageError, DownloadTaskId, DownloadTransferControl,
+    DownloadWeekday,
 };
 
 impl DownloadScheduleMoment {
@@ -453,29 +455,31 @@ impl DownloadEngine {
                 u64::try_from(wait_ms).unwrap_or(60_000),
             ))
             .await;
-            if engine
-                .inner
-                .daily_schedule_wake_generation
-                .load(Ordering::SeqCst)
-                != generation
-            {
-                return;
-            }
-            let correlation_id = uuid::Uuid::new_v4();
-            let [scheduled_moment, current_moment] =
-                daily_schedule_wake_moments(next_trigger, Local::now());
-            let scheduled_result =
-                engine.process_daily_schedules_at_correlated(scheduled_moment, correlation_id);
-            let current_result =
-                engine.process_daily_schedules_at_correlated(current_moment, correlation_id);
-            if let Err(error) = scheduled_result.and(current_result) {
-                warn!(
-                    event = "download.schedule.daily_wake_failed",
-                    %correlation_id,
-                    error = %error,
-                    "daily queue schedule wake failed"
-                );
-            }
+            tokio::task::spawn_blocking(move || {
+                if engine
+                    .inner
+                    .daily_schedule_wake_generation
+                    .load(Ordering::SeqCst)
+                    != generation
+                {
+                    return;
+                }
+                let correlation_id = uuid::Uuid::new_v4();
+                let [scheduled_moment, current_moment] =
+                    daily_schedule_wake_moments(next_trigger, Local::now());
+                let scheduled_result =
+                    engine.process_daily_schedules_at_correlated(scheduled_moment, correlation_id);
+                let current_result =
+                    engine.process_daily_schedules_at_correlated(current_moment, correlation_id);
+                if let Err(error) = scheduled_result.and(current_result) {
+                    warn!(
+                        event = "download.schedule.daily_wake_failed",
+                        %correlation_id,
+                        error = %error,
+                        "daily queue schedule wake failed"
+                    );
+                }
+            });
         });
         Ok(())
     }
@@ -528,75 +532,45 @@ impl DownloadEngine {
         download_runtime()?;
 
         let candidates = self.inner.store.load_eligible_queue_order(queue_id)?;
+        let mut volumes: Option<StorageVolumeLookup<'_>> = None;
         let mut admitted = 0_usize;
         for task_id in candidates {
             if admitted >= available_slots {
                 break;
             }
-            let restored_segment_bytes =
-                self.inner.store.load_transfer_plan(task_id)?.map(|plan| {
-                    plan.segments()
-                        .iter()
-                        .map(crate::DownloadSegment::downloaded_bytes)
-                        .sum()
-                });
-            let space_check = {
+            let deferred = {
                 let tasks = self.inner.lock_tasks()?;
                 tasks.get(&task_id).and_then(|state| {
-                    if state.task.status() != DownloadStatus::Waiting
-                        || state.waiting_for_space_bytes.is_none()
-                    {
+                    if state.task.status() != DownloadStatus::Waiting {
                         return None;
                     }
-                    let total_bytes = state
-                        .transfer
-                        .probe
-                        .as_ref()
-                        .and_then(|probe| probe.total_bytes)
-                        .or(state.task.request().expected_total_bytes)?;
-                    Some((
-                        state.task.request().save_directory.clone(),
-                        state.transfer.temporary_path.clone(),
-                        state
-                            .transfer
-                            .probe
-                            .as_ref()
-                            .is_some_and(|probe| probe.supports_ranges),
-                        total_bytes,
-                    ))
+                    let wait = state.waiting_for_space?;
+                    Some((state.task.request().save_directory.clone(), wait))
                 })
             };
-            if let Some((save_directory, temporary_path, supports_ranges, total_bytes)) =
-                space_check
-                && let Some(volume) = self.inner.capacity_probe.volume_capacity(&save_directory)
-            {
-                let durable = restored_segment_bytes.unwrap_or(0);
-                let preallocated_full = supports_ranges
-                    && total_bytes > 0
-                    && temporary_path.as_deref().is_some_and(|path| {
-                        std::fs::metadata(path).is_ok_and(|metadata| {
-                            metadata.len() == total_bytes
-                                && crate::artifact::artifact_allocation(path)
-                                    == crate::ArtifactAllocation::Normal
-                        })
-                    });
-                if let Ok(crate::capacity::VolumeSpaceDecision::WaitingForSpace {
-                    shortfall_bytes,
-                    ..
-                }) = self.inner.volume_space.assess_candidate(
-                    task_id,
-                    &volume.volume_key,
-                    volume.available_bytes,
-                    total_bytes,
-                    durable,
-                    preallocated_full,
-                ) {
+            if let Some((save_directory, wait)) = deferred {
+                let lookup =
+                    volumes.get_or_insert_with(|| self.inner.capacity_probe.volume_lookup());
+                // A fully preallocated artifact needs no further space and is never deferred.
+                if let Some(volume) = lookup(save_directory.as_path())
+                    && let Ok(VolumeSpaceDecision::WaitingForSpace {
+                        shortfall_bytes, ..
+                    }) = self.inner.volume_space.assess_candidate(
+                        task_id,
+                        &volume.volume_key,
+                        volume.available_bytes,
+                        wait.total_bytes,
+                        wait.durable_downloaded_bytes,
+                        false,
+                    )
+                {
                     let changed = {
                         let mut tasks = self.inner.lock_tasks()?;
                         if let Some(state) = tasks.get_mut(&task_id)
-                            && state.waiting_for_space_bytes != Some(shortfall_bytes)
+                            && let Some(current) = state.waiting_for_space.as_mut()
+                            && current.shortfall_bytes != shortfall_bytes
                         {
-                            state.waiting_for_space_bytes = Some(shortfall_bytes);
+                            current.shortfall_bytes = shortfall_bytes;
                             Some(state.task.clone())
                         } else {
                             None
@@ -637,9 +611,18 @@ impl DownloadEngine {
                     };
                     committed.task.transition_to(next, now_unix_ms())?;
                 }
-                committed.waiting_for_space_bytes = None;
+                committed.waiting_for_space = None;
                 if committed.transfer.prepared_size_bytes.is_none() {
-                    committed.transfer.downloaded_bytes = restored_segment_bytes.unwrap_or(0);
+                    committed.transfer.downloaded_bytes = self
+                        .inner
+                        .store
+                        .load_transfer_plan(task_id)?
+                        .map_or(0, |plan| {
+                            plan.segments()
+                                .iter()
+                                .map(DownloadSegment::downloaded_bytes)
+                                .sum()
+                        });
                 }
                 committed.transfer.error = None;
                 committed.control = Some(DownloadTransferControl::with_rate_limiters(
@@ -694,7 +677,7 @@ impl DownloadEngine {
         let waiter_ids: Vec<DownloadTaskId> = match self.inner.lock_tasks() {
             Ok(tasks) => tasks
                 .values()
-                .filter(|state| state.waiting_for_space_bytes.is_some())
+                .filter(|state| state.waiting_for_space.is_some())
                 .map(|state| state.task.id())
                 .collect(),
             Err(_) => return,
@@ -835,20 +818,22 @@ impl DownloadEngine {
         let engine = self.clone();
         download_runtime()?.spawn(async move {
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-            if engine.inner.schedule_wake_generation.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            let correlation_id = uuid::Uuid::new_v4();
-            if let Err(error) =
-                engine.process_due_schedules_at_correlated(now_unix_ms(), correlation_id)
-            {
-                warn!(
-                    event = "download.schedule.delayed_wake_failed",
-                    %correlation_id,
-                    error = %error,
-                    "delayed schedule wake failed"
-                );
-            }
+            tokio::task::spawn_blocking(move || {
+                if engine.inner.schedule_wake_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let correlation_id = uuid::Uuid::new_v4();
+                if let Err(error) =
+                    engine.process_due_schedules_at_correlated(now_unix_ms(), correlation_id)
+                {
+                    warn!(
+                        event = "download.schedule.delayed_wake_failed",
+                        %correlation_id,
+                        error = %error,
+                        "delayed schedule wake failed"
+                    );
+                }
+            });
         });
         Ok(())
     }

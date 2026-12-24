@@ -343,6 +343,12 @@ internal sealed partial class WindowsPlatformAdapter
             if (Volatile.Read(ref _clipboardCaptureStopped) ||
                 Volatile.Read(ref _internalClipboardProbeDepth) > 0 ||
                 !_clipboardPause.MayRead) return;
+            if (_delayedImageProbeActive)
+            {
+                // Reading would render the paste's delayed formats, counted as target consumption.
+                _clipboardUpdateDeferred = true;
+                return;
+            }
             var retry = false;
             try
             {

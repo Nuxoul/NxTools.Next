@@ -12,6 +12,8 @@ struct InfoRowTransition {
     from: f32,
     target: f32,
     started_at: Instant,
+    /// Progress the list last measured this row with.
+    measured: f32,
 }
 
 impl InfoRowTransition {
@@ -71,6 +73,7 @@ impl InfoRowState {
         } else {
             target
         };
+        let measured = previous.map_or(0.0, |p| p.measured);
         let mut affected = Vec::new();
         if hovered {
             affected.extend(self.collapse(animated, now));
@@ -85,6 +88,7 @@ impl InfoRowState {
                 from,
                 target,
                 started_at: now,
+                measured,
             },
         );
         affected
@@ -115,19 +119,25 @@ impl InfoRowState {
             .map_or(0.0, |transition| transition.progress(now))
     }
 
-    pub(crate) fn frame(&mut self, now: Instant) -> (HashMap<i64, (usize, f32)>, bool) {
-        let progress = self
-            .transitions
-            .iter()
-            .map(|(id, transition)| (*id, (transition.index, transition.progress(now))))
-            .collect();
-        let animating = self
-            .transitions
-            .values()
-            .any(|transition| transition.is_animating(now));
-        self.transitions
-            .retain(|_, transition| transition.target != 0.0 || transition.is_animating(now));
-        (progress, animating)
+    /// Row progress for this frame, the row indices whose height moved since the last measured
+    /// frame, and whether another frame is due. The frame that lands on the target reports its row
+    /// too, so the height the list keeps is the settled one; later frames report nothing.
+    pub(crate) fn frame(&mut self, now: Instant) -> (HashMap<i64, f32>, Vec<usize>, bool) {
+        let mut progress = HashMap::with_capacity(self.transitions.len());
+        let mut moved = Vec::new();
+        let mut animating = false;
+        self.transitions.retain(|id, transition| {
+            let current = transition.progress(now);
+            progress.insert(*id, current);
+            if transition.measured != current {
+                transition.measured = current;
+                moved.push(transition.index);
+            }
+            let active = transition.is_animating(now);
+            animating |= active;
+            transition.target != 0.0 || active
+        });
+        (progress, moved, animating)
     }
 }
 
@@ -141,14 +151,17 @@ mod tests {
         let mut state = InfoRowState::default();
         let start = Instant::now();
         assert_eq!(state.set_hovered(1, 3, true, true, start), vec![3]);
-        assert_eq!(state.frame(start).0[&1], (3, 0.0));
+        assert_eq!(state.frame(start).0[&1], 0.0);
         let middle = start + Duration::from_millis(80);
-        let progress = state.frame(middle).0[&1].1;
+        let (frame, moved, _) = state.frame(middle);
+        let progress = frame[&1];
         assert!(progress > 0.0 && progress < 1.0);
+        assert_eq!(moved, vec![3]);
         assert_eq!(state.set_hovered(1, 3, false, true, middle), vec![3]);
-        assert!((state.frame(middle).0[&1].1 - progress).abs() < 1e-4);
-        let (frame, animating) = state.frame(middle + Duration::from_millis(160));
-        assert_eq!(frame[&1].1, 0.0);
+        assert!((state.frame(middle).0[&1] - progress).abs() < 1e-4);
+        let (frame, moved, animating) = state.frame(middle + Duration::from_millis(160));
+        assert_eq!(frame[&1], 0.0);
+        assert_eq!(moved, vec![3], "the settled height must be measured");
         assert!(!animating);
         assert!(
             state
@@ -165,8 +178,8 @@ mod tests {
         state.set_hovered(1, 0, true, false, now);
         assert_eq!(state.progress_for(1, now), 1.0);
         state.collapse(false, now);
-        let (frame, animating) = state.frame(now);
-        assert_eq!(frame[&1].1, 0.0);
+        let (frame, _, animating) = state.frame(now);
+        assert_eq!(frame[&1], 0.0);
         assert!(!animating);
     }
 }

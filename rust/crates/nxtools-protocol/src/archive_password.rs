@@ -12,6 +12,36 @@ pub struct ArchivePasswordPrompt {
     pub ticket_generation: u64,
     pub error_code: String,
     pub attempt: u32,
+    /// Member waiting for this answer; absent while an encrypted listing itself is locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<ArchivePasswordMember>,
+}
+
+/// UI-only archive name. Never a native path, an authority or a diagnostic value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ArchivePasswordMember(String);
+impl ArchivePasswordMember {
+    pub fn new(name: &str) -> Option<Self> {
+        Self::try_from(name.to_owned()).ok()
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl TryFrom<String> for ArchivePasswordMember {
+    type Error = &'static str;
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name.is_empty() || name.len() > 32767 || name.chars().any(char::is_control) {
+            return Err("invalid archive member name");
+        }
+        Ok(Self(name))
+    }
+}
+impl std::fmt::Debug for ArchivePasswordMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ArchivePasswordMember([PRIVATE])")
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

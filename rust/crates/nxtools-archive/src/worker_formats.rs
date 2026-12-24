@@ -2,6 +2,7 @@
 use crate::{
     ArchiveEntry, ArchiveError, EntryId, EntryKind, EntryWarning, NameProvenance, OperationControl,
     ResourceLimits, Result,
+    keyring::{Keyring, Proof, Refusal},
     output::ArchiveOutput,
     worker::WorkerRequest,
     worker_output::{PrivateOutput, ReplyPort},
@@ -509,6 +510,17 @@ fn copy_decoded(input: &mut impl Read, writer: &mut MemberWriter<'_>) -> Result<
     }
 }
 impl Reader {
+    /// Only the framed formats encrypt members, each one independently of the others.
+    fn unlock(&mut self, password: Option<&str>) {
+        match self {
+            Self::Alz(reader) => reader.unlock(password),
+            Self::Egg(reader) => reader.unlock(password),
+            _ => {}
+        }
+    }
+    fn authenticated(&self, index: usize) -> bool {
+        matches!(self, Self::Egg(reader) if reader.authenticated(index))
+    }
     fn extract(&mut self, index: usize, path: &Path, writer: &mut MemberWriter<'_>) -> Result<u64> {
         match self {
             Self::Alz(reader) => reader.extract(index, writer),
@@ -593,6 +605,49 @@ impl Reader {
             ),
         }
     }
+}
+
+/// Decode one member and keep the sink's own failure ahead of the decoder's generic one.
+fn decode_member(
+    reader: &mut Reader,
+    entry: &ArchiveEntry,
+    path: &Path,
+    sink: &mut MemberWriter<'_>,
+) -> Result<u64> {
+    let decoded = reader.extract(entry.id.ordinal as usize, path, sink);
+    if let Some(error) = sink.failure {
+        return Err(error);
+    }
+    let count = decoded?;
+    if count == sink.written && entry.size.is_none_or(|size| size == count) {
+        Ok(count)
+    } else {
+        Err(ArchiveError::CorruptArchive)
+    }
+}
+/// Find the password of one member by decoding all of it without output.
+fn prove(
+    reader: &mut Reader,
+    entry: &ArchiveEntry,
+    path: &Path,
+    control: &OperationControl,
+    limit: u64,
+    keyring: &Keyring,
+) -> Result<Proof> {
+    let authenticated = reader.authenticated(entry.id.ordinal as usize);
+    keyring.resolve(entry.id.ordinal, Some(&entry.display_path), |password| {
+        reader.unlock(password);
+        let mut sink = MemberWriter {
+            output: None,
+            token: None,
+            control,
+            limit,
+            written: 0,
+            failure: None,
+        };
+        decode_member(reader, entry, path, &mut sink)
+            .map_err(|error| Refusal::member(error, authenticated))
+    })
 }
 
 fn source_revision(
@@ -698,6 +753,10 @@ fn run<W: Write + Send>(
         }
         Ok(())
     };
+    let keyring = request.keyring.as_deref();
+    if let Some(keyring) = keyring {
+        keyring.bind(revision.0)?;
+    }
     if request.operation == "extract" {
         PrivateOutput::new(output, control, replies.clone())
             .source_checkpoint("source_validated")?;
@@ -736,12 +795,17 @@ fn run<W: Write + Send>(
         verify()?;
         return Ok((entries.len() as u64, 0));
     }
+    let wanted = crate::worker_job::codec_prepared(request, entries.clone())?;
     let chosen: HashSet<_> = plan.as_ref().map_or_else(
         || {
             entries
                 .iter()
                 .filter(|entry| {
-                    entry.kind == EntryKind::File && selected.is_none_or(|n| n == entry.id.ordinal)
+                    entry.kind == EntryKind::File
+                        && selected.is_none_or(|n| n == entry.id.ordinal)
+                        && wanted
+                            .as_ref()
+                            .is_none_or(|wanted| wanted.contains(&entry.id.ordinal))
                 })
                 .map(|entry| entry.id.ordinal)
                 .collect()
@@ -832,6 +896,32 @@ fn run<W: Write + Send>(
             let size_limit = limits
                 .max_entry_bytes
                 .min(limits.max_output_bytes.saturating_sub(bytes));
+            // An earlier attempt may have verified this member before another one was locked.
+            let proof = match keyring {
+                Some(keyring) if entry.encrypted => Some(prove(
+                    &mut reader,
+                    entry,
+                    path,
+                    control,
+                    size_limit,
+                    keyring,
+                )?),
+                Some(keyring) if native.is_none() => keyring.proof(entry.id.ordinal)?,
+                _ => None,
+            };
+            if let Some(proof) = &proof {
+                if native.is_none() {
+                    files += 1;
+                    bytes = bytes
+                        .checked_add(proof.bytes)
+                        .ok_or(ArchiveError::ResourceLimit)?;
+                    if bytes > limits.max_output_bytes {
+                        return Err(ArchiveError::ResourceLimit);
+                    }
+                    continue;
+                }
+                reader.unlock(proof.password());
+            }
             let relative = entry.display_path.replace('\\', "/");
             let token = if let Some(out) = native.as_mut() {
                 out.begin_extracted_file(&relative, entry.size)?
@@ -846,25 +936,15 @@ fn run<W: Write + Send>(
                 written: 0,
                 failure: None,
             };
-            let decoded = reader.extract(entry.id.ordinal as usize, path, &mut sink);
-            let decoded = match (sink.failure, decoded) {
-                (Some(error), _) => Err(error),
-                (None, value) => value,
+            let count = match decode_member(&mut reader, entry, path, &mut sink) {
+                Ok(count) => count,
+                Err(error) => {
+                    if let (Some(out), Some(token)) = (native.as_mut(), token) {
+                        out.abort_file(token);
+                    }
+                    return Err(error);
+                }
             };
-            let decoded = decoded.and_then(|count| {
-                if count == sink.written && entry.size.is_none_or(|size| size == count) {
-                    Ok(count)
-                } else {
-                    Err(ArchiveError::CorruptArchive)
-                }
-            });
-            if let Err(error) = decoded {
-                if let (Some(out), Some(token)) = (native.as_mut(), token) {
-                    out.abort_file(token);
-                }
-                return Err(error);
-            }
-            let count = decoded?;
             if let (Some(out), Some(token)) = (native.as_mut(), token) {
                 let publish = (|| {
                     if sources.is_some() && !source_verified_before_commit {
@@ -882,6 +962,9 @@ fn run<W: Write + Send>(
                 files += 1;
             } else if native.is_none() {
                 files += 1;
+                if let Some(keyring) = keyring {
+                    keyring.record_plain(entry.id.ordinal, count)?;
+                }
             }
             bytes = bytes
                 .checked_add(count)

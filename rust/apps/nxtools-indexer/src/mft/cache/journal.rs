@@ -15,7 +15,7 @@ const MIN_CHECKPOINT_OVERHEAD: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(in crate::mft) struct DeltaCheckpoint {
-    overlay: MftOverlay,
+    overlay: Arc<MftOverlay>,
     journal_id: Option<u64>,
     next_usn: Option<i64>,
     visible_count: usize,
@@ -193,24 +193,27 @@ pub(super) fn persist(snapshot: &MftSnapshot, path: &Path) -> Result<()> {
 }
 
 fn encode_frame(snapshot: &MftSnapshot, previous: Option<&MftOverlay>) -> Result<Vec<u8>> {
-    let mut replacements = snapshot
-        .overlay
-        .replacements
-        .iter()
+    // A cursor-only commit still shares the checkpoint's overlay, so no row needs comparing.
+    let changed = previous
+        .is_none_or(|old| !std::ptr::eq(old, &*snapshot.overlay))
+        .then_some(&*snapshot.overlay);
+    let mut replacements = changed
+        .into_iter()
+        .flat_map(|overlay| &overlay.replacements)
         .filter(|(reference, entry)| {
             previous.is_none_or(|old| old.replacements.get(reference) != Some(*entry))
         })
         .collect::<Vec<_>>();
     replacements.sort_unstable_by_key(|(reference, _)| **reference);
-    let mut deleted = snapshot
-        .overlay
-        .deleted
-        .iter()
+    let mut deleted = changed
+        .into_iter()
+        .flat_map(|overlay| &overlay.deleted)
         .filter(|reference| previous.is_none_or(|old| !old.deleted.contains(reference)))
         .copied()
         .collect::<Vec<_>>();
     deleted.sort_unstable();
-    let mut reset = previous
+    let mut reset = changed
+        .and(previous)
         .into_iter()
         .flat_map(|old| old.replacements.keys().chain(old.deleted.iter()))
         .filter(|reference| {
@@ -420,6 +423,7 @@ pub(super) fn decode(bytes: &[u8], expected_journal: Option<u64>) -> Result<Pers
         checkpoint_len != 0,
         "delta journal has no complete checkpoint"
     );
+    let overlay = Arc::new(overlay);
     Ok(PersistedDelta {
         journal_id,
         next_usn,

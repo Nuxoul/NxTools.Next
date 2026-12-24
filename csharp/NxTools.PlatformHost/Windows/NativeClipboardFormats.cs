@@ -1034,7 +1034,7 @@ internal static class NativeClipboardFormats
             {
                 return false;
             }
-            session = new DelayedImageClipboardSession(owner, formatBytes, observedImageFormats);
+            session = new DelayedImageClipboardSession(formatBytes, observedImageFormats);
             return true;
         }
         catch (Exception exception)
@@ -1043,6 +1043,31 @@ internal static class NativeClipboardFormats
             error = exception.Message;
             return false;
         }
+    }
+
+    /// <summary>
+    /// PNG and CF_DIB renderings of a stored image for an OLE drag. Most receivers take the dragged
+    /// file instead, so the image is decoded only when one of them is requested.
+    /// </summary>
+    internal static IReadOnlyList<NativeFileDragService.DragPayload> CreateImageDragPayloads(string imagePath)
+    {
+        var rendered = new Lazy<(byte[] Png, byte[] Dib)>(() =>
+        {
+            using var buffers = new ClipboardNativeBuffers();
+            if (!TryLoadImagePngBytes(imagePath, buffers, out var png))
+            {
+                throw new InvalidDataException("The clipboard image could not be decoded.");
+            }
+            ClipboardImageCompatibility.TryCreateCanonicalBitmapFormats(png, buffers, out _, out var dib);
+            return dib.IsEmpty
+                ? throw new InvalidDataException("The clipboard image has no bitmap rendering.")
+                : (png.ToArray(), dib.ToArray());
+        });
+        return
+        [
+            new(unchecked((short)RegisterClipboardFormat("PNG")), () => rendered.Value.Png),
+            new((short)CfDib, () => rendered.Value.Dib),
+        ];
     }
 
     /// <summary>
@@ -1113,7 +1138,7 @@ internal static class NativeClipboardFormats
             {
                 return false;
             }
-            session = new DelayedImageClipboardSession(owner, formatBytes, observedImageFormats);
+            session = new DelayedImageClipboardSession(formatBytes, observedImageFormats);
             return true;
         }
         catch (Exception exception)

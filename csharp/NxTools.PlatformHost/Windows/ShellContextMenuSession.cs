@@ -96,7 +96,7 @@ internal sealed class ShellContextMenuSessionManager : IDisposable
         lock (_gate)
         {
             worker = _current;
-            if (worker is null || worker.SessionId != sessionId)
+            if (worker is null || !worker.TryJoin(sessionId))
             {
                 return new WindowsCommandResult(false, "The Shell action session has expired.");
             }
@@ -145,7 +145,7 @@ internal sealed class ShellContextMenuSessionManager : IDisposable
         lock (_gate)
         {
             worker = _current;
-            if (worker is null || worker.SessionId != sessionId)
+            if (worker is null || !worker.TryJoin(sessionId))
             {
                 return new WindowsCommandResult(false, "The Shell action session has expired.");
             }
@@ -161,7 +161,9 @@ internal sealed class ShellContextMenuSessionManager : IDisposable
         {
             ClearCurrent(worker);
             worker.CancelCurrent();
+            return result;
         }
+        worker.Release();
         return result;
     }
 
@@ -218,6 +220,8 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
     // QueryContextMenu), which measured 160–534 ms per cold query and is what
     // the user perceives as the action menu "loading for seconds".
     private const int CacheCapacity = 8;
+    // Menu contents follow live Shell state, so a warm session only covers an immediate repeat.
+    private const int WarmSessionMilliseconds = 30_000;
     private static readonly object CacheGate = new();
     private static readonly Queue<(string Target, ShellContextMenuSessionWorker Worker)> Cache = new();
 
@@ -228,9 +232,13 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
     private readonly string _target;
     private readonly Action<uint, IntPtr, CancellationToken>? _invokeAction;
     private Exception? _startupError;
+    // Session state belongs to the worker STA; only requests running there touch it.
     private ShellContextMenuSession? _session;
+    private IReadOnlyList<ShellActionItemData>? _rootItems;
+    private long _sessionOpenedAt;
     private int _disposed;
-    private int _leased = 1;
+    // Guarded by CacheGate. Every operation in flight holds a lease; only idle workers are cached.
+    private int _leases = 1;
 
     public static ShellContextMenuSessionWorker Acquire(string target)
     {
@@ -284,13 +292,32 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
 
     private bool TryAcquireFromCache()
     {
-        if (Volatile.Read(ref _disposed) != 0 ||
-            Interlocked.Exchange(ref _leased, 1) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || _leases != 0)
         {
             return false;
         }
+        _leases = 1;
         SessionId = Guid.NewGuid();
         return true;
+    }
+
+    // Joins the session the client still holds and keeps its worker out of the cache until Release,
+    // so another query for the same target can neither queue behind it nor retire it on timeout.
+    public bool TryJoin(Guid sessionId)
+    {
+        lock (CacheGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || SessionId != sessionId)
+            {
+                return false;
+            }
+            if (_leases == 0)
+            {
+                RemoveFromCacheLocked();
+            }
+            _leases++;
+            return true;
+        }
     }
 
     public void Release()
@@ -300,13 +327,13 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
             Dispose();
             return;
         }
-        if (Interlocked.Exchange(ref _leased, 0) == 0)
-        {
-            return;
-        }
         List<ShellContextMenuSessionWorker>? evicted = null;
         lock (CacheGate)
         {
+            if (_leases == 0 || --_leases != 0)
+            {
+                return;
+            }
             if (Volatile.Read(ref _disposed) != 0)
             {
                 evicted = [this];
@@ -365,8 +392,7 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
                 () =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    _session = ShellContextMenuSession.Open(_target);
-                    return _session.Enumerate(cancellationToken);
+                    return QueryRootItems(cancellationToken);
                 },
                 cancellationToken,
                 out IReadOnlyList<ShellActionItemData>? items,
@@ -386,6 +412,28 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
         return cancellationToken.IsCancellationRequested
             ? new WindowsCommandResult(false, "Shell action operation was cancelled.")
             : SerializeMenu(items!, navigationDirectory);
+    }
+
+    private IReadOnlyList<ShellActionItemData> QueryRootItems(CancellationToken cancellationToken)
+    {
+        if (_rootItems is not null &&
+            Environment.TickCount64 - _sessionOpenedAt < WarmSessionMilliseconds)
+        {
+            return _rootItems;
+        }
+        CloseSession();
+        _sessionOpenedAt = Environment.TickCount64;
+        _session = ShellContextMenuSession.Open(_target);
+        _rootItems = _session.Enumerate(cancellationToken);
+        return _rootItems;
+    }
+
+    private void CloseSession()
+    {
+        var session = _session;
+        _session = null;
+        _rootItems = null;
+        session?.Dispose();
     }
 
     public WindowsCommandResult QuerySubmenu(uint submenuId) =>
@@ -451,7 +499,15 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
                         {
                             throw new InvalidOperationException("The Shell action session is not initialized.");
                         }
-                        _session.Invoke(commandId, owner, cancellationToken);
+                        try
+                        {
+                            _session.Invoke(commandId, owner, cancellationToken);
+                        }
+                        finally
+                        {
+                            // The verb may have changed the target; the next query opens afresh.
+                            CloseSession();
+                        }
                     }
                     return true;
                 },
@@ -651,7 +707,7 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
         {
             try
             {
-                _session?.Dispose();
+                CloseSession();
             }
             finally
             {
@@ -670,6 +726,18 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
         }
     }
 
+    private void RemoveFromCacheLocked()
+    {
+        for (var remaining = Cache.Count; remaining > 0; remaining--)
+        {
+            var entry = Cache.Dequeue();
+            if (!ReferenceEquals(entry.Worker, this))
+            {
+                Cache.Enqueue(entry);
+            }
+        }
+    }
+
     internal void CancelCurrent() => DisposeCore(waitForThread: false);
 
     public void Dispose() => DisposeCore(waitForThread: true);
@@ -683,22 +751,7 @@ internal sealed class ShellContextMenuSessionWorker : IDisposable
         _retirement.Cancel();
         lock (CacheGate)
         {
-            if (Cache.Count != 0)
-            {
-                var retained = new Queue<(string Target, ShellContextMenuSessionWorker Worker)>();
-                while (Cache.Count != 0)
-                {
-                    var entry = Cache.Dequeue();
-                    if (!ReferenceEquals(entry.Worker, this))
-                    {
-                        retained.Enqueue(entry);
-                    }
-                }
-                while (retained.Count != 0)
-                {
-                    Cache.Enqueue(retained.Dequeue());
-                }
-            }
+            RemoveFromCacheLocked();
         }
         _requests.CompleteAdding();
         if (waitForThread && Thread.CurrentThread != _thread)

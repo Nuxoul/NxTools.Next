@@ -244,13 +244,13 @@ fn floating_assistant_native_failure_stops_actual_gif_task(cx: &mut TestAppConte
                     media::MediaFrame {
                         width: 1,
                         height: 1,
-                        rgba: vec![255, 0, 0, 255],
+                        bgra: vec![0, 0, 255, 255],
                         duration: Duration::from_millis(100),
                     },
                     media::MediaFrame {
                         width: 1,
                         height: 1,
-                        rgba: vec![0, 255, 0, 255],
+                        bgra: vec![0, 255, 0, 255],
                         duration: Duration::from_millis(100),
                     },
                 ],

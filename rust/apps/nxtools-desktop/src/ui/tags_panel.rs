@@ -58,7 +58,7 @@ impl ClipboardPanel {
         cx.spawn(async move |panel, cx| {
             if let Ok(tags) = worker.tags_async().await {
                 let _ = panel.update(cx, |panel, cx| {
-                    panel.tags = tags;
+                    panel.tags = Rc::new(tags);
                     cx.notify();
                 });
             }
@@ -87,7 +87,7 @@ impl ClipboardPanel {
             let tags = worker.tags_async().await.ok();
             let _ = panel.update(cx, |panel, cx| {
                 if let Some(tags) = tags {
-                    panel.tags = tags;
+                    panel.tags = Rc::new(tags);
                 }
                 match created {
                     Ok(tag) => {
@@ -116,7 +116,7 @@ impl ClipboardPanel {
             let tags = worker.tags_async().await.ok();
             let _ = panel.update(cx, |panel, cx| {
                 if let Some(tags) = tags {
-                    panel.tags = tags;
+                    panel.tags = Rc::new(tags);
                 }
                 if deleted.unwrap_or(false) {
                     panel
@@ -141,7 +141,7 @@ impl ClipboardPanel {
             let tags = worker.tags_async().await.ok();
             let _ = panel.update(cx, |panel, cx| {
                 if let Some(tags) = tags {
-                    panel.tags = tags;
+                    panel.tags = Rc::new(tags);
                 }
                 if let Ok(added) = toggled {
                     panel.set_operation_status(
@@ -172,7 +172,7 @@ impl ClipboardPanel {
             let tags = worker.tags_async().await.ok();
             let _ = panel.update(cx, |panel, cx| {
                 if let Some(tags) = tags {
-                    panel.tags = tags;
+                    panel.tags = Rc::new(tags);
                 }
                 if let Ok(added) = result {
                     panel.set_operation_status(
@@ -223,11 +223,11 @@ impl ClipboardPanel {
                 match saved {
                     Ok(normalized) => {
                         if normalized.is_empty() {
-                            panel.item_notes.remove(&item_id);
+                            Rc::make_mut(&mut panel.item_notes).remove(&item_id);
                             panel
                                 .set_operation_status(PanelStatus::Notice("已清空备注".into()), cx);
                         } else {
-                            panel.item_notes.insert(item_id, normalized);
+                            Rc::make_mut(&mut panel.item_notes).insert(item_id, normalized);
                             panel
                                 .set_operation_status(PanelStatus::Notice("备注已保存".into()), cx);
                         }

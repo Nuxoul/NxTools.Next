@@ -82,8 +82,8 @@ impl StickyNoteView {
             let h = bounds.size.height.as_f32().round() as i32;
             let app = this.application.clone();
             cx.defer(move |cx| {
-                let _ = app.update(cx, |app, _| {
-                    app.update_sticky_bounds(item_id, x, y, w, h);
+                let _ = app.update(cx, |app, cx| {
+                    app.update_sticky_bounds(item_id, x, y, w, h, cx);
                 });
             });
         });

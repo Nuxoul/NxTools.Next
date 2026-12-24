@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -201,6 +201,112 @@ enum RuntimeEvent {
         mount_point: String,
         message: String,
     },
+    /// Wakes the coordinator; `ActiveJournalPoll` owns the outcome.
+    JournalPolled,
+}
+
+struct VolumePoll {
+    mount_point: String,
+    result: Result<usn::JournalPoll>,
+    persistence: Option<(Result<()>, Duration)>,
+}
+
+/// Polls every enabled volume in order and saves each successor before anyone can publish it.
+/// An unchanged volume is saved again only while its previous save is still failed.
+fn poll_volumes(
+    snapshots: &[MftSnapshot],
+    settings: &IndexSettings,
+    unsaved: &HashSet<String>,
+    poll: &JournalPoller,
+    persist: &impl Fn(&MftSnapshot) -> Result<()>,
+) -> Vec<VolumePoll> {
+    snapshots
+        .iter()
+        .filter(|snapshot| index_settings_volume_enabled(settings, &snapshot.mount_point))
+        .map(|snapshot| {
+            let result = poll(snapshot);
+            let pending = match &result {
+                Ok(usn::JournalPoll::CursorAdvanced(updated))
+                | Ok(usn::JournalPoll::Updated(updated)) => Some(updated),
+                Ok(usn::JournalPoll::NoChange)
+                    if unsaved.contains(&normalized_mount_key(&snapshot.mount_point)) =>
+                {
+                    Some(snapshot)
+                }
+                _ => None,
+            };
+            let persistence = pending.map(|snapshot| {
+                let started = Instant::now();
+                (persist(snapshot), started.elapsed())
+            });
+            VolumePoll {
+                mount_point: snapshot.mount_point.clone(),
+                result,
+                persistence,
+            }
+        })
+        .collect()
+}
+
+/// Volume reads, metadata lookups and delta syncs run here so that searches and cancellation
+/// keep their coordinator. The worker only sees immutable snapshots; publication stays with the
+/// coordinator, which runs no build or compaction until this poll has settled.
+struct ActiveJournalPoll {
+    outcome: mpsc::Receiver<Vec<VolumePoll>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ActiveJournalPoll {
+    fn spawn(
+        snapshots: Arc<Vec<MftSnapshot>>,
+        settings: IndexSettings,
+        unsaved: HashSet<String>,
+        poller: Arc<JournalPoller>,
+        events: mpsc::SyncSender<RuntimeEvent>,
+    ) -> Self {
+        let (completed, outcome) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let polls = poll_volumes(
+                &snapshots,
+                &settings,
+                &unsaved,
+                poller.as_ref(),
+                &mft::persist_system_delta,
+            );
+            // The input mapping must have no worker owner once the coordinator may retire it.
+            drop(snapshots);
+            let _ = completed.send(polls);
+            // Never block here: shutdown joins this worker after it stops draining the queue,
+            // and a full queue already keeps the coordinator turning.
+            let _ = events.try_send(RuntimeEvent::JournalPolled);
+        });
+        Self {
+            outcome,
+            worker: Some(worker),
+        }
+    }
+
+    fn try_finish(&mut self) -> Option<Vec<VolumePoll>> {
+        match self.outcome.try_recv() {
+            Ok(polls) => Some(polls),
+            Err(mpsc::TryRecvError::Empty) => None,
+            // Only a panicking worker leaves no outcome; the coordinator must fail with it.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(Err(panic)) = self.worker.take().map(thread::JoinHandle::join) {
+                    resume_unwind(panic);
+                }
+                Some(Vec::new())
+            }
+        }
+    }
+}
+
+impl Drop for ActiveJournalPoll {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct SearchJob {
@@ -918,19 +1024,18 @@ impl IndexerService {
         index_settings_volume_enabled(&self.settings, mount_point)
     }
 
-    fn persist_journal_snapshot(
+    fn record_journal_persistence(
         &mut self,
-        snapshot: &MftSnapshot,
-        persist: &impl Fn(&MftSnapshot) -> Result<()>,
+        mount_key: String,
+        outcome: Result<()>,
+        elapsed: Duration,
     ) {
-        let mount_key = normalized_mount_key(&snapshot.mount_point);
         let correlation_id = Envelope::new(Message::Pong(Pong { sent_at_unix_ms: 0 })).id;
-        let started = Instant::now();
-        match persist(snapshot) {
+        match outcome {
             Ok(()) => {
                 if self.persistence_errors.remove(&mount_key).is_some() {
                     info!(event = "indexer.journal.persistence_recovered", %correlation_id,
-                        elapsed_ms = started.elapsed().as_millis() as u64, "incremental index persistence recovered");
+                        elapsed_ms = elapsed.as_millis() as u64, "incremental index persistence recovered");
                 }
             }
             Err(error) => {
@@ -940,54 +1045,99 @@ impl IndexerService {
                 );
                 if self.persistence_errors.get(&mount_key) != Some(&message) {
                     warn!(event = "indexer.journal.persistence_failed", %correlation_id, native_error_code,
-                        elapsed_ms = started.elapsed().as_millis() as u64, "incremental index persistence failed");
+                        elapsed_ms = elapsed.as_millis() as u64, "incremental index persistence failed");
                 }
                 self.persistence_errors.insert(mount_key, message);
             }
         }
     }
 
+    #[cfg(test)]
     fn poll_journals(&mut self, poll: &JournalPoller) -> JournalMaintenance {
         self.poll_journals_with_persistence(poll, &mft::persist_system_delta)
     }
 
+    #[cfg(test)]
     fn poll_journals_with_persistence(
         &mut self,
         poll: &JournalPoller,
         persist: &impl Fn(&MftSnapshot) -> Result<()>,
     ) -> JournalMaintenance {
-        if self.status.phase != IndexPhase::Ready || self.snapshots.is_empty() {
+        if !self.has_pollable_snapshots() {
             return JournalMaintenance::NoChange;
         }
-        let mut snapshots = self.snapshots.as_ref().clone();
+        let polls = poll_volumes(
+            &self.snapshots,
+            &self.settings,
+            &self.unsaved_volumes(),
+            poll,
+            persist,
+        );
+        self.apply_journal_poll(polls)
+    }
+
+    fn has_pollable_snapshots(&self) -> bool {
+        self.status.phase == IndexPhase::Ready && !self.snapshots.is_empty()
+    }
+
+    fn unsaved_volumes(&self) -> HashSet<String> {
+        self.persistence_errors.keys().cloned().collect()
+    }
+
+    fn start_journal_poll(
+        &self,
+        poller: &Arc<JournalPoller>,
+        events: &mpsc::SyncSender<RuntimeEvent>,
+    ) -> Option<ActiveJournalPoll> {
+        self.has_pollable_snapshots().then(|| {
+            ActiveJournalPoll::spawn(
+                Arc::clone(&self.snapshots),
+                self.settings.clone(),
+                self.unsaved_volumes(),
+                Arc::clone(poller),
+                events.clone(),
+            )
+        })
+    }
+
+    /// Publishes one settled poll as a single snapshot-list replacement. Settings and discovery
+    /// may have changed while it was reading, so each volume is matched against current state.
+    fn apply_journal_poll(&mut self, polls: Vec<VolumePoll>) -> JournalMaintenance {
+        let mut snapshots = Arc::clone(&self.snapshots);
         let mut published = false;
         let mut content_changed = false;
         let mut rebuild_mounts = Vec::new();
         let previous_journal_errors = self.journal_errors.clone();
         let previous_persistence_errors = self.persistence_errors.clone();
-        for snapshot in &mut snapshots {
-            if !self.volume_is_enabled(&snapshot.mount_point) {
+        for VolumePoll {
+            mount_point,
+            result,
+            persistence,
+        } in polls
+        {
+            let Some(row) = snapshots
+                .iter()
+                .position(|snapshot| snapshot.mount_point.eq_ignore_ascii_case(&mount_point))
+            else {
                 continue;
+            };
+            let mount_key = normalized_mount_key(&mount_point);
+            if let Some((outcome, elapsed)) = persistence {
+                self.record_journal_persistence(mount_key.clone(), outcome, elapsed);
             }
-            let mount_key = normalized_mount_key(&snapshot.mount_point);
-            match poll(snapshot) {
+            match result {
                 Ok(usn::JournalPoll::NoChange) => {
                     self.journal_errors.remove(&mount_key);
-                    if self.persistence_errors.contains_key(&mount_key) {
-                        self.persist_journal_snapshot(snapshot, persist);
-                    }
                 }
                 Ok(usn::JournalPoll::CursorAdvanced(updated)) => {
-                    self.persist_journal_snapshot(&updated, persist);
-                    *snapshot = updated;
+                    Arc::make_mut(&mut snapshots)[row] = updated;
                     self.journal_errors.remove(&mount_key);
                     self.compaction_errors.remove(&mount_key);
                     self.compaction_retries.remove(&mount_key);
                     published = true;
                 }
                 Ok(usn::JournalPoll::Updated(updated)) => {
-                    self.persist_journal_snapshot(&updated, persist);
-                    *snapshot = updated;
+                    Arc::make_mut(&mut snapshots)[row] = updated;
                     self.journal_errors.remove(&mount_key);
                     self.compaction_errors.remove(&mount_key);
                     self.compaction_retries.remove(&mount_key);
@@ -995,21 +1145,22 @@ impl IndexerService {
                     content_changed = true;
                 }
                 Ok(usn::JournalPoll::RebuildRequired(reason)) => {
-                    let drives =
-                        self.build_drives_for_mounts(std::slice::from_ref(&snapshot.mount_point));
+                    let drives = self.build_drives_for_mounts(std::slice::from_ref(&mount_point));
                     self.queue_snapshot_maintenance(
                         &drives,
                         reason.reason,
                         reason.native_error_code,
                     );
-                    rebuild_mounts.push(snapshot.mount_point.clone());
+                    rebuild_mounts.push(mount_point);
                     self.journal_errors.remove(&mount_key);
                 }
                 Err(error) => {
-                    self.journal_errors.insert(
-                        mount_key,
-                        format!("{} USN polling failed: {error}", snapshot.mount_point),
-                    );
+                    if self.volume_is_enabled(&mount_point) {
+                        self.journal_errors.insert(
+                            mount_key,
+                            format!("{mount_point} USN polling failed: {error}"),
+                        );
+                    }
                 }
             }
         }
@@ -1031,7 +1182,7 @@ impl IndexerService {
                 .iter()
                 .map(|drive| drive.indexed_items)
                 .sum();
-            self.snapshots = Arc::new(snapshots);
+            self.snapshots = snapshots;
         }
         let compaction_mounts = self
             .snapshots
@@ -1378,6 +1529,7 @@ fn search_full_path_snapshots_while(
     let cancelled = AtomicBool::new(false);
     let mut matches = snapshots
         .par_iter()
+        .filter(|snapshot| index_settings_volume_enabled(settings, &snapshot.mount_point))
         .flat_map(|snapshot| {
             (0..snapshot.base_len())
                 .into_par_iter()
@@ -1398,18 +1550,33 @@ fn search_full_path_snapshots_while(
                             cancelled.store(true, Ordering::Release);
                             return local;
                         }
+                        // Fixed-width fields reject rows before the cold path column is read.
+                        let Some(fields) = snapshot.base_record_fields(index) else {
+                            return local;
+                        };
+                        if !request_includes_kind(request, fields.is_directory)
+                            || fields.identity.is_some_and(|identity| {
+                                snapshot.overlay.deleted.contains(&identity.file_reference)
+                                    || snapshot
+                                        .overlay
+                                        .replacements
+                                        .contains_key(&identity.file_reference)
+                            })
+                            || (query.has_structured_filters()
+                                && snapshot.base_name(index).is_none_or(|name| {
+                                    !query.matches_metadata(
+                                        name,
+                                        fields.is_directory,
+                                        fields.size_bytes,
+                                        fields.modified_at_unix_ms,
+                                    )
+                                }))
+                        {
+                            return local;
+                        }
                         let Some(entry) = snapshot.base_entry(index) else {
                             return local;
                         };
-                        if entry.identity.is_some_and(|identity| {
-                            snapshot.overlay.deleted.contains(&identity.file_reference)
-                                || snapshot
-                                    .overlay
-                                    .replacements
-                                    .contains_key(&identity.file_reference)
-                        }) {
-                            return local;
-                        }
                         if let Some(item) =
                             match_search_candidate(entry, settings, request, query, directory)
                         {
@@ -1426,6 +1593,9 @@ fn search_full_path_snapshots_while(
             left
         });
     for snapshot in snapshots {
+        if !index_settings_volume_enabled(settings, &snapshot.mount_point) {
+            continue;
+        }
         for entry in snapshot.overlay.replacements.values() {
             if !is_current() {
                 cancelled.store(true, Ordering::Release);
@@ -2088,6 +2258,14 @@ impl SearchCandidate<'_> {
     }
 }
 
+fn request_includes_kind(request: &IndexSearchRequest, is_directory: bool) -> bool {
+    if is_directory {
+        request.context.include_directories
+    } else {
+        request.context.include_files
+    }
+}
+
 fn match_search_candidate<'a>(
     entry: MftEntryRef<'a>,
     settings: &IndexSettings,
@@ -2107,16 +2285,15 @@ fn match_search_candidate_with_score<'a>(
     directory: Option<&str>,
     score: i64,
 ) -> Option<SearchCandidate<'a>> {
-    if !index_settings_include_path(settings, entry.path, query.bypasses_exclusions())
-        || (entry.is_directory && !request.context.include_directories)
-        || (!entry.is_directory && !request.context.include_files)
-        || directory.is_some_and(|directory| !case_insensitive_starts_with(entry.path, directory))
+    if !request_includes_kind(request, entry.is_directory)
         || !query.matches_metadata(
             entry.name,
             entry.is_directory,
             entry.size_bytes,
             entry.modified_at_unix_ms,
         )
+        || !index_settings_include_path(settings, entry.path, query.bypasses_exclusions())
+        || directory.is_some_and(|directory| !case_insensitive_starts_with(entry.path, directory))
     {
         return None;
     }
@@ -2575,6 +2752,7 @@ fn run_coordinator<W: Write>(
     }
     let mut active_compactions = HashSet::<String>::new();
     let mut pending_compactions = Vec::new();
+    let mut active_poll = None::<ActiveJournalPoll>;
     let mut next_search_task = 0_u64;
     if active_build.is_some() {
         service.queue_snapshot_maintenance(
@@ -2601,6 +2779,7 @@ fn run_coordinator<W: Write>(
         }
         writer.reap_retired();
         if active_build.is_none()
+            && active_poll.is_none()
             && active_compactions.is_empty()
             && !pending_compactions.is_empty()
         {
@@ -2618,80 +2797,107 @@ fn run_coordinator<W: Write>(
                 return Ok(());
             }
         }
-        if active_build.is_none()
-            && active_compactions.is_empty()
-            && !reader_closed
-            && journal_schedule.remaining(Instant::now()).is_zero()
-        {
-            let maintenance = service.poll_journals(journal_poller.as_ref());
+        if let Some(polls) = active_poll.as_mut().and_then(ActiveJournalPoll::try_finish) {
+            active_poll = None;
+            let maintenance = service.apply_journal_poll(polls);
             journal_schedule.record(&maintenance, Instant::now());
-            match maintenance {
-                JournalMaintenance::NoChange | JournalMaintenance::CursorAdvanced => {}
-                JournalMaintenance::StatusChanged | JournalMaintenance::Updated => {
-                    write_responses(
-                        &mut writer,
-                        vec![Envelope::new(Message::IndexerEvent(IndexerEvent::Status(
-                            service.status().clone(),
-                        )))],
-                    )?;
-                }
+            if !reader_closed
+                && !matches!(
+                    maintenance,
+                    JournalMaintenance::NoChange | JournalMaintenance::CursorAdvanced
+                )
+            {
+                write_responses(
+                    &mut writer,
+                    vec![Envelope::new(Message::IndexerEvent(IndexerEvent::Status(
+                        service.status().clone(),
+                    )))],
+                )?;
+            }
+            let rebuild_mounts = match maintenance {
+                JournalMaintenance::NoChange
+                | JournalMaintenance::CursorAdvanced
+                | JournalMaintenance::StatusChanged
+                | JournalMaintenance::Updated => Vec::new(),
                 JournalMaintenance::CompactionRequired { mount_points } => {
-                    write_responses(
-                        &mut writer,
-                        vec![Envelope::new(Message::IndexerEvent(IndexerEvent::Status(
-                            service.status().clone(),
-                        )))],
-                    )?;
                     pending_compactions = mount_points;
-                    if let Some(retry_at) = schedule_snapshot_compactions(
-                        &mut pending_compactions,
-                        service,
-                        &mut active_compactions,
-                        &events,
-                        &compactor,
-                    ) {
-                        journal_schedule.defer_until(retry_at);
-                    }
+                    Vec::new()
                 }
                 JournalMaintenance::RebuildRequired {
                     mount_points,
                     compaction_mount_points,
                 } => {
                     pending_compactions = compaction_mount_points;
-                    if let Some(retry_at) = schedule_snapshot_compactions(
-                        &mut pending_compactions,
-                        service,
-                        &mut active_compactions,
-                        &events,
-                        &compactor,
-                    ) {
-                        journal_schedule.defer_until(retry_at);
-                    }
-                    next_build_generation = next_build_generation.saturating_add(1);
-                    let drives = service.build_drives_for_mounts(&mount_points);
-                    if drives.is_empty() {
-                        continue;
-                    }
-                    active_build = Some(next_build_generation);
-                    service.start_snapshot_maintenance(&drives);
-                    write_responses(
-                        &mut writer,
-                        vec![Envelope::new(Message::IndexerEvent(IndexerEvent::Status(
-                            service.status().clone(),
-                        )))],
-                    )?;
+                    mount_points
+                }
+            };
+            if let Some(retry_at) = schedule_snapshot_compactions(
+                &mut pending_compactions,
+                service,
+                &mut active_compactions,
+                &events,
+                &compactor,
+            ) {
+                journal_schedule.defer_until(retry_at);
+            }
+            if !rebuild_mounts.is_empty() {
+                next_build_generation = next_build_generation.saturating_add(1);
+                let job = PendingBuild {
+                    generation: next_build_generation,
+                    drives: service.build_drives_for_mounts(&rebuild_mounts),
+                    missing_only: false,
+                };
+                pending_build = Some(match pending_build.take() {
+                    Some(current) => merge_pending_build(current, job),
+                    None => job,
+                });
+            }
+            // Includes a rebuild requested while the poll was still writing the old delta.
+            if let Some(mut pending) = pending_build.take() {
+                pending
+                    .drives
+                    .retain(|drive| service.volume_is_enabled(&drive.mount_point));
+                if !pending.drives.is_empty() {
+                    active_build = Some(pending.generation);
+                    service.queue_snapshot_maintenance(
+                        &pending.drives,
+                        IndexRebuildReason::Requested,
+                        None,
+                    );
+                    service.start_snapshot_maintenance(&pending.drives);
                     spawn_snapshot_build(
-                        next_build_generation,
-                        service.snapshot_build_correlations(&drives),
-                        drives,
+                        pending.generation,
+                        service.snapshot_build_correlations(&pending.drives),
+                        pending.drives,
                         Arc::clone(&scanner),
                         events.clone(),
                     );
                 }
             }
+            if reader_closed
+                && active_build.is_none()
+                && active_compactions.is_empty()
+                && pending_compactions.is_empty()
+            {
+                return Ok(());
+            }
             continue;
         }
-        let wait = if active_build.is_some() || !active_compactions.is_empty() {
+        if active_build.is_none()
+            && active_poll.is_none()
+            && active_compactions.is_empty()
+            && !reader_closed
+            && journal_schedule.remaining(Instant::now()).is_zero()
+        {
+            active_poll = service.start_journal_poll(&journal_poller, &events);
+            if active_poll.is_none() {
+                journal_schedule.record(&JournalMaintenance::NoChange, Instant::now());
+            }
+        }
+        let wait = if active_build.is_some()
+            || active_poll.is_some()
+            || !active_compactions.is_empty()
+        {
             JOURNAL_POLL_MIN_DELAY
         } else {
             journal_schedule.remaining(Instant::now())
@@ -2804,7 +3010,7 @@ fn run_coordinator<W: Write>(
                         drives,
                         missing_only: settings_update && !refresh && !explicit_rebuild,
                     };
-                    if active_build.is_some() {
+                    if active_build.is_some() || active_poll.is_some() {
                         pending_build = Some(match pending_build.take() {
                             Some(current) => merge_pending_build(current, job),
                             None => job,
@@ -2833,6 +3039,7 @@ fn run_coordinator<W: Write>(
                     continue;
                 }
                 if active_build.is_none()
+                    && active_poll.is_none()
                     && pending_build.is_none()
                     && active_compactions.is_empty()
                     && pending_compactions.is_empty()
@@ -3022,6 +3229,7 @@ fn run_coordinator<W: Write>(
                     write_responses(&mut writer, vec![response])?;
                 }
             }
+            RuntimeEvent::JournalPolled => {}
             RuntimeEvent::CompactionCompleted {
                 mount_point,
                 journal_id,

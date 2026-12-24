@@ -333,6 +333,8 @@ impl FinderCatalog {
         }
         let history = Connection::open(history_path)
             .with_context(|| format!("failed to open {}", history_path.display()))?;
+        // Directory visits are persisted through a second connection on a background thread.
+        history.busy_timeout(Duration::from_secs(2))?;
         history.execute_batch(
             "CREATE TABLE IF NOT EXISTS quick_launch_usage (
                 entry_id TEXT PRIMARY KEY,

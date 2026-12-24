@@ -16,25 +16,23 @@ impl ClipboardPanel {
             .chain(fav_entries.iter())
             .map(|item| item.image_path.as_str())
             .collect::<HashSet<_>>();
-        self.summary_counts.retain(|id, _| ids.contains(id));
-        self.search_snippets.retain(|id, _| ids.contains(id));
-        self.item_tags.retain(|id, _| ids.contains(id));
-        self.item_notes.retain(|id, _| ids.contains(id));
-        self.edited_overlay_items.retain(|id| ids.contains(id));
-        self.use_counts.retain(|id, _| ids.contains(id));
-        self.html_format_ids.retain(|id| ids.contains(id));
-        self.html_previews.retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.summary_counts).retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.search_snippets).retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.item_tags).retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.item_notes).retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.edited_overlay_items).retain(|id| ids.contains(id));
+        Rc::make_mut(&mut self.use_counts).retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.html_format_ids).retain(|id| ids.contains(id));
+        Rc::make_mut(&mut self.html_previews).retain(|id, _| ids.contains(id));
         self.html_preview_pending.retain(|id| ids.contains(id));
-        self.open_targets.retain(|id, _| ids.contains(id));
-        self.list_thumbnails
-            .retain(|path, _| images.contains(path.as_str()));
+        Rc::make_mut(&mut self.open_targets).retain(|id, _| ids.contains(id));
+        Rc::make_mut(&mut self.list_thumbnails).retain(|path, _| images.contains(path.as_str()));
         let icons = entries
             .iter()
             .chain(fav_entries.iter())
             .map(|item| item.source.process_icon_path.as_str())
             .collect::<HashSet<_>>();
-        self.source_icon_colors
-            .retain(|path, _| icons.contains(path.as_str()));
+        Rc::make_mut(&mut self.source_icon_colors).retain(|path, _| icons.contains(path.as_str()));
     }
     pub(super) fn request_open_targets(&mut self, item_id: i64, cx: &mut Context<Self>) {
         if !self.is_open || self.open_targets_pending || self.open_targets.contains_key(&item_id) {
@@ -54,9 +52,7 @@ impl ClipboardPanel {
                 }
                 let resolved =
                     result.unwrap_or_else(|_| ids.into_iter().map(|id| (id, Vec::new())).collect());
-                for (id, targets) in resolved {
-                    panel.open_targets.insert(id, targets);
-                }
+                Rc::make_mut(&mut panel.open_targets).extend(resolved);
                 panel.prune_list_metadata();
                 cx.notify();
             });

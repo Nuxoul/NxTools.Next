@@ -74,7 +74,7 @@ fn mapped_input(directory: &Path, mount: &str) -> MftSnapshot {
         MappedSnapshot::open(&path, mount).expect("mapped input");
     let mut snapshot =
         MftSnapshot::from_mapped(mount.into(), journal, cursor, visible, mapped, path);
-    snapshot.overlay.deleted.extend(10_000..=14_096);
+    snapshot.overlay_mut().deleted.extend(10_000..=14_096);
     snapshot.next_usn = Some(110);
     persist_system_delta(&snapshot).expect("temporary oversized delta");
     assert!(crate::usn::overlay_requires_compaction(&snapshot));

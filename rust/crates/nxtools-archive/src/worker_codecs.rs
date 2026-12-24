@@ -3,12 +3,14 @@
 use crate::{
     ArchiveEntry, ArchiveError, EntryId, EntryKind, EntryWarning, NameProvenance, OperationControl,
     ResourceLimits, Result,
+    keyring::{Keyring, LISTING, Refusal},
     output::ArchiveOutput,
     worker::WorkerRequest,
     worker_output::{PrivateOutput, ReplyPort},
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, Write},
     path::Path,
@@ -213,11 +215,11 @@ fn validate_metadata(
 fn declared_preflight(
     entries: &[ArchiveEntry],
     limits: &ResourceLimits,
-    selected: Option<u64>,
+    wanted: impl Fn(u64) -> bool,
 ) -> Result<()> {
     let mut total = 0u64;
     for entry in entries {
-        if selected.is_some_and(|ordinal| entry.id().ordinal != ordinal) {
+        if !wanted(entry.id().ordinal) {
             continue;
         }
         let Some(size) = entry.size else {
@@ -388,6 +390,310 @@ fn open_sevenz_header<R: Read + Seek>(
     Ok(())
 }
 
+fn sevenz_password(secret: Option<&str>) -> sevenz_rust2::Password {
+    secret
+        .map(sevenz_rust2::Password::from)
+        .unwrap_or_default()
+}
+
+/// Unlock the listing. A plain listing says nothing about any password, so none is proven by it.
+fn sevenz_listing_password<R: Read + Seek>(
+    request: &WorkerRequest,
+    source: &mut R,
+) -> Result<sevenz_rust2::Password> {
+    let Some(keyring) = request.keyring.as_deref() else {
+        return Ok(sevenz_password(request.password.as_deref()));
+    };
+    let mut read = |password: Option<&str>| -> std::result::Result<u64, Refusal> {
+        source
+            .rewind()
+            .map_err(|_| Refusal::Stop(ArchiveError::IoFailure))?;
+        match sevenz_rust2::Archive::read(&mut *source, &sevenz_password(password))
+            .map_err(sevenz_error)
+        {
+            Ok(_) => Ok(0),
+            Err(error @ (ArchiveError::PasswordRequired | ArchiveError::WrongPassword)) => {
+                Err(Refusal::Password(error))
+            }
+            Err(error @ ArchiveError::CorruptArchive) => Err(Refusal::Data(error)),
+            Err(error) => Err(Refusal::Stop(error)),
+        }
+    };
+    let proof = if let Some(proof) = keyring.proof(LISTING)? {
+        proof
+    } else {
+        match read(None) {
+            Ok(bytes) => {
+                keyring.record_plain(LISTING, bytes)?;
+            }
+            Err(Refusal::Stop(error)) => return Err(error),
+            Err(_) => {}
+        }
+        keyring.resolve(LISTING, None, read)?
+    };
+    source.rewind()?;
+    Ok(sevenz_password(proof.password()))
+}
+
+/// Prove one password per block without output. 7z keeps no password verifier: a wrong key only
+/// shows as a decoder or CRC failure, so every candidate has to decode its complete block.
+#[allow(clippy::too_many_arguments)]
+fn prove_sevenz_blocks(
+    request: &WorkerRequest,
+    control: &OperationControl,
+    keyring: &Keyring,
+    archive: &sevenz_rust2::Archive,
+    source: &mut File,
+    entries: &[ArchiveEntry],
+    decoder_ordinals: Option<&[usize]>,
+    block_members: &[u64],
+    wanted: Option<&HashSet<u64>>,
+) -> Result<(u64, u64)> {
+    let limits = crate::worker_browser::decode_limits(request);
+    let original = |index: usize| decoder_ordinals.map_or(index, |ordinals| ordinals[index]);
+    let needed = |ordinal: usize| wanted.is_none_or(|wanted| wanted.contains(&(ordinal as u64)));
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for block in 0..block_members.len() {
+        control.checkpoint()?;
+        let members = sevenz_block_span(archive, block_members, block, entries.len())?;
+        let Some(first) = members.clone().map(original).find(|ordinal| needed(*ordinal)) else {
+            continue;
+        };
+        let member = entries.get(first).ok_or(ArchiveError::CorruptArchive)?;
+        let key = block as u64;
+        let budget = limits.max_output_bytes.saturating_sub(bytes);
+        let mut decode = |password: Option<&str>| -> std::result::Result<u64, Refusal> {
+            // An empty password derives an ordinary key, which would report a wrong password.
+            if member.encrypted && password.is_none() {
+                return Err(Refusal::Password(ArchiveError::PasswordRequired));
+            }
+            verify_sevenz_block(
+                archive,
+                block,
+                members.clone(),
+                source,
+                entries,
+                &original,
+                password,
+                control,
+                ResourceLimits {
+                    max_output_bytes: budget,
+                    ..limits
+                },
+            )
+            .map_err(|failure| match failure {
+                // The key already produced a verified member, so it is right and the data is not.
+                BlockFailure::Payload { verified: true, .. } => {
+                    Refusal::Data(ArchiveError::AuthenticationOrDataError)
+                }
+                BlockFailure::Payload { error, .. } => Refusal::Password(
+                    match password.map(|password| keyring.proven(password)) {
+                        // Typing the archive's working password again means damage, not a typo.
+                        Some(Ok(true)) => ArchiveError::AuthenticationOrDataError,
+                        _ => error,
+                    },
+                ),
+                BlockFailure::Stop(error) => Refusal::Stop(error),
+            })
+        };
+        let decoded = if member.encrypted {
+            keyring
+                .resolve(key, Some(&member.display_path), decode)?
+                .bytes
+        } else if let Some(proof) = keyring.proof(key)? {
+            proof.bytes
+        } else {
+            let decoded = decode(None).map_err(|refusal| match refusal {
+                Refusal::Stop(error) => error,
+                _ => ArchiveError::CorruptArchive,
+            })?;
+            keyring.record_plain(key, decoded)?;
+            decoded
+        };
+        bytes = bytes
+            .checked_add(decoded)
+            .ok_or(ArchiveError::ResourceLimit)?;
+        files += members
+            .map(original)
+            .filter(|ordinal| entries[*ordinal].kind == EntryKind::File)
+            .count() as u64;
+    }
+    for (index, block) in archive.stream_map.file_block_index.iter().enumerate() {
+        let entry = entries
+            .get(original(index))
+            .ok_or(ArchiveError::CorruptArchive)?;
+        if block.is_some() || !needed(original(index)) {
+            continue;
+        }
+        if entry.size != Some(0) || entry.crc32.is_some_and(|expected| expected != 0) {
+            return Err(ArchiveError::CorruptArchive);
+        }
+        files += u64::from(entry.kind == EntryKind::File);
+    }
+    Ok((files, bytes))
+}
+/// The locked reader's callback order, restricted to `blocks` and one proven password per block.
+fn decode_proven_blocks<F>(
+    keyring: &Keyring,
+    archive: &sevenz_rust2::Archive,
+    source: &mut File,
+    blocks: &[usize],
+    visit: &mut F,
+) -> Result<std::result::Result<(), sevenz_rust2::Error>>
+where
+    F: FnMut(
+        &sevenz_rust2::ArchiveEntry,
+        &mut dyn Read,
+    ) -> std::result::Result<bool, sevenz_rust2::Error>,
+{
+    for &block in blocks {
+        let proof = keyring
+            .proof(block as u64)?
+            .ok_or(ArchiveError::PasswordRequired)?;
+        let password = sevenz_password(proof.password());
+        let decoder = sevenz_rust2::BlockDecoder::new(1, block, archive, &password, &mut *source);
+        match decoder.for_each_entries(visit) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Ok(())),
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+    for (index, block) in archive.stream_map.file_block_index.iter().enumerate() {
+        if block.is_none()
+            && let Some(file) = archive.files.get(index)
+        {
+            match visit(file, &mut std::io::empty()) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(())),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+/// Positions one block occupies in the decoder's file order.
+fn sevenz_block_span(
+    archive: &sevenz_rust2::Archive,
+    block_members: &[u64],
+    block: usize,
+    files: usize,
+) -> Result<std::ops::Range<usize>> {
+    let start = *archive
+        .stream_map
+        .block_first_file_index
+        .get(block)
+        .ok_or(ArchiveError::CorruptArchive)?;
+    let count = block_members
+        .get(block)
+        .and_then(|count| usize::try_from(*count).ok())
+        .ok_or(ArchiveError::ResourceLimit)?;
+    let end = start
+        .checked_add(count)
+        .filter(|end| *end <= files)
+        .ok_or(ArchiveError::CorruptArchive)?;
+    Ok(start..end)
+}
+
+enum BlockFailure {
+    /// Decoder or CRC failure; `verified` tells whether an earlier member already matched.
+    Payload { error: ArchiveError, verified: bool },
+    Stop(ArchiveError),
+}
+#[allow(clippy::too_many_arguments)]
+fn verify_sevenz_block(
+    archive: &sevenz_rust2::Archive,
+    block: usize,
+    mut members: std::ops::Range<usize>,
+    source: &mut File,
+    entries: &[ArchiveEntry],
+    original: &impl Fn(usize) -> usize,
+    password: Option<&str>,
+    control: &OperationControl,
+    limits: ResourceLimits,
+) -> std::result::Result<u64, BlockFailure> {
+    let password = sevenz_password(password);
+    let decoder = sevenz_rust2::BlockDecoder::new(1, block, archive, &password, source);
+    if decoder.entry_count() != members.len() {
+        return Err(BlockFailure::Stop(ArchiveError::CorruptArchive));
+    }
+    control.record_work(|work| work.sevenz_block_decodes += 1);
+    let mut total = 0u64;
+    let mut verified = false;
+    let mut failure = None;
+    let complete = decoder.for_each_entries(&mut |file, input| {
+        let outcome: std::result::Result<(), BlockFailure> = (|| {
+            let entry = members
+                .next()
+                .and_then(|index| entries.get(original(index)))
+                .ok_or(BlockFailure::Stop(ArchiveError::CorruptArchive))?;
+            if file.name != entry.display_path {
+                return Err(BlockFailure::Stop(ArchiveError::SourceChanged));
+            }
+            let mut count = 0u64;
+            let mut crc = crc32fast::Hasher::new();
+            let mut buffer = zeroize::Zeroizing::new([0u8; 64 * 1024]);
+            loop {
+                control.checkpoint().map_err(BlockFailure::Stop)?;
+                let read = input
+                    .read(&mut buffer[..])
+                    .map_err(|_| BlockFailure::Payload {
+                        error: ArchiveError::WrongPassword,
+                        verified,
+                    })?;
+                if read == 0 {
+                    break;
+                }
+                count = count.saturating_add(read as u64);
+                total = total.saturating_add(read as u64);
+                if count > limits.max_entry_bytes || total > limits.max_output_bytes {
+                    return Err(BlockFailure::Stop(ArchiveError::ResourceLimit));
+                }
+                crc.update(&buffer[..read]);
+            }
+            if count != file.size
+                || entry
+                    .crc32
+                    .is_some_and(|expected| crc.finalize() != expected)
+            {
+                return Err(BlockFailure::Payload {
+                    error: ArchiveError::WrongPassword,
+                    verified,
+                });
+            }
+            verified |= count > 0 && entry.crc32.is_some();
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                failure = Some(error);
+                Ok(false)
+            }
+        }
+    });
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match complete.map_err(sevenz_error) {
+        Ok(true) if members.is_empty() => Ok(total),
+        Ok(_) => Err(BlockFailure::Stop(ArchiveError::CorruptArchive)),
+        Err(
+            error @ (ArchiveError::PasswordRequired
+            | ArchiveError::WrongPassword
+            | ArchiveError::CorruptArchive),
+        ) => Err(BlockFailure::Payload {
+            error: if error == ArchiveError::PasswordRequired {
+                error
+            } else {
+                ArchiveError::WrongPassword
+            },
+            verified,
+        }),
+        Err(error) => Err(BlockFailure::Stop(error)),
+    }
+}
+
 fn build_sevenz_catalog(
     archive: &sevenz_rust2::Archive,
     request: &WorkerRequest,
@@ -504,6 +810,9 @@ fn run_sevenz<W: Write + Send>(
     let set = volumes::SourceSet::open_sevenz(request, control)?;
     let path = set.primary();
     let before = (set.digest(), set.length());
+    if let Some(keyring) = &request.keyring {
+        keyring.bind(before.0)?;
+    }
     source_checkpoint(
         request,
         control,
@@ -518,11 +827,7 @@ fn run_sevenz<W: Write + Send>(
             return Err(ArchiveError::SourceChanged);
         }
         open_sevenz_header(&mut source, before.1, &limits)?;
-        let password = request
-            .password
-            .as_deref()
-            .map(sevenz_rust2::Password::from)
-            .unwrap_or_default();
+        let password = sevenz_listing_password(request, &mut source)?;
         let archive = sevenz_rust2::Archive::read(&mut source, &password).map_err(sevenz_error)?;
         source_checkpoint(request, control, output, replies.clone(), "codec_opened")?;
         let (entries, _, _) = build_sevenz_catalog(&archive, request, &limits, control, true)?;
@@ -558,12 +863,15 @@ fn run_sevenz<W: Write + Send>(
     }
     let mut source = set.sevenz_input(control)?;
     open_sevenz_header(&mut source, before.1, &limits)?;
-    let password = request
-        .password
-        .as_deref()
-        .map(sevenz_rust2::Password::from)
-        .unwrap_or_default();
-    let mut reader = sevenz_rust2::ArchiveReader::new(source, password).map_err(sevenz_error)?;
+    let password = sevenz_listing_password(request, &mut source)?;
+    // The consuming reader holds one password; proven blocks are decoded through this handle.
+    let mut proven_input = request
+        .keyring
+        .is_some()
+        .then(|| source.try_clone())
+        .transpose()?;
+    let mut reader =
+        sevenz_rust2::ArchiveReader::new(source, password.clone()).map_err(sevenz_error)?;
     source_checkpoint(request, control, output, replies.clone(), "codec_opened")?;
     reader.set_thread_count(1);
     let archive = reader.archive();
@@ -577,11 +885,6 @@ fn run_sevenz<W: Write + Send>(
     let mut skipped = 0;
     let edit_refusal = if request.operation == "open" {
         let strict = (|| {
-            let password = request
-                .password
-                .as_deref()
-                .map(sevenz_rust2::Password::from)
-                .unwrap_or_default();
             let mut source = set.sevenz_input(control)?;
             let facts =
                 crate::sevenz_edit_header::inspect(&mut source, &limits, control, &password)?;
@@ -624,11 +927,6 @@ fn run_sevenz<W: Write + Send>(
             sevenz_layout::normalize(reader.archive(), retained, &limits, control)?
         {
             drop(reader);
-            let password = request
-                .password
-                .as_deref()
-                .map(sevenz_rust2::Password::from)
-                .unwrap_or_default();
             reader = sevenz_rust2::ArchiveReader::from_archive(
                 layout.archive,
                 set.sevenz_input(control)?,
@@ -670,11 +968,21 @@ fn run_sevenz<W: Write + Send>(
         )?;
         (entries.len() as u64, 0)
     } else {
+        let keyring = request.keyring.as_deref();
+        let wanted = crate::worker_job::codec_prepared(request, entries.clone())?;
         // Extraction paths/collisions must be rejected before any budget/risk prompt.
         if request.operation != "extract" {
-            declared_preflight(&entries, &limits, selected)?;
+            declared_preflight(&entries, &limits, |ordinal| {
+                selected.is_none_or(|selected| selected == ordinal)
+                    && wanted
+                        .as_ref()
+                        .is_none_or(|wanted| wanted.contains(&ordinal))
+            })?;
         }
-        if request.password.is_none() && entries.iter().any(|entry| entry.encrypted) {
+        if keyring.is_none()
+            && request.password.is_none()
+            && entries.iter().any(|entry| entry.encrypted)
+        {
             return Err(ArchiveError::PasswordRequired);
         }
         let extracting = request.operation == "extract";
@@ -709,7 +1017,8 @@ fn run_sevenz<W: Write + Send>(
         let mut files = 0u64;
         let mut written_bytes = 0u64;
         let stream_commit = request.job_large_count == Some(true);
-        let mut any_encrypted_verified = false;
+        // Preparation already proved every block password; a failure now is damaged data.
+        let mut any_encrypted_verified = keyring.is_some();
         // The locked reader visits block spans first, then all files without a block.
         // Names cannot identify a callback: distinct 7z ordinals may share one name.
         let callback_bytes = (entries.len() as u64)
@@ -729,26 +1038,44 @@ fn run_sevenz<W: Write + Send>(
         {
             return Err(ArchiveError::ResourceLimit);
         }
+        if let Some(keyring) = keyring.filter(|_| !extracting) {
+            let result = prove_sevenz_blocks(
+                request,
+                control,
+                keyring,
+                reader.archive(),
+                proven_input.as_mut().ok_or(ArchiveError::IoFailure)?,
+                &entries,
+                decoder_ordinals.as_deref(),
+                &block_members,
+                wanted.as_ref(),
+            )?;
+            set.verify(control)?;
+            return Ok(result);
+        }
         let mut callback_ordinals = Vec::with_capacity(entries.len());
+        // Blocks without a requested member may use a password nobody was asked for.
+        let mut blocks = Vec::new();
         {
             let archive = reader.archive();
-            for (block_index, &member_count) in block_members.iter().enumerate() {
-                let start = *archive
-                    .stream_map
-                    .block_first_file_index
-                    .get(block_index)
-                    .ok_or(ArchiveError::CorruptArchive)?;
-                let count =
-                    usize::try_from(member_count).map_err(|_| ArchiveError::ResourceLimit)?;
-                let end = start
-                    .checked_add(count)
-                    .filter(|end| *end <= entries.len())
-                    .ok_or(ArchiveError::CorruptArchive)?;
-                callback_ordinals.extend((start..end).map(|index| {
+            for block_index in 0..block_members.len() {
+                let members =
+                    sevenz_block_span(archive, &block_members, block_index, entries.len())?;
+                let ordinals = members.map(|index| {
                     decoder_ordinals
                         .as_ref()
                         .map_or(index, |ordinals| ordinals[index])
-                }));
+                });
+                if keyring.is_some() {
+                    let requested = |ordinal: usize| {
+                        codec_member_requested(job_plan.as_ref(), selected, &entries[ordinal])
+                    };
+                    if !ordinals.clone().any(requested) {
+                        continue;
+                    }
+                    blocks.push(block_index);
+                }
+                callback_ordinals.extend(ordinals);
             }
             for (index, block) in archive.stream_map.file_block_index.iter().enumerate() {
                 if block.is_none() {
@@ -760,14 +1087,16 @@ fn run_sevenz<W: Write + Send>(
                 }
             }
         }
-        if callback_ordinals.len() != entries.len() {
+        if keyring.is_none() && callback_ordinals.len() != entries.len() {
             return Err(ArchiveError::CorruptArchive);
         }
         let mut callback_ordinals = callback_ordinals.into_iter();
         let mut domain_error = None;
         let mut decoding_checkpoint = false;
         let result = (|| {
-            let decoded = reader.for_each_entries(|entry, input| {
+            let mut visit = |entry: &sevenz_rust2::ArchiveEntry,
+                             input: &mut dyn Read|
+             -> std::result::Result<bool, sevenz_rust2::Error> {
                 // Upstream continues with later blocks after false; never overwrite first error
                 // or create more output after a previous block callback has failed.
                 if domain_error.is_some() {
@@ -885,7 +1214,18 @@ fn run_sevenz<W: Write + Send>(
                         Ok(false)
                     }
                 }
-            });
+            };
+            let decoded = if let Some(keyring) = keyring {
+                decode_proven_blocks(
+                    keyring,
+                    reader.archive(),
+                    proven_input.as_mut().ok_or(ArchiveError::IoFailure)?,
+                    &blocks,
+                    &mut visit,
+                )?
+            } else {
+                reader.for_each_entries(visit)
+            };
             if let Some(error) = domain_error {
                 return Err(error);
             }
@@ -1099,6 +1439,10 @@ fn run_rar<W: Write + Send>(
     let path = Path::new(&request.path);
     let set = volumes::SourceSet::open_rar(request, control)?;
     let before = (set.digest(), set.length());
+    let keyring = request.keyring.as_deref();
+    if let Some(keyring) = keyring {
+        keyring.bind(before.0)?;
+    }
     source_checkpoint(
         request,
         control,
@@ -1106,7 +1450,20 @@ fn run_rar<W: Write + Send>(
         replies.clone(),
         "source_validated",
     )?;
-    let (mut entries, mut files, mut bytes, _) = rar::execute(request, control, None, None, None)?;
+    let mut files = 0;
+    let mut bytes = 0;
+    let (mut entries, solid) = if let Some(keyring) = keyring {
+        rar::list(request, control, keyring)?
+    } else {
+        let mut pass = rar::Pass {
+            password: request.password.as_deref(),
+            ..rar::Pass::default()
+        };
+        let decoded = rar::execute(request, control, None, None, None, &mut pass)?;
+        files = decoded.1;
+        bytes = decoded.2;
+        (decoded.0, pass.solid)
+    };
     validate_metadata(&mut entries, &request.limits.into(), control)?;
     let entries: std::sync::Arc<[ArchiveEntry]> = entries.into();
     control.record_work(|work| work.catalog_loads += 1);
@@ -1129,6 +1486,18 @@ fn run_rar<W: Write + Send>(
         crate::worker_browser::selected(request, &entries)?.map(|entry| entry.id().ordinal);
     let mut job_plan = crate::worker_job::codec_plan(request, entries.clone(), control)?;
     let mut skipped = 0;
+    if let Some(keyring) = keyring.filter(|_| request.operation == "test") {
+        let wanted = crate::worker_job::codec_prepared(request, entries.clone())?;
+        (files, bytes) = rar::prove(
+            request,
+            control,
+            keyring,
+            &entries,
+            solid,
+            format == "Rar5",
+            wanted.as_ref(),
+        )?;
+    }
     if request.operation == "extract" {
         if selected.is_none() {
             validate_extraction(&entries, job_plan.is_some(), request.output_file_limit())?;
@@ -1150,15 +1519,43 @@ fn run_rar<W: Write + Send>(
             .planned_unique(job_plan.as_mut())?
             .extraction_metadata(request.extract_options.is_some())
             .conflicts(request.conflict_policy, interaction, entries.clone());
+        let passes = match keyring {
+            Some(keyring) => rar::passes(keyring, &entries, solid, |entry| {
+                codec_member_requested(job_plan.as_ref(), selected, entry)
+            }),
+            None => Ok(vec![(None, None)]),
+        };
         let result: Result<()> = (|| {
-            let (_, count, decoded, mut pending) = rar::execute(
-                request,
-                control,
-                Some(&mut native),
-                Some(&entries),
-                job_plan.as_ref(),
-            )?;
+            files = 0;
+            bytes = 0;
+            let mut pending = Vec::new();
+            let decoded: Result<()> = (|| {
+                for (proof, members) in &passes? {
+                    let password = match proof {
+                        Some(proof) => proof.password(),
+                        None => request.password.as_deref(),
+                    };
+                    let mut pass = rar::Pass {
+                        password,
+                        members: members.as_ref(),
+                        ..rar::Pass::default()
+                    };
+                    let (_, count, decoded, tokens) = rar::execute(
+                        request,
+                        control,
+                        Some(&mut native),
+                        Some(&entries),
+                        job_plan.as_ref(),
+                        &mut pass,
+                    )?;
+                    files += count;
+                    bytes += decoded;
+                    pending.extend(tokens);
+                }
+                Ok(())
+            })();
             let result: Result<()> = (|| {
+                decoded?;
                 set.verify(control)?;
                 native.source_checkpoint("source_precommit")?;
                 while let Some(&(token, metadata)) = pending.last() {
@@ -1175,10 +1572,7 @@ fn run_rar<W: Write + Send>(
             for (token, _) in pending {
                 native.abort_file(token);
             }
-            result?;
-            files = count;
-            bytes = decoded;
-            Ok(())
+            result
         })();
         native.extraction_summary(
             result.is_ok()
@@ -1254,6 +1648,16 @@ fn record_extraction(
 
 /// Native codec catalogs assign monotonic original ordinals; plans retain their catalog order.
 /// Name-to-output mapping cannot distinguish separate source records with the same name.
+/// A member that will reach the destination; links and special records never do.
+fn codec_member_requested(
+    plan: Option<&crate::planning::ExtractionPlan>,
+    selected: Option<u64>,
+    entry: &ArchiveEntry,
+) -> bool {
+    matches!(entry.kind, EntryKind::File | EntryKind::Directory)
+        && selected.is_none_or(|selected| selected == entry.id().ordinal)
+        && codec_member_wanted(plan, entry)
+}
 pub(crate) fn codec_member_wanted(
     plan: Option<&crate::planning::ExtractionPlan>,
     entry: &ArchiveEntry,
@@ -1311,9 +1715,9 @@ mod browser_budget_tests {
             max_output_bytes: 512 << 20,
             ..Default::default()
         };
-        assert!(declared_preflight(&entries, &limits, None).is_err());
-        assert!(declared_preflight(&entries, &limits, Some(1)).is_ok());
-        assert!(declared_preflight(&entries, &limits, Some(0)).is_err());
+        assert!(declared_preflight(&entries, &limits, |_| true).is_err());
+        assert!(declared_preflight(&entries, &limits, |ordinal| ordinal == 1).is_ok());
+        assert!(declared_preflight(&entries, &limits, |ordinal| ordinal == 0).is_err());
     }
 }
 

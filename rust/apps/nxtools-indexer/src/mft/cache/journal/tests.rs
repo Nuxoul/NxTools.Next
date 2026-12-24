@@ -49,20 +49,20 @@ fn reopen(base: &Path) -> MftSnapshot {
 fn idle_io_reopen_resumes_append_and_replays_delete_restore_and_cursor_only() {
     let (_directory, base, mut snapshot) = fixture();
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 2).into());
     persist_system_delta(&snapshot).expect("checkpoint");
     let initial_len = fs::metadata(delta_path(&base)).expect("journal").len();
     let initial_bytes = fs::read(delta_path(&base)).expect("checkpoint bytes");
     let mut snapshot = reopen(&base);
-    snapshot.overlay.replacements.remove(&11);
-    snapshot.overlay.deleted.insert(11);
+    snapshot.overlay_mut().replacements.remove(&11);
+    snapshot.overlay_mut().deleted.insert(11);
     snapshot.record_visible_delete();
     snapshot.next_usn = Some(110);
     persist_system_delta(&snapshot).expect("delete");
     assert!(reopen(&base).visible_entry(11).is_none());
-    snapshot.overlay.deleted.remove(&11);
+    snapshot.overlay_mut().deleted.remove(&11);
     snapshot.record_visible_insert();
     snapshot.next_usn = Some(120);
     persist_system_delta(&snapshot).expect("restore base row");
@@ -102,7 +102,7 @@ fn idle_io_legacy_delta_migrates_once_without_rebuilding_base() {
     let (_directory, base, mut snapshot) = fixture();
     snapshot.next_usn = Some(110);
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 2).into());
     super::super::persist_delta(&snapshot, &delta_path(&base)).expect("version3legacy delta");
@@ -124,7 +124,7 @@ fn idle_io_legacy_delta_migrates_once_without_rebuilding_base() {
     let mut continued = reopen(&base);
     continued.next_usn = Some(120);
     continued
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 3).into());
     persist_system_delta(&continued).expect("append after one-time migration");
@@ -143,7 +143,7 @@ fn idle_io_every_truncated_append_restores_only_complete_commit_then_retries() {
     let committed = fs::read(delta_path(&base)).expect("committed base frame");
     snapshot.next_usn = Some(110);
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 2).into());
     let frame = encode_frame(&snapshot, Some(&MftOverlay::default())).expect("append frame");
@@ -164,7 +164,7 @@ fn idle_io_every_truncated_append_restores_only_complete_commit_then_retries() {
     let mut recovered = reopen(&base);
     recovered.next_usn = Some(120);
     recovered
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 3).into());
     persist_system_delta(&recovered).expect("discard torn tail then append current state");
@@ -205,7 +205,7 @@ fn idle_io_failed_append_keeps_checkpoint_and_retry_commits_latest_state() {
     fs::create_dir(&delta).expect("block append target");
     snapshot.next_usn = Some(110);
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 2).into());
     assert!(persist_system_delta(&snapshot).is_err());
@@ -223,7 +223,7 @@ fn idle_io_failed_append_keeps_checkpoint_and_retry_commits_latest_state() {
     fs::rename(&retained, &delta).expect("restore target");
     snapshot.next_usn = Some(120);
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 3).into());
     persist_system_delta(&snapshot).expect("retry newest state");
@@ -242,7 +242,7 @@ fn idle_io_repeated_updates_checkpoint_only_after_bounded_growth() {
     let (_directory, base, mut snapshot) = fixture();
     let mut value = entry(11, 1);
     value.path = format!("C:\\{}", "x".repeat(32_768));
-    snapshot.overlay.replacements.insert(11, value.into());
+    snapshot.overlay_mut().replacements.insert(11, value.into());
     persist_system_delta(&snapshot).expect("checkpoint");
     let initial = fs::metadata(delta_path(&base))
         .expect("initial bytes")
@@ -251,8 +251,14 @@ fn idle_io_repeated_updates_checkpoint_only_after_bounded_growth() {
     let mut checkpoints = 0;
     for tick in 1..=70 {
         snapshot.next_usn = Some(100 + tick);
-        std::sync::Arc::make_mut(snapshot.overlay.replacements.get_mut(&11).expect("row"))
-            .modified_at_unix_ms = Some(tick);
+        Arc::make_mut(
+            snapshot
+                .overlay_mut()
+                .replacements
+                .get_mut(&11)
+                .expect("row"),
+        )
+        .modified_at_unix_ms = Some(tick);
         persist_system_delta(&snapshot).expect("bounded update");
         let length = fs::metadata(delta_path(&base)).expect("journal size").len();
         if length < prior {
@@ -275,7 +281,7 @@ fn idle_io_stale_snapshot_cannot_overwrite_newer_committed_cursor() {
     let stale = snapshot.clone();
     snapshot.next_usn = Some(110);
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 2).into());
     persist_system_delta(&snapshot).expect("new current commit");
@@ -318,7 +324,7 @@ fn idle_io_review_missing_or_short_delta_recreates_from_current_memory() {
         }
         snapshot.next_usn = Some(110);
         snapshot
-            .overlay
+            .overlay_mut()
             .replacements
             .insert(11, entry(11, 2).into());
         persist_system_delta(&snapshot)
@@ -356,7 +362,7 @@ fn idle_io_review_newer_base_mtime_cannot_discard_newer_committed_delta() {
     authoritative.set_cache_path(older.clone());
     authoritative.next_usn = Some(130);
     authoritative
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 3).into());
     persist_system_delta(&authoritative).expect("latest committed delta cursor130");
@@ -384,7 +390,10 @@ fn idle_io_review_unsynced_complete_frame_residue_is_replaced_before_latest_retr
     persist_system_delta(&snapshot).expect("initial synced checkpoint");
     let mut failed = snapshot.clone();
     failed.next_usn = Some(110);
-    failed.overlay.replacements.insert(11, entry(11, 2).into());
+    failed
+        .overlay_mut()
+        .replacements
+        .insert(11, entry(11, 2).into());
     let frame = encode_frame(&failed, Some(&snapshot.overlay)).expect("failed sync residue frame");
     OpenOptions::new()
         .append(true)
@@ -404,7 +413,7 @@ fn idle_io_review_unsynced_complete_frame_residue_is_replaced_before_latest_retr
     );
     snapshot.next_usn = Some(120);
     snapshot
-        .overlay
+        .overlay_mut()
         .replacements
         .insert(11, entry(11, 3).into());
     persist_system_delta(&snapshot).expect("truncate failed transaction and commit latest");

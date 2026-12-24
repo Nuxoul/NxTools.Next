@@ -321,6 +321,7 @@ impl ArchiveBrowser {
             this.observe_window_state(window);
         });
         let release_sub = cx.on_release(|this, cx| {
+            this.release_preview_images(cx);
             if this.retired {
                 return;
             }

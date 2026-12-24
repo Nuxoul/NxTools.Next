@@ -824,6 +824,9 @@ pub struct ArchiveJobPrompt {
     pub approved_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ArchiveJobPromptDisplay>,
+    /// Member waiting for a password; every other kind keeps this empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<crate::archive_password::ArchivePasswordMember>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1031,6 +1034,7 @@ impl ArchiveJobEvent {
                             && p.display
                                 .as_ref()
                                 .is_none_or(|display| display.valid(p.kind))
+                            && (p.member.is_none() || p.kind == ArchiveJobPromptKind::Password)
                     })
                     && self.terminal.is_none()
             }

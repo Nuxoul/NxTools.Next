@@ -82,17 +82,23 @@ pub(crate) fn spawn_download_worker(
         let engine = DownloadEngine {
             inner: Arc::clone(&inner),
         };
-        if let Err(error) = engine.schedule_queue(&queue_id, correlation_id) {
-            warn!(
-                event = "download.queue.refill_failed",
-                %correlation_id,
-                ?task_id,
-                queue_id,
-                error = %error,
-                "download queue could not refill a released slot"
-            );
-        }
-        engine.schedule_queues_with_space_waiters(&queue_id, correlation_id);
+        // Refilling blocks on the scheduler gate, SQLite and volume enumeration, so it must not
+        // occupy a runtime thread. The worker joins it: a drain covers the refill and its panic.
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = engine.schedule_queue(&queue_id, correlation_id) {
+                warn!(
+                    event = "download.queue.refill_failed",
+                    %correlation_id,
+                    ?task_id,
+                    queue_id,
+                    error = %error,
+                    "download queue could not refill a released slot"
+                );
+            }
+            engine.schedule_queues_with_space_waiters(&queue_id, correlation_id);
+        })
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
     })
 }
 
@@ -737,8 +743,8 @@ pub(crate) async fn run_task(
     .await?
     {
         PreflightCapacityOutcome::Proceed(lease) => lease,
-        PreflightCapacityOutcome::WaitingForSpace { shortfall_bytes } => {
-            defer_task_waiting_for_space(&inner, task_id, probe, shortfall_bytes)?;
+        PreflightCapacityOutcome::WaitingForSpace(wait) => {
+            defer_task_waiting_for_space(&inner, task_id, probe, wait)?;
             return Ok(());
         }
     };

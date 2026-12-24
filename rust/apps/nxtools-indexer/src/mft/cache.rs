@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -742,7 +743,7 @@ struct PersistedDelta {
     journal_id: Option<u64>,
     next_usn: Option<i64>,
     visible_count: usize,
-    overlay: MftOverlay,
+    overlay: Arc<MftOverlay>,
     checkpoint: Option<DeltaCheckpoint>,
 }
 
@@ -861,10 +862,10 @@ fn load_delta(path: &Path, expected_journal_id: Option<u64>) -> Result<Persisted
         next_usn,
         visible_count,
         checkpoint: None,
-        overlay: MftOverlay {
+        overlay: Arc::new(MftOverlay {
             replacements,
             deleted,
-        },
+        }),
     })
 }
 
@@ -1821,8 +1822,8 @@ mod tests {
             }],
         );
         snapshot.next_usn = Some(140);
-        snapshot.overlay.deleted.insert(11);
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().deleted.insert(11);
+        snapshot.overlay_mut().replacements.insert(
             12,
             MftEntry {
                 identity: Some(MftIdentity {
@@ -2014,7 +2015,7 @@ mod idle_io_tests {
         let mut snapshot = MftSnapshot::from_entries(r"C:\", Some(17), Some(100), Vec::new());
         snapshot.set_cache_path(base.clone());
         for reference in 0..12_000 {
-            snapshot.overlay.replacements.insert(
+            snapshot.overlay_mut().replacements.insert(
                 reference,
                 MftEntry {
                     identity: Some(MftIdentity {
@@ -2042,7 +2043,7 @@ mod idle_io_tests {
                 snapshot.next_usn = Some(100 + tick);
                 std::sync::Arc::make_mut(
                     snapshot
-                        .overlay
+                        .overlay_mut()
                         .replacements
                         .get_mut(&11)
                         .expect("one changed row"),

@@ -146,6 +146,14 @@ internal static class ClipboardGroup2Tests
             throw new InvalidOperationException("Releasing required Alt modifier must commit even while GetAsyncKeyState still reports the releasing key down.");
         if (session.IsActive)
             throw new InvalidOperationException("Session must deactivate after commit.");
+        _ = session.OnTriggerHotKey();
+        if (session.OnWheel(-60) is not null || session.OnWheel(-60) != "step_next" || session.OnWheel(120) != "step_previous")
+            throw new InvalidOperationException("Each full wheel notch must step once.");
+        if (session.OnHookKeyUp(ClipboardDoubleTapTracker.VkLMenu, vk => vk == ClipboardDoubleTapTracker.VkLShift) != "commit_image_path")
+            throw new InvalidOperationException("Shift held at the release must ask for the image path.");
+        _ = session.OnTriggerHotKey();
+        if (session.RetireIfReleased(vk => vk == ClipboardDoubleTapTracker.VkLMenu) || !session.RetireIfReleased(_ => false) || session.IsActive)
+            throw new InvalidOperationException("A session must end once its modifier is up without a hook release.");
 
         var queueEnvelope = PlatformEventEnvelopeFactory.Create(new ClipboardQueueHotKeyRequestedEvent(
             "collect_selection",

@@ -310,6 +310,10 @@ fn disconnected_menu_fixture_retains_in_window_clamp_not_production_native_polic
     impl Render for MenuFixture {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let calls = self.0.clone();
+            let items = vec![MenuItem::new("narrow-menu-category", "分类").submenu(vec![
+                MenuItem::new("narrow-menu-child", "合成分类")
+                    .on_click(move |_, _, _| calls.set(calls.get() + 1)),
+            ])];
             div().size_full().child(context_menu(
                 "narrow-menu-trigger-host",
                 div()
@@ -319,10 +323,7 @@ fn disconnected_menu_fixture_retains_in_window_clamp_not_production_native_polic
                     .h(px(28.0))
                     .child("菜单")
                     .into_any_element(),
-                vec![MenuItem::new("narrow-menu-category", "分类").submenu(vec![
-                        MenuItem::new("narrow-menu-child", "合成分类")
-                            .on_click(move |_, _, _| calls.set(calls.get() + 1)),
-                    ])],
+                move |_| items.clone(),
             ))
         }
     }

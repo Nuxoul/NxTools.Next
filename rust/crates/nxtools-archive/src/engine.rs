@@ -6,6 +6,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -23,6 +24,8 @@ pub(crate) struct RetainedCatalog {
 pub struct ArchiveEngine<'password> {
     limits: ResourceLimits,
     password: Option<&'password str>,
+    keyring: Option<&'password crate::keyring::Keyring>,
+    wanted: Option<&'password HashSet<u64>>,
     zip_volumes: bool,
     held_zip_paths: Option<&'password [String]>,
 }
@@ -31,6 +34,8 @@ impl<'password> ArchiveEngine<'password> {
         Self {
             limits,
             password: None,
+            keyring: None,
+            wanted: None,
             zip_volumes: false,
             held_zip_paths: None,
         }
@@ -76,6 +81,19 @@ impl<'password> ArchiveEngine<'password> {
     /// Borrow a private operation-scoped secret; never retain it in archive metadata.
     pub fn with_password(mut self, password: &'password str) -> Self {
         self.password = Some(password);
+        self
+    }
+    /// Borrow every password of one worker operation; proven members keep their own secret.
+    pub(crate) fn with_keyring(
+        mut self,
+        keyring: Option<&'password crate::keyring::Keyring>,
+    ) -> Self {
+        self.keyring = keyring;
+        self
+    }
+    /// Restrict a test to the members a later extraction will read.
+    pub(crate) fn with_wanted(mut self, wanted: Option<&'password HashSet<u64>>) -> Self {
+        self.wanted = wanted;
         self
     }
     pub fn open(
@@ -720,7 +738,7 @@ impl<'password> ArchiveEngine<'password> {
         let snapshot = request.snapshot;
         let mut file = open_snapshot(&snapshot, &self.limits, control)?;
         ensure_revision(&mut file, &snapshot.revision, control)?;
-        if !snapshot.backend_safe {
+        if !snapshot.backend_safe && self.wanted.is_none() {
             return Err(ArchiveError::OutputCollision);
         }
         if matches!(
@@ -745,6 +763,12 @@ impl<'password> ArchiveEngine<'password> {
         let mut total = 0u64;
         for entry in snapshot.entries.iter() {
             control.checkpoint()?;
+            if self
+                .wanted
+                .is_some_and(|wanted| !wanted.contains(&entry.id.ordinal))
+            {
+                continue;
+            }
             let size = entry.size.ok_or(ArchiveError::CorruptArchive)?;
             if size > self.limits.max_entry_bytes {
                 return Err(ArchiveError::ResourceLimit);
@@ -774,7 +798,12 @@ impl<'password> ArchiveEngine<'password> {
                 &snapshot,
                 &self.limits,
                 control,
-                self.password,
+                zip::ReadContext {
+                    password: self.password,
+                    keyring: self.keyring,
+                    source_lease: None,
+                },
+                self.wanted,
             )?,
             _ if retained.is_some_and(|retained| retained.tar_plan.is_some()) => {
                 let retained = retained.ok_or(ArchiveError::SourceChanged)?;
@@ -963,6 +992,7 @@ impl<'password> ArchiveEngine<'password> {
             ArchiveFormat::Zip => {
                 let context = zip::ReadContext {
                     password: self.password,
+                    keyring: self.keyring,
                     source_lease,
                 };
                 if let Some(records) = zip_plan {

@@ -43,16 +43,17 @@ impl FloatingView {
         cx: &mut Context<Self>,
     ) {
         self.timer = None;
-        self.images.clear();
+        // The sprite atlas keeps every uploaded frame until it is dropped explicitly.
+        for image in self.images.drain(..) {
+            cx.drop_image(image, None);
+        }
         let mut durations = Vec::new();
         if let Some(media) = media {
             for frame in media.frames {
                 durations.push(frame.duration);
-                let mut bgra = frame.rgba;
-                for pixel in bgra.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                if let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, bgra) {
+                if let Some(buffer) =
+                    image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+                {
                     self.images
                         .push(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])));
                 }

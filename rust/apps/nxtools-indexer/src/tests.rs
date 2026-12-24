@@ -854,7 +854,7 @@ fn an_oversized_overlay_is_published_before_background_compaction() {
         vec![test_entry(r"C:\base.txt", "base.txt", false)],
     );
     for offset in 0..=4_096_u64 {
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().replacements.insert(
             10_000 + offset,
             test_entry(
                 format!(r"C:\overlay-{offset}.txt"),
@@ -1028,7 +1028,7 @@ fn one_poll_schedules_compaction_for_every_oversized_volume() {
         .map(|mount_point| {
             let mut snapshot = test_snapshot(mount_point, Some(17), Some(100), Vec::new());
             for offset in 0..=4_096_u64 {
-                snapshot.overlay.replacements.insert(
+                snapshot.overlay_mut().replacements.insert(
                     10_000 + offset,
                     test_entry(
                         format!(r"{mount_point}overlay-{offset}.txt"),
@@ -1062,7 +1062,7 @@ fn a_restored_oversized_overlay_retries_compaction_without_new_journal_records()
     service.status.phase = IndexPhase::Ready;
     let mut snapshot = test_snapshot(r"C:\", Some(17), Some(100), Vec::new());
     for offset in 0..=4_096_u64 {
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().replacements.insert(
             10_000 + offset,
             test_entry(
                 format!(r"C:\overlay-{offset}.txt"),
@@ -2020,12 +2020,12 @@ fn r8_search_matches_frozen_row_scan_with_delta_filters_and_cancellation() {
         .collect::<Vec<_>>();
     entries.push(test_entry(r"D:\Outside\report.txt", "report.txt", false));
     let mut snapshot = test_snapshot(r"C:\", Some(17), Some(100), entries);
-    snapshot.overlay.deleted.insert(10);
-    snapshot.overlay.replacements.insert(
+    snapshot.overlay_mut().deleted.insert(10);
+    snapshot.overlay_mut().replacements.insert(
         11,
         test_entry(r"C:\Work\renamed-report.txt", "renamed-report.txt", false).into(),
     );
-    snapshot.overlay.replacements.insert(
+    snapshot.overlay_mut().replacements.insert(
         900,
         test_entry(r"C:\Work\xyz-new.txt", "xyz-new.txt", false).into(),
     );
@@ -2172,7 +2172,7 @@ fn r8_selective_scan_reuses_groups_and_finds_delta_only_trigrams() {
     }
     entries.push(test_entry(r"C:\Work\Kelvin.txt", "Kelvin.txt", false));
     let mut snapshot = test_snapshot(r"C:\", Some(17), Some(100), entries);
-    snapshot.overlay.replacements.insert(
+    snapshot.overlay_mut().replacements.insert(
         9000,
         test_entry(r"C:\Work\xyz-only-delta.txt", "xyz-only-delta.txt", false).into(),
     );
@@ -2685,12 +2685,12 @@ fn w1_pinyin_search_survives_masks_groups_delta_scopes_and_cancellation() {
         .collect::<Vec<_>>();
     base.push(test_entry(r"C:\Work\银行卡.txt", "银行卡.txt", false));
     let mut snapshot = test_snapshot(r"C:\", Some(17), Some(100), base);
-    snapshot.overlay.deleted.insert(10);
-    snapshot.overlay.replacements.insert(
+    snapshot.overlay_mut().deleted.insert(10);
+    snapshot.overlay_mut().replacements.insert(
         14,
         test_entry(r"C:\Work\other.txt", "other.txt", false).into(),
     );
-    snapshot.overlay.replacements.insert(
+    snapshot.overlay_mut().replacements.insert(
         900,
         test_entry(r"C:\Work\重庆报告.txt", "重庆报告.txt", false).into(),
     );

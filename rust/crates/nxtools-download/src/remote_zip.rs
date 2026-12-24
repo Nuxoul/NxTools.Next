@@ -997,7 +997,11 @@ impl HttpDownloadClient {
                             ));
                         }
                         control.acquire_bandwidth_pub(chunk_len).await;
-                        sink.write_compressed_chunk(&chunk)?;
+                        sink = tokio::task::spawn_blocking(move || {
+                            sink.write_compressed_chunk(&chunk).map(|()| sink)
+                        })
+                        .await
+                        .map_err(|error| RemoteZipError::Io(io::Error::other(error)))??;
                         compressed_transferred = compressed_transferred.saturating_add(chunk_len);
                         on_progress(compressed_transferred);
                     }
@@ -1009,16 +1013,28 @@ impl HttpDownloadClient {
                     }
                 }
 
-                sink.finish_and_verify(entry.uncompressed_size, entry.crc32)?;
+                let (expected_bytes, expected_crc32) = (entry.uncompressed_size, entry.crc32);
+                tokio::task::spawn_blocking(move || {
+                    sink.finish_and_verify(expected_bytes, expected_crc32)
+                })
+                .await
+                .map_err(|error| RemoteZipError::Io(io::Error::other(error)))??;
                 uncompressed_written = uncompressed_written.saturating_add(entry.uncompressed_size);
                 on_progress(compressed_transferred);
+            }
+            // The last entry's flush and sync can take long enough for a cancellation to arrive.
+            if control.current_directive() == TransferDirective::Cancel {
+                return Err(RemoteZipError::Cancelled);
             }
             Ok(())
         }
         .await;
 
         if let Err(error) = extraction {
-            cleanup_prepared_remote_zip_files(&prepared);
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_prepared_remote_zip_files(&prepared);
+            })
+            .await;
             return Err(error);
         }
 
@@ -1053,7 +1069,7 @@ pub(crate) fn commit_prepared_remote_zip_files(
     Ok(())
 }
 
-pub(crate) fn cleanup_prepared_remote_zip_files(files: &[PreparedRemoteZipFile]) {
+fn cleanup_prepared_remote_zip_files(files: &[PreparedRemoteZipFile]) {
     for file in files {
         let _ = std::fs::remove_file(&file.temporary_path);
     }

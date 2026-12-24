@@ -65,7 +65,8 @@ Actual overflow/corruption/source change/completed output/incomplete cleanup nev
 attempt,output merge or completed-user-file rollback. A second failure is terminal,no third prompt/attempt.
 
 **Password / cost:** Required and explicit native BAD_PASSWORD24 stay in original finite Rust
-worker_password no-output TEST preparation. Ambiguous auth/data is terminal, not guessed WrongPassword.
+worker_password no-output TEST preparation. UnRAR keeps one password per handle, so a non-solid
+archive uses one handle per distinct password and `RAR_SKIP` for members nobody asked for. Ambiguous auth/data is terminal, not guessed WrongPassword.
 C# only forwards RespondPassword, never owns another retry loop. Preparation may decode full payload
 before one original extraction; it can prepare an empty root,not close files. This is distinct
 from cheap metadata preflight. RAR list uses original metadata-only RAR_SKIP; extraction retains its

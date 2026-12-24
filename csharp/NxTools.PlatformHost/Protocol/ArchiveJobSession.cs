@@ -227,7 +227,7 @@ internal sealed partial class ArchiveJobSession : IAsyncDisposable {
             if(op.Command.Request!.Kind!="modify")display=display with{Target=DisplayTarget(op.Command.Request.Destination!,display.Target)};
             if(!display.Valid(kind))throw new InvalidDataException();
         }
-        var prompt=new ArchiveJobPrompt(ticket,kind,code,attempt,Size("existing_bytes"),Size("incoming_bytes")??Size("declared_bytes"),Size("admitted_entry_bytes"),display);op.Prompt=prompt;
+        var prompt=new ArchiveJobPrompt(ticket,kind,code,attempt,Size("existing_bytes"),Size("incoming_bytes")??Size("declared_bytes"),Size("admitted_entry_bytes"),display,kind=="password"?ArchiveBrowserPasswordPrompt.MemberOf(value):null);op.Prompt=prompt;
         if(kind=="password" && TryReuseBatchSecret(op,prompt))return;
         runner.SetPromptWaiting(op.Command.OperationId,true);State(op,"awaiting_"+kind);Publish(ArchiveJobEvent.For(op.Command,"prompt",prompt:prompt));
     }

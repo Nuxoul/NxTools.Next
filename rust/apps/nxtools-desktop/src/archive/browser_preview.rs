@@ -2,6 +2,8 @@
 use super::*;
 use crate::archive::preview::{PreviewPayload, PreviewResult};
 use crate::ui::markdown_document::{self, DocumentMode, MarkdownDocument};
+use gpui_kit::RenderImage;
+use std::sync::Arc;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Selection {
@@ -23,6 +25,8 @@ pub(super) struct PreviewPane {
     dispatch: bool,
     visible: bool,
     result: PreviewResult,
+    /// Images no longer presented whose sprite atlas tiles still have to be dropped.
+    retired_images: Vec<Arc<RenderImage>>,
     document: Option<Entity<MarkdownDocument>>,
     source: bool,
     scroll: ScrollHandle,
@@ -36,11 +40,34 @@ impl Default for PreviewPane {
             dispatch: false,
             visible: false,
             result: PreviewResult::Idle,
+            retired_images: Vec::new(),
             document: None,
             source: false,
             scroll: ScrollHandle::new(),
             profile: Default::default(),
         }
+    }
+}
+impl PreviewPane {
+    fn set_result(&mut self, result: PreviewResult) {
+        if let PreviewResult::Ready(PreviewPayload::Image { image, .. }) =
+            std::mem::replace(&mut self.result, result)
+        {
+            self.retired_images.push(image);
+        }
+    }
+    /// The atlas only frees a tile on an explicit drop. Deferring it reaches the window that is
+    /// being updated right now as well, because it is back in the app's window list by then.
+    fn drop_retired_images(&mut self, cx: &mut App) {
+        if self.retired_images.is_empty() {
+            return;
+        }
+        let images = std::mem::take(&mut self.retired_images);
+        cx.defer(move |cx| {
+            for image in images {
+                cx.drop_image(image, None);
+            }
+        });
     }
 }
 impl ArchiveBrowser {
@@ -97,7 +124,7 @@ impl ArchiveBrowser {
         self.preview
             .scroll
             .set_offset(gpui_kit::point(px(0.), px(0.)));
-        self.preview.result = if !fingerprint.ready {
+        self.preview.set_result(if !fingerprint.ready {
             PreviewResult::Cancelled
         } else {
             match fingerprint.selection {
@@ -105,7 +132,7 @@ impl ArchiveBrowser {
                 Selection::Multiple => PreviewResult::MultipleSelection,
                 Selection::Single(_) => PreviewResult::Loading,
             }
-        };
+        });
         self.preview.dispatch = true;
     }
     pub(crate) fn preview_selection_matches(&self, generation: u64, row: &Option<RowId>) -> bool {
@@ -127,6 +154,7 @@ impl ArchiveBrowser {
     }
     pub(super) fn sync_preview_selection(&mut self, cx: &mut Context<Self>) {
         self.observe_preview_selection();
+        self.preview.drop_retired_images(cx);
         if !std::mem::take(&mut self.preview.dispatch) {
             return;
         }
@@ -167,13 +195,17 @@ impl ArchiveBrowser {
         self.preview.generation = self.preview.generation.wrapping_add(1).max(1);
         self.preview.fingerprint = None;
         self.preview.document = None;
-        self.preview.result = PreviewResult::Cancelled;
+        self.release_preview_images(cx);
         self.preview.dispatch = false;
         let owner = self.owner.clone();
         let id = self.window_id;
         cx.defer(move |cx| {
             let _ = owner.update(cx, |app, cx| app.cancel_preview(id, cx));
         });
+    }
+    pub(super) fn release_preview_images(&mut self, cx: &mut App) {
+        self.preview.set_result(PreviewResult::Cancelled);
+        self.preview.drop_retired_images(cx);
     }
     pub(crate) fn preview_result(
         &mut self,
@@ -192,14 +224,15 @@ impl ArchiveBrowser {
             }
             _ => None,
         };
-        self.preview.result =
-            if matches!(&result, PreviewResult::Ready(PreviewPayload::Text { .. }))
-                && self.preview.document.is_none()
-            {
-                PreviewResult::DocumentLimit
-            } else {
-                result
-            };
+        let result = if matches!(&result, PreviewResult::Ready(PreviewPayload::Text { .. }))
+            && self.preview.document.is_none()
+        {
+            PreviewResult::DocumentLimit
+        } else {
+            result
+        };
+        self.preview.set_result(result);
+        self.preview.drop_retired_images(cx);
         cx.notify();
     }
     fn preview_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {

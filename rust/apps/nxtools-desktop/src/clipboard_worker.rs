@@ -3,6 +3,7 @@ pub(crate) type SourceIconColors = Vec<(PathBuf, Option<[u8; 3]>)>;
 mod thumbnails;
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -876,18 +877,22 @@ impl ClipboardCaptureWorkerHandle {
         .await
     }
 
+    /// Returns the newest items together with the ids of those that were already pasted.
     pub(crate) async fn quick_paste_items_async(
         &self,
         favorites_only: bool,
         limit: usize,
-    ) -> Result<Vec<nxtools_clipboard::ClipboardItem>, ClipboardHistoryError> {
+    ) -> Result<(Vec<nxtools_clipboard::ClipboardItem>, HashSet<i64>), ClipboardHistoryError> {
         let category_id = if favorites_only {
             nxtools_clipboard::BUILTIN_FAVORITE_CATEGORY_ID
         } else {
             nxtools_clipboard::BUILTIN_ALL_CATEGORY_ID
         };
         self.async_request_inner(None, move |history| {
-            history.query_category("", category_id, limit.clamp(1, 32))
+            let items = history.query_category("", category_id, limit.clamp(1, 32))?;
+            let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
+            let used_ids = history.used_item_ids(&ids)?;
+            Ok((items, used_ids))
         })
         .await
     }

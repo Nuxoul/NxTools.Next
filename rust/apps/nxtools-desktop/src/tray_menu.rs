@@ -51,7 +51,6 @@ pub(crate) struct TrayMenuSession {
     hwnd: i64,
     show_command_id: Option<Uuid>,
     activate_command_id: Option<Uuid>,
-    presented: bool,
     opened_at: Instant,
     opened_at_unix_ms: i64,
 }
@@ -979,7 +978,12 @@ pub(crate) fn handle_platform_notification(
             false
         }
         PlatformNotification::Event(PlatformEvent::GlobalPointerPressed(press)) => {
-            if session.presented
+            // The window owns this state: activation results and the present timeout both set it.
+            let presented = session
+                .view
+                .upgrade()
+                .is_some_and(|view| view.read(cx).presented);
+            if presented
                 && session.hwnd != 0
                 && press.window_handle != session.hwnd
                 && press.root_window_handle != session.hwnd
@@ -1012,7 +1016,6 @@ pub(crate) fn handle_platform_notification(
             }
             if session.activate_command_id == Some(*correlation_id) {
                 session.activate_command_id = None;
-                session.presented = true;
                 let window = session.window;
                 let view = session.view.clone();
                 let activated = result.success;
@@ -1196,8 +1199,7 @@ pub(crate) fn open_tray_context_menu(
                 let _ = window_handle.update(cx, |_, window, _| window.remove_window());
                 return;
             };
-            let presented = activate_command_id.is_none();
-            if presented {
+            if activate_command_id.is_none() {
                 let view_for_present = view.clone();
                 cx.defer(move |cx| {
                     let _ = window_handle.update(cx, |_, window, cx| {
@@ -1233,7 +1235,6 @@ pub(crate) fn open_tray_context_menu(
                 hwnd: resolved_hwnd,
                 show_command_id,
                 activate_command_id,
-                presented,
                 opened_at,
                 opened_at_unix_ms,
             });
@@ -1448,7 +1449,6 @@ mod tests {
             hwnd: 888,
             show_command_id: Some(show_id),
             activate_command_id: Some(activate_id),
-            presented: false,
             opened_at: Instant::now(),
             opened_at_unix_ms: 1_000,
         });
@@ -1470,7 +1470,7 @@ mod tests {
             )
         }));
         assert!(session.is_some());
-        assert!(!session.as_ref().expect("session").presented);
+        assert!(!view.read_with(surface, |v, _| v.presented));
 
         // Activation confirmation marks the tray menu presented.
         assert!(surface.update(|_, cx| {
@@ -1489,7 +1489,7 @@ mod tests {
             )
         }));
         surface.run_until_parked();
-        assert!(session.as_ref().expect("session").presented);
+        assert!(session.is_some());
         assert!(view.read_with(surface, |v, _| v.presented && !v.closing));
 
         // Pointer inside the tray menu HWND does NOT close it.

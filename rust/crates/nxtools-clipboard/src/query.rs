@@ -85,11 +85,10 @@ const SUMMARY_COLUMNS: &str = "id, content_type, nxt_clip_summary(text), image_p
     ) THEN 1 ELSE 0 END";
 // Keep the SQL projection's scalar limit tied to the public API constant.
 const _: [(); CLIPBOARD_SUMMARY_CHARACTERS] = [(); 400];
-const AFTER_CURSOR: &str = "(is_pinned < ?15
-    OR (is_pinned = ?15 AND last_used_at_unix_ms < ?16)
-    OR (is_pinned = ?15 AND last_used_at_unix_ms = ?16 AND captured_at_unix_ms < ?17)
-    OR (is_pinned = ?15 AND last_used_at_unix_ms = ?16
-        AND captured_at_unix_ms = ?17 AND id < ?18))";
+// Every ORDER column is NOT NULL and descending, so one row-value bound matches the page
+// boundary and lets SQLite seek the usage index instead of walking the preceding rows.
+const AFTER_CURSOR: &str =
+    "(is_pinned, last_used_at_unix_ms, captured_at_unix_ms, id) < (?15, ?16, ?17, ?18)";
 
 fn map_summary(
     row: &Row<'_>,

@@ -221,6 +221,9 @@ impl Alz {
             entries,
         ))
     }
+    pub(crate) fn unlock(&mut self, password: Option<&str>) {
+        self.password = password.map(|value| zeroize::Zeroizing::new(value.to_owned()));
+    }
     pub(crate) fn extract(&mut self, index: usize, writer: &mut impl Write) -> Result<u64> {
         let member = self.members.get(index).ok_or(ArchiveError::SourceChanged)?;
         let method = match member.method {

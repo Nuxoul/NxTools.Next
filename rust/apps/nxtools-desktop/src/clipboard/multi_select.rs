@@ -2,16 +2,16 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::{Context, WeakEntity};
+use gpui_kit::{Context, Task, WeakEntity};
 use nxtools_clipboard::{ClipboardAction, ClipboardItem, ClipboardKind};
 use nxtools_protocol::{
     ClipboardNativeFormat as ProtocolClipboardNativeFormat, ForegroundContext, PasteImageCommand,
     PasteNativeFormatsCommand, PasteTextCommand, PlatformCommand, PlatformCommandResult,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{ClipboardApplication, SuppressedWritePayload};
 use crate::ui::ClipboardPanel;
@@ -22,6 +22,8 @@ const REGISTERED_HTML_FORMAT_HINT: u32 = 0xC000;
 const REGISTERED_DROP_EFFECT_HINT: u32 = 0xC001;
 const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TOTAL_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// Longer than the bridge's own command timeout, whose result names the native cause.
+const MERGE_STAGE_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct MultiSelectState {
@@ -377,22 +379,198 @@ pub(crate) struct PendingMergePaste {
 
 impl PendingMergePaste {
     pub(crate) fn cleanup_staging(&self) {
-        for path in &self.staging_files {
-            let _ = std::fs::remove_file(path);
-        }
+        remove_staging_files(&self.staging_files);
     }
 }
 
+/// Admission of the one merge that may run. Work that returns after its token was replaced or
+/// cleared is discarded, and dropping the token cancels its timeout.
+pub(crate) struct MergeInFlight {
+    command_id: uuid::Uuid,
+    _timeout: Task<()>,
+}
+
+struct PreparedMerge {
+    command: PlatformCommand,
+    suppression: SuppressedWritePayload,
+    staging_files: Vec<PathBuf>,
+}
+
+fn remove_staging_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Returns the path as the protocol carries it. The file is listed in `staging_files` before it is
+/// written, so a partial write is cleaned up as well.
 fn write_merge_staging_file(
     correlation_id: uuid::Uuid,
     suffix: &str,
     bytes: &[u8],
-) -> std::io::Result<PathBuf> {
+    staging_files: &mut Vec<PathBuf>,
+) -> std::io::Result<String> {
     let dir = std::env::temp_dir().join("nxtools-merge-paste");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{correlation_id}-{suffix}.bin"));
+    staging_files.push(path.clone());
     std::fs::write(&path, bytes)?;
-    Ok(path)
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Reads the source images, encodes the payload and writes the staging files. Blocking; runs on
+/// the background executor.
+fn prepare_merge(
+    command_id: uuid::Uuid,
+    items: &[ClipboardItem],
+    target: &ForegroundContext,
+    paste_after_write: bool,
+) -> Result<PreparedMerge, &'static str> {
+    let payload = synthesize_merged_payload(items)?;
+    let mut staging_files = Vec::new();
+    let command = merge_command(
+        command_id,
+        payload,
+        target,
+        paste_after_write,
+        &mut staging_files,
+    );
+    match command {
+        Ok((command, suppression)) => Ok(PreparedMerge {
+            command,
+            suppression,
+            staging_files,
+        }),
+        Err(reason) => {
+            remove_staging_files(&staging_files);
+            Err(reason)
+        }
+    }
+}
+
+fn merge_command(
+    command_id: uuid::Uuid,
+    payload: MergedClipboardPayload,
+    target: &ForegroundContext,
+    paste_after_write: bool,
+    staging_files: &mut Vec<PathBuf>,
+) -> Result<(PlatformCommand, SuppressedWritePayload), &'static str> {
+    Ok(match payload {
+        MergedClipboardPayload::Text(text) => (
+            PlatformCommand::PasteText(PasteTextCommand {
+                text: text.clone(),
+                paste_after_write,
+                target_window_handle: target.window_handle,
+                target_focus_window_handle: target.focus_window_handle,
+            }),
+            SuppressedWritePayload::Text(text),
+        ),
+        MergedClipboardPayload::SingleImage { path } => (
+            PlatformCommand::PasteImage(PasteImageCommand {
+                image_path: path.clone(),
+                include_file_drop_fallback: true,
+                image_fallback_text_path: paste_after_write.then(|| path.clone()),
+                paste_after_write,
+                target_window_handle: target.window_handle,
+                target_focus_window_handle: target.focus_window_handle,
+            }),
+            SuppressedWritePayload::Image { path },
+        ),
+        MergedClipboardPayload::FilesAndPaths {
+            paths,
+            joined_paths,
+        } => {
+            const FAILURE: &str = "准备合并文件数据失败";
+            let hdrop_bytes = encode_cf_hdrop(&paths);
+            let drop_effect_bytes = 1u32.to_le_bytes();
+            let text_bytes = encode_utf16le_nul(&joined_paths);
+            let hdrop_path =
+                write_merge_staging_file(command_id, "hdrop", &hdrop_bytes, staging_files)
+                    .map_err(|_| FAILURE)?;
+            let effect_path = write_merge_staging_file(
+                command_id,
+                "dropeffect",
+                &drop_effect_bytes,
+                staging_files,
+            )
+            .map_err(|_| FAILURE)?;
+            let text_path = write_merge_staging_file(command_id, "text", &text_bytes, staging_files)
+                .map_err(|_| FAILURE)?;
+            let formats = vec![
+                ProtocolClipboardNativeFormat {
+                    format_id: CF_HDROP,
+                    format_name: String::new(),
+                    data_path: hdrop_path,
+                    size_bytes: hdrop_bytes.len() as u64,
+                    sort_order: 0,
+                },
+                ProtocolClipboardNativeFormat {
+                    format_id: REGISTERED_DROP_EFFECT_HINT,
+                    format_name: "Preferred DropEffect".into(),
+                    data_path: effect_path,
+                    size_bytes: drop_effect_bytes.len() as u64,
+                    sort_order: 1,
+                },
+                ProtocolClipboardNativeFormat {
+                    format_id: CF_UNICODETEXT,
+                    format_name: String::new(),
+                    data_path: text_path,
+                    size_bytes: text_bytes.len() as u64,
+                    sort_order: 2,
+                },
+            ];
+            (
+                PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
+                    formats,
+                    image_path_fallback: None,
+                    image_fallback_text_path: None,
+                    paste_after_write,
+                    target_window_handle: target.window_handle,
+                    target_focus_window_handle: target.focus_window_handle,
+                }),
+                SuppressedWritePayload::Files(paths),
+            )
+        }
+        MergedClipboardPayload::RichHtmlAndText {
+            cf_html_bytes,
+            plain_text,
+        } => {
+            const FAILURE: &str = "准备混合富文本数据失败";
+            let text_bytes = encode_utf16le_nul(&plain_text);
+            let html_path =
+                write_merge_staging_file(command_id, "html", &cf_html_bytes, staging_files)
+                    .map_err(|_| FAILURE)?;
+            let text_path = write_merge_staging_file(command_id, "text", &text_bytes, staging_files)
+                .map_err(|_| FAILURE)?;
+            let formats = vec![
+                ProtocolClipboardNativeFormat {
+                    format_id: REGISTERED_HTML_FORMAT_HINT,
+                    format_name: "HTML Format".into(),
+                    data_path: html_path,
+                    size_bytes: cf_html_bytes.len() as u64,
+                    sort_order: 0,
+                },
+                ProtocolClipboardNativeFormat {
+                    format_id: CF_UNICODETEXT,
+                    format_name: String::new(),
+                    data_path: text_path,
+                    size_bytes: text_bytes.len() as u64,
+                    sort_order: 1,
+                },
+            ];
+            (
+                PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
+                    formats,
+                    image_path_fallback: None,
+                    image_fallback_text_path: None,
+                    paste_after_write,
+                    target_window_handle: target.window_handle,
+                    target_focus_window_handle: target.focus_window_handle,
+                }),
+                SuppressedWritePayload::Text(plain_text),
+            )
+        }
+    })
 }
 
 impl ClipboardApplication {
@@ -406,7 +584,7 @@ impl ClipboardApplication {
     ) {
         if !self.config.clipboard.enabled
             || item_ids.is_empty()
-            || self.merge_in_flight
+            || self.merge_in_flight.is_some()
             || self.pending_merge_paste.is_some()
         {
             return;
@@ -419,8 +597,8 @@ impl ClipboardApplication {
             }
             return;
         }
-        self.merge_in_flight = true;
         let command_id = uuid::Uuid::new_v4();
+        self.enter_merge_stage(command_id, panel.clone(), cx);
         let started_at = Instant::now();
         info!(
             event = "clipboard.multi_select.merge_started",
@@ -438,28 +616,17 @@ impl ClipboardApplication {
                     hydrated.push(item);
                 }
             }
-            let payload_result = synthesize_merged_payload(&hydrated);
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    prepare_merge(command_id, &hydrated, &target, paste_after_write)
+                })
+                .await;
             let _ = application.update(cx, |app, cx| {
-                if !app.merge_in_flight {
-                    return;
-                }
-                let payload = match payload_result {
-                    Ok(payload) => payload,
-                    Err(reason) => {
-                        app.merge_in_flight = false;
-                        if let Some(panel) = panel {
-                            let _ = panel.update(cx, |panel, cx| {
-                                panel.set_operation_status_error(reason.into(), cx);
-                            });
-                        }
-                        return;
-                    }
-                };
-                app.dispatch_merged_payload(
+                app.dispatch_prepared_merge(
                     command_id,
                     item_ids,
-                    payload,
-                    target,
+                    prepared,
                     paste_after_write,
                     panel,
                     started_at,
@@ -470,160 +637,93 @@ impl ClipboardApplication {
         .detach();
     }
 
+    /// Preparation and the native write are bounded separately; entering a stage replaces the
+    /// timeout of the previous one.
+    fn enter_merge_stage(
+        &mut self,
+        command_id: uuid::Uuid,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MERGE_STAGE_TIMEOUT).await;
+            let _ = this.update(cx, |app, cx| app.time_out_merge(command_id, panel, cx));
+        });
+        self.merge_in_flight = Some(MergeInFlight {
+            command_id,
+            _timeout: timeout,
+        });
+    }
+
+    fn time_out_merge(
+        &mut self,
+        command_id: uuid::Uuid,
+        panel: Option<WeakEntity<ClipboardPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns_merge(command_id) {
+            return;
+        }
+        warn!(
+            event = "clipboard.multi_select.merge_timed_out",
+            correlation_id = %command_id,
+            native_pending = self.pending_merge_paste.is_some()
+        );
+        let result = PlatformCommandResult {
+            success: false,
+            error: Some("操作超时，请重试".into()),
+            native_error_code: None,
+            data: None,
+        };
+        if !self.finish_pending_merge_paste(command_id, &result, cx) {
+            self.notify_merge_dispatch_failure(panel, "合并操作失败：操作超时，请重试", cx);
+        }
+        cx.notify();
+    }
+
+    fn owns_merge(&self, command_id: uuid::Uuid) -> bool {
+        self.merge_in_flight
+            .as_ref()
+            .is_some_and(|merge| merge.command_id == command_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_merged_payload(
+    fn dispatch_prepared_merge(
         &mut self,
         command_id: uuid::Uuid,
         item_ids: Vec<i64>,
-        payload: MergedClipboardPayload,
-        target: ForegroundContext,
+        prepared: Result<PreparedMerge, &'static str>,
         paste_after_write: bool,
         panel: Option<WeakEntity<ClipboardPanel>>,
         started_at: Instant,
         cx: &mut Context<Self>,
     ) {
+        if !self.owns_merge(command_id) {
+            if let Ok(prepared) = prepared {
+                remove_staging_files(&prepared.staging_files);
+            }
+            return;
+        }
+        let PreparedMerge {
+            command,
+            suppression,
+            staging_files,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.notify_merge_dispatch_failure(panel, reason, cx);
+                return;
+            }
+        };
         let action = if paste_after_write {
             ClipboardAction::OriginalPaste
         } else {
             ClipboardAction::CopyOnly
         };
-        let mut staging_files = Vec::new();
-        let (command, suppression) = match payload {
-            MergedClipboardPayload::Text(text) => (
-                PlatformCommand::PasteText(PasteTextCommand {
-                    text: text.clone(),
-                    paste_after_write,
-                    target_window_handle: target.window_handle,
-                    target_focus_window_handle: target.focus_window_handle,
-                }),
-                SuppressedWritePayload::Text(text),
-            ),
-            MergedClipboardPayload::SingleImage { path } => (
-                PlatformCommand::PasteImage(PasteImageCommand {
-                    image_path: path.clone(),
-                    include_file_drop_fallback: true,
-                    image_fallback_text_path: paste_after_write.then(|| path.clone()),
-                    paste_after_write,
-                    target_window_handle: target.window_handle,
-                    target_focus_window_handle: target.focus_window_handle,
-                }),
-                SuppressedWritePayload::Image { path },
-            ),
-            MergedClipboardPayload::FilesAndPaths {
-                paths,
-                joined_paths,
-            } => {
-                let hdrop_bytes = encode_cf_hdrop(&paths);
-                let drop_effect_bytes = 1u32.to_le_bytes();
-                let text_bytes = encode_utf16le_nul(&joined_paths);
-                let Ok(hdrop_path) = write_merge_staging_file(command_id, "hdrop", &hdrop_bytes)
-                else {
-                    self.notify_merge_dispatch_failure(panel, "准备合并文件数据失败", cx);
-                    return;
-                };
-                let Ok(effect_path) =
-                    write_merge_staging_file(command_id, "dropeffect", &drop_effect_bytes)
-                else {
-                    let _ = std::fs::remove_file(&hdrop_path);
-                    self.notify_merge_dispatch_failure(panel, "准备合并文件数据失败", cx);
-                    return;
-                };
-                let Ok(text_path) = write_merge_staging_file(command_id, "text", &text_bytes)
-                else {
-                    let _ = std::fs::remove_file(&hdrop_path);
-                    let _ = std::fs::remove_file(&effect_path);
-                    self.notify_merge_dispatch_failure(panel, "准备合并文件数据失败", cx);
-                    return;
-                };
-                staging_files.push(hdrop_path.clone());
-                staging_files.push(effect_path.clone());
-                staging_files.push(text_path.clone());
-                let formats = vec![
-                    ProtocolClipboardNativeFormat {
-                        format_id: CF_HDROP,
-                        format_name: String::new(),
-                        data_path: hdrop_path.to_string_lossy().into_owned(),
-                        size_bytes: hdrop_bytes.len() as u64,
-                        sort_order: 0,
-                    },
-                    ProtocolClipboardNativeFormat {
-                        format_id: REGISTERED_DROP_EFFECT_HINT,
-                        format_name: "Preferred DropEffect".into(),
-                        data_path: effect_path.to_string_lossy().into_owned(),
-                        size_bytes: drop_effect_bytes.len() as u64,
-                        sort_order: 1,
-                    },
-                    ProtocolClipboardNativeFormat {
-                        format_id: CF_UNICODETEXT,
-                        format_name: String::new(),
-                        data_path: text_path.to_string_lossy().into_owned(),
-                        size_bytes: text_bytes.len() as u64,
-                        sort_order: 2,
-                    },
-                ];
-                (
-                    PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
-                        formats,
-                        image_path_fallback: None,
-                        image_fallback_text_path: None,
-                        paste_after_write,
-                        target_window_handle: target.window_handle,
-                        target_focus_window_handle: target.focus_window_handle,
-                    }),
-                    SuppressedWritePayload::Files(paths),
-                )
-            }
-            MergedClipboardPayload::RichHtmlAndText {
-                cf_html_bytes,
-                plain_text,
-            } => {
-                let text_bytes = encode_utf16le_nul(&plain_text);
-                let Ok(html_path) = write_merge_staging_file(command_id, "html", &cf_html_bytes)
-                else {
-                    self.notify_merge_dispatch_failure(panel, "准备混合富文本数据失败", cx);
-                    return;
-                };
-                let Ok(text_path) = write_merge_staging_file(command_id, "text", &text_bytes)
-                else {
-                    let _ = std::fs::remove_file(&html_path);
-                    self.notify_merge_dispatch_failure(panel, "准备混合富文本数据失败", cx);
-                    return;
-                };
-                staging_files.push(html_path.clone());
-                staging_files.push(text_path.clone());
-                let formats = vec![
-                    ProtocolClipboardNativeFormat {
-                        format_id: REGISTERED_HTML_FORMAT_HINT,
-                        format_name: "HTML Format".into(),
-                        data_path: html_path.to_string_lossy().into_owned(),
-                        size_bytes: cf_html_bytes.len() as u64,
-                        sort_order: 0,
-                    },
-                    ProtocolClipboardNativeFormat {
-                        format_id: CF_UNICODETEXT,
-                        format_name: String::new(),
-                        data_path: text_path.to_string_lossy().into_owned(),
-                        size_bytes: text_bytes.len() as u64,
-                        sort_order: 1,
-                    },
-                ];
-                (
-                    PlatformCommand::PasteNativeFormats(PasteNativeFormatsCommand {
-                        formats,
-                        image_path_fallback: None,
-                        image_fallback_text_path: None,
-                        paste_after_write,
-                        target_window_handle: target.window_handle,
-                        target_focus_window_handle: target.focus_window_handle,
-                    }),
-                    SuppressedWritePayload::Text(plain_text),
-                )
-            }
-        };
-
         self.arm_action_capture_suppression(command_id, action, suppression);
         match self.platform.send_command_with_id(command, command_id) {
             Ok(_) => {
+                self.enter_merge_stage(command_id, panel.clone(), cx);
                 self.pending_merge_paste = Some(PendingMergePaste {
                     command_id,
                     item_ids,
@@ -646,9 +746,7 @@ impl ClipboardApplication {
                 }
             }
             Err(error) => {
-                for path in staging_files {
-                    let _ = std::fs::remove_file(path);
-                }
+                remove_staging_files(&staging_files);
                 if self
                     .capture_suppression
                     .as_ref()
@@ -668,7 +766,7 @@ impl ClipboardApplication {
         message: &str,
         cx: &mut Context<Self>,
     ) {
-        self.merge_in_flight = false;
+        self.merge_in_flight = None;
         if let Some(panel) = panel {
             let message = message.to_owned();
             let _ = panel.update(cx, |panel, cx| {
@@ -693,7 +791,7 @@ impl ClipboardApplication {
             .pending_merge_paste
             .take()
             .expect("matching merge paste must exist");
-        self.merge_in_flight = false;
+        self.merge_in_flight = None;
         pending.cleanup_staging();
         let elapsed_ms = pending.started_at.elapsed().as_millis();
         info!(

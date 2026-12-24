@@ -1208,44 +1208,28 @@ impl SqliteDownloadStore {
         Ok(())
     }
 
-    pub(crate) fn save_hls_segment_checkpoint(
+    /// Applies the checkpoints in order within one transaction.
+    pub(crate) fn save_hls_segment_checkpoints(
         &self,
         task_id: DownloadTaskId,
-        segment_index: u32,
-        state: DownloadSegmentState,
-        downloaded_bytes: u64,
+        checkpoints: &[HlsSegmentCheckpoint],
     ) -> Result<(), DownloadStorageError> {
-        self.save_hls_segment_checkpoint_table(
-            task_id,
-            segment_index,
-            state,
-            downloaded_bytes,
-            false,
-        )
+        self.save_hls_segment_checkpoints_table(task_id, checkpoints, false)
     }
 
-    pub(crate) fn save_hls_audio_segment_checkpoint(
+    /// Applies the checkpoints in order within one transaction.
+    pub(crate) fn save_hls_audio_segment_checkpoints(
         &self,
         task_id: DownloadTaskId,
-        segment_index: u32,
-        state: DownloadSegmentState,
-        downloaded_bytes: u64,
+        checkpoints: &[HlsSegmentCheckpoint],
     ) -> Result<(), DownloadStorageError> {
-        self.save_hls_segment_checkpoint_table(
-            task_id,
-            segment_index,
-            state,
-            downloaded_bytes,
-            true,
-        )
+        self.save_hls_segment_checkpoints_table(task_id, checkpoints, true)
     }
 
-    fn save_hls_segment_checkpoint_table(
+    fn save_hls_segment_checkpoints_table(
         &self,
         task_id: DownloadTaskId,
-        segment_index: u32,
-        state: DownloadSegmentState,
-        downloaded_bytes: u64,
+        checkpoints: &[HlsSegmentCheckpoint],
         is_audio: bool,
     ) -> Result<(), DownloadStorageError> {
         let segments_table = if is_audio {
@@ -1253,7 +1237,8 @@ impl SqliteDownloadStore {
         } else {
             "download_hls_segments"
         };
-        let connection = self.lock()?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
         let sql = format!(
             r#"
             UPDATE {segments_table}
@@ -1261,23 +1246,26 @@ impl SqliteDownloadStore {
             WHERE task_id = ?1 AND segment_index = ?2
             "#
         );
-        let updated = connection.execute(
-            &sql,
-            params![
-                task_id.as_uuid().to_string(),
-                i64::from(segment_index),
-                i64::try_from(downloaded_bytes)
-                    .map_err(|_| DownloadStorageError::IntegerOverflow)?,
-                enum_name(&state)?,
-                now_unix_ms(),
-            ],
-        )?;
-        if updated == 0 {
-            return Err(DownloadStorageError::SegmentNotFound {
-                task_id,
-                segment_index,
-            });
+        {
+            let mut statement = transaction.prepare(&sql)?;
+            for checkpoint in checkpoints {
+                let updated = statement.execute(params![
+                    task_id.as_uuid().to_string(),
+                    i64::from(checkpoint.segment_index),
+                    i64::try_from(checkpoint.downloaded_bytes)
+                        .map_err(|_| DownloadStorageError::IntegerOverflow)?,
+                    enum_name(&checkpoint.state)?,
+                    now_unix_ms(),
+                ])?;
+                if updated == 0 {
+                    return Err(DownloadStorageError::SegmentNotFound {
+                        task_id,
+                        segment_index: checkpoint.segment_index,
+                    });
+                }
+            }
         }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1396,39 +1384,42 @@ impl SqliteDownloadStore {
         }))
     }
 
-    pub(crate) fn save_dash_fragment_checkpoint(
+    /// Applies the checkpoints in order within one transaction.
+    pub(crate) fn save_dash_fragment_checkpoints(
         &self,
         task_id: DownloadTaskId,
-        kind: DashTrackKind,
-        segment_index: Option<u32>,
-        state: DownloadSegmentState,
-        downloaded_bytes: u64,
+        checkpoints: &[StoredDashFragment],
     ) -> Result<(), DownloadStorageError> {
-        let connection = self.lock()?;
-        let fragment_index = segment_index.map_or(-1, i64::from);
-        let updated = connection.execute(
-            r#"
-            UPDATE download_dash_fragments
-            SET downloaded_bytes = ?4, state = ?5, updated_at_unix_ms = ?6
-            WHERE task_id = ?1 AND track_kind = ?2 AND fragment_index = ?3
-            "#,
-            params![
-                task_id.as_uuid().to_string(),
-                enum_name(&kind)?,
-                fragment_index,
-                i64::try_from(downloaded_bytes)
-                    .map_err(|_| DownloadStorageError::IntegerOverflow)?,
-                enum_name(&state)?,
-                now_unix_ms(),
-            ],
-        )?;
-        if updated == 0 {
-            return Err(DownloadStorageError::DashFragmentNotFound {
-                task_id,
-                track_kind: dash_track_kind_name(kind),
-                segment_index,
-            });
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        {
+            let mut statement = transaction.prepare(
+                r#"
+                UPDATE download_dash_fragments
+                SET downloaded_bytes = ?4, state = ?5, updated_at_unix_ms = ?6
+                WHERE task_id = ?1 AND track_kind = ?2 AND fragment_index = ?3
+                "#,
+            )?;
+            for checkpoint in checkpoints {
+                let updated = statement.execute(params![
+                    task_id.as_uuid().to_string(),
+                    enum_name(&checkpoint.kind)?,
+                    checkpoint.segment_index.map_or(-1, i64::from),
+                    i64::try_from(checkpoint.downloaded_bytes)
+                        .map_err(|_| DownloadStorageError::IntegerOverflow)?,
+                    enum_name(&checkpoint.state)?,
+                    now_unix_ms(),
+                ])?;
+                if updated == 0 {
+                    return Err(DownloadStorageError::DashFragmentNotFound {
+                        task_id,
+                        track_kind: dash_track_kind_name(checkpoint.kind),
+                        segment_index: checkpoint.segment_index,
+                    });
+                }
+            }
         }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2584,6 +2575,13 @@ pub(crate) struct StoredHlsTransferPlan {
 #[derive(Debug, Clone)]
 pub(crate) struct StoredHlsSegment {
     pub media: HlsMediaSegment,
+    pub downloaded_bytes: u64,
+    pub state: DownloadSegmentState,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HlsSegmentCheckpoint {
+    pub segment_index: u32,
     pub downloaded_bytes: u64,
     pub state: DownloadSegmentState,
 }
@@ -3911,7 +3909,14 @@ mod tests {
                 .save_hls_transfer_plan(task.id(), &playlist)
                 .expect("save HLS plan");
             store
-                .save_hls_segment_checkpoint(task.id(), 0, DownloadSegmentState::Completed, 12)
+                .save_hls_segment_checkpoints(
+                    task.id(),
+                    &[HlsSegmentCheckpoint {
+                        segment_index: 0,
+                        downloaded_bytes: 12,
+                        state: DownloadSegmentState::Completed,
+                    }],
+                )
                 .expect("save HLS segment checkpoint");
             let mut refreshed = playlist.clone();
             refreshed.final_url = "https://cdn.example.test/high/index.m3u8?token=fresh".into();
@@ -3992,12 +3997,14 @@ mod tests {
                 .save_dash_transfer_plan(task.id(), &manifest)
                 .expect("save DASH plan");
             store
-                .save_dash_fragment_checkpoint(
+                .save_dash_fragment_checkpoints(
                     task.id(),
-                    DashTrackKind::Video,
-                    Some(0),
-                    DownloadSegmentState::Completed,
-                    3,
+                    &[StoredDashFragment {
+                        kind: DashTrackKind::Video,
+                        segment_index: Some(0),
+                        downloaded_bytes: 3,
+                        state: DownloadSegmentState::Completed,
+                    }],
                 )
                 .expect("save DASH media checkpoint");
         }
@@ -4703,11 +4710,13 @@ mod tests {
                 .save_hls_audio_transfer_plan(task.id(), &audio)
                 .expect("save audio plan");
             store
-                .save_hls_audio_segment_checkpoint(
+                .save_hls_audio_segment_checkpoints(
                     task.id(),
-                    0,
-                    DownloadSegmentState::Completed,
-                    64,
+                    &[HlsSegmentCheckpoint {
+                        segment_index: 0,
+                        downloaded_bytes: 64,
+                        state: DownloadSegmentState::Completed,
+                    }],
                 )
                 .expect("save audio checkpoint");
         }

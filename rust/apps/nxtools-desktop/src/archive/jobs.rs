@@ -1751,6 +1751,7 @@ impl ArchiveApplication {
                 cx,
             );
         }
+        self.release_job_leases();
         self.refresh_job(id, cx);
         if let Some(form) = edit_form {
             if matches!(
@@ -2666,6 +2667,10 @@ impl ArchiveApplication {
         let reclamation_continue = extract
             .as_ref()
             .is_some_and(|(_, _, _, continuation)| continuation.is_some());
+        let home = extract
+            .as_ref()
+            .and_then(|(path, ..)| self.browser_id(path))
+            .and_then(|id| self.windows.get(&id)?.home.clone());
         let modify_origin = if let Some((_, origin)) = &modify {
             Some(EditFormOrigin {
                 browser: *origin,
@@ -2766,7 +2771,7 @@ impl ArchiveApplication {
                         } else {
                             OperationForm::extract_with_strategy(
                                 settings,
-                                (path, selection, strategy),
+                                (path, selection, strategy, home),
                                 owner,
                                 window,
                                 cx,

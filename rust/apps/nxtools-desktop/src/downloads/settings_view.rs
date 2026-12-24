@@ -1198,63 +1198,68 @@ impl DownloadSettingsView {
         let source_window = window.window_handle();
         let view = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let result = application.update(cx, |application, cx| {
-                application
-                    .apply_settings(draft, correlation_id, cx)
-                    .map_err(|error| (error, Vec::new()))?;
+            let notifications = application.read(cx).notifications.clone();
+            let applied = application.update(cx, |application, cx| {
+                application.apply_settings(draft, correlation_id, cx)
+            });
+            // The save outlives this window, so closing it neither cancels the save nor hides
+            // its failure.
+            cx.spawn(async move |cx| {
+                let mut result = applied.await;
                 let mut saved_queues = Vec::new();
-                for (queue_id, baseline, queue_draft) in dirty_queues {
-                    match application.save_queue_completion_draft(
-                        &queue_id,
-                        baseline,
-                        queue_draft,
-                        cx,
-                    ) {
-                        Ok(intention) => saved_queues.push((queue_id, intention)),
-                        Err(error) => return Err((error, saved_queues)),
+                if result.is_ok() {
+                    for (queue_id, baseline, queue_draft) in dirty_queues {
+                        let saved = application.update(cx, |application, cx| {
+                            application.save_queue_completion_draft(
+                                queue_id.clone(),
+                                baseline,
+                                queue_draft,
+                                cx,
+                            )
+                        });
+                        match saved.await {
+                            Ok(intention) => saved_queues.push((queue_id, intention)),
+                            Err(error) => {
+                                result = Err(error);
+                                break;
+                            }
+                        }
                     }
                 }
-                Ok(saved_queues)
-            });
-            match result {
-                Ok(saved_queues) => {
-                    let _ = view.update(cx, |view, _| {
-                        for (queue_id, intention) in saved_queues {
-                            if let Some((queue, current)) = view
-                                .completion_queues
-                                .iter_mut()
-                                .find(|(queue, _)| queue.id == queue_id)
-                            {
-                                queue.completion_intention = intention;
-                                *current = intention;
-                            }
+                // A successful save closes the window, so its controls stay busy until then.
+                let closing = result.is_ok();
+                let _ = view.update(cx, |view, cx| {
+                    view.saving = closing;
+                    for (queue_id, intention) in saved_queues {
+                        if let Some((queue, current)) = view
+                            .completion_queues
+                            .iter_mut()
+                            .find(|(queue, _)| queue.id == queue_id)
+                        {
+                            queue.completion_intention = intention;
+                            *current = intention;
                         }
-                    });
-                    let _ = source_window.update(cx, |_, window, _| window.remove_window());
-                }
-                Err((error, saved_queues)) => {
-                    let _ = view.update(cx, |view, cx| {
-                        view.saving = false;
-                        for (queue_id, intention) in saved_queues {
-                            if let Some((queue, current)) = view
-                                .completion_queues
-                                .iter_mut()
-                                .find(|(queue, _)| queue.id == queue_id)
-                            {
-                                queue.completion_intention = intention;
-                                *current = intention;
-                            }
-                        }
-                        view.notify_operation(
-                            format!("download-settings-saved-{correlation_id}"),
-                            crate::notifications::NotificationLevel::Error,
-                            error,
+                    }
+                    cx.notify();
+                });
+                match result {
+                    Ok(()) => {
+                        let _ = source_window.update(cx, |_, window, _| window.remove_window());
+                    }
+                    Err(error) => notifications.update(cx, |center, cx| {
+                        center.push(
+                            crate::notifications::AppNotification::new(
+                                format!("download-settings-saved-{correlation_id}"),
+                                crate::notifications::NotificationLevel::Error,
+                                "下载",
+                                error,
+                            ),
                             cx,
                         );
-                        cx.notify();
-                    });
+                    }),
                 }
-            }
+            })
+            .detach();
         });
         cx.notify();
     }

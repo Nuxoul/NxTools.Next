@@ -8016,7 +8016,7 @@ fn audit3_main_window_throttles_download_progress_redraws_off_page_and_when_hidd
         "non-Downloads page must not repaint on high-frequency TaskProgress"
     );
 
-    // 3. Even on Clipboard page, TaskChanged still notifies MainWindow for status updates.
+    // 3. Download status changes repaint only while the Downloads page is presented.
     let task_snapshot = downloads.read_with(window, |app, _| {
         app.test_task_snapshot(task_id).expect("task snapshot")
     });
@@ -8036,9 +8036,10 @@ fn audit3_main_window_throttles_download_progress_redraws_off_page_and_when_hidd
         });
     });
     window.run_until_parked();
-    assert!(
-        notify_count.get() >= 1,
-        "TaskChanged must still notify MainWindow"
+    assert_eq!(
+        notify_count.get(),
+        0,
+        "TaskChanged must not repaint a page that shows no download state"
     );
 
     // 4. Back on Downloads page, hidden to tray -> TaskProgress suppressed until restored.

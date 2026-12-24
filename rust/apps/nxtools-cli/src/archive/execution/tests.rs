@@ -148,6 +148,7 @@ fn original_job_prompt_cancels_and_waits_for_actual_cleanup() {
             incoming_bytes: Some(6),
             approved_limit: None,
             display: None,
+            member: None,
         };
         endpoint
             .send_notification_for_contract_test(PlatformNotification::Event(
@@ -210,6 +211,7 @@ fn cleanup_incomplete_is_never_success_and_destination_permission_is_narrow() {
             incoming_bytes: Some(8),
             approved_limit: None,
             display: None,
+            member: None,
         }),
         ..event(&request, ArchiveJobEventKind::Prompt)
     };

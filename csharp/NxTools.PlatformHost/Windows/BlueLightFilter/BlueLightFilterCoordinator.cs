@@ -658,7 +658,6 @@ internal sealed class BlueLightFilterCoordinator : IDisposable
         _disposed = true;
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         Stop("dispose");
-        _workerReady?.Dispose();
     }
 
     private void OnProcessExit(object? sender, EventArgs e) => Stop("process_exit");
@@ -676,18 +675,25 @@ internal sealed class BlueLightFilterCoordinator : IDisposable
                 return _workerHwnd;
             }
 
-            _workerReady?.Dispose();
-            _workerReady = new ManualResetEventSlim(false);
-            var ready = _workerReady;
-            var thread = new Thread(() => RunWorkerThread(ready))
+            // A worker still initializing after an earlier wait timed out stays the only one: a
+            // second worker would replace its window handle, and Stop could no longer reach it to
+            // restore the display.
+            if (_workerThread is not { IsAlive: true })
             {
-                IsBackground = true,
-                Name = "NxTools.BlueLightFilter"
-            };
-            thread.SetApartmentState(ApartmentState.STA);
-            _workerThread = thread;
-            thread.Start();
-            ready.Wait(StopJoinTimeoutMs);
+                // The worker can signal after the wait below gave up, so the event is left to the
+                // GC: it owns no kernel handle.
+                var ready = new ManualResetEventSlim(false);
+                var thread = new Thread(() => RunWorkerThread(ready))
+                {
+                    IsBackground = true,
+                    Name = "NxTools.BlueLightFilter"
+                };
+                thread.SetApartmentState(ApartmentState.STA);
+                _workerReady = ready;
+                _workerThread = thread;
+                thread.Start();
+            }
+            _workerReady!.Wait(StopJoinTimeoutMs);
             return _workerHwnd;
         }
     }
@@ -708,7 +714,8 @@ internal sealed class BlueLightFilterCoordinator : IDisposable
             _workerHwnd = window.Handle;
             wtsRegistered = WTSRegisterSessionNotification(window.Handle, NotifyForThisSession);
             ready.Set();
-            Application.Run();
+            // Stop may have found no window handle to post WmShutdownWorker to.
+            if (Volatile.Read(ref _stopped) == 0) Application.Run();
         }
         catch (Exception error)
         {

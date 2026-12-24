@@ -5,14 +5,18 @@
 //! `src/windows/main/components/symbol_picker.rs`, and `gallery_picker.rs`).
 //!
 //! Memory lifecycle:
-//! - Emoji & Symbol catalogs are lazily parsed on first open of the Materials view (`OnceLock`).
+//! - Emoji & Symbol catalogs are lazily parsed on a background thread on first open of their tab
+//!   (`OnceLock`).
 //! - Twemoji SVG maps (`twemoji.json.zst`, CC BY 4.0) are lazily decompressed on a background
 //!   thread only while the Emoji view is active, rasterized on demand via GPUI's `SvgRenderer`,
 //!   and evicted (`cx.drop_image`) immediately when leaving the Materials view or hiding the panel.
+//! - The gallery is scanned on a background thread when its tab is entered or its files change.
+//!   Only tiles near the viewport hold a decoded thumbnail; it is evicted the same way once the
+//!   tile scrolls away.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -20,15 +24,18 @@ use flate2::read::GzDecoder;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, ObjectFit, RenderImage, ScrollHandle, Task, Window, div, img,
-    prelude::*, px,
+    AnyElement, App, Context, Entity, ObjectFit, RenderImage, ScrollHandle, Task,
+    UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::clipboard::image_library::{ImageLibraryGroup, ImageLibraryImage, ImageLibraryService};
+use crate::clipboard_worker::ClipboardCaptureWorkerHandle;
 use crate::icons::MaterialIcon;
 use crate::theme::Theme;
+use crate::ui::components::state::progress_state;
+use crate::ui::image_release::drop_images_deferred;
 use crate::ui::metrics::{CONTROL_HEIGHT_COMPACT, RADIUS_CONTROL};
 use crate::ui::typography::{TEXT_BODY, TEXT_LABEL, TEXT_META, TEXT_PAGE_TITLE};
 
@@ -38,6 +45,16 @@ const ANNOTATIONS_ZH_GZ: &[u8] =
 const UNICODE_DATA_GZ: &[u8] =
     include_bytes!("../../assets/clipboard-materials/UnicodeData.txt.gz");
 const TWEMOJI_ZST: &[u8] = include_bytes!("../../assets/clipboard-materials/twemoji.json.zst");
+
+static EMOJI_DATA: OnceLock<EmojiData> = OnceLock::new();
+static SYMBOL_DATA: OnceLock<SymbolData> = OnceLock::new();
+
+const GALLERY_TILE_SIZE: f32 = 76.0;
+const GALLERY_TILE_GAP: f32 = 8.0;
+const GALLERY_ROW_HEIGHT: f32 = GALLERY_TILE_SIZE + GALLERY_TILE_GAP;
+const GALLERY_OVERSCAN_ROWS: usize = 2;
+/// The history worker derives at most this many thumbnails per request.
+const GALLERY_THUMBNAIL_BATCH: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum MaterialsSubTab {
@@ -236,18 +253,19 @@ pub(crate) struct SymbolData {
     pub(crate) items: Vec<SymbolItem>,
 }
 
+/// Unpacks and parses on first use, which is too slow for the foreground thread; see
+/// [`ensure_catalog_loaded`].
 pub(crate) fn emoji_data() -> &'static EmojiData {
-    static DATA: OnceLock<EmojiData> = OnceLock::new();
-    DATA.get_or_init(|| {
+    EMOJI_DATA.get_or_init(|| {
         let source = gunzip_text(EMOJI_TEST_GZ);
         let annotations = gunzip_text(ANNOTATIONS_ZH_GZ);
         parse_emoji_data(&source, &annotations)
     })
 }
 
+/// Unpacks and parses on first use like [`emoji_data`].
 pub(crate) fn symbol_data() -> &'static SymbolData {
-    static DATA: OnceLock<SymbolData> = OnceLock::new();
-    DATA.get_or_init(|| {
+    SYMBOL_DATA.get_or_init(|| {
         let source = gunzip_text(UNICODE_DATA_GZ);
         parse_unicode_data(&source)
     })
@@ -541,7 +559,8 @@ pub(crate) struct MaterialsState {
     pub(crate) symbol_group: SymbolGroupId,
     pub(crate) emoji_scroll: ScrollHandle,
     pub(crate) symbol_scroll: ScrollHandle,
-    pub(crate) gallery_scroll: ScrollHandle,
+    pub(crate) gallery_scroll: UniformListScrollHandle,
+    catalog_load_task: Option<Task<()>>,
     pub(crate) twemoji_svgs: Option<HashMap<String, String>>,
     pub(crate) twemoji_images: HashMap<usize, Arc<RenderImage>>,
     pub(crate) twemoji_failures: HashSet<usize>,
@@ -550,7 +569,11 @@ pub(crate) struct MaterialsState {
     pub(crate) gallery_service: Option<ImageLibraryService>,
     pub(crate) gallery_groups: Vec<ImageLibraryGroup>,
     pub(crate) active_gallery_group_id: Option<String>,
-    pub(crate) gallery_images: Vec<ImageLibraryImage>,
+    pub(crate) gallery_images: Rc<Vec<ImageLibraryImage>>,
+    /// Decoded thumbnails near the viewport; `None` marks an image without a usable one.
+    gallery_thumbnails: Rc<HashMap<PathBuf, Option<Arc<RenderImage>>>>,
+    gallery_load_task: Option<Task<()>>,
+    gallery_thumbnail_task: Option<Task<()>>,
     pub(crate) gallery_error: Option<String>,
     pub(crate) new_group_input: Option<Entity<InputState>>,
     pub(crate) creating_gallery_group: bool,
@@ -564,7 +587,8 @@ impl Default for MaterialsState {
             symbol_group: SymbolGroupId::Punctuation,
             emoji_scroll: ScrollHandle::new(),
             symbol_scroll: ScrollHandle::new(),
-            gallery_scroll: ScrollHandle::new(),
+            gallery_scroll: UniformListScrollHandle::new(),
+            catalog_load_task: None,
             twemoji_svgs: None,
             twemoji_images: HashMap::new(),
             twemoji_failures: HashSet::new(),
@@ -573,7 +597,10 @@ impl Default for MaterialsState {
             gallery_service: None,
             gallery_groups: Vec::new(),
             active_gallery_group_id: None,
-            gallery_images: Vec::new(),
+            gallery_images: Rc::default(),
+            gallery_thumbnails: Rc::default(),
+            gallery_load_task: None,
+            gallery_thumbnail_task: None,
             gallery_error: None,
             new_group_input: None,
             creating_gallery_group: false,
@@ -584,55 +611,6 @@ impl Default for MaterialsState {
 impl MaterialsState {
     pub(crate) fn configure_gallery_root(&mut self, root: PathBuf) {
         self.gallery_service = Some(ImageLibraryService::new(root));
-        self.reload_gallery();
-    }
-
-    pub(crate) fn reload_gallery(&mut self) {
-        let Some(service) = self.gallery_service.as_ref() else {
-            return;
-        };
-        match service.load_groups() {
-            Ok(mut groups) => {
-                if groups.is_empty()
-                    && let Ok(default_group) = service.ensure_default_group()
-                {
-                    groups.push(default_group);
-                }
-                self.gallery_groups = groups;
-                self.gallery_error = None;
-                let active_valid = self
-                    .active_gallery_group_id
-                    .as_ref()
-                    .is_some_and(|id| self.gallery_groups.iter().any(|group| &group.id == id));
-                if !active_valid {
-                    self.active_gallery_group_id =
-                        self.gallery_groups.first().map(|group| group.id.clone());
-                }
-                self.reload_active_gallery_images();
-            }
-            Err(error) => {
-                self.gallery_error = Some(error);
-            }
-        }
-    }
-
-    pub(crate) fn reload_active_gallery_images(&mut self) {
-        let Some(service) = self.gallery_service.as_ref() else {
-            return;
-        };
-        let Some(group) = self.active_gallery_group().cloned() else {
-            self.gallery_images.clear();
-            return;
-        };
-        match service.list_images(&group) {
-            Ok(images) => {
-                self.gallery_images = images;
-                self.gallery_error = None;
-            }
-            Err(error) => {
-                self.gallery_error = Some(error);
-            }
-        }
     }
 
     pub(crate) fn active_gallery_group(&self) -> Option<&ImageLibraryGroup> {
@@ -640,20 +618,229 @@ impl MaterialsState {
         self.gallery_groups.iter().find(|group| group.id == id)
     }
 
-    pub(crate) fn clear_twemoji_resources(
-        &mut self,
-        mut window: Option<&mut Window>,
-        cx: &mut App,
-    ) {
+    /// The listed images always belong to the active group, so another group starts out empty.
+    pub(crate) fn select_gallery_group(&mut self, id: String) {
+        if self.active_gallery_group_id.as_ref() != Some(&id) {
+            self.gallery_images = Rc::default();
+        }
+        self.active_gallery_group_id = Some(id);
+    }
+
+    fn apply_gallery_listing(&mut self, listing: Result<GalleryListing, String>) {
+        match listing {
+            Ok(listing) => {
+                self.gallery_groups = listing.groups;
+                self.active_gallery_group_id = listing.active_group_id;
+                match listing.images {
+                    Ok(images) => {
+                        self.gallery_images = Rc::new(images);
+                        self.gallery_error = None;
+                    }
+                    Err(error) => {
+                        self.gallery_images = Rc::default();
+                        self.gallery_error = Some(error);
+                    }
+                }
+            }
+            Err(error) => {
+                self.gallery_error = Some(error);
+            }
+        }
+    }
+
+    fn retain_gallery_thumbnails(&mut self, visible: &[PathBuf], cx: &mut App) {
+        let visible: HashSet<&PathBuf> = visible.iter().collect();
+        if self
+            .gallery_thumbnails
+            .keys()
+            .all(|path| visible.contains(path))
+        {
+            return;
+        }
+        let mut evicted = Vec::new();
+        Rc::make_mut(&mut self.gallery_thumbnails).retain(|path, thumbnail| {
+            let keep = visible.contains(path);
+            if !keep {
+                evicted.extend(thumbnail.take());
+            }
+            keep
+        });
+        drop_images_deferred(evicted, cx);
+    }
+
+    /// Frees the images of the Emoji and Gallery tabs. Without the window at hand the drop is
+    /// deferred, because the window may be the one that is being updated right now.
+    pub(crate) fn release_images(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.twemoji_load_task = None;
         self.twemoji_render_task = None;
         self.twemoji_svgs = None;
         self.twemoji_failures.clear();
-        let images = std::mem::take(&mut self.twemoji_images);
-        for image in images.into_values() {
-            cx.drop_image(image, window.as_deref_mut());
+        self.gallery_thumbnail_task = None;
+        let thumbnails = std::mem::take(&mut self.gallery_thumbnails);
+        let images: Vec<Arc<RenderImage>> = std::mem::take(&mut self.twemoji_images)
+            .into_values()
+            .chain(thumbnails.values().flatten().cloned())
+            .collect();
+        if let Some(window) = window {
+            for image in images {
+                cx.drop_image(image, Some(&mut *window));
+            }
+        } else {
+            drop_images_deferred(images, cx);
         }
     }
+}
+
+/// Parses the catalog of the active tab in the background; the view shows a loading state until
+/// it is available.
+pub(crate) fn ensure_catalog_loaded<T: 'static>(
+    state: &mut MaterialsState,
+    extract: fn(&mut T) -> &mut MaterialsState,
+    cx: &mut Context<T>,
+) {
+    let parse: fn() = match state.sub_tab {
+        MaterialsSubTab::Emoji if EMOJI_DATA.get().is_none() => || {
+            emoji_data();
+        },
+        MaterialsSubTab::Symbols if SYMBOL_DATA.get().is_none() => || {
+            symbol_data();
+        },
+        _ => return,
+    };
+    if state.catalog_load_task.is_some() {
+        return;
+    }
+    let load = cx.background_spawn(async move { parse() });
+    let task = cx.spawn(async move |this, cx| {
+        load.await;
+        let _ = this.update(cx, |this, cx| {
+            extract(this).catalog_load_task = None;
+            cx.notify();
+        });
+    });
+    state.catalog_load_task = Some(task);
+}
+
+struct GalleryListing {
+    groups: Vec<ImageLibraryGroup>,
+    active_group_id: Option<String>,
+    images: Result<Vec<ImageLibraryImage>, String>,
+}
+
+/// Falls back to the first group when `active_id` no longer exists.
+fn list_gallery(
+    service: &ImageLibraryService,
+    active_id: Option<&str>,
+) -> Result<GalleryListing, String> {
+    let mut groups = service.load_groups()?;
+    if groups.is_empty()
+        && let Ok(default_group) = service.ensure_default_group()
+    {
+        groups.push(default_group);
+    }
+    let active = groups
+        .iter()
+        .find(|group| Some(group.id.as_str()) == active_id)
+        .or_else(|| groups.first());
+    let active_group_id = active.map(|group| group.id.clone());
+    let images = active.map_or_else(|| Ok(Vec::new()), |group| service.list_images(group));
+    Ok(GalleryListing {
+        groups,
+        active_group_id,
+        images,
+    })
+}
+
+/// Rescans the groups and the images of the active group in the background. Replacing the task
+/// cancels an older scan, so its listing can never overwrite this one.
+pub(crate) fn reload_gallery<T: 'static>(
+    state: &mut MaterialsState,
+    extract: fn(&mut T) -> &mut MaterialsState,
+    cx: &mut Context<T>,
+) {
+    let Some(service) = state.gallery_service.clone() else {
+        return;
+    };
+    let active_id = state.active_gallery_group_id.clone();
+    let scan = cx.background_spawn(async move { list_gallery(&service, active_id.as_deref()) });
+    let task = cx.spawn(async move |this, cx| {
+        let listing = scan.await;
+        let _ = this.update(cx, |this, cx| {
+            let materials = extract(this);
+            materials.gallery_load_task = None;
+            materials.apply_gallery_listing(listing);
+            cx.notify();
+        });
+    });
+    state.gallery_load_task = Some(task);
+}
+
+/// Keeps thumbnails for `visible` only and requests the missing ones in small batches, on-screen
+/// tiles first. The history worker derives the bounded PNG; decoding it here instead of handing
+/// the path to `img` keeps the image owned, so it can be dropped when its tile scrolls away.
+pub(crate) fn schedule_gallery_thumbnails<T: 'static>(
+    state: &mut MaterialsState,
+    visible: Vec<PathBuf>,
+    scale: f32,
+    worker: ClipboardCaptureWorkerHandle,
+    extract: fn(&mut T) -> &mut MaterialsState,
+    cx: &mut Context<T>,
+) {
+    state.retain_gallery_thumbnails(&visible, cx);
+    if state.gallery_thumbnail_task.is_some() {
+        return;
+    }
+    let requests: Vec<PathBuf> = visible
+        .into_iter()
+        .filter(|path| !state.gallery_thumbnails.contains_key(path))
+        .take(GALLERY_THUMBNAIL_BATCH)
+        .collect();
+    if requests.is_empty() {
+        return;
+    }
+    let side = (GALLERY_TILE_SIZE * scale.max(1.0)).ceil() as u32;
+    let task = cx.spawn(async move |this, cx| {
+        let thumbnails: Vec<(PathBuf, Option<Arc<RenderImage>>)> =
+            match worker.list_thumbnails_async(requests.clone()).await {
+                Ok(derived) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            derived
+                                .into_iter()
+                                .map(|(path, thumbnail)| {
+                                    let image = thumbnail
+                                        .and_then(|file| decode_thumbnail(&file, side));
+                                    (path, image)
+                                })
+                                .collect()
+                        })
+                        .await
+                }
+                Err(_) => requests.into_iter().map(|path| (path, None)).collect(),
+            };
+        let _ = this.update(cx, |this, cx| {
+            let materials = extract(this);
+            materials.gallery_thumbnail_task = None;
+            Rc::make_mut(&mut materials.gallery_thumbnails).extend(thumbnails);
+            cx.notify();
+        });
+    });
+    state.gallery_thumbnail_task = Some(task);
+}
+
+/// Decodes a derived thumbnail, scaled down to at most `side` device pixels per edge.
+pub(crate) fn decode_thumbnail(path: &Path, side: u32) -> Option<Arc<RenderImage>> {
+    let decoded = image::open(path).ok()?;
+    let fitted = if decoded.width() <= side && decoded.height() <= side {
+        decoded
+    } else {
+        decoded.thumbnail(side, side)
+    };
+    let mut pixels = fitted.into_rgba8();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
 pub(crate) fn ensure_twemoji_loaded<T: 'static>(
@@ -692,7 +879,9 @@ pub(crate) fn schedule_twemoji_rasterize<T: 'static>(
     let Some(svgs) = state.twemoji_svgs.as_ref() else {
         return;
     };
-    let data = emoji_data();
+    let Some(data) = EMOJI_DATA.get() else {
+        return;
+    };
     let requests: Vec<(usize, String)> = indices
         .into_iter()
         .filter(|index| {
@@ -756,6 +945,96 @@ pub(crate) struct MaterialsCallbacks {
     pub(crate) on_delete_gallery_image: Rc<dyn Fn(PathBuf, &mut App)>,
 }
 
+fn render_gallery_tile(
+    theme: Theme,
+    slot: usize,
+    image: &ImageLibraryImage,
+    thumbnail: Option<Arc<RenderImage>>,
+    group_id: &str,
+    callbacks: &MaterialsCallbacks,
+) -> AnyElement {
+    let path = image.path.clone();
+    let del_path = image.path.clone();
+    let file_name = image.file_name.clone();
+    let group_id = group_id.to_owned();
+    let title = image.name.clone();
+    let pick_cb = Rc::clone(&callbacks.on_pick_gallery_image);
+    let del_cb = Rc::clone(&callbacks.on_delete_gallery_image);
+    div()
+        .id(("gallery-tile", slot))
+        .group(format!("gallery-tile-{slot}"))
+        .relative()
+        .flex_none()
+        .size(px(GALLERY_TILE_SIZE))
+        .rounded(px(RADIUS_CONTROL))
+        .border_1()
+        .border_color(theme.border_subtle)
+        .bg(theme.surface)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.border_color(theme.accent))
+        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            pick_cb(
+                group_id.clone(),
+                file_name.clone(),
+                path.clone(),
+                window,
+                cx,
+            );
+        })
+        .child(if let Some(thumbnail) = thumbnail {
+            img(thumbnail)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            Icon::new(MaterialIcon::Image)
+                .text_color(theme.text_muted)
+                .into_any_element()
+        })
+        .when(image.is_gif, |tile| {
+            tile.child(
+                div()
+                    .absolute()
+                    .left_1()
+                    .top_1()
+                    .px_1()
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(theme.surface_raised)
+                    .text_size(px(TEXT_META))
+                    .text_color(theme.text)
+                    .child("GIF"),
+            )
+        })
+        .child(
+            div()
+                .absolute()
+                .top_1()
+                .right_1()
+                .invisible()
+                .group_hover(format!("gallery-tile-{slot}"), |s| s.visible())
+                .child(
+                    Button::new(("gallery-del", slot))
+                        .xsmall()
+                        .ghost()
+                        .icon(MaterialIcon::Close)
+                        .tooltip("从图库删除")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            del_cb(del_path.clone(), cx);
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// `width` is the content width of the pane. Besides the element, returns the emoji indices and
+/// the gallery image paths near the viewport, whose images the owner then schedules.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_materials_view(
     theme: Theme,
@@ -763,8 +1042,9 @@ pub(crate) fn render_materials_view(
     query: &str,
     recent_emojis: &[String],
     recent_symbols: &[String],
+    width: f32,
     callbacks: MaterialsCallbacks,
-) -> (AnyElement, Vec<usize>) {
+) -> (AnyElement, Vec<usize>, Vec<PathBuf>) {
     let sub_tabs =
         div()
             .flex()
@@ -788,8 +1068,23 @@ pub(crate) fn render_materials_view(
 
     let query_lower = query.trim().to_lowercase();
     let mut visible_emoji_indices = Vec::new();
+    let mut visible_gallery_paths = Vec::new();
     let body: AnyElement =
         match state.sub_tab {
+            MaterialsSubTab::Emoji if EMOJI_DATA.get().is_none() => progress_state(
+                theme,
+                "materials-emoji-loading",
+                "正在加载表情",
+                "首次打开需要解析表情目录…",
+            )
+            .into_any_element(),
+            MaterialsSubTab::Symbols if SYMBOL_DATA.get().is_none() => progress_state(
+                theme,
+                "materials-symbol-loading",
+                "正在加载符号",
+                "首次打开需要解析符号目录…",
+            )
+            .into_any_element(),
             MaterialsSubTab::Emoji => {
                 let data = emoji_data();
                 let filtered: Vec<usize> = if !query_lower.is_empty() {
@@ -1129,15 +1424,25 @@ pub(crate) fn render_materials_view(
                     );
                 }
 
-                let filtered_images: Vec<&ImageLibraryImage> = state
+                let filtered: Vec<usize> = state
                     .gallery_images
                     .iter()
-                    .filter(|image| {
+                    .enumerate()
+                    .filter(|(_, image)| {
                         query_lower.is_empty() || image.name.to_lowercase().contains(&query_lower)
                     })
+                    .map(|(i, _)| i)
                     .collect();
 
-                let grid = if filtered_images.is_empty() {
+                let grid = if state.gallery_images.is_empty() && state.gallery_load_task.is_some() {
+                    progress_state(
+                        theme,
+                        "materials-gallery-loading",
+                        "正在加载图库",
+                        "正在读取当前分组的图片…",
+                    )
+                    .into_any_element()
+                } else if filtered.is_empty() {
                     div()
                         .py_4()
                         .flex()
@@ -1150,91 +1455,57 @@ pub(crate) fn render_materials_view(
                         .child("当前分组暂无图片，点击「导入」或从剪贴板图片右键「保存到图库」")
                         .into_any_element()
                 } else {
-                    div()
-                        .id("materials-gallery-grid")
-                        .debug_selector(|| "materials-gallery-grid".into())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&state.gallery_scroll)
-                        .child(div().flex().flex_wrap().gap_2().children(
-                            filtered_images.into_iter().enumerate().map(|(i, image)| {
-                                let path = image.path.clone();
-                                let del_path = image.path.clone();
-                                let file_name = image.file_name.clone();
-                                let group_id = active_group_id.clone();
-                                let title = image.name.clone();
-                                let pick_cb = Rc::clone(&callbacks.on_pick_gallery_image);
-                                let del_cb = Rc::clone(&callbacks.on_delete_gallery_image);
+                    let columns =
+                        (((width + GALLERY_TILE_GAP) / GALLERY_ROW_HEIGHT) as usize).max(1);
+                    let rows = filtered.len().div_ceil(columns);
+                    let scroll = state.gallery_scroll.0.borrow().base_handle.clone();
+                    let viewport_height = scroll.bounds().size.height.as_f32();
+                    let visible_rows =
+                        ((viewport_height / GALLERY_ROW_HEIGHT).ceil() as usize).max(8) + 1;
+                    let scroll_y = (-scroll.offset().y.as_f32()).max(0.0);
+                    let first_row = ((scroll_y / GALLERY_ROW_HEIGHT) as usize)
+                        .min(rows.saturating_sub(visible_rows));
+                    let first = first_row * columns;
+                    let end = ((first_row + visible_rows + GALLERY_OVERSCAN_ROWS) * columns)
+                        .min(filtered.len());
+                    let overscan_start = first_row.saturating_sub(GALLERY_OVERSCAN_ROWS) * columns;
+                    // On-screen tiles come first, so their thumbnails are requested first.
+                    visible_gallery_paths = (first..end)
+                        .chain(overscan_start..first)
+                        .map(|slot| state.gallery_images[filtered[slot]].path.clone())
+                        .collect();
+
+                    let images = Rc::clone(&state.gallery_images);
+                    let thumbnails = Rc::clone(&state.gallery_thumbnails);
+                    uniform_list("materials-gallery-grid", rows, move |range, _, _| {
+                        range
+                            .map(|row| {
+                                let first = row * columns;
+                                let last = (first + columns).min(filtered.len());
                                 div()
-                                    .id(("gallery-tile", i))
-                                    .group(format!("gallery-tile-{i}"))
-                                    .relative()
-                                    .w(px(76.0))
-                                    .h(px(76.0))
-                                    .rounded(px(RADIUS_CONTROL))
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .bg(theme.surface)
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.border_color(theme.accent))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(title.clone()).build(window, cx)
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        pick_cb(
-                                            group_id.clone(),
-                                            file_name.clone(),
-                                            path.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .child(
-                                        img(image.path.clone())
-                                            .size_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                    .when(image.is_gif, |tile| {
-                                        tile.child(
-                                            div()
-                                                .absolute()
-                                                .left_1()
-                                                .top_1()
-                                                .px_1()
-                                                .rounded(px(RADIUS_CONTROL))
-                                                .bg(theme.surface_raised)
-                                                .text_size(px(TEXT_META))
-                                                .text_color(theme.text)
-                                                .child("GIF"),
+                                    .h(px(GALLERY_ROW_HEIGHT))
+                                    .flex()
+                                    .gap(px(GALLERY_TILE_GAP))
+                                    .children((first..last).map(|slot| {
+                                        let image = &images[filtered[slot]];
+                                        render_gallery_tile(
+                                            theme,
+                                            slot,
+                                            image,
+                                            thumbnails.get(&image.path).cloned().flatten(),
+                                            &active_group_id,
+                                            &callbacks,
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_1()
-                                            .right_1()
-                                            .invisible()
-                                            .group_hover(format!("gallery-tile-{i}"), |s| {
-                                                s.visible()
-                                            })
-                                            .child(
-                                                Button::new(("gallery-del", i))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(MaterialIcon::Close)
-                                                    .tooltip("从图库删除")
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        del_cb(del_path.clone(), cx);
-                                                    }),
-                                            ),
-                                    )
-                            }),
-                        ))
-                        .into_any_element()
+                                    }))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .debug_selector(|| "materials-gallery-grid".into())
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&state.gallery_scroll)
+                    .into_any_element()
                 };
 
                 div()
@@ -1268,6 +1539,7 @@ pub(crate) fn render_materials_view(
             .child(body)
             .into_any_element(),
         visible_emoji_indices,
+        visible_gallery_paths,
     )
 }
 

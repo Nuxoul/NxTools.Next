@@ -296,6 +296,7 @@ internal sealed class WindowsPasteCoordinator(
         if (!pasteResult.Success)
         {
             operations.ClearDelayedImageProbe(probeHandle);
+            RestoreProbedImage(command, sequenceAfterProbeWrite, correlationId);
             return pasteResult;
         }
 
@@ -327,6 +328,7 @@ internal sealed class WindowsPasteCoordinator(
                     ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName),
                     ["elapsed_ms"] = Math.Round(elapsedMs, 1)
                 });
+            RestoreProbedImage(command, sequenceAfterProbeWrite, correlationId);
             return pasteResult;
         }
         if (operations.GetClipboardSequenceNumber() != sequenceAfterProbeWrite)
@@ -352,6 +354,7 @@ internal sealed class WindowsPasteCoordinator(
                     ["reason"] = "fallback_path_unavailable",
                     ["target_process"] = ClipboardPasteKeyResolver.NormalizeStem(targetProcessName)
                 });
+            RestoreProbedImage(command, sequenceAfterProbeWrite, correlationId);
             return pasteResult;
         }
 
@@ -377,6 +380,19 @@ internal sealed class WindowsPasteCoordinator(
                     "delayed_unconsumed",
                     targetProcessName))
             : fallbackResult;
+    }
+
+    // A retired probe leaves formats on the clipboard that can no longer render. Writing the image
+    // itself keeps a manual paste working.
+    private void RestoreProbedImage(
+        ClipboardPastePayload command,
+        uint sequenceAfterProbeWrite,
+        Guid correlationId)
+    {
+        if (operations.GetClipboardSequenceNumber() == sequenceAfterProbeWrite)
+        {
+            LogClipboardWriteAttempts(correlationId, operations.WriteClipboard(command));
+        }
     }
 
     private WindowsCommandResult ExecuteDirect(

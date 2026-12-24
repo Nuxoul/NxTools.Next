@@ -115,6 +115,7 @@ impl MainWindow {
             .upgrade()
             .map(|application| application.read(cx).clipboard_worker_handle())
         else {
+            self.clipboard_overview_dirty = false;
             self.clipboard_overview.loading = false;
             self.clipboard_overview.error = true;
             cx.notify();
@@ -152,10 +153,10 @@ impl MainWindow {
                         main_window.clipboard_overview.error = true;
                     }
                 }
-                if main_window.clipboard_overview_dirty {
-                    main_window.request_clipboard_overview(cx);
+                // Rendering the page requests again while the overview is still dirty.
+                if main_window.presents(MainModule::Clipboard) {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();

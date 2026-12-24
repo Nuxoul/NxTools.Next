@@ -1,10 +1,12 @@
 //! Cached recent-modified view; never opens a file or materializes the complete mapped base.
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use nxtools_finder::FileQuery;
+use nxtools_finder::{FileQuery, search_char_mask};
 use nxtools_protocol::{IndexSearchItem, IndexSearchRequest, IndexSettings};
+use rayon::prelude::*;
 
-use crate::mft::{MftEntryRef, MftSnapshot};
+use crate::mft::{MftEntryRef, MftIdentity, MftSnapshot};
 
 const PER_FOLDER: usize = 2;
 const PER_PROJECT: usize = 3;
@@ -13,43 +15,65 @@ const MAX_PATH_BYTES: usize = 32_768;
 const MARKER_CACHE_BYTES: usize = 1024 * 1024;
 const MARKER_CACHE_ROOTS: usize = 4096;
 const MAX_OVERFLOW_CLASSIFIER_WORK: usize = 1_000_000;
-fn visible_entries<'a>(
-    snapshot: &'a MftSnapshot,
-    is_current: &'a impl Fn() -> bool,
-) -> impl Iterator<Item = MftEntryRef<'a>> {
-    (0..snapshot.base_len())
-        .take_while(move |row| !row.is_multiple_of(128) || is_current())
-        .filter_map(move |row| snapshot.base_entry(row))
-        .filter(move |entry| {
-            entry.identity.is_none_or(|id| {
-                !snapshot.overlay.deleted.contains(&id.file_reference)
-                    && !snapshot
-                        .overlay
-                        .replacements
-                        .contains_key(&id.file_reference)
-            })
-        })
-        .chain(
-            snapshot
+const MARKERS: [&str; 4] = [
+    "CACHEDIR.TAG",
+    "CMakeCache.txt",
+    "build.ninja",
+    "pyvenv.cfg",
+];
+
+fn superseded(snapshot: &MftSnapshot, identity: Option<MftIdentity>) -> bool {
+    identity.is_some_and(|id| {
+        snapshot.overlay.deleted.contains(&id.file_reference)
+            || snapshot
                 .overlay
                 .replacements
-                .iter()
-                .enumerate()
-                .take_while(move |(row, _)| !row.is_multiple_of(128) || is_current())
-                .filter(move |(_, (id, _))| !snapshot.overlay.deleted.contains(id))
-                .map(|(_, (_, entry))| entry.as_ref().as_ref()),
-        )
+                .contains_key(&id.file_reference)
+    })
+}
+
+/// One item per row, so callers can meter the walk; `Some` is the folder key of a visible marker
+/// file. Names equal up to ASCII case share one mask, which rejects other rows undecoded.
+fn marker_folders(snapshot: &MftSnapshot) -> impl Iterator<Item = Option<String>> {
+    let masks = MARKERS.map(search_char_mask);
+    let base = (0..snapshot.base_len()).map(move |row| {
+        if snapshot
+            .base_name_mask(row)
+            .is_some_and(|mask| !masks.contains(&mask))
+            || !marker(snapshot.base_name(row)?)
+        {
+            return None;
+        }
+        let entry = snapshot.base_entry(row)?;
+        if superseded(snapshot, entry.identity) {
+            return None;
+        }
+        marker_folder(entry)
+    });
+    let changed = snapshot
+        .overlay
+        .replacements
+        .iter()
+        .map(move |(reference, entry)| {
+            if !marker(&entry.name) || snapshot.overlay.deleted.contains(reference) {
+                return None;
+            }
+            marker_folder(entry.as_ref().as_ref())
+        });
+    base.chain(changed)
+}
+
+fn marker_folder(entry: MftEntryRef<'_>) -> Option<String> {
+    if entry.is_directory {
+        return None;
+    }
+    normalized(entry.path).map(|path| folder(&path).to_owned())
 }
 
 fn marker(name: &str) -> bool {
-    [
-        "CACHEDIR.TAG",
-        "CMakeCache.txt",
-        "build.ninja",
-        "pyvenv.cfg",
-    ]
-    .iter()
-    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    MARKERS
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 fn noise(name: &str) -> bool {
@@ -225,6 +249,135 @@ fn retain<'a>(kept: &mut Vec<Candidate<'a>>, candidate: Candidate<'a>, limit: us
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClassifierBudgetExceeded;
 
+struct RecentScan<'a> {
+    snapshots: Vec<&'a MftSnapshot>,
+    settings: &'a IndexSettings,
+    query: Option<FileQuery>,
+    directory: Option<&'a str>,
+    limit: usize,
+    now_unix_ms: i64,
+    // Once any worker holds `limit` diverse rows, an older row cannot enter the merged result.
+    // Starts at 1: unknown, zero and negative times are never recent.
+    oldest_useful: AtomicI64,
+    output_roots: HashSet<String>,
+    marker_overflow: bool,
+    overflow_work: AtomicUsize,
+    is_current: &'a (dyn Fn() -> bool + Sync),
+    stopped: AtomicBool,
+}
+
+impl<'a> RecentScan<'a> {
+    fn is_running(&self, step: usize) -> bool {
+        if step.is_multiple_of(128) && !(self.is_current)() {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        !self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn base_candidate(&self, snapshot: &'a MftSnapshot, row: usize) -> Option<Candidate<'a>> {
+        let fields = snapshot.base_record_fields(row)?;
+        let time = self.useful_time(fields.is_directory, fields.modified_at_unix_ms)?;
+        if superseded(snapshot, fields.identity)
+            || !self.admits_name(snapshot.base_name(row)?, fields.size_bytes, time)
+        {
+            return None;
+        }
+        self.classify(snapshot.base_entry(row)?, time)
+    }
+
+    fn overlay_candidate(&self, entry: MftEntryRef<'a>) -> Option<Candidate<'a>> {
+        let time = self.useful_time(entry.is_directory, entry.modified_at_unix_ms)?;
+        if !self.admits_name(entry.name, entry.size_bytes, time) {
+            return None;
+        }
+        self.classify(entry, time)
+    }
+
+    fn useful_time(&self, is_directory: bool, modified_at_unix_ms: Option<i64>) -> Option<i64> {
+        modified_at_unix_ms.filter(|time| {
+            !is_directory
+                && *time <= self.now_unix_ms
+                && *time >= self.oldest_useful.load(Ordering::Relaxed)
+        })
+    }
+
+    fn admits_name(&self, name: &str, size_bytes: Option<u64>, time: i64) -> bool {
+        self.query
+            .as_ref()
+            .is_none_or(|query| query.matches_metadata(name, false, size_bytes, Some(time)))
+            && !noise(name)
+            && self
+                .query
+                .as_ref()
+                .is_none_or(|query| !query.is_name_only() || query.score_name(name).is_some())
+    }
+
+    fn classify(&self, entry: MftEntryRef<'a>, time: i64) -> Option<Candidate<'a>> {
+        let query = self.query.as_ref();
+        if !crate::index_settings_include_path(
+            self.settings,
+            entry.path,
+            query.is_some_and(FileQuery::bypasses_exclusions),
+        ) || self
+            .directory
+            .is_some_and(|directory| !crate::path_is_within(entry.path, directory))
+            || query.is_some_and(|query| {
+                !query.is_name_only() && query.score(entry.name, entry.path).is_none()
+            })
+        {
+            return None;
+        }
+        let key = normalized(entry.path)?;
+        let parent = folder(&key);
+        if parent
+            .split('\\')
+            .any(|part| ["cmakefiles", "obj"].contains(&part))
+            || inside_output(parent, &self.output_roots)
+            || (self.marker_overflow && self.inside_uncached_output(parent))
+        {
+            return None;
+        }
+        let project = project(parent);
+        let folder = parent.to_owned();
+        Some(Candidate {
+            entry,
+            key,
+            folder,
+            project,
+            time,
+        })
+    }
+
+    // Cache overflow is a performance fallback, never a silent classifier miss. Iterate only
+    // cached rows, with cancellation, and allocate no whole-index marker collection. An exhausted
+    // budget or a stopped scan discards every candidate, so either answer is safe then.
+    fn inside_uncached_output(&self, parent: &str) -> bool {
+        for snapshot in &self.snapshots {
+            for root in marker_folders(snapshot) {
+                let work = self.overflow_work.fetch_add(1, Ordering::Relaxed) + 1;
+                if work > MAX_OVERFLOW_CLASSIFIER_WORK {
+                    self.stopped.store(true, Ordering::Relaxed);
+                }
+                if !self.is_running(work)
+                    || root.is_some_and(|root| crate::path_is_within(parent, &root))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn retain(&self, kept: &mut Vec<Candidate<'a>>, candidate: Candidate<'a>) {
+        retain(kept, candidate, self.limit);
+        if kept.len() >= self.limit
+            && let Some(oldest) = kept.iter().map(|candidate| candidate.time).min()
+        {
+            self.oldest_useful.fetch_max(oldest, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) fn search_recent_modified(
     snapshots: &[MftSnapshot],
     settings: &IndexSettings,
@@ -239,136 +392,97 @@ pub(crate) fn search_recent_modified(
     if limit == 0 || !request.context.include_files {
         return Ok(Some(Vec::new()));
     }
-    let query = FileQuery::parse(&request.query);
-    let ordinary = !request.query.trim().is_empty();
-    let mut output_roots = HashSet::new();
+    let snapshots = snapshots
+        .iter()
+        .filter(|snapshot| crate::index_settings_volume_enabled(settings, &snapshot.mount_point))
+        .collect::<Vec<_>>();
+    let mut output_roots = HashSet::<String>::new();
     let mut marker_bytes = 0;
     let mut marker_overflow = false;
     let mut work = 0_usize;
-    let mut overflow_work = 0_usize;
-    for snapshot in snapshots {
-        for entry in visible_entries(snapshot, is_current) {
+    for snapshot in &snapshots {
+        for root in marker_folders(snapshot) {
             work += 1;
             if work.is_multiple_of(128) && !is_current() {
                 return Ok(None);
             }
-            if !entry.is_directory
-                && marker(entry.name)
-                && let Some(path) = normalized(entry.path)
+            let Some(root) = root.filter(|root| !output_roots.contains(root)) else {
+                continue;
+            };
+            if output_roots.len() < MARKER_CACHE_ROOTS
+                && marker_bytes + root.len() <= MARKER_CACHE_BYTES
             {
-                let root = folder(&path);
-                if output_roots.contains(root) {
-                    continue;
-                }
-                if output_roots.len() < MARKER_CACHE_ROOTS
-                    && marker_bytes + root.len() <= MARKER_CACHE_BYTES
-                {
-                    marker_bytes += root.len();
-                    output_roots.insert(root.to_owned());
-                } else {
-                    marker_overflow = true;
-                }
+                marker_bytes += root.len();
+                output_roots.insert(root);
+            } else {
+                marker_overflow = true;
             }
         }
     }
-    let mut kept = Vec::with_capacity(limit);
-    for snapshot in snapshots {
-        for entry in visible_entries(snapshot, is_current) {
-            work += 1;
-            if work.is_multiple_of(128) && !is_current() {
-                return Ok(None);
-            }
-            let Some(time) = entry
-                .modified_at_unix_ms
-                .filter(|time| *time > 0 && *time <= now_unix_ms)
-            else {
-                continue;
-            };
-            if entry.is_directory || noise(entry.name) {
-                continue;
-            }
-            if !crate::index_settings_include_path(
-                settings,
-                entry.path,
-                query.bypasses_exclusions(),
-            ) || request
-                .context
-                .directory
-                .as_deref()
-                .filter(|dir| !dir.trim().is_empty())
-                .is_some_and(|dir| !crate::path_is_within(entry.path, dir))
-                || (ordinary
-                    && (query.score(entry.name, entry.path).is_none()
-                        || !query.matches_metadata(
-                            entry.name,
-                            entry.is_directory,
-                            entry.size_bytes,
-                            entry.modified_at_unix_ms,
-                        )))
-            {
-                continue;
-            }
-            let Some(key) = normalized(entry.path) else {
-                continue;
-            };
-            let parent = folder(&key);
-            if parent
-                .split('\\')
-                .any(|part| ["cmakefiles", "obj"].contains(&part))
-                || inside_output(parent, &output_roots)
-            {
-                continue;
-            }
-            // Cache overflow is a performance fallback, never a silent classifier miss. Iterate
-            // only cached rows, with cancellation, and allocate no whole-index marker collection.
-            let mut output = false;
-            if marker_overflow {
-                'markers: for source in snapshots {
-                    for marker_entry in visible_entries(source, is_current) {
-                        work += 1;
-                        overflow_work += 1;
-                        if overflow_work > MAX_OVERFLOW_CLASSIFIER_WORK {
-                            tracing::warn!(
-                                event = "indexer.recent.classifier_budget_exhausted",
-                                generation = request.generation,
-                                work_limit = MAX_OVERFLOW_CLASSIFIER_WORK,
-                                "recent view refused rather than perform unbounded cached rescans"
-                            );
-                            return Err(ClassifierBudgetExceeded);
-                        }
-                        if work.is_multiple_of(128) && !is_current() {
-                            return Ok(None);
-                        }
-                        if !marker_entry.is_directory
-                            && marker(marker_entry.name)
-                            && let Some(marker_path) = normalized(marker_entry.path)
-                            && crate::path_is_within(parent, folder(&marker_path))
-                        {
-                            output = true;
-                            break 'markers;
-                        }
+    let scan = &RecentScan {
+        snapshots,
+        settings,
+        query: (!request.query.trim().is_empty()).then(|| FileQuery::parse(&request.query)),
+        directory: request
+            .context
+            .directory
+            .as_deref()
+            .filter(|directory| !directory.trim().is_empty()),
+        limit,
+        now_unix_ms,
+        oldest_useful: AtomicI64::new(1),
+        output_roots,
+        marker_overflow,
+        overflow_work: AtomicUsize::new(0),
+        is_current,
+        stopped: AtomicBool::new(false),
+    };
+    // `retain` keeps the best set under nested quotas, which does not depend on row order, so
+    // partial selections can be merged with the same rule.
+    let mut kept = scan
+        .snapshots
+        .par_iter()
+        .flat_map(|&snapshot| {
+            (0..snapshot.base_len())
+                .into_par_iter()
+                .with_min_len(8_192)
+                .fold(Vec::new, move |mut kept, row| {
+                    if scan.is_running(row)
+                        && let Some(candidate) = scan.base_candidate(snapshot, row)
+                    {
+                        scan.retain(&mut kept, candidate);
                     }
-                }
+                    kept
+                })
+        })
+        .reduce(Vec::new, |mut left, right| {
+            for candidate in right {
+                scan.retain(&mut left, candidate);
             }
-            if output {
-                continue;
+            left
+        });
+    for snapshot in &scan.snapshots {
+        for (step, (reference, entry)) in snapshot.overlay.replacements.iter().enumerate() {
+            if !scan.is_running(step) {
+                break;
             }
-            let project = project(parent);
-            let parent = parent.to_owned();
-            retain(
-                &mut kept,
-                Candidate {
-                    entry,
-                    key,
-                    folder: parent,
-                    project,
-                    time,
-                },
-                limit,
-            );
+            if !snapshot.overlay.deleted.contains(reference)
+                && let Some(candidate) = scan.overlay_candidate(entry.as_ref().as_ref())
+            {
+                scan.retain(&mut kept, candidate);
+            }
         }
     }
-    if !is_current() {
+    if scan.overflow_work.load(Ordering::Relaxed) > MAX_OVERFLOW_CLASSIFIER_WORK {
+        tracing::warn!(
+            event = "indexer.recent.classifier_budget_exhausted",
+            generation = request.generation,
+            work_limit = MAX_OVERFLOW_CLASSIFIER_WORK,
+            "recent view refused rather than perform unbounded cached rescans"
+        );
+        return Err(ClassifierBudgetExceeded);
+    }
+    if scan.stopped.load(Ordering::Relaxed) || !is_current() {
         return Ok(None);
     }
     kept.sort_by(|left, right| {
@@ -518,17 +632,17 @@ mod tests {
                 entry(16, "C:\\Tree\\obj\\nested\\bad.txt", Some(100)),
             ],
         );
-        snapshot.overlay.deleted.extend([12, 15]);
+        snapshot.overlay_mut().deleted.extend([12, 15]);
         snapshot
-            .overlay
+            .overlay_mut()
             .replacements
             .insert(10, entry(10, "C:\\Moved\\CACHEDIR.TAG", None).into());
         snapshot
-            .overlay
+            .overlay_mut()
             .replacements
             .insert(17, entry(17, "C:\\New\\pyvenv.cfg", None).into());
         snapshot
-            .overlay
+            .overlay_mut()
             .replacements
             .insert(11, entry(11, "C:\\Old\\updated.txt", Some(95)).into());
         let results = search(&snapshot, &request());

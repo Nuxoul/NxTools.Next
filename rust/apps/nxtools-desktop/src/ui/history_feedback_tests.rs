@@ -50,15 +50,11 @@ impl Render for FeedbackRow {
         let management = self.management.clone();
         history_row(
             Theme::zed_dark(),
-            self.item.clone(),
+            Rc::new(self.item.clone()),
             0,
             self.selected,
             246.0,
             ClipboardModifierActions::default(),
-            CategorySourceMenu {
-                options: vec![],
-                unavailable_hint: None,
-            },
             HistoryRowHandlers {
                 action: Rc::new(move |action, _, _, _| actions.borrow_mut().push(action)),
                 management: Rc::new(move |action, _, _, _| management.borrow_mut().push(action)),
@@ -70,13 +66,19 @@ impl Render for FeedbackRow {
                 search_snippet: None,
                 text_card_max_height: nxtools_core::default_clipboard_text_card_max_height(),
                 open_targets: None,
-                extension_actions: Vec::new(),
+                menu_context: Rc::new(|_| HistoryMenuContext {
+                    category_menu: CategorySourceMenu {
+                        options: vec![],
+                        unavailable_hint: None,
+                    },
+                    tags: Vec::new(),
+                    extension_actions: Vec::new(),
+                }),
                 extension_feedback: None,
                 ocr_available: false,
                 paste_queue_position: None,
                 multi_select_active: false,
                 multi_select_position: None,
-                all_tags: Vec::new(),
                 item_tags: Vec::new(),
                 item_note: None,
                 has_edited_overlay: false,

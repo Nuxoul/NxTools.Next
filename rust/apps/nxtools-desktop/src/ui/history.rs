@@ -69,6 +69,8 @@ pub type HistoryManagementHandler =
 pub type HistoryOpenHandler = Rc<dyn Fn(ClipboardOpenTarget, &ClickEvent, &mut Window, &mut App)>;
 pub type HistoryPreviewHandler =
     Rc<dyn Fn(bool, ClipboardItem, Bounds<Pixels>, Point<Pixels>, f32, &mut App)>;
+/// Called when the row's context menu opens, never while the row renders.
+pub type HistoryMenuContextHandler = Rc<dyn Fn(&App) -> HistoryMenuContext>;
 
 pub type RowHoverCallback = Rc<dyn Fn(bool, &mut App)>;
 pub type RowDragCallback = Rc<dyn Fn(super::reorder::ClipboardItemDrag, &mut App)>;
@@ -119,14 +121,13 @@ pub struct HistoryRowHandlers {
     pub search_snippet: Option<nxtools_clipboard::SearchSnippet>,
     pub text_card_max_height: u32,
     pub open_targets: Option<Vec<ClipboardOpenTarget>>,
-    pub(crate) extension_actions: Vec<crate::extensions::manual_actions::ManualAction>,
+    pub menu_context: HistoryMenuContextHandler,
     pub(crate) extension_feedback:
         Option<gpui_kit::Entity<super::extension_feedback::InlineExtensionFeedback>>,
     pub ocr_available: bool,
     pub paste_queue_position: Option<usize>,
     pub multi_select_active: bool,
     pub multi_select_position: Option<usize>,
-    pub all_tags: Vec<nxtools_clipboard::ClipboardTag>,
     pub item_tags: Vec<nxtools_clipboard::ClipboardTag>,
     pub item_note: Option<String>,
     pub has_edited_overlay: bool,
@@ -179,15 +180,26 @@ pub struct CategorySourceMenu {
     pub unavailable_hint: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagMenuOption {
+    pub tag_id: String,
+    pub name: String,
+    pub assigned: bool,
+}
+
+pub struct HistoryMenuContext {
+    pub category_menu: CategorySourceMenu,
+    pub tags: Vec<TagMenuOption>,
+    pub(crate) extension_actions: Vec<crate::extensions::manual_actions::ManualAction>,
+}
+
 pub fn history_row(
     theme: Theme,
-    entry: ClipboardItem,
+    entry: Rc<ClipboardItem>,
     index: usize,
     selected: bool,
     available_image_width: f32,
     modifier_actions: ClipboardModifierActions,
-    category_menu: CategorySourceMenu,
     handlers: HistoryRowHandlers,
 ) -> impl IntoElement {
     HistoryRow {
@@ -197,7 +209,6 @@ pub fn history_row(
         selected,
         available_image_width,
         modifier_actions,
-        category_menu,
         handlers,
     }
 }
@@ -205,12 +216,11 @@ pub fn history_row(
 #[derive(gpui_kit::IntoElement)]
 struct HistoryRow {
     theme: Theme,
-    entry: ClipboardItem,
+    entry: Rc<ClipboardItem>,
     index: usize,
     selected: bool,
     available_image_width: f32,
     modifier_actions: ClipboardModifierActions,
-    category_menu: CategorySourceMenu,
     handlers: HistoryRowHandlers,
 }
 
@@ -230,7 +240,6 @@ impl RenderOnce for HistoryRow {
             self.selected,
             self.available_image_width,
             self.modifier_actions,
-            self.category_menu,
             self.handlers,
             actions_focused,
             focus,
@@ -243,12 +252,11 @@ impl RenderOnce for HistoryRow {
 #[allow(clippy::too_many_arguments)]
 fn render_history_row(
     theme: Theme,
-    entry: ClipboardItem,
+    entry: Rc<ClipboardItem>,
     index: usize,
     selected: bool,
     available_image_width: f32,
     modifier_actions: ClipboardModifierActions,
-    category_menu: CategorySourceMenu,
     handlers: HistoryRowHandlers,
     actions_focused: bool,
     focus: gpui_kit::FocusHandle,
@@ -268,13 +276,12 @@ fn render_history_row(
         search_snippet,
         text_card_max_height,
         open_targets,
-        extension_actions,
+        menu_context,
         extension_feedback,
         ocr_available,
         paste_queue_position,
         multi_select_active,
         multi_select_position,
-        all_tags,
         item_tags,
         item_note,
         has_edited_overlay,
@@ -357,11 +364,7 @@ fn render_history_row(
     let slot_height = card_height + ROW_GAP;
     let can_edit = entry.kind == ClipboardKind::Text;
     let is_image = entry.kind == ClipboardKind::Image;
-    let plain_paste_label = if is_image {
-        "粘贴图片路径"
-    } else {
-        "纯文本粘贴"
-    };
+    let plain_paste_label = plain_paste_label(entry.kind);
     let can_ocr = is_image && ocr_available;
     let is_pinned = entry.is_pinned;
     let is_favorite = entry.is_favorite;
@@ -388,322 +391,31 @@ fn render_history_row(
     };
     let click_action = Rc::clone(&on_action);
     let move_preview = Rc::clone(&on_preview);
-    let move_preview_entry = entry.clone();
-    let original_action = Rc::clone(&on_action);
-    let copy_action = Rc::clone(&on_action);
-    let plain_action = Rc::clone(&on_action);
+    let move_preview_entry = Rc::clone(&entry);
     let hover_plain_action = Rc::clone(&on_action);
-    let without_breaks_action = Rc::clone(&on_action);
     let edit_action = Rc::clone(&on_management);
     let sticky_hover_action = Rc::clone(&on_management);
     let ocr_action = Rc::clone(&on_management);
     let pin_action = Rc::clone(&on_management);
     let favorite_action = Rc::clone(&on_management);
     let delete_action = Rc::clone(&on_management);
-    let menu_smart_paste = Rc::clone(&on_management);
-    let menu_edit_action = Rc::clone(&on_management);
-    let menu_ocr_action = Rc::clone(&on_management);
-    let menu_pin_action = Rc::clone(&on_management);
-    let menu_favorite_action = Rc::clone(&on_management);
-    let menu_queue_action = Rc::clone(&on_management);
-    let menu_multi_select_action = Rc::clone(&on_management);
     let click_multi_select_action = Rc::clone(&on_management);
-    let menu_note_action = Rc::clone(&on_management);
-    let menu_tag_action = Rc::clone(&on_management);
-    let menu_sticky_action = Rc::clone(&on_management);
-    let menu_word_split_action = Rc::clone(&on_management);
-    let menu_save_image_action = Rc::clone(&on_management);
-    let menu_save_gallery_action = Rc::clone(&on_management);
-    let menu_delete_action = Rc::clone(&on_management);
-    let menu_category_action = Rc::clone(&on_management);
-    let quick_actions = if entry.kind == ClipboardKind::Text {
-        nxtools_clipboard::detect_text_quick_action_menu_items(&entry.text, text_character_count)
-    } else {
-        Vec::new()
-    };
     let queued_position = paste_queue_position;
-    let without_breaks_disabled = entry.kind != ClipboardKind::Text;
     let group_name = format!("history-row-actions-{}", entry.id);
-    let category_items = if let Some(hint) = category_menu.unavailable_hint {
-        vec![MenuItem::new("clipboard-menu-category-unavailable", hint).disabled(true)]
-    } else {
-        category_menu
-            .options
-            .into_iter()
-            .map(|option| {
-                let management = Rc::clone(&menu_category_action);
-                MenuItem::new(
-                    format!("clipboard-menu-category-{}", option.category_id),
-                    option.name,
-                )
-                .checked(option.included)
-                .on_click(move |event, window, cx| {
-                    management(
-                        ClipboardItemAction::ToggleCategorySource {
-                            category_id: option.category_id.clone(),
-                            remove: option.included,
-                        },
-                        event,
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .collect()
+    let row_menu = HistoryRowMenu {
+        entry: Rc::clone(&entry),
+        on_action,
+        on_management,
+        context: menu_context,
+        text_character_count,
+        ocr_available,
+        queued_position,
+        multi_selected: multi_select_position.is_some(),
+        has_note: item_note.as_deref().is_some_and(|n| !n.is_empty()),
+        has_edited_overlay,
     };
-    let mut extra_tools_items: Vec<MenuItem> = vec![
-        MenuItem::new("clipboard-menu-sticky", "贴到屏幕（桌面便签）")
-            .icon(gpui_kit::assets::IconName::StickyNote)
-            .on_click(move |event, window, cx| {
-                menu_sticky_action(ClipboardItemAction::PinToScreen, event, window, cx)
-            }),
-    ];
-    if entry.kind == ClipboardKind::Text {
-        extra_tools_items.push(
-            MenuItem::new("clipboard-menu-word-split", "拆词复制…")
-                .icon(gpui_kit::assets::IconName::Scissors)
-                .on_click(move |event, window, cx| {
-                    menu_word_split_action(ClipboardItemAction::WordSplit, event, window, cx)
-                }),
-        );
-        if has_edited_overlay {
-            let restore_action = Rc::clone(&on_management);
-            extra_tools_items.push(
-                MenuItem::new("clipboard-menu-restore-original", "恢复原文与原格式")
-                    .icon(MaterialIcon::History)
-                    .on_click(move |event, window, cx| {
-                        restore_action(ClipboardItemAction::RestoreOriginalText, event, window, cx)
-                    }),
-            );
-        }
-    }
-    extra_tools_items.push(
-        MenuItem::new(
-            "clipboard-menu-multi-select",
-            if multi_select_position.is_some() {
-                "取消多选此条目"
-            } else {
-                "多选此条目"
-            },
-        )
-        .icon(MaterialIcon::Check)
-        .on_click(move |event, window, cx| {
-            menu_multi_select_action(ClipboardItemAction::ToggleMultiSelect, event, window, cx)
-        }),
-    );
-    extra_tools_items.push(
-        MenuItem::new(
-            "clipboard-menu-note",
-            if item_note.as_deref().is_some_and(|n| !n.is_empty()) {
-                "编辑备注…"
-            } else {
-                "添加备注…"
-            },
-        )
-        .icon(MaterialIcon::Edit)
-        .on_click(move |event, window, cx| {
-            menu_note_action(ClipboardItemAction::EditNote, event, window, cx)
-        }),
-    );
-    extra_tools_items.push(MenuItem::separator());
-    for tag in &all_tags {
-        let management = Rc::clone(&menu_tag_action);
-        let tag_id = tag.id.clone();
-        let assigned = item_tags.iter().any(|t| t.id == tag.id);
-        extra_tools_items.push(
-            MenuItem::new(format!("clipboard-menu-tag-{}", tag.id), tag.name.clone())
-                .checked(assigned)
-                .on_click(move |event, window, cx| {
-                    management(
-                        ClipboardItemAction::ToggleTag {
-                            tag_id: tag_id.clone(),
-                        },
-                        event,
-                        window,
-                        cx,
-                    )
-                }),
-        );
-    }
-    let manage_tags_action = Rc::clone(&menu_tag_action);
-    extra_tools_items.push(
-        MenuItem::new("clipboard-menu-tag-manage", "新建 / 管理标签…")
-            .icon(MaterialIcon::Add)
-            .on_click(move |event, window, cx| {
-                manage_tags_action(ClipboardItemAction::OpenTagManager, event, window, cx)
-            }),
-    );
-
-    let mut menu_items = vec![
-        MenuItem::new("clipboard-menu-paste", "粘贴")
-            .icon(MaterialIcon::ContentPaste)
-            .on_click(move |event, window, cx| {
-                original_action(ClipboardAction::OriginalPaste, event, window, cx)
-            }),
-        MenuItem::new("clipboard-menu-copy", "复制")
-            .icon(MaterialIcon::ContentCopy)
-            .on_click(move |event, window, cx| {
-                copy_action(ClipboardAction::CopyOnly, event, window, cx)
-            }),
-        MenuItem::new("clipboard-menu-plain-paste", plain_paste_label)
-            .icon(gpui_kit::assets::IconName::ClipboardType)
-            .on_click(move |event, window, cx| {
-                plain_action(ClipboardAction::PlainText, event, window, cx)
-            }),
-        MenuItem::new("clipboard-menu-smart-paste", "智能粘贴…")
-            .icon(gpui_kit::assets::IconName::Sparkles)
-            .on_click(move |event, window, cx| {
-                menu_smart_paste(ClipboardItemAction::SmartPaste, event, window, cx)
-            }),
-        MenuItem::new("clipboard-menu-without-breaks", "去除换行")
-            .icon(MaterialIcon::Cancel)
-            .disabled(without_breaks_disabled)
-            .on_click(move |event, window, cx| {
-                without_breaks_action(ClipboardAction::WithoutLineBreaks, event, window, cx)
-            }),
-        MenuItem::separator(),
-        MenuItem::new("clipboard-menu-edit", "编辑")
-            .icon(MaterialIcon::Edit)
-            .disabled(!can_edit)
-            .on_click(move |event, window, cx| {
-                menu_edit_action(ClipboardItemAction::Edit, event, window, cx)
-            }),
-        MenuItem::new(
-            "clipboard-menu-pin",
-            if is_pinned { "取消置顶" } else { "置顶" },
-        )
-        .icon(gpui_kit::assets::IconName::Pin)
-        .on_click(move |event, window, cx| {
-            menu_pin_action(ClipboardItemAction::TogglePinned, event, window, cx)
-        }),
-        MenuItem::new(
-            "clipboard-menu-favorite",
-            if is_favorite {
-                "取消收藏"
-            } else {
-                "收藏"
-            },
-        )
-        .icon(MaterialIcon::Star)
-        .on_click(move |event, window, cx| {
-            menu_favorite_action(ClipboardItemAction::ToggleFavorite, event, window, cx)
-        }),
-        MenuItem::new(
-            "clipboard-menu-paste-queue",
-            if let Some(pos) = queued_position {
-                format!("移出粘贴队列 (#{pos})")
-            } else {
-                "加入粘贴队列".into()
-            },
-        )
-        .icon(gpui_kit::assets::IconName::ClipboardList)
-        .on_click(move |event, window, cx| {
-            menu_queue_action(ClipboardItemAction::TogglePasteQueue, event, window, cx)
-        }),
-        MenuItem::new("clipboard-menu-delete", "删除")
-            .icon(MaterialIcon::Delete)
-            .tone(MenuTone::Danger)
-            .on_click(move |event, window, cx| {
-                menu_delete_action(ClipboardItemAction::Delete, event, window, cx)
-            }),
-        MenuItem::separator(),
-        MenuItem::new("clipboard-menu-categories", "来源分类").submenu(category_items),
-        MenuItem::new("clipboard-menu-tags-sticky", "标签与便签")
-            .icon(gpui_kit::assets::IconName::Tag)
-            .submenu(extra_tools_items),
-    ];
-    if entry.kind == ClipboardKind::Image && ocr_available {
-        menu_items.insert(
-            3,
-            MenuItem::new("clipboard-menu-ocr", "识别文字")
-                .icon(gpui_kit::assets::IconName::ScanText)
-                .on_click(move |event, window, cx| {
-                    menu_ocr_action(ClipboardItemAction::RecognizeText, event, window, cx)
-                }),
-        );
-    }
-    if entry.kind == ClipboardKind::Image {
-        let save_idx = if ocr_available { 4 } else { 3 };
-        menu_items.insert(
-            save_idx,
-            MenuItem::new("clipboard-menu-save-image", "图片另存为…")
-                .icon(MaterialIcon::Folder)
-                .on_click(move |event, window, cx| {
-                    menu_save_image_action(ClipboardItemAction::SaveImageAs, event, window, cx)
-                }),
-        );
-        menu_items.insert(
-            save_idx + 1,
-            MenuItem::new("clipboard-menu-save-gallery", "保存到图库")
-                .icon(MaterialIcon::Image)
-                .on_click(move |event, window, cx| {
-                    menu_save_gallery_action(ClipboardItemAction::SaveToGallery, event, window, cx)
-                }),
-        );
-    }
-    if !quick_actions.is_empty() {
-        let quick_children = quick_actions
-            .iter()
-            .map(|detected| {
-                let management = Rc::clone(&on_management);
-                let quick_action = detected.action;
-                let label = match detected.preview.as_deref() {
-                    Some(preview) if !preview.is_empty() => {
-                        format!("{}  ·  {preview}", detected.label)
-                    }
-                    _ => detected.label.to_owned(),
-                };
-                MenuItem::new(format!("clipboard-menu-quick-{}", quick_action.id()), label)
-                    .on_click(move |event, window, cx| {
-                        management(
-                            ClipboardItemAction::QuickAction(quick_action),
-                            event,
-                            window,
-                            cx,
-                        )
-                    })
-            })
-            .collect::<Vec<_>>();
-        menu_items.push(
-            MenuItem::new("clipboard-menu-quick-actions", "快捷转换")
-                .icon(MaterialIcon::DataObject)
-                .submenu(quick_children),
-        );
-    }
-    if crate::extensions::manual_actions::clipboard_context(&entry).is_some() {
-        let children = extension_actions
-            .into_iter()
-            .map(|action| {
-                let management = on_management.clone();
-                MenuItem::new(
-                    format!(
-                        "clipboard-extension-{}-{}",
-                        action.package_id, action.handler_id
-                    ),
-                    action.title.clone(),
-                )
-                .on_click(move |event, window, cx| {
-                    management(
-                        ClipboardItemAction::RunExtension {
-                            action: action.clone(),
-                        },
-                        event,
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        if !children.is_empty() {
-            menu_items.push(
-                MenuItem::new("clipboard-menu-extension", "扩展处理")
-                    .icon(MaterialIcon::ManageSearch)
-                    .submenu(children),
-            );
-        }
-    }
     let menu_trigger_id = format!("clipboard-history-menu-{}", entry.id);
-    let preview_entry = entry.clone();
+    let preview_entry = Rc::clone(&entry);
 
     let drag_payload = super::reorder::ClipboardItemDrag {
         item_id,
@@ -845,7 +557,7 @@ fn render_history_row(
                 div().w_full().min_w_0().child(project_menu::context_menu(
                     menu_trigger_id,
                     ListItem::new(("history-row", item_id as u64))
-                        .debug_selector(move || format!("clipboard-item-{}", entry.id))
+                        .debug_selector(move || format!("clipboard-item-{item_id}"))
                         .accessibility_label(format!("剪贴板记录 {}", entry.id))
                         .selected(selected)
                         .aria_selected(selected)
@@ -899,7 +611,7 @@ fn render_history_row(
                                 let panel_bounds = window.bounds();
                                 move_preview(
                                     true,
-                                    move_preview_entry.clone(),
+                                    ClipboardItem::clone(&move_preview_entry),
                                     panel_bounds,
                                     panel_bounds.origin + event.position,
                                     window.scale_factor(),
@@ -923,7 +635,7 @@ fn render_history_row(
                             let mouse = window.mouse_position();
                             on_preview(
                                 *hovered,
-                                preview_entry.clone(),
+                                ClipboardItem::clone(&preview_entry),
                                 panel_bounds,
                                 point(
                                     panel_bounds.origin.x + mouse.x,
@@ -1448,7 +1160,7 @@ fn render_history_row(
                                 }),
                         )
                         .into_any_element(),
-                    menu_items,
+                    move |cx| history_row_menu_items(&row_menu, cx),
                 )),
             )
             .when(focused, |action| {
@@ -1461,6 +1173,354 @@ fn render_history_row(
                 )
             }),
         )
+}
+
+fn plain_paste_label(kind: ClipboardKind) -> &'static str {
+    if kind == ClipboardKind::Image {
+        "粘贴图片路径"
+    } else {
+        "纯文本粘贴"
+    }
+}
+
+/// What the context menu is built from. Every visible row captures one per frame, so it holds only
+/// shared handles and flags; content probing and item construction wait until the menu opens.
+struct HistoryRowMenu {
+    entry: Rc<ClipboardItem>,
+    on_action: HistoryActionHandler,
+    on_management: HistoryManagementHandler,
+    context: HistoryMenuContextHandler,
+    text_character_count: Option<usize>,
+    ocr_available: bool,
+    queued_position: Option<usize>,
+    multi_selected: bool,
+    has_note: bool,
+    has_edited_overlay: bool,
+}
+
+fn history_row_menu_items(menu: &HistoryRowMenu, cx: &App) -> Vec<MenuItem> {
+    let HistoryRowMenu {
+        entry,
+        on_action,
+        on_management,
+        context,
+        text_character_count,
+        ocr_available,
+        queued_position,
+        multi_selected,
+        has_note,
+        has_edited_overlay,
+    } = menu;
+    let HistoryMenuContext {
+        category_menu,
+        tags,
+        extension_actions,
+    } = context(cx);
+    let original_action = Rc::clone(on_action);
+    let copy_action = Rc::clone(on_action);
+    let plain_action = Rc::clone(on_action);
+    let without_breaks_action = Rc::clone(on_action);
+    let menu_smart_paste = Rc::clone(on_management);
+    let menu_edit_action = Rc::clone(on_management);
+    let menu_ocr_action = Rc::clone(on_management);
+    let menu_pin_action = Rc::clone(on_management);
+    let menu_favorite_action = Rc::clone(on_management);
+    let menu_queue_action = Rc::clone(on_management);
+    let menu_multi_select_action = Rc::clone(on_management);
+    let menu_note_action = Rc::clone(on_management);
+    let menu_tag_action = Rc::clone(on_management);
+    let menu_sticky_action = Rc::clone(on_management);
+    let menu_word_split_action = Rc::clone(on_management);
+    let menu_save_image_action = Rc::clone(on_management);
+    let menu_save_gallery_action = Rc::clone(on_management);
+    let menu_delete_action = Rc::clone(on_management);
+    let menu_category_action = Rc::clone(on_management);
+    let quick_actions = if entry.kind == ClipboardKind::Text {
+        nxtools_clipboard::detect_text_quick_action_menu_items(&entry.text, *text_character_count)
+    } else {
+        Vec::new()
+    };
+    let can_edit = entry.kind == ClipboardKind::Text;
+    let without_breaks_disabled = entry.kind != ClipboardKind::Text;
+    let is_pinned = entry.is_pinned;
+    let is_favorite = entry.is_favorite;
+    let category_items = if let Some(hint) = category_menu.unavailable_hint {
+        vec![MenuItem::new("clipboard-menu-category-unavailable", hint).disabled(true)]
+    } else {
+        category_menu
+            .options
+            .into_iter()
+            .map(|option| {
+                let management = Rc::clone(&menu_category_action);
+                MenuItem::new(
+                    format!("clipboard-menu-category-{}", option.category_id),
+                    option.name,
+                )
+                .checked(option.included)
+                .on_click(move |event, window, cx| {
+                    management(
+                        ClipboardItemAction::ToggleCategorySource {
+                            category_id: option.category_id.clone(),
+                            remove: option.included,
+                        },
+                        event,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .collect()
+    };
+    let mut extra_tools_items: Vec<MenuItem> = vec![
+        MenuItem::new("clipboard-menu-sticky", "贴到屏幕（桌面便签）")
+            .icon(gpui_kit::assets::IconName::StickyNote)
+            .on_click(move |event, window, cx| {
+                menu_sticky_action(ClipboardItemAction::PinToScreen, event, window, cx)
+            }),
+    ];
+    if entry.kind == ClipboardKind::Text {
+        extra_tools_items.push(
+            MenuItem::new("clipboard-menu-word-split", "拆词复制…")
+                .icon(gpui_kit::assets::IconName::Scissors)
+                .on_click(move |event, window, cx| {
+                    menu_word_split_action(ClipboardItemAction::WordSplit, event, window, cx)
+                }),
+        );
+        if *has_edited_overlay {
+            let restore_action = Rc::clone(on_management);
+            extra_tools_items.push(
+                MenuItem::new("clipboard-menu-restore-original", "恢复原文与原格式")
+                    .icon(MaterialIcon::History)
+                    .on_click(move |event, window, cx| {
+                        restore_action(ClipboardItemAction::RestoreOriginalText, event, window, cx)
+                    }),
+            );
+        }
+    }
+    extra_tools_items.push(
+        MenuItem::new(
+            "clipboard-menu-multi-select",
+            if *multi_selected {
+                "取消多选此条目"
+            } else {
+                "多选此条目"
+            },
+        )
+        .icon(MaterialIcon::Check)
+        .on_click(move |event, window, cx| {
+            menu_multi_select_action(ClipboardItemAction::ToggleMultiSelect, event, window, cx)
+        }),
+    );
+    extra_tools_items.push(
+        MenuItem::new(
+            "clipboard-menu-note",
+            if *has_note {
+                "编辑备注…"
+            } else {
+                "添加备注…"
+            },
+        )
+        .icon(MaterialIcon::Edit)
+        .on_click(move |event, window, cx| {
+            menu_note_action(ClipboardItemAction::EditNote, event, window, cx)
+        }),
+    );
+    extra_tools_items.push(MenuItem::separator());
+    for tag in tags {
+        let management = Rc::clone(&menu_tag_action);
+        extra_tools_items.push(
+            MenuItem::new(format!("clipboard-menu-tag-{}", tag.tag_id), tag.name)
+                .checked(tag.assigned)
+                .on_click(move |event, window, cx| {
+                    management(
+                        ClipboardItemAction::ToggleTag {
+                            tag_id: tag.tag_id.clone(),
+                        },
+                        event,
+                        window,
+                        cx,
+                    )
+                }),
+        );
+    }
+    let manage_tags_action = Rc::clone(&menu_tag_action);
+    extra_tools_items.push(
+        MenuItem::new("clipboard-menu-tag-manage", "新建 / 管理标签…")
+            .icon(MaterialIcon::Add)
+            .on_click(move |event, window, cx| {
+                manage_tags_action(ClipboardItemAction::OpenTagManager, event, window, cx)
+            }),
+    );
+
+    let mut menu_items = vec![
+        MenuItem::new("clipboard-menu-paste", "粘贴")
+            .icon(MaterialIcon::ContentPaste)
+            .on_click(move |event, window, cx| {
+                original_action(ClipboardAction::OriginalPaste, event, window, cx)
+            }),
+        MenuItem::new("clipboard-menu-copy", "复制")
+            .icon(MaterialIcon::ContentCopy)
+            .on_click(move |event, window, cx| {
+                copy_action(ClipboardAction::CopyOnly, event, window, cx)
+            }),
+        MenuItem::new("clipboard-menu-plain-paste", plain_paste_label(entry.kind))
+            .icon(gpui_kit::assets::IconName::ClipboardType)
+            .on_click(move |event, window, cx| {
+                plain_action(ClipboardAction::PlainText, event, window, cx)
+            }),
+        MenuItem::new("clipboard-menu-smart-paste", "智能粘贴…")
+            .icon(gpui_kit::assets::IconName::Sparkles)
+            .on_click(move |event, window, cx| {
+                menu_smart_paste(ClipboardItemAction::SmartPaste, event, window, cx)
+            }),
+        MenuItem::new("clipboard-menu-without-breaks", "去除换行")
+            .icon(MaterialIcon::Cancel)
+            .disabled(without_breaks_disabled)
+            .on_click(move |event, window, cx| {
+                without_breaks_action(ClipboardAction::WithoutLineBreaks, event, window, cx)
+            }),
+        MenuItem::separator(),
+        MenuItem::new("clipboard-menu-edit", "编辑")
+            .icon(MaterialIcon::Edit)
+            .disabled(!can_edit)
+            .on_click(move |event, window, cx| {
+                menu_edit_action(ClipboardItemAction::Edit, event, window, cx)
+            }),
+        MenuItem::new(
+            "clipboard-menu-pin",
+            if is_pinned { "取消置顶" } else { "置顶" },
+        )
+        .icon(gpui_kit::assets::IconName::Pin)
+        .on_click(move |event, window, cx| {
+            menu_pin_action(ClipboardItemAction::TogglePinned, event, window, cx)
+        }),
+        MenuItem::new(
+            "clipboard-menu-favorite",
+            if is_favorite {
+                "取消收藏"
+            } else {
+                "收藏"
+            },
+        )
+        .icon(MaterialIcon::Star)
+        .on_click(move |event, window, cx| {
+            menu_favorite_action(ClipboardItemAction::ToggleFavorite, event, window, cx)
+        }),
+        MenuItem::new(
+            "clipboard-menu-paste-queue",
+            if let Some(pos) = *queued_position {
+                format!("移出粘贴队列 (#{pos})")
+            } else {
+                "加入粘贴队列".into()
+            },
+        )
+        .icon(gpui_kit::assets::IconName::ClipboardList)
+        .on_click(move |event, window, cx| {
+            menu_queue_action(ClipboardItemAction::TogglePasteQueue, event, window, cx)
+        }),
+        MenuItem::new("clipboard-menu-delete", "删除")
+            .icon(MaterialIcon::Delete)
+            .tone(MenuTone::Danger)
+            .on_click(move |event, window, cx| {
+                menu_delete_action(ClipboardItemAction::Delete, event, window, cx)
+            }),
+        MenuItem::separator(),
+        MenuItem::new("clipboard-menu-categories", "来源分类").submenu(category_items),
+        MenuItem::new("clipboard-menu-tags-sticky", "标签与便签")
+            .icon(gpui_kit::assets::IconName::Tag)
+            .submenu(extra_tools_items),
+    ];
+    if entry.kind == ClipboardKind::Image && *ocr_available {
+        menu_items.insert(
+            3,
+            MenuItem::new("clipboard-menu-ocr", "识别文字")
+                .icon(gpui_kit::assets::IconName::ScanText)
+                .on_click(move |event, window, cx| {
+                    menu_ocr_action(ClipboardItemAction::RecognizeText, event, window, cx)
+                }),
+        );
+    }
+    if entry.kind == ClipboardKind::Image {
+        let save_idx = if *ocr_available { 4 } else { 3 };
+        menu_items.insert(
+            save_idx,
+            MenuItem::new("clipboard-menu-save-image", "图片另存为…")
+                .icon(MaterialIcon::Folder)
+                .on_click(move |event, window, cx| {
+                    menu_save_image_action(ClipboardItemAction::SaveImageAs, event, window, cx)
+                }),
+        );
+        menu_items.insert(
+            save_idx + 1,
+            MenuItem::new("clipboard-menu-save-gallery", "保存到图库")
+                .icon(MaterialIcon::Image)
+                .on_click(move |event, window, cx| {
+                    menu_save_gallery_action(ClipboardItemAction::SaveToGallery, event, window, cx)
+                }),
+        );
+    }
+    if !quick_actions.is_empty() {
+        let quick_children = quick_actions
+            .iter()
+            .map(|detected| {
+                let management = Rc::clone(on_management);
+                let quick_action = detected.action;
+                let label = match detected.preview.as_deref() {
+                    Some(preview) if !preview.is_empty() => {
+                        format!("{}  ·  {preview}", detected.label)
+                    }
+                    _ => detected.label.to_owned(),
+                };
+                MenuItem::new(format!("clipboard-menu-quick-{}", quick_action.id()), label)
+                    .on_click(move |event, window, cx| {
+                        management(
+                            ClipboardItemAction::QuickAction(quick_action),
+                            event,
+                            window,
+                            cx,
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        menu_items.push(
+            MenuItem::new("clipboard-menu-quick-actions", "快捷转换")
+                .icon(MaterialIcon::DataObject)
+                .submenu(quick_children),
+        );
+    }
+    if crate::extensions::manual_actions::clipboard_context(entry).is_some() {
+        let children = extension_actions
+            .into_iter()
+            .map(|action| {
+                let management = Rc::clone(on_management);
+                MenuItem::new(
+                    format!(
+                        "clipboard-extension-{}-{}",
+                        action.package_id, action.handler_id
+                    ),
+                    action.title.clone(),
+                )
+                .on_click(move |event, window, cx| {
+                    management(
+                        ClipboardItemAction::RunExtension {
+                            action: action.clone(),
+                        },
+                        event,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        if !children.is_empty() {
+            menu_items.push(
+                MenuItem::new("clipboard-menu-extension", "扩展处理")
+                    .icon(MaterialIcon::ManageSearch)
+                    .submenu(children),
+            );
+        }
+    }
+    menu_items
 }
 
 fn open_targets_button(

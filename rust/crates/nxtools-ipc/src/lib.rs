@@ -64,6 +64,8 @@ struct ActiveConnection {
     archive_multi_folder_picker_available: Option<bool>,
     commands: Sender<Envelope>,
     command_wake: Sender<()>,
+    // Never sent on: dropping this record closes the channel and retires the pipe owner.
+    _retirement: Sender<()>,
     archive_reads: Vec<archive_read::ReadReservation>,
     archive_jobs: Vec<archive_job::JobReservation>,
     raw_join: Option<raw_numbered_join::JoinReservation>,
@@ -80,10 +82,15 @@ struct ActiveConnection {
 pub struct PlatformCommandReceiver {
     commands: Receiver<Envelope>,
     wake: Receiver<()>,
+    retirement: Receiver<()>,
     router: Arc<Mutex<CommandRouter>>,
     generation: u64,
 }
 impl PlatformCommandReceiver {
+    /// Resolves once the original connection is no longer the active one.
+    async fn retired(&self) {
+        let _ = self.retirement.recv().await;
+    }
     pub fn try_recv(&self) -> Result<Envelope, async_channel::TryRecvError> {
         let mut router = self
             .router
@@ -237,6 +244,7 @@ impl CommandRouter {
                 | PlatformCommand::InvokeShellAction(_)
                 | PlatformCommand::EnsureIndexerService
                 | PlatformCommand::BeginFileDrag(_)
+                | PlatformCommand::BeginClipboardDrag(_)
                 | PlatformCommand::MoveDesktopTab(_),
             ) => None,
             Message::PlatformCommand(
@@ -523,11 +531,13 @@ impl PlatformServerEndpoint {
                 .wrapping_add(1);
             let (_, commands) = async_channel::bounded(1);
             let (_, wake) = async_channel::bounded(1);
+            let (_, retirement) = async_channel::bounded(1);
             return (
                 generation,
                 PlatformCommandReceiver {
                     commands,
                     wake,
+                    retirement,
                     router: self.router.clone(),
                     generation,
                 },
@@ -540,6 +550,7 @@ impl PlatformServerEndpoint {
             .wrapping_add(1);
         let (sender, receiver) = async_channel::bounded(router.capacity);
         let (command_wake, wake) = async_channel::bounded(1);
+        let (retirement_sender, retirement) = async_channel::bounded(1);
         let replaced = router.active.take().map(|active| {
             let pending_command_ids = router
                 .pending
@@ -558,6 +569,7 @@ impl PlatformServerEndpoint {
             material: window_material::MaterialCommands::default(),
             commands: sender,
             command_wake,
+            _retirement: retirement_sender,
             archive_reads: Vec::new(),
             archive_jobs: Vec::new(),
             raw_join: None,
@@ -570,12 +582,18 @@ impl PlatformServerEndpoint {
         let receiver = PlatformCommandReceiver {
             commands: receiver,
             wake,
+            retirement,
             router: self.router.clone(),
             generation,
         };
         drop(router);
         self.archive.generation.store(generation, Ordering::Release);
         self.connected.store(true, Ordering::Release);
+        if replaced.is_some()
+            && let Some(intents) = &self.archive_intents
+        {
+            intents.native_disconnected();
+        }
         if let Ok(mut contract_receiver) = self.contract_receiver.lock() {
             *contract_receiver = Some(receiver.clone());
         }
@@ -1221,7 +1239,9 @@ async fn handle_connection(
     if hello.client_name == "nxtools-desktop-summon" {
         return handle_summon_connection(reader, &mut writer, endpoint).await;
     }
-    let _primary_connection_guard = tokio::time::timeout(
+    // Takeover and retirement notices share this lock, so a replaced connection can neither
+    // report Disconnected after its successor's Connected nor clear the successor's state.
+    let admission = tokio::time::timeout(
         Duration::from_secs(3),
         endpoint.primary_connection_lock.lock(),
     )
@@ -1257,12 +1277,13 @@ async fn handle_connection(
         let _ = endpoint.disconnect_connection(generation);
         return Err(error);
     }
+    drop(admission);
 
     let mut sweep = tokio::time::interval(PENDING_COMMAND_SWEEP);
     // select may cancel a pending read for sweep/commands. Consumed bytes belong to the
     // ORIGINAL connection, not to the disposable read future.
     let mut pending_frame = Vec::with_capacity(4096);
-    let connection_result: Result<()> = async {
+    let session = async {
         loop {
             tokio::select! {
                 _ = sweep.tick() => {
@@ -1272,7 +1293,7 @@ async fn handle_connection(
                 frame = read_bounded_frame_into(&mut reader, &mut pending_frame) => {
                     let Some(frame) = frame? else {
                         info!(generation, "platform host disconnected");
-                        break Ok(());
+                        break Ok::<(), anyhow::Error>(());
                     };
                     let envelope = Envelope::decode_line(&frame).context("invalid platform frame")?;
                     match &envelope.message {
@@ -1309,9 +1330,19 @@ async fn handle_connection(
                 }
             }
         }
-    }
-    .await;
+    };
+    let connection_result: Result<()> = tokio::select! {
+        // Retirement is polled first: a replaced host gets no further queued commands, and a
+        // blocked write to it is dropped with the session.
+        biased;
+        _ = command_receiver.retired() => {
+            info!(generation, "platform host connection superseded");
+            Ok(())
+        }
+        result = session => result,
+    };
 
+    let _admission = endpoint.primary_connection_lock.lock().await;
     if let Some(pending) = endpoint.disconnect_connection(generation) {
         let disconnect_result = endpoint
             .send_disconnected_terminals(generation, pending)
@@ -1466,8 +1497,9 @@ mod tests {
 
     fn human_shell_commands() -> Vec<(&'static str, PlatformCommand)> {
         use nxtools_protocol::{
-            BeginFileDragCommand, InvokeShellActionCommand, LaunchProcessCommand,
-            OpenShellTargetCommand, ShellOpenAction,
+            BeginClipboardDragCommand, BeginFileDragCommand, ClipboardDragContent,
+            InvokeShellActionCommand, LaunchProcessCommand, OpenShellTargetCommand,
+            ShellOpenAction,
         };
         let shell = |action| {
             PlatformCommand::OpenShellTarget(OpenShellTargetCommand {
@@ -1507,6 +1539,15 @@ mod tests {
                     source_window_handle: 42,
                     paths: Vec::new(),
                     prefer_move: false,
+                }),
+            ),
+            (
+                "clipboard_drag",
+                PlatformCommand::BeginClipboardDrag(BeginClipboardDragCommand {
+                    source_window_handle: 42,
+                    content: ClipboardDragContent::Text {
+                        text: "fixture".into(),
+                    },
                 }),
             ),
             (

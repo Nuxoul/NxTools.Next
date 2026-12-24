@@ -1179,6 +1179,8 @@ internal sealed class PlatformPipeClient(
                 PlatformCommandParser.ParseSetWindowShadow(envelope)),
             "set_window_no_activate" => platformAdapter.SetWindowNoActivate(
                 PlatformCommandParser.ParseSetWindowNoActivate(envelope)),
+            "set_window_opacity" => platformAdapter.SetWindowOpacity(
+                PlatformCommandParser.ParseSetWindowOpacity(envelope)),
             "set_window_bounds" => platformAdapter.SetWindowBounds(
                 PlatformCommandParser.ParseSetWindowBounds(envelope)),
             "set_window_bounds_centered" => platformAdapter.SetWindowBoundsCentered(
@@ -1234,6 +1236,10 @@ internal sealed class PlatformPipeClient(
                 PlatformCommandParser.ParseBeginFileDrag(envelope),
                 envelope.Id,
                 cancellationToken),
+            "begin_clipboard_drag" => await platformAdapter.BeginClipboardDragAsync(
+                PlatformCommandParser.ParseBeginClipboardDrag(envelope),
+                envelope.Id,
+                cancellationToken),
             "open_shell_target" => await platformAdapter.OpenShellTargetAsync(
                 PlatformCommandParser.ParseOpenShellTarget(envelope),
                 diagnosticCorrelationId,
@@ -1246,10 +1252,11 @@ internal sealed class PlatformPipeClient(
                 PlatformCommandParser.ParseMarkdownAssociation(envelope), diagnosticCorrelationId, cancellationToken),
             "play_system_notification_sound" => platformAdapter.PlaySystemNotificationSound(),
             "read_system_proxy" => SystemProxySnapshotReader.Read(diagnosticCorrelationId, log),
-            "resolve_system_proxy_for_url" => SystemProxySnapshotReader.ResolveForUrl(
+            "resolve_system_proxy_for_url" => await SystemProxySnapshotReader.ResolveForUrlAsync(
                 PlatformCommandParser.ParseResolveSystemProxyForUrl(envelope),
                 diagnosticCorrelationId,
-                log),
+                log,
+                cancellationToken),
             "shutdown_system" => platformAdapter.ShutdownSystem(
                 PlatformCommandParser.ParseShutdownSystem(envelope)),
             "suspend_system" => platformAdapter.SuspendSystem(

@@ -65,6 +65,7 @@ const PREVIEW_SCROLL_RESUME_DELAY: Duration = Duration::from_millis(260);
 mod capacity;
 mod capture_pause;
 mod currency_tool;
+mod drag_out;
 pub(crate) mod extension_adapter;
 pub(crate) mod image_library;
 mod link_detection;
@@ -178,7 +179,7 @@ pub struct ClipboardApplication {
         Instant,
     )>,
     last_external_foreground: Option<ForegroundContext>,
-    merge_in_flight: bool,
+    merge_in_flight: Option<multi_select::MergeInFlight>,
     pending_merge_paste: Option<multi_select::PendingMergePaste>,
     sticky_notes: sticky::StickyNoteRegistry,
     pending_quick_action_copy: HashMap<uuid::Uuid, i64>,
@@ -188,6 +189,7 @@ pub struct ClipboardApplication {
     capture_pause: capture_pause::CapturePauseState,
     popup: PopupSession,
     preview: PreviewSession,
+    pending_drag_out: Option<uuid::Uuid>,
     currency: currency_tool::CurrencyState,
     link_detection: link_detection::LinkDetectionState,
     link_panel: crate::tools::link_panel::LinkPanelSession,
@@ -765,6 +767,7 @@ impl ClipboardApplication {
     ) -> Self {
         let ocr = crate::clipboard_ocr::ClipboardOcrState::new(&config_path);
         let ocr_quit_subscription = cx.on_app_quit(|this, cx| {
+            this.flush_sticky_notes();
             let waiters = this.ocr.cancel_and_collect_waiters("app_quit");
             if let Some(flag) = this.ocr.cancel_flag.as_ref() {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -816,7 +819,7 @@ impl ClipboardApplication {
             pending_queue_step: None,
             pending_queue_collect: None,
             last_external_foreground: None,
-            merge_in_flight: false,
+            merge_in_flight: None,
             pending_merge_paste: None,
             sticky_notes: sticky::StickyNoteRegistry::default(),
             pending_quick_action_copy: HashMap::new(),
@@ -826,6 +829,7 @@ impl ClipboardApplication {
             capture_pause: capture_pause::CapturePauseState::default(),
             popup: PopupSession::default(),
             preview: PreviewSession::default(),
+            pending_drag_out: None,
             currency: currency_tool::CurrencyState::default(),
             link_detection: link_detection::LinkDetectionState::default(),
             link_panel: crate::tools::link_panel::LinkPanelSession::default(),
@@ -1002,7 +1006,7 @@ impl ClipboardApplication {
         self.pending_queue_paste = None;
         self.pending_queue_step = None;
         self.pending_queue_collect = None;
-        self.merge_in_flight = false;
+        self.merge_in_flight = None;
         if let Some(pending) = self.pending_merge_paste.take() {
             pending.cleanup_staging();
         }
@@ -3084,18 +3088,30 @@ impl ClipboardApplication {
             action = "show",
             "toggling clipboard preview on from keyboard"
         );
-        self.preview.scroll_suppressed = false;
-        self.preview.scroll_generation = self.preview.scroll_generation.wrapping_add(1);
-        self.preview.pointer_inside = false;
-        self.preview.hovered_item_id = Some(item.id);
-        self.preview.generation = self.preview.generation.wrapping_add(1);
-        let generation = self.preview.generation;
         let candidate = PreviewCandidate {
-            item: item.clone(),
+            item,
             panel_bounds,
             pointer_position: anchor,
             panel_scale_factor,
         };
+        self.request_preview(candidate, correlation_id, Duration::ZERO, cx);
+    }
+
+    /// Shows the full record of `candidate` after `delay`, unless another preview request or a
+    /// dismissal comes first.
+    fn request_preview(
+        &mut self,
+        candidate: PreviewCandidate,
+        correlation_id: uuid::Uuid,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview.scroll_suppressed = false;
+        self.preview.scroll_generation = self.preview.scroll_generation.wrapping_add(1);
+        self.preview.pointer_inside = false;
+        self.preview.hovered_item_id = Some(candidate.item.id);
+        self.preview.generation = self.preview.generation.wrapping_add(1);
+        let generation = self.preview.generation;
         self.preview.candidate = Some(candidate.clone());
         self.preview.timing = Some(PreviewTiming {
             correlation_id,
@@ -3105,6 +3121,15 @@ impl ClipboardApplication {
         });
         let worker = self.history_worker.clone();
         cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+                let current = this
+                    .update(cx, |this, _| this.preview.generation == generation)
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
             let Ok(hydrated) = worker.active_item_async(candidate.item.id).await else {
                 return;
             };
@@ -3434,11 +3459,20 @@ impl ClipboardApplication {
             pointer_position,
             panel_scale_factor,
         } = candidate;
-        let placement = crate::ui::monitor_placement::owner_monitor_placement(
-            self.popup_monitor,
-            self.popup.lifecycle.current().map(|popup| popup.window),
-            cx,
-        );
+        let placement = if self.quick_paste.preview_item_id == Some(item.id) {
+            crate::ui::monitor_placement::cursor_monitor_placement(
+                self.quick_paste.cursor_monitor,
+                0,
+                self.quick_paste.cursor_dpi,
+                cx,
+            )
+        } else {
+            crate::ui::monitor_placement::owner_monitor_placement(
+                self.popup_monitor,
+                self.popup.lifecycle.current().map(|popup| popup.window),
+                cx,
+            )
+        };
         let screen = placement.work_area;
         let adjacent_width = ((screen.right() - panel_bounds.right()).as_f32() - 10.0)
             .max((panel_bounds.left() - screen.left()).as_f32() - 10.0)
@@ -3825,7 +3859,7 @@ impl ClipboardApplication {
                 self.pending_queue_paste = None;
                 self.pending_queue_step = None;
                 self.pending_queue_collect = None;
-                self.merge_in_flight = false;
+                self.merge_in_flight = None;
                 if let Some(pending) = self.pending_merge_paste.take() {
                     pending.cleanup_staging();
                 }
@@ -3901,7 +3935,7 @@ impl ClipboardApplication {
                 self.pending_queue_paste = None;
                 self.pending_queue_step = None;
                 self.pending_queue_collect = None;
-                self.merge_in_flight = false;
+                self.merge_in_flight = None;
                 if let Some(pending) = self.pending_merge_paste.take() {
                     pending.cleanup_staging();
                 }
@@ -4196,7 +4230,9 @@ impl ClipboardApplication {
                     cx.notify();
                     return;
                 }
-                if self.finish_preview_material(correlation_id, &result, cx) {
+                if self.finish_clipboard_drag(correlation_id, &result, cx)
+                    || self.finish_preview_material(correlation_id, &result, cx)
+                {
                     return;
                 }
                 if self.handle_preview_stage_result(

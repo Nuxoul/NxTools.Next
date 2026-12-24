@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::{ClipboardHistory, ClipboardHistoryError};
@@ -119,6 +119,117 @@ fn normalize_note(note: &str) -> String {
     note.trim().chars().take(MAX_NOTE_CHARS).collect()
 }
 
+// Connection-level writes, shared by the history methods and the archive import, which runs them
+// inside its own savepoints.
+fn insert_tag(
+    connection: &Connection,
+    name: &str,
+    color: &str,
+    now_unix_ms: i64,
+) -> Result<ClipboardTag, ClipboardHistoryError> {
+    let name = normalize_tag_name(name)?;
+    let color = normalize_tag_color(color);
+    let duplicate: Option<String> = connection
+        .query_row(
+            "SELECT id FROM clipboard_tags WHERE name = ?1 COLLATE NOCASE",
+            params![&name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if duplicate.is_some() {
+        return Err(ClipboardHistoryError::CategoryNameInUse(name));
+    }
+    let next_order: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM clipboard_tags",
+        [],
+        |row| row.get(0),
+    )?;
+    let id = format!("tag-{}", Uuid::new_v4());
+    connection.execute(
+        "INSERT INTO clipboard_tags (id, name, color, sort_order, created_at_unix_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![&id, &name, &color, next_order, now_unix_ms],
+    )?;
+    Ok(ClipboardTag {
+        id,
+        name,
+        color,
+        sort_order: next_order,
+        item_count: 0,
+    })
+}
+
+pub(super) fn ensure_tag(
+    connection: &Connection,
+    name: &str,
+    color: &str,
+    now_unix_ms: i64,
+) -> Result<ClipboardTag, ClipboardHistoryError> {
+    let normalized = normalize_tag_name(name)?;
+    if let Some(existing) = connection
+        .query_row(
+            "SELECT id, name, color, sort_order FROM clipboard_tags WHERE name = ?1 COLLATE NOCASE",
+            params![&normalized],
+            |row| {
+                Ok(ClipboardTag {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    sort_order: row.get(3)?,
+                    item_count: 0,
+                })
+            },
+        )
+        .optional()?
+    {
+        return Ok(existing);
+    }
+    insert_tag(connection, &normalized, color, now_unix_ms)
+}
+
+pub(super) fn add_item_tag(
+    connection: &Connection,
+    item_id: i64,
+    tag_id: &str,
+    now_unix_ms: i64,
+) -> Result<usize, rusqlite::Error> {
+    connection.execute(
+        "INSERT OR IGNORE INTO clipboard_item_tags (item_id, tag_id, created_at_unix_ms)
+         VALUES (?1, ?2, ?3)",
+        params![item_id, tag_id, now_unix_ms],
+    )
+}
+
+pub(super) fn read_note(
+    connection: &Connection,
+    item_id: i64,
+) -> Result<String, ClipboardHistoryError> {
+    connection
+        .query_row(
+            "SELECT note FROM clipboard_items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(ClipboardHistoryError::ItemNotFound(item_id))
+}
+
+pub(super) fn write_note(
+    connection: &Connection,
+    item_id: i64,
+    note: &str,
+) -> Result<String, ClipboardHistoryError> {
+    let normalized = normalize_note(note);
+    let changed = connection.execute(
+        "UPDATE clipboard_items SET note = ?1 WHERE id = ?2",
+        params![&normalized, item_id],
+    )?;
+    if changed == 0 {
+        return Err(ClipboardHistoryError::ItemNotFound(item_id));
+    }
+    Ok(normalized)
+}
+
 impl ClipboardHistory {
     pub fn tags(&self) -> Result<Vec<ClipboardTag>, ClipboardHistoryError> {
         let mut statement = self.connection.prepare(
@@ -148,37 +259,7 @@ impl ClipboardHistory {
         color: &str,
         now_unix_ms: i64,
     ) -> Result<ClipboardTag, ClipboardHistoryError> {
-        let name = normalize_tag_name(name)?;
-        let color = normalize_tag_color(color);
-        let duplicate: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT id FROM clipboard_tags WHERE name = ?1 COLLATE NOCASE",
-                params![&name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if duplicate.is_some() {
-            return Err(ClipboardHistoryError::CategoryNameInUse(name));
-        }
-        let next_order: i64 = self.connection.query_row(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM clipboard_tags",
-            [],
-            |row| row.get(0),
-        )?;
-        let id = format!("tag-{}", Uuid::new_v4());
-        self.connection.execute(
-            "INSERT INTO clipboard_tags (id, name, color, sort_order, created_at_unix_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![&id, &name, &color, next_order, now_unix_ms],
-        )?;
-        Ok(ClipboardTag {
-            id,
-            name,
-            color,
-            sort_order: next_order,
-            item_count: 0,
-        })
+        insert_tag(&self.connection, name, color, now_unix_ms)
     }
 
     pub fn ensure_tag_by_name(
@@ -187,27 +268,7 @@ impl ClipboardHistory {
         color: &str,
         now_unix_ms: i64,
     ) -> Result<ClipboardTag, ClipboardHistoryError> {
-        let normalized = normalize_tag_name(name)?;
-        if let Some(existing) = self
-            .connection
-            .query_row(
-                "SELECT id, name, color, sort_order FROM clipboard_tags WHERE name = ?1 COLLATE NOCASE",
-                params![&normalized],
-                |row| {
-                    Ok(ClipboardTag {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        color: row.get(2)?,
-                        sort_order: row.get(3)?,
-                        item_count: 0,
-                    })
-                },
-            )
-            .optional()?
-        {
-            return Ok(existing);
-        }
-        self.create_tag(&normalized, color, now_unix_ms)
+        ensure_tag(&self.connection, name, color, now_unix_ms)
     }
 
     pub fn update_tag(
@@ -400,11 +461,7 @@ impl ClipboardHistory {
         let tx = self.connection.transaction()?;
         let mut added = 0usize;
         for &item_id in item_ids {
-            added += tx.execute(
-                "INSERT OR IGNORE INTO clipboard_item_tags (item_id, tag_id, created_at_unix_ms)
-                 VALUES (?1, ?2, ?3)",
-                params![item_id, tag_id, now_unix_ms],
-            )?;
+            added += add_item_tag(&tx, item_id, tag_id, now_unix_ms)?;
         }
         tx.commit()?;
         Ok(added)
@@ -428,14 +485,7 @@ impl ClipboardHistory {
     }
 
     pub fn item_note(&self, item_id: i64) -> Result<String, ClipboardHistoryError> {
-        self.connection
-            .query_row(
-                "SELECT note FROM clipboard_items WHERE id = ?1",
-                params![item_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(ClipboardHistoryError::ItemNotFound(item_id))
+        read_note(&self.connection, item_id)
     }
 
     pub fn set_item_note(
@@ -443,15 +493,7 @@ impl ClipboardHistory {
         item_id: i64,
         note: &str,
     ) -> Result<String, ClipboardHistoryError> {
-        let normalized = normalize_note(note);
-        let changed = self.connection.execute(
-            "UPDATE clipboard_items SET note = ?1 WHERE id = ?2",
-            params![&normalized, item_id],
-        )?;
-        if changed == 0 {
-            return Err(ClipboardHistoryError::ItemNotFound(item_id));
-        }
-        Ok(normalized)
+        write_note(&self.connection, item_id, note)
     }
 
     pub(super) fn resolve_tag_ids_by_names(

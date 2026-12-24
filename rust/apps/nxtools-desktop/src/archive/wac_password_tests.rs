@@ -53,6 +53,7 @@ fn prompt(operation: Uuid, session: Uuid, generation: u64) -> ArchivePasswordPro
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     }
 }
 fn password_event(

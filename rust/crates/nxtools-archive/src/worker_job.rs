@@ -1,9 +1,85 @@
 //! General job extraction reuses the original immutable plan and native output transaction.
 use crate::planning::{ExtractionPlan, ExtractionSelection, TargetStrategy};
 use crate::{
-    ArchiveEntry, ArchiveError, ArchiveSnapshot, OperationControl, Result, worker::WorkerRequest,
+    ArchiveEntry, ArchiveError, ArchiveSnapshot, EntryKind, OperationControl, Result,
+    worker::WorkerRequest,
 };
 use nxtools_protocol::archive_job::{ArchiveJobExtract, ArchiveJobStrategy};
+use std::collections::HashSet;
+
+/// Members the extraction behind a password preparation will really decode.
+#[derive(Clone)]
+pub(crate) enum Preparation {
+    Everything,
+    Entry(u64),
+    Selected(Vec<u64>),
+}
+impl Preparation {
+    pub(crate) fn of(request: &WorkerRequest) -> Self {
+        if let Some(entry) = &request.browser_entry {
+            return Self::Entry(entry.ordinal);
+        }
+        request
+            .job_extract
+            .as_ref()
+            .and_then(|options| options.selection.as_ref())
+            .map_or(Self::Everything, |selection| {
+                Self::Selected(selection.ordinals.clone())
+            })
+    }
+}
+/// `None` proves the whole archive. An unselected member never blocks the selected ones, and a
+/// link or special record is never written, so it cannot ask for a password either.
+pub(crate) fn prepared_members(
+    request: &WorkerRequest,
+    snapshot: &ArchiveSnapshot,
+) -> Result<Option<HashSet<u64>>> {
+    let written =
+        |entry: &&ArchiveEntry| matches!(entry.kind, EntryKind::File | EntryKind::Directory);
+    match &request.prepared {
+        None => Ok(None),
+        Some(Preparation::Everything) if snapshot.entries().iter().all(|entry| written(&entry)) => {
+            Ok(None)
+        }
+        Some(Preparation::Everything) => Ok(Some(
+            snapshot
+                .entries()
+                .iter()
+                .filter(written)
+                .map(|entry| entry.id().ordinal)
+                .collect(),
+        )),
+        Some(Preparation::Entry(ordinal)) => Ok(Some(HashSet::from([*ordinal]))),
+        Some(Preparation::Selected(ordinals)) => {
+            let ids = ordinals
+                .iter()
+                .map(|ordinal| {
+                    usize::try_from(*ordinal)
+                        .ok()
+                        .and_then(|index| snapshot.entries().get(index))
+                        .filter(|entry| entry.id().ordinal == *ordinal)
+                        .map(ArchiveEntry::id)
+                        .ok_or(ArchiveError::SourceChanged)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // The planner alone decides which descendants a selected directory brings along.
+            let plan = ExtractionPlan::build_observed_with_limits(
+                snapshot,
+                ExtractionSelection::Entries(ids),
+                TargetStrategy::Here,
+                &request.limits.into(),
+                &mut crate::planning::SelectionWork::default(),
+            )?;
+            Ok(Some(
+                plan.files()
+                    .iter()
+                    .map(|file| file.id().ordinal)
+                    .chain(plan.explicit_directories.iter().map(|id| id.ordinal))
+                    .collect(),
+            ))
+        }
+    }
+}
 
 pub(crate) fn stem(path: &str) -> String {
     let file = path.rsplit(['\\', '/']).next().unwrap_or("archive");
@@ -221,7 +297,22 @@ pub(crate) fn codec_plan(
     if request.job_extract.is_none() && request.output_readmission.is_none() {
         return Ok(None);
     }
-    let snapshot = ArchiveSnapshot {
+    plan(request, &codec_snapshot(request, entries), control).map(Some)
+}
+#[cfg(feature = "isolated-codecs")]
+pub(crate) fn codec_prepared(
+    request: &WorkerRequest,
+    entries: std::sync::Arc<[ArchiveEntry]>,
+) -> Result<Option<HashSet<u64>>> {
+    prepared_members(request, &codec_snapshot(request, entries))
+}
+/// Codec catalogs carry no engine snapshot; planning needs only their immutable projection.
+#[cfg(feature = "isolated-codecs")]
+fn codec_snapshot(
+    request: &WorkerRequest,
+    entries: std::sync::Arc<[ArchiveEntry]>,
+) -> ArchiveSnapshot {
+    ArchiveSnapshot {
         revision: crate::model::SourceRevision {
             path: request.path.clone().into(),
             size: 0,
@@ -235,8 +326,7 @@ pub(crate) fn codec_plan(
         entries,
         comment: String::new(),
         backend_safe: true,
-    };
-    plan(request, &snapshot, control).map(Some)
+    }
 }
 
 // A writer wrapper samples the ORIGINAL control only at serialized frame boundaries. Native

@@ -6,20 +6,24 @@
 //! - Slot 0 safe `不粘贴 · 取消` bar (default selection on open so releasing Alt never misfires)
 //! - Layered floating item cards with real image thumbnails, color swatches, and status rails
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
-    Window, div, img, prelude::*, px,
+    Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, div, img, prelude::*, px,
 };
 use nxtools_clipboard::{ClipboardItem, ClipboardKind, parse_color_literal};
 
 use crate::clipboard::ClipboardApplication;
-use crate::clipboard::quick_paste::{QuickPasteSelection, QuickPasteTab};
+use crate::clipboard::quick_paste::{QuickPasteCommit, QuickPasteSelection, QuickPasteTab};
 use crate::theme::{Theme, UI_MONO_FONT_FAMILY};
 use crate::ui::typography::{TEXT_BODY, TEXT_META};
 
@@ -31,6 +35,12 @@ pub(crate) const QUICK_PASTE_ROW_GAP: f32 = 4.0;
 pub(crate) const QUICK_PASTE_EMPTY_HEIGHT: f32 = 56.0;
 pub(crate) const QUICK_PASTE_LIST_VERTICAL_PAD: f32 = 12.0;
 pub(crate) const QUICK_PASTE_FOOTER_HEIGHT: f32 = 26.0;
+pub(crate) const QUICK_PASTE_THUMB_WIDTH: f32 = 68.0;
+const QUICK_PASTE_THUMB_HEIGHT: f32 = 38.0;
+const QUICK_PASTE_DRAG_THRESHOLD: f32 = 4.0;
+
+/// Decoded thumbnails by original image path.
+pub(crate) type QuickPasteThumbnails = Rc<HashMap<PathBuf, Arc<RenderImage>>>;
 
 pub(crate) fn quick_paste_row_height(item: &ClipboardItem) -> f32 {
     match item.kind {
@@ -56,39 +66,107 @@ pub(crate) fn quick_paste_logical_height(items: &[ClipboardItem]) -> f32 {
         + QUICK_PASTE_FOOTER_HEIGHT
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct QuickPasteContent {
+    pub(crate) tab: QuickPasteTab,
+    pub(crate) items: Vec<ClipboardItem>,
+    pub(crate) used_ids: HashSet<i64>,
+    pub(crate) thumbnails: QuickPasteThumbnails,
+    pub(crate) selection: QuickPasteSelection,
+}
+
+/// A left press on a row: releasing on the same row pastes, moving away starts a drag.
+struct RowPress {
+    index: usize,
+    origin: Point<Pixels>,
+}
+
 pub(crate) struct QuickPasteOverlayView {
-    tab: QuickPasteTab,
-    items: Vec<ClipboardItem>,
-    selection: QuickPasteSelection,
+    content: QuickPasteContent,
+    scroll: ScrollHandle,
+    press: Option<RowPress>,
+    window_hovered: bool,
     application: WeakEntity<ClipboardApplication>,
 }
 
 impl QuickPasteOverlayView {
     pub(crate) fn new(
-        tab: QuickPasteTab,
-        items: Vec<ClipboardItem>,
-        selection: QuickPasteSelection,
+        content: QuickPasteContent,
         application: WeakEntity<ClipboardApplication>,
     ) -> Self {
         Self {
-            tab,
-            items,
-            selection,
+            content,
+            scroll: ScrollHandle::new(),
+            press: None,
+            window_hovered: false,
             application,
         }
     }
 
-    pub(crate) fn sync_state(
-        &mut self,
-        tab: QuickPasteTab,
-        items: Vec<ClipboardItem>,
-        selection: QuickPasteSelection,
-        cx: &mut Context<Self>,
-    ) {
-        self.tab = tab;
-        self.items = items;
-        self.selection = selection;
+    pub(crate) fn set_content(&mut self, content: QuickPasteContent, cx: &mut Context<Self>) {
+        if self.content.selection != content.selection {
+            // The cancel row and the spacer below it precede the records.
+            self.scroll.scroll_to_item(match content.selection {
+                QuickPasteSelection::Cancel => 0,
+                QuickPasteSelection::Item(index) => index + 2,
+            });
+        }
+        self.content = content;
         cx.notify();
+    }
+
+    fn update_application<F>(&self, cx: &mut Context<Self>, update: F)
+    where
+        F: FnOnce(&mut ClipboardApplication, &mut Context<ClipboardApplication>) + 'static,
+    {
+        let application = self.application.clone();
+        cx.defer(move |cx| {
+            let _ = application.update(cx, update);
+        });
+    }
+
+    fn select_from_pointer(&mut self, selection: QuickPasteSelection, cx: &mut Context<Self>) {
+        if self.content.selection != selection {
+            self.update_application(cx, move |app, cx| app.quick_paste_select(selection, cx));
+        }
+    }
+
+    /// Selection follows real pointer movement only: rows that scroll under a resting pointer
+    /// keep the selection made with the keyboard or the wheel.
+    fn row_pointer_moved(&mut self, index: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.press = None;
+            self.select_from_pointer(QuickPasteSelection::Item(index), cx);
+            return;
+        }
+        let Some(press) = self.press.as_ref() else {
+            return;
+        };
+        let dx = (event.position.x - press.origin.x).as_f32().abs();
+        let dy = (event.position.y - press.origin.y).as_f32().abs();
+        if dx < QUICK_PASTE_DRAG_THRESHOLD && dy < QUICK_PASTE_DRAG_THRESHOLD {
+            return;
+        }
+        let pressed_index = press.index;
+        self.press = None;
+        self.update_application(cx, move |app, cx| {
+            app.begin_quick_paste_drag(pressed_index, cx);
+        });
+    }
+
+    fn row_released(&mut self, index: usize, shift: bool, cx: &mut Context<Self>) {
+        if self.press.take().is_none_or(|press| press.index != index) {
+            return;
+        }
+        let commit = if shift {
+            QuickPasteCommit::ImagePath
+        } else {
+            QuickPasteCommit::Paste
+        };
+        self.update_application(cx, move |app, cx| {
+            app.quick_paste_select(QuickPasteSelection::Item(index), cx);
+            app.quick_paste_commit(commit, cx);
+        });
     }
 }
 
@@ -134,15 +212,7 @@ fn format_source_label(process_name: &str) -> Option<String> {
     }
 }
 
-fn existing_image_path(path: &str) -> Option<PathBuf> {
-    if path.trim().is_empty() {
-        return None;
-    }
-    let candidate = PathBuf::from(path);
-    candidate.is_file().then_some(candidate)
-}
-
-fn wheel_step_direction(delta: ScrollDelta, line_height: gpui_kit::Pixels) -> isize {
+fn wheel_step_direction(delta: ScrollDelta, line_height: Pixels) -> isize {
     let y = match delta {
         ScrollDelta::Lines(point) => point.y,
         ScrollDelta::Pixels(point) => point.y.as_f32() / line_height.as_f32().max(1.0),
@@ -191,7 +261,7 @@ fn render_tab_segment(
             el.text_color(theme.text_secondary)
                 .hover(move |s| s.bg(theme.surface_hover))
         })
-        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
             let app = app.clone();
             cx.defer(move |cx| {
@@ -213,8 +283,20 @@ impl Render for QuickPasteOverlayView {
         crate::ui::motion::observe_motion(window, cx);
         crate::theme::observe_theme(window, cx);
         let theme = Theme::active(cx);
-        let tab = self.tab;
-        let selection = self.selection;
+        let hovered = window.is_window_hovered();
+        if self.window_hovered != hovered {
+            self.window_hovered = hovered;
+            self.update_application(cx, move |app, cx| {
+                app.quick_paste_pointer_changed(hovered, cx);
+            });
+        }
+        let QuickPasteContent {
+            tab,
+            items,
+            used_ids,
+            thumbnails,
+            selection,
+        } = self.content.clone();
         let cancel_selected = selection == QuickPasteSelection::Cancel;
         let line_height = window.line_height();
 
@@ -263,10 +345,9 @@ impl Render for QuickPasteOverlayView {
                     .text_size(px(TEXT_META))
                     .font_family(UI_MONO_FONT_FAMILY)
                     .text_color(theme.text_muted)
-                    .child(format!("{} 条", self.items.len())),
+                    .child(format!("{} 条", items.len())),
             );
 
-        let cancel_hover_app = self.application.clone();
         let cancel_click_app = self.application.clone();
         let cancel_row = div()
             .id("quick-paste-cancel-row")
@@ -293,17 +374,12 @@ impl Render for QuickPasteOverlayView {
                     .text_color(theme.text_secondary)
                     .hover(move |s| s.bg(theme.surface_hover))
             })
-            .on_hover(move |hovered, _, cx| {
-                if *hovered {
-                    let app = cancel_hover_app.clone();
-                    cx.defer(move |cx| {
-                        let _ = app.update(cx, |app, cx| {
-                            app.quick_paste_select(QuickPasteSelection::Cancel, cx);
-                        });
-                    });
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button.is_none() {
+                    view.select_from_pointer(QuickPasteSelection::Cancel, cx);
                 }
-            })
-            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+            }))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 let app = cancel_click_app.clone();
                 cx.defer(move |cx| {
@@ -349,8 +425,9 @@ impl Render for QuickPasteOverlayView {
 
         let mut list = div()
             .id("quick-paste-list")
-            .flex_1()
-            .min_h_0()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(6.0))
             .py(px(6.0))
             .flex()
@@ -359,7 +436,7 @@ impl Render for QuickPasteOverlayView {
             .child(cancel_row)
             .child(div().h(px(2.0)).flex_none());
 
-        if self.items.is_empty() {
+        if items.is_empty() {
             list = list.child(
                 div()
                     .h(px(QUICK_PASTE_EMPTY_HEIGHT))
@@ -376,7 +453,7 @@ impl Render for QuickPasteOverlayView {
             );
         } else {
             let muted_on_accent = card_muted_on_accent(theme.accent_foreground);
-            for (index, item) in self.items.iter().enumerate() {
+            for (index, item) in items.iter().enumerate() {
                 let is_selected = selection == QuickPasteSelection::Item(index);
                 let row_height = quick_paste_row_height(item);
                 let color_swatch = (item.kind == ClipboardKind::Text)
@@ -400,19 +477,22 @@ impl Render for QuickPasteOverlayView {
                     } else {
                         theme.warning.into()
                     })
+                } else if used_ids.contains(&item.id) {
+                    Some(if is_selected {
+                        muted_on_accent
+                    } else {
+                        theme.text_muted.into()
+                    })
                 } else {
                     None
                 };
 
-                let hover_app = self.application.clone();
-                let click_app = self.application.clone();
-                let is_image = item.kind == ClipboardKind::Image;
                 let row_id = SharedString::from(format!("quick-paste-row-{index}"));
                 let row_selector = row_id.clone();
 
                 let body: gpui_kit::AnyElement = match item.kind {
                     ClipboardKind::Image => {
-                        let image_file = existing_image_path(&item.image_path);
+                        let thumbnail = thumbnails.get(Path::new(&item.image_path)).cloned();
                         let dims = if item.image_width > 0 && item.image_height > 0 {
                             format!("{} × {}", item.image_width, item.image_height)
                         } else {
@@ -421,8 +501,8 @@ impl Render for QuickPasteOverlayView {
                         let source_text = format_source_label(&item.source.process_name)
                             .unwrap_or_else(|| "剪贴板图片".into());
                         let thumb_well = div()
-                            .w(px(68.0))
-                            .h(px(38.0))
+                            .w(px(QUICK_PASTE_THUMB_WIDTH))
+                            .h(px(QUICK_PASTE_THUMB_HEIGHT))
                             .flex_none()
                             .rounded(px(5.0))
                             .overflow_hidden()
@@ -440,11 +520,11 @@ impl Render for QuickPasteOverlayView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(if let Some(path) = image_file {
+                            .child(if let Some(image) = thumbnail {
                                 div()
                                     .debug_selector(move || format!("quick-paste-thumb-{index}"))
                                     .size_full()
-                                    .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                                    .child(img(image).size_full().object_fit(ObjectFit::Contain))
                                     .into_any_element()
                             } else {
                                 Icon::new(IconName::Image)
@@ -622,37 +702,27 @@ impl Render for QuickPasteOverlayView {
                                 .text_color(theme.text)
                                 .hover(move |s| s.bg(theme.surface_hover))
                         })
-                        .on_hover(move |hovered, _, cx| {
-                            if *hovered {
-                                let app = hover_app.clone();
-                                cx.defer(move |cx| {
-                                    let _ = app.update(cx, |app, cx| {
-                                        app.quick_paste_select(
-                                            QuickPasteSelection::Item(index),
-                                            cx,
-                                        );
-                                    });
+                        .on_mouse_move(cx.listener(
+                            move |view, event: &MouseMoveEvent, _, cx| {
+                                view.row_pointer_moved(index, event, cx);
+                            },
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                view.press = Some(RowPress {
+                                    index,
+                                    origin: event.position,
                                 });
-                            }
-                        })
-                        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, _, cx| {
-                            cx.stop_propagation();
-                            let force_image_path = is_image && event.modifiers.shift;
-                            let app = click_app.clone();
-                            cx.defer(move |cx| {
-                                let _ = app.update(cx, |app, cx| {
-                                    app.quick_paste_select(QuickPasteSelection::Item(index), cx);
-                                    if force_image_path {
-                                        app.quick_paste_commit_with_action(
-                                            nxtools_clipboard::ClipboardAction::PlainText,
-                                            cx,
-                                        );
-                                    } else {
-                                        app.quick_paste_commit_now(cx);
-                                    }
-                                });
-                            });
-                        })
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &MouseUpEvent, _, cx| {
+                                view.row_released(index, event.modifiers.shift, cx);
+                            }),
+                        )
                         .when_some(status_stripe, |card, color| {
                             card.child(
                                 div()
@@ -674,12 +744,11 @@ impl Render for QuickPasteOverlayView {
         let footer_status = match selection {
             QuickPasteSelection::Cancel => "松开修饰键关闭（不粘贴）".to_owned(),
             QuickPasteSelection::Item(index) => {
-                if self
-                    .items
+                if items
                     .get(index)
                     .is_some_and(|item| item.kind == ClipboardKind::Image)
                 {
-                    format!("松开粘贴第 {} 项 · Shift+点按贴路径", index + 1)
+                    format!("松开粘贴第 {} 项 · 按住 Shift 贴路径", index + 1)
                 } else {
                     format!("松开修饰键粘贴第 {} 项", index + 1)
                 }
@@ -737,7 +806,15 @@ impl Render for QuickPasteOverlayView {
                 }
             })
             .child(header)
-            .child(list.overflow_y_scrollbar())
+            .child(
+                div()
+                    .id("quick-paste-list-area")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            )
             .child(footer)
     }
 }
@@ -816,6 +893,7 @@ mod tests {
         let png_path = temp_dir.path().join("thumb.png");
         std::fs::write(&png_path, crate::icons::ONE_PIXEL_PNG).expect("write png");
 
+        let thumbnail = crate::ui::materials::decode_thumbnail(&png_path, 68).expect("thumbnail");
         let items = vec![
             sample_image_item(10, png_path.to_string_lossy().into_owned()),
             sample_text_item(11, "#4f5fd8"),
@@ -825,9 +903,11 @@ mod tests {
 
         let (view, window) = cx.add_window_view(|_window, _cx| {
             QuickPasteOverlayView::new(
-                QuickPasteTab::History,
-                items,
-                QuickPasteSelection::Cancel,
+                QuickPasteContent {
+                    items,
+                    thumbnails: Rc::new(HashMap::from([(png_path, thumbnail)])),
+                    ..Default::default()
+                },
                 weak_app,
             )
         });
@@ -868,8 +948,11 @@ mod tests {
 
         // Under Acrylic, selected item cards use opaque accent_foreground rather than transparent canvas.
         view.update(window, |view, cx| {
-            view.selection = QuickPasteSelection::Item(0);
-            cx.notify();
+            let content = QuickPasteContent {
+                selection: QuickPasteSelection::Item(0),
+                ..view.content.clone()
+            };
+            view.set_content(content, cx);
         });
         window.refresh().expect("render selected image card");
         cx.read(|cx| {

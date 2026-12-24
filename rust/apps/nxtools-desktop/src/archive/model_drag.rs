@@ -77,6 +77,7 @@ impl BrowserModel {
         )
         .map_err(selection_failure)?;
         let mut failure = None;
+        let mut extractable = false;
         let ordinals = expand_selection(
             &self.entries,
             CatalogSelection::Entries {
@@ -90,15 +91,17 @@ impl BrowserModel {
                 directory: entry.kind == "Directory",
             },
             |_, entry, path, _| {
-                let valid = matches!(entry.kind.as_str(), "File" | "Directory")
-                    && !entry
-                        .warning_codes
-                        .iter()
-                        .any(|code| code == "UnsafePath" || code == "LinkNotExtracted")
-                    && path
-                        .trim_end_matches('/')
-                        .split('/')
-                        .all(valid_drag_name_component)
+                // Extraction writes no links or special files. They stay in the selection so the
+                // job counts them as skipped.
+                let skipped = matches!(entry.kind.as_str(), "Link" | "Special");
+                extractable |= !skipped;
+                let valid = (skipped || matches!(entry.kind.as_str(), "File" | "Directory"))
+                    && !entry.warning_codes.iter().any(|code| code == "UnsafePath")
+                    && (skipped
+                        || path
+                            .trim_end_matches('/')
+                            .split('/')
+                            .all(valid_drag_name_component))
                     && strip_prefix.as_deref().is_none_or(|prefix| {
                         path.starts_with(prefix)
                             || entry.kind == "Directory"
@@ -119,6 +122,9 @@ impl BrowserModel {
         .map_err(|error| failure.unwrap_or_else(|| selection_failure(error)))?;
         if ordinals.is_empty() {
             return Err("所选条目已不在当前快照中，请刷新后重试。".into());
+        }
+        if !extractable {
+            return Err("所选项目都是链接或特殊文件，解压时不会创建；未拖出任何项目。".into());
         }
         Ok(FrozenDrop {
             wrapper,
@@ -940,15 +946,32 @@ mod drop_tests {
         assert_eq!(drop.wrapper, "sub");
     }
     #[test]
-    fn ordinary_drop_missing_stale_or_unsupported_selection_rejects_whole() {
+    fn ordinary_drop_missing_stale_or_unsafe_selection_rejects_whole() {
         let mut model = model();
         assert!(model.freeze_drop(Some("missing"), "bundle.zip").is_err());
         model.selected.insert(RowId::Entry(Uuid::new_v4(), 13));
         assert!(model.freeze_drop(None, "bundle.zip").is_err());
         model.selected.clear();
-        model.entries[2]
-            .warning_codes
-            .push("LinkNotExtracted".into());
+        model.entries[2].warning_codes.push("UnsafePath".into());
+        assert!(model.freeze_drop(Some("top/sub"), "bundle.zip").is_err());
+    }
+    #[test]
+    fn ordinary_drop_keeps_links_for_the_job_to_skip_but_rejects_only_links() {
+        let mut model = model();
+        let expected = model
+            .freeze_drop(Some("top/sub"), "bundle.zip")
+            .expect("regular members")
+            .ordinals;
+        let link = |entry: &mut ArchiveReadEntry| {
+            entry.kind = "Link".into();
+            entry.warning_codes = vec!["LinkNotExtracted".into()];
+        };
+        link(&mut model.entries[2]);
+        let mixed = model
+            .freeze_drop(Some("top/sub"), "bundle.zip")
+            .expect("a link does not block its siblings");
+        assert_eq!(mixed.ordinals, expected);
+        model.entries.iter_mut().for_each(link);
         assert!(model.freeze_drop(Some("top/sub"), "bundle.zip").is_err());
     }
 }

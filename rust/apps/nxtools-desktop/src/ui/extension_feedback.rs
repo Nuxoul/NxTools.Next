@@ -478,7 +478,7 @@ impl ClipboardPanel {
                 panel.search_pending=false; panel.page_request_pending=false;
                 match result {
                     Ok((offset,page))=> {
-                        panel.open_targets.clear();
+                        panel.open_targets = Rc::default();
                         let page=panel.unpack_summary_page(page);
                         let selected=page.items.iter().position(|item|item.id==item_id);
                         panel.next_page_cursor=page.items.last().map(ClipboardPageCursor::from);

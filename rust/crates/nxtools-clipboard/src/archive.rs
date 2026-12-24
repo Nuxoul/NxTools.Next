@@ -3,12 +3,14 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::tags::{add_item_tag, ensure_tag, read_note, write_note};
 use crate::{
     CaptureOutcome, CaptureSource, ClipboardHistory, ClipboardHistoryError, ClipboardKind,
     ClipboardNativeFormat, ClipboardPageCursor, HistoryPayload, RestoreMetadata,
@@ -551,9 +553,15 @@ fn import_with_limits(
         .iter()
         .map(|t| (t.name.to_ascii_lowercase(), t.color.clone()))
         .collect();
+    // One transaction spares a sync per row. Each row has its own savepoint, so a failing row
+    // is undone alone and the rows before it still commit.
+    let mut transaction = history
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ClipboardHistoryError::from)?;
     let imported = (|| -> Result<(), ClipboardArchiveError> {
         for tag in &manifest.tags {
-            let _ = history.ensure_tag_by_name(&tag.name, &tag.color, 0);
+            let _ = ensure_tag(&transaction, &tag.name, &tag.color, 0);
         }
         for item in manifest.items {
             if !importable(&item) {
@@ -599,7 +607,11 @@ fn import_with_limits(
                 "files" => HistoryPayload::Files(item.file_paths),
                 _ => unreachable!("only importable rows reach persistence"),
             };
-            let outcome = history.persist_payload(
+            let savepoint = transaction
+                .savepoint()
+                .map_err(ClipboardHistoryError::from)?;
+            let (outcome, _) = ClipboardHistory::persist_payload_in(
+                &savepoint,
                 payload,
                 formats,
                 source,
@@ -614,29 +626,18 @@ fn import_with_limits(
             )?;
             let item_note = item.note;
             let item_tag_names = item.tag_names;
-            let restored_id = match outcome {
-                CaptureOutcome::Inserted(saved) => {
-                    report.inserted += 1;
-                    Some(saved.id)
-                }
-                CaptureOutcome::Updated(saved) => {
-                    report.updated += 1;
-                    Some(saved.id)
-                }
-                CaptureOutcome::IgnoredEmpty => {
-                    report.skipped += 1;
-                    None
-                }
+            let restored_id = match &outcome {
+                CaptureOutcome::Inserted(saved) | CaptureOutcome::Updated(saved) => Some(saved.id),
+                CaptureOutcome::IgnoredEmpty => None,
             };
             if let Some(item_id) = restored_id {
                 if !item_note.trim().is_empty()
-                    && history
-                        .item_note(item_id)
+                    && read_note(&savepoint, item_id)
                         .unwrap_or_default()
                         .trim()
                         .is_empty()
                 {
-                    let _ = history.set_item_note(item_id, &item_note);
+                    let _ = write_note(&savepoint, item_id, &item_note);
                 }
                 if !item_tag_names.is_empty() {
                     let mut tag_ids = Vec::with_capacity(item_tag_names.len());
@@ -645,18 +646,25 @@ fn import_with_limits(
                             .get(&name.to_ascii_lowercase())
                             .map(String::as_str)
                             .unwrap_or(crate::DEFAULT_TAG_COLOR);
-                        if let Ok(tag) = history.ensure_tag_by_name(name, color, 0) {
+                        if let Ok(tag) = ensure_tag(&savepoint, name, color, 0) {
                             tag_ids.push(tag.id);
                         }
                     }
                     for tag_id in &tag_ids {
-                        let _ = history.batch_add_tag(&[item_id], tag_id, 0);
+                        let _ = add_item_tag(&savepoint, item_id, tag_id, 0);
                     }
                 }
+            }
+            savepoint.commit().map_err(ClipboardHistoryError::from)?;
+            match outcome {
+                CaptureOutcome::Inserted(_) => report.inserted += 1,
+                CaptureOutcome::Updated(_) => report.updated += 1,
+                CaptureOutcome::IgnoredEmpty => report.skipped += 1,
             }
         }
         Ok(())
     })();
+    let committed = transaction.commit();
     let mut assets_written = owned.new_paths.len();
     match history.referenced_asset_paths() {
         Ok(referenced) => {
@@ -671,16 +679,21 @@ fn import_with_limits(
             owned.committed = true;
         }
     }
-    imported.map_err(|error| ClipboardArchiveError::Partial {
-        inserted: report.inserted,
-        updated: report.updated,
-        skipped: report.skipped,
-        reason: error.to_string(),
-    })?;
-    Ok(ClipboardArchiveImportReport {
-        assets_written,
-        ..report
-    })
+    match (imported, committed) {
+        (Ok(()), Ok(())) => Ok(ClipboardArchiveImportReport {
+            assets_written,
+            ..report
+        }),
+        (Err(error), Ok(())) => Err(ClipboardArchiveError::Partial {
+            inserted: report.inserted,
+            updated: report.updated,
+            skipped: report.skipped,
+            reason: error.to_string(),
+        }),
+        // Without a commit no row was kept, so there are no partial counts to report.
+        (Err(error), Err(_)) => Err(error),
+        (Ok(()), Err(error)) => Err(ClipboardHistoryError::from(error).into()),
+    }
 }
 
 fn importable(item: &ArchiveItem) -> bool {

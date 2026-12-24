@@ -289,7 +289,7 @@ fn production_row_drag_projection_before_threshold_never_delivers_old_selection(
 fn production_row_drag_mixed_unsupported_selection_rejects_whole_and_keeps_reason(
     cx: &mut TestAppContext,
 ) {
-    for mode in ["link", "unsafe"] {
+    for mode in ["unknown", "unsafe"] {
         let (view, mut surface, endpoint) = mount(cx);
         let center = cx.new(|_| crate::notifications::NotificationCenter::default());
         cx.update(|cx| crate::notifications::register(&center, cx));
@@ -297,7 +297,7 @@ fn production_row_drag_mixed_unsupported_selection_rejects_whole_and_keeps_reaso
             view.update(cx, |view, cx| {
                 let model = view.model.as_mut().expect("model");
                 match mode {
-                    "link" => model.entries[1].kind = "SymbolicLink".into(),
+                    "unknown" => model.entries[1].kind = "Unknown".into(),
                     _ => model.entries[1].warning_codes = vec!["UnsafePath".into()],
                 }
                 model.reproject();

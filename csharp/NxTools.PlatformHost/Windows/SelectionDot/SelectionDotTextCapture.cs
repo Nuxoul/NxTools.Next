@@ -326,6 +326,10 @@ internal sealed class SelectionDotTextCapture
             try
             {
                 snapshot = _clipboardFallback.SnapshotClipboard();
+                // Ctrl+C would replace content that cannot be put back, such as a screenshot above
+                // the snapshot limit.
+                if (!snapshot.Captured)
+                    return Failed("clipboard_snapshot_unavailable", context);
                 sequenceBefore = _clipboardFallback.GetClipboardSequenceNumber();
                 if (!_clipboardFallback.SendSyntheticCtrlC())
                     return Failed("send_copy_failed", context);
@@ -350,7 +354,7 @@ internal sealed class SelectionDotTextCapture
             }
             finally
             {
-                if (changed && snapshot.Captured)
+                if (changed)
                 {
                     try
                     {
@@ -416,6 +420,8 @@ internal sealed class SelectionDotTextCapture
 
         var started = Stopwatch.GetTimestamp();
         var result = new UiaProbeOutcome(UiaProbeStatus.Unsupported);
+        // The worker can stay blocked inside a UIA provider long after this wait gives up and still
+        // signals on its way out, so the event is left to the GC: it owns no kernel handle.
         var done = new ManualResetEventSlim(false);
         try
         {
@@ -612,10 +618,6 @@ internal sealed class SelectionDotTextCapture
         {
             return new UiaProbeOutcome(UiaProbeStatus.TimedOut);
         }
-        finally
-        {
-            done.Dispose();
-        }
     }
 
     private static bool TryReadElementOrTextChild(
@@ -791,6 +793,10 @@ internal sealed class SelectionDotTextCapture
         private const uint InputKeyboard = 1;
         private const uint KeyeventfKeyup = 0x0002;
         private const uint CfDib = 8;
+        private const uint GmemMoveable = 0x0002;
+        private const int ClipboardOpenAttempts = 5;
+        private const int ClipboardOpenRetryMs = 20;
+        private static readonly IntPtr HwndMessage = new(-3);
 
         public bool HasModifiersHeld() =>
             IsKeyDown(VkControl) || IsKeyDown(VkMenu) || IsKeyDown(VkShift) || IsKeyDown(VkLWin) || IsKeyDown(VkRWin);
@@ -873,7 +879,7 @@ internal sealed class SelectionDotTextCapture
             }
             else if (snapshot.DibBytes is { Length: > 0 } dib)
             {
-                TryWriteDibBytes(dib);
+                WriteDibBytes(dib);
             }
             else if (snapshot.WasEmpty)
             {
@@ -924,27 +930,54 @@ internal sealed class SelectionDotTextCapture
             finally { _ = CloseClipboard(); }
         }
 
-        private static void TryWriteDibBytes(byte[] bytes)
+        private static void WriteDibBytes(byte[] bytes)
         {
-            if (!OpenClipboard(IntPtr.Zero)) return;
+            // The image is copied and the owner window exists before the clipboard is emptied, so
+            // neither of those failures can leave it blank.
+            var memory = GlobalAlloc(GmemMoveable, (UIntPtr)bytes.Length);
+            if (memory == IntPtr.Zero) throw ClipboardFailure("allocate the clipboard image");
+            var owner = new NativeWindow();
             try
             {
-                if (!EmptyClipboard()) return;
-                var hGlobal = GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, (UIntPtr)bytes.Length);
-                if (hGlobal == IntPtr.Zero) return;
-                var ptr = GlobalLock(hGlobal);
-                if (ptr == IntPtr.Zero)
-                {
-                    _ = GlobalFree(hGlobal);
-                    return;
-                }
+                var ptr = GlobalLock(memory);
+                if (ptr == IntPtr.Zero) throw ClipboardFailure("lock the clipboard image");
                 try { Marshal.Copy(bytes, 0, ptr, bytes.Length); }
-                finally { _ = GlobalUnlock(hGlobal); }
-                if (SetClipboardData(CfDib, hGlobal) == IntPtr.Zero)
-                    _ = GlobalFree(hGlobal);
+                finally { _ = GlobalUnlock(memory); }
+
+                // EmptyClipboard hands ownership to the window passed to OpenClipboard, and
+                // SetClipboardData requires an owner. The window belongs to this thread because
+                // two threads opening with one shared HWND do not exclude each other.
+                owner.CreateHandle(new CreateParams { Parent = HwndMessage });
+                OpenClipboardWithRetry(owner.Handle);
+                try
+                {
+                    if (!EmptyClipboard()) throw ClipboardFailure("empty the clipboard");
+                    if (SetClipboardData(CfDib, memory) == IntPtr.Zero)
+                        throw ClipboardFailure("set the clipboard image");
+                    // Windows owns the memory only after SetClipboardData succeeds.
+                    memory = IntPtr.Zero;
+                }
+                finally { _ = CloseClipboard(); }
             }
-            finally { _ = CloseClipboard(); }
+            finally
+            {
+                if (memory != IntPtr.Zero) _ = GlobalFree(memory);
+                owner.DestroyHandle();
+            }
         }
+
+        private static void OpenClipboardWithRetry(IntPtr owner)
+        {
+            // Clipboard listeners are still reading the copy that triggered this restore.
+            for (var attempt = 1; !OpenClipboard(owner); attempt++)
+            {
+                if (attempt == ClipboardOpenAttempts) throw ClipboardFailure("open the clipboard");
+                Thread.Sleep(ClipboardOpenRetryMs);
+            }
+        }
+
+        private static ExternalException ClipboardFailure(string operation) =>
+            new($"Could not {operation}.", Marshal.GetHRForLastWin32Error());
 
         private static bool IsKeyDown(ushort vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
@@ -983,15 +1016,15 @@ internal sealed class SelectionDotTextCapture
         private static extern IntPtr GetClipboardData(uint uFormat);
         [DllImport("user32.dll")]
         private static extern int CountClipboardFormats();
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
         [DllImport("kernel32.dll")]
         private static extern IntPtr GlobalFree(IntPtr hMem);
         [DllImport("kernel32.dll")]
         private static extern UIntPtr GlobalSize(IntPtr hMem);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GlobalLock(IntPtr hMem);
         [DllImport("kernel32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]

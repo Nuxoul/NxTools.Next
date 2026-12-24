@@ -21,6 +21,7 @@ use crate::ui::metrics::{CONTROL_HEIGHT_ACTION, RADIUS_CONTROL, SPACING_4};
 use crate::ui::typography::{LINE_HEIGHT_BODY, TEXT_BODY};
 
 pub(super) type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type ItemsBuilder = Rc<dyn Fn(&App) -> Vec<MenuItem>>;
 const EDGE: f32 = SPACING_4;
 const WIDTH: f32 = 240.0;
 const ROW: f32 = CONTROL_HEIGHT_ACTION;
@@ -105,17 +106,18 @@ pub(crate) fn init(cx: &mut App) {
 struct MenuTrigger {
     id: SharedString,
     content: AnyElement,
-    items: Vec<MenuItem>,
+    items: ItemsBuilder,
 }
+/// `items` runs once per open, so rendering the trigger never pays for its menu.
 pub(crate) fn context_menu(
     id: impl Into<SharedString>,
     content: AnyElement,
-    items: Vec<MenuItem>,
+    items: impl Fn(&App) -> Vec<MenuItem> + 'static,
 ) -> AnyElement {
     MenuTrigger {
         id: id.into(),
         content,
-        items,
+        items: Rc::new(items),
     }
     .into_any_element()
 }
@@ -134,7 +136,7 @@ impl RenderOnce for MenuTrigger {
             .child(self.content)
             .on_prepaint(move |_, _, _| painted.set(true))
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                let items = self.items.clone();
+                let items = Rc::clone(&self.items);
                 let token = token.clone();
                 let position = event.position;
                 let previous_focus = window.focused(cx);
@@ -142,6 +144,7 @@ impl RenderOnce for MenuTrigger {
                     if !token.upgrade().is_some_and(|token| token.get()) {
                         return;
                     }
+                    let items = items(cx);
                     let native_opened = super::native_context_menu::open(
                         items.clone(),
                         token.clone(),

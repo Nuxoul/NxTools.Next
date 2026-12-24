@@ -7,6 +7,7 @@ mod engine;
 mod error;
 mod formats;
 pub mod interaction;
+mod keyring;
 pub mod member_query;
 pub mod metadata;
 mod model;

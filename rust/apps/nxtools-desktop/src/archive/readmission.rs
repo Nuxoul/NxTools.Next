@@ -160,6 +160,7 @@ impl ArchiveApplication {
             incoming_bytes: Some(required.output_bytes),
             approved_limit: Some(required.output_bytes),
             display: None,
+            member: None,
         };
         let Some(record) = self.jobs.records.get_mut(&id) else {
             return;

@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Context, Entity, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext, Bounds, Context, Entity, Task, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowOptions, point, px, size,
 };
 use nxtools_clipboard::{ClipboardAction, ClipboardItem, ClipboardKind};
 use nxtools_protocol::{
@@ -29,6 +30,8 @@ pub(crate) const STICKY_WORD_SPLIT_WIDTH: i32 = 420;
 pub(crate) const STICKY_WORD_SPLIT_HEIGHT: i32 = 360;
 const STICKY_CASCADE_STEP: i32 = 28;
 const MAX_OPEN_STICKY_NOTES: usize = 16;
+/// Moving or resizing reports every step; only the bounds it settles on are written.
+const STICKY_BOUNDS_WRITE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StickyNoteRecord {
@@ -90,6 +93,33 @@ pub(crate) struct ActiveStickyWindow {
 pub(crate) struct StickyNoteRegistry {
     pub(crate) notes: HashMap<i64, ActiveStickyWindow>,
     pub(crate) restored_once: bool,
+    /// Counts the changes to `notes` that belong on disk.
+    revision: u64,
+    /// Revision of the state file, locked for the duration of a write.
+    written_revision: Arc<Mutex<u64>>,
+    bounds_write: Option<Task<()>>,
+}
+
+/// The records of one revision, detached from the entity so that any thread can write them.
+struct StickySnapshot {
+    path: PathBuf,
+    revision: u64,
+    records: Vec<StickyNoteRecord>,
+    written_revision: Arc<Mutex<u64>>,
+}
+
+impl StickySnapshot {
+    /// Writes run one at a time, and a snapshot older than the file is skipped.
+    fn write(&self) {
+        let mut written = self
+            .written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *written < self.revision {
+            StickyNoteRegistry::save_records(&self.path, &self.records);
+            *written = self.revision;
+        }
+    }
 }
 
 impl StickyNoteRegistry {
@@ -124,11 +154,16 @@ impl StickyNoteRegistry {
         }
     }
 
-    pub(crate) fn persist(&self, config_path: &Path) {
+    fn snapshot(&self, config_path: &Path) -> StickySnapshot {
         let mut records: Vec<StickyNoteRecord> =
             self.notes.values().map(|n| n.record.clone()).collect();
         records.sort_by_key(|r| r.item_id);
-        Self::save_records(&Self::state_path(config_path), &records);
+        StickySnapshot {
+            path: Self::state_path(config_path),
+            revision: self.revision,
+            records,
+            written_revision: Arc::clone(&self.written_revision),
+        }
     }
 
     fn next_default_record(
@@ -170,6 +205,26 @@ fn sticky_device_bounds(record: &StickyNoteRecord, scale: f32) -> (i32, i32, i32
 }
 
 impl ClipboardApplication {
+    fn persist_sticky_notes(&mut self, cx: &mut Context<Self>) {
+        self.sticky_notes.revision += 1;
+        self.write_sticky_notes(cx);
+    }
+
+    fn write_sticky_notes(&mut self, cx: &mut Context<Self>) {
+        self.sticky_notes.bounds_write = None;
+        let snapshot = self.sticky_notes.snapshot(&self.config_path);
+        cx.background_executor()
+            .spawn(async move { snapshot.write() })
+            .detach();
+    }
+
+    /// Writes whatever is not on disk yet before returning, for the points after which no
+    /// background write can be relied on.
+    pub(super) fn flush_sticky_notes(&mut self) {
+        self.sticky_notes.bounds_write = None;
+        self.sticky_notes.snapshot(&self.config_path).write();
+    }
+
     pub(crate) fn open_sticky_note(
         &mut self,
         item: ClipboardItem,
@@ -225,7 +280,7 @@ impl ClipboardApplication {
                         },
                     ));
                 }
-                self.sticky_notes.persist(&self.config_path);
+                self.persist_sticky_notes(cx);
                 info!(
                     event = "clipboard.sticky.focused_existing",
                     item_id, start_word_split
@@ -360,7 +415,7 @@ impl ClipboardApplication {
                         },
                     );
                     if persist_after {
-                        self.sticky_notes.persist(&self.config_path);
+                        self.persist_sticky_notes(cx);
                     }
                     if native != 0 {
                         let platform = self.platform.clone();
@@ -479,7 +534,7 @@ impl ClipboardApplication {
 
     pub(crate) fn unregister_closed_sticky_note(&mut self, item_id: i64, cx: &mut Context<Self>) {
         if self.sticky_notes.notes.remove(&item_id).is_some() {
-            self.sticky_notes.persist(&self.config_path);
+            self.persist_sticky_notes(cx);
             info!(
                 event = "clipboard.sticky.closed_externally",
                 item_id,
@@ -502,7 +557,7 @@ impl ClipboardApplication {
             window.remove_window();
         });
         if persist_removal {
-            self.sticky_notes.persist(&self.config_path);
+            self.persist_sticky_notes(cx);
         }
         info!(
             event = "clipboard.sticky.closed",
@@ -514,6 +569,8 @@ impl ClipboardApplication {
     }
 
     pub(crate) fn close_all_sticky_notes(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        // The file keeps the open notes for the next start, so it must be current before the drain.
+        self.flush_sticky_notes();
         let drained: Vec<(i64, ActiveStickyWindow)> = self.sticky_notes.notes.drain().collect();
         if drained.is_empty() {
             return;
@@ -560,7 +617,7 @@ impl ClipboardApplication {
         cx.defer(move |cx| {
             view.update(cx, |view, cx| view.sync_record(record, cx));
         });
-        self.sticky_notes.persist(&self.config_path);
+        self.persist_sticky_notes(cx);
         info!(
             event = "clipboard.sticky.collapsed_toggled",
             item_id, collapsed
@@ -578,7 +635,7 @@ impl ClipboardApplication {
         cx.defer(move |cx| {
             view.update(cx, |view, cx| view.sync_record(record, cx));
         });
-        self.sticky_notes.persist(&self.config_path);
+        self.persist_sticky_notes(cx);
         info!(event = "clipboard.sticky.opacity_changed", item_id, opacity);
         cx.notify();
     }
@@ -598,7 +655,7 @@ impl ClipboardApplication {
         cx.defer(move |cx| {
             view.update(cx, |view, cx| view.sync_record(record, cx));
         });
-        self.sticky_notes.persist(&self.config_path);
+        self.persist_sticky_notes(cx);
         cx.notify();
     }
 
@@ -609,6 +666,7 @@ impl ClipboardApplication {
         y: i32,
         width: i32,
         height: i32,
+        cx: &mut Context<Self>,
     ) {
         let Some(active) = self.sticky_notes.notes.get_mut(&item_id) else {
             return;
@@ -621,7 +679,13 @@ impl ClipboardApplication {
             active.record.expanded_width = width;
             active.record.expanded_height = height;
         }
-        self.sticky_notes.persist(&self.config_path);
+        self.sticky_notes.revision += 1;
+        self.sticky_notes.bounds_write = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(STICKY_BOUNDS_WRITE_DELAY)
+                .await;
+            let _ = this.update(cx, |app, cx| app.write_sticky_notes(cx));
+        }));
     }
 
     pub(crate) fn begin_sticky_window_move(&self, item_id: i64) {
@@ -769,7 +833,7 @@ impl ClipboardApplication {
                     app.spawn_sticky_window(item, record, false, false, cx);
                     restored_count += 1;
                 }
-                app.sticky_notes.persist(&app.config_path);
+                app.persist_sticky_notes(cx);
                 info!(event = "clipboard.sticky.restored", restored_count);
             });
         })

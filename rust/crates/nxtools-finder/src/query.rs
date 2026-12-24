@@ -25,6 +25,13 @@ enum DateModifiedConstraint {
     Invalid,
 }
 
+/// Inclusive UTC milliseconds admitted by every date filter of one query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModifiedBounds {
+    min: i64,
+    max: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchKind {
     Fuzzy,
@@ -53,12 +60,18 @@ pub struct FileQuery {
     parent_terms: Vec<QueryTerm>,
     extension_groups: Vec<Vec<String>>,
     size_constraints: Vec<SizeConstraint>,
-    date_constraints: Vec<DateModifiedConstraint>,
+    modified_bounds: Option<ModifiedBounds>,
     bypass_exclusions: bool,
 }
 
 impl FileQuery {
     pub fn parse(query: &str) -> Self {
+        Self::parse_with_clock(query, Local::now)
+    }
+
+    /// Date filters resolve to instants once per query: rows compare integers against the same
+    /// local day, and a query without date filters never reads the clock.
+    fn parse_with_clock(query: &str, now: impl FnOnce() -> DateTime<Local>) -> Self {
         let trimmed = query.trim();
         let (bypass_exclusions, trimmed) = trimmed
             .strip_prefix('*')
@@ -78,7 +91,7 @@ impl FileQuery {
                 parent_terms: Vec::new(),
                 extension_groups: Vec::new(),
                 size_constraints: Vec::new(),
-                date_constraints: Vec::new(),
+                modified_bounds: None,
                 bypass_exclusions,
             };
         }
@@ -143,6 +156,8 @@ impl FileQuery {
                     .fold(0, |mask, term| mask | search_char_mask(&term.text))
             })
             .collect();
+        let modified_bounds = (!date_constraints.is_empty())
+            .then(|| ModifiedBounds::resolve(&date_constraints, now()));
         Self {
             alternatives,
             required_name_masks,
@@ -152,7 +167,7 @@ impl FileQuery {
             parent_terms,
             extension_groups,
             size_constraints,
-            date_constraints,
+            modified_bounds,
             bypass_exclusions,
         }
     }
@@ -226,26 +241,26 @@ impl FileQuery {
     pub fn has_structured_filters(&self) -> bool {
         !self.extension_groups.is_empty()
             || !self.size_constraints.is_empty()
-            || !self.date_constraints.is_empty()
+            || self.modified_bounds.is_some()
     }
 
     pub fn requires_file_metadata(&self) -> bool {
-        !self.size_constraints.is_empty() || !self.date_constraints.is_empty()
+        !self.size_constraints.is_empty() || self.modified_bounds.is_some()
     }
 
     pub fn can_match_application_target(&self, target: &str) -> bool {
-        if self.requires_file_metadata() {
-            return false;
-        }
-        if self.extension_groups.is_empty() {
-            return true;
-        }
-        let ext = file_extension_lowercase(target);
-        ext.is_some_and(|candidate| {
-            self.extension_groups
-                .iter()
-                .all(|group| group.iter().any(|allowed| allowed == &candidate))
-        })
+        !self.requires_file_metadata() && self.matches_extension(target)
+    }
+
+    fn matches_extension(&self, name: &str) -> bool {
+        self.extension_groups.is_empty()
+            || file_extension(name).is_some_and(|candidate| {
+                self.extension_groups.iter().all(|group| {
+                    group
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(candidate))
+                })
+            })
     }
 
     pub fn matches_metadata(
@@ -255,37 +270,10 @@ impl FileQuery {
         size_bytes: Option<u64>,
         modified_at_unix_ms: Option<i64>,
     ) -> bool {
-        self.matches_metadata_at(
-            name,
-            is_directory,
-            size_bytes,
-            modified_at_unix_ms,
-            Local::now(),
-        )
-    }
-
-    pub fn matches_metadata_at(
-        &self,
-        name: &str,
-        is_directory: bool,
-        size_bytes: Option<u64>,
-        modified_at_unix_ms: Option<i64>,
-        now: DateTime<Local>,
-    ) -> bool {
-        if !self.extension_groups.is_empty() {
-            if is_directory {
-                return false;
-            }
-            let Some(ext) = file_extension_lowercase(name) else {
-                return false;
-            };
-            if !self
-                .extension_groups
-                .iter()
-                .all(|group| !group.is_empty() && group.iter().any(|allowed| allowed == &ext))
-            {
-                return false;
-            }
+        if let Some(bounds) = self.modified_bounds
+            && modified_at_unix_ms.is_none_or(|unix_ms| !bounds.contains(unix_ms))
+        {
+            return false;
         }
         if !self.size_constraints.is_empty() {
             if is_directory {
@@ -302,19 +290,7 @@ impl FileQuery {
                 return false;
             }
         }
-        if !self.date_constraints.is_empty() {
-            let Some(unix_ms) = modified_at_unix_ms else {
-                return false;
-            };
-            if !self
-                .date_constraints
-                .iter()
-                .all(|constraint| constraint.matches(unix_ms, now))
-            {
-                return false;
-            }
-        }
-        true
+        self.extension_groups.is_empty() || (!is_directory && self.matches_extension(name))
     }
 
     pub fn is_name_only(&self) -> bool {
@@ -958,36 +934,36 @@ mod prepared_tests {
         let six_days_ago = (now - Duration::days(6)).timestamp_millis();
         let eight_days_ago = (now - Duration::days(8)).timestamp_millis();
 
-        let dm_today = FileQuery::parse("dm:today");
-        assert!(dm_today.matches_metadata_at("a.txt", false, None, Some(same_day), now));
-        assert!(!dm_today.matches_metadata_at("a.txt", false, None, Some(yesterday), now));
+        let dm_today = FileQuery::parse_with_clock("dm:today", || now);
+        assert!(dm_today.matches_metadata("a.txt", false, None, Some(same_day)));
+        assert!(!dm_today.matches_metadata("a.txt", false, None, Some(yesterday)));
 
-        let dm_yesterday = FileQuery::parse("dm:yesterday");
-        assert!(dm_yesterday.matches_metadata_at("a.txt", false, None, Some(yesterday), now));
-        assert!(!dm_yesterday.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+        let dm_yesterday = FileQuery::parse_with_clock("dm:yesterday", || now);
+        assert!(dm_yesterday.matches_metadata("a.txt", false, None, Some(yesterday)));
+        assert!(!dm_yesterday.matches_metadata("a.txt", false, None, Some(same_day)));
 
-        let dm_last7 = FileQuery::parse("dm:last7d");
-        assert!(dm_last7.matches_metadata_at("a.txt", false, None, Some(six_days_ago), now));
-        assert!(!dm_last7.matches_metadata_at("a.txt", false, None, Some(eight_days_ago), now));
+        let dm_last7 = FileQuery::parse_with_clock("dm:last7d", || now);
+        assert!(dm_last7.matches_metadata("a.txt", false, None, Some(six_days_ago)));
+        assert!(!dm_last7.matches_metadata("a.txt", false, None, Some(eight_days_ago)));
 
-        let dm_after = FileQuery::parse("dm:>2026-01-01");
-        assert!(dm_after.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+        let dm_after = FileQuery::parse_with_clock("dm:>2026-01-01", || now);
+        assert!(dm_after.matches_metadata("a.txt", false, None, Some(same_day)));
         let jan1 = Local
             .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
             .single()
             .expect("valid jan1 timestamp")
             .timestamp_millis();
-        assert!(!dm_after.matches_metadata_at("a.txt", false, None, Some(jan1), now));
+        assert!(!dm_after.matches_metadata("a.txt", false, None, Some(jan1)));
 
-        let dm_range = FileQuery::parse("dm:2026-01-01..2026-12-31");
-        assert!(dm_range.matches_metadata_at("a.txt", false, None, Some(jan1), now));
-        assert!(dm_range.matches_metadata_at("a.txt", false, None, Some(same_day), now));
+        let dm_range = FileQuery::parse_with_clock("dm:2026-01-01..2026-12-31", || now);
+        assert!(dm_range.matches_metadata("a.txt", false, None, Some(jan1)));
+        assert!(dm_range.matches_metadata("a.txt", false, None, Some(same_day)));
         let prev_year = Local
             .with_ymd_and_hms(2025, 12, 31, 23, 59, 0)
             .single()
             .expect("valid prev_year timestamp")
             .timestamp_millis();
-        assert!(!dm_range.matches_metadata_at("a.txt", false, None, Some(prev_year), now));
+        assert!(!dm_range.matches_metadata("a.txt", false, None, Some(prev_year)));
     }
 }
 
@@ -998,14 +974,14 @@ fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &value[prefix.len()..])
 }
 
-fn file_extension_lowercase(path_or_name: &str) -> Option<String> {
+fn file_extension(path_or_name: &str) -> Option<&str> {
     let file_name = path_or_name
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(path_or_name);
     let (_, ext) = file_name.rsplit_once('.')?;
     let trimmed = ext.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn parse_extension_group(spec: &str) -> Vec<String> {
@@ -1256,32 +1232,62 @@ fn local_day_end_ms(date: NaiveDate) -> Option<i64> {
 }
 
 impl DateModifiedConstraint {
-    fn matches(&self, unix_ms: i64, now: DateTime<Local>) -> bool {
+    /// `None` admits no row: the filter is invalid or its local day has no instant.
+    fn bounds(&self, now: DateTime<Local>) -> Option<ModifiedBounds> {
         let today = now.date_naive();
-        match *self {
-            Self::Invalid => false,
-            Self::Today => {
-                local_day_start_ms(today).is_some_and(|start| unix_ms >= start)
-                    && local_day_end_ms(today).is_some_and(|end| unix_ms <= end)
+        let (min, max) = match *self {
+            Self::Invalid => return None,
+            Self::Today => (local_day_start_ms(today)?, local_day_end_ms(today)?),
+            Self::Yesterday => {
+                let yesterday = today.pred_opt()?;
+                (local_day_start_ms(yesterday)?, local_day_end_ms(yesterday)?)
             }
-            Self::Yesterday => today.pred_opt().is_some_and(|yesterday| {
-                local_day_start_ms(yesterday).is_some_and(|start| unix_ms >= start)
-                    && local_day_end_ms(yesterday).is_some_and(|end| unix_ms <= end)
-            }),
-            Self::LastDays(days) => now
-                .checked_sub_signed(Duration::days(i64::from(days)))
-                .is_none_or(|cutoff| unix_ms >= cutoff.timestamp_millis()),
+            Self::LastDays(days) => (
+                now.checked_sub_signed(Duration::days(i64::from(days)))
+                    .map_or(i64::MIN, |cutoff| cutoff.timestamp_millis()),
+                i64::MAX,
+            ),
             Self::Range {
                 min_inclusive,
                 max_inclusive,
-            } => {
-                min_inclusive
-                    .is_none_or(|min| local_day_start_ms(min).is_some_and(|start| unix_ms >= start))
-                    && max_inclusive
-                        .is_none_or(|max| local_day_end_ms(max).is_some_and(|end| unix_ms <= end))
-            }
-            Self::After(date) => local_day_end_ms(date).is_some_and(|end| unix_ms > end),
-            Self::Before(date) => local_day_start_ms(date).is_some_and(|start| unix_ms < start),
-        }
+            } => (
+                match min_inclusive {
+                    Some(date) => local_day_start_ms(date)?,
+                    None => i64::MIN,
+                },
+                match max_inclusive {
+                    Some(date) => local_day_end_ms(date)?,
+                    None => i64::MAX,
+                },
+            ),
+            Self::After(date) => (local_day_end_ms(date)?.saturating_add(1), i64::MAX),
+            Self::Before(date) => (i64::MIN, local_day_start_ms(date)?.saturating_sub(1)),
+        };
+        Some(ModifiedBounds { min, max })
+    }
+}
+
+impl ModifiedBounds {
+    const EVERYTHING: Self = Self {
+        min: i64::MIN,
+        max: i64::MAX,
+    };
+    const NOTHING: Self = Self {
+        min: i64::MAX,
+        max: i64::MIN,
+    };
+
+    fn resolve(constraints: &[DateModifiedConstraint], now: DateTime<Local>) -> Self {
+        constraints
+            .iter()
+            .map(|constraint| constraint.bounds(now).unwrap_or(Self::NOTHING))
+            .fold(Self::EVERYTHING, |all, next| Self {
+                min: all.min.max(next.min),
+                max: all.max.min(next.max),
+            })
+    }
+
+    fn contains(self, unix_ms: i64) -> bool {
+        (self.min..=self.max).contains(&unix_ms)
     }
 }

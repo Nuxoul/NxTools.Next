@@ -339,6 +339,7 @@ internal sealed class ClipboardQuickPasteSessionTracker
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
     private const uint ModWin = 0x0008;
+    private const int WheelDelta = 120;
 
     private const int VkTab = 0x09;
     private const int VkEscape = 0x1B;
@@ -352,6 +353,7 @@ internal sealed class ClipboardQuickPasteSessionTracker
     private readonly object _gate = new();
     private uint _requiredModifiers;
     private bool _active;
+    private int _wheelRemainder;
 
     public bool IsActive
     {
@@ -385,9 +387,27 @@ internal sealed class ClipboardQuickPasteSessionTracker
             if (!_active)
             {
                 _active = true;
+                _wheelRemainder = 0;
                 return "open";
             }
             return "step_next";
+        }
+    }
+
+    /// <summary>
+    /// Ends a session whose modifier is already up. The release never reaches the hook when the
+    /// secure desktop or a session lock takes the keyboard.
+    /// </summary>
+    public bool RetireIfReleased(Func<int, bool> isKeyDown)
+    {
+        lock (_gate)
+        {
+            if (!_active || AreRequiredModifiersDown(_requiredModifiers, isKeyDown))
+            {
+                return false;
+            }
+            _active = false;
+            return true;
         }
     }
 
@@ -436,9 +456,39 @@ internal sealed class ClipboardQuickPasteSessionTracker
             if (!AreRequiredModifiersDown(_requiredModifiers, EffectiveIsDown))
             {
                 _active = false;
-                return "commit";
+                // Shift held at the release asks for the image path instead of the image.
+                return (_requiredModifiers & ModShift) == 0 && IsShiftDown(isKeyDown)
+                    ? "commit_image_path"
+                    : "commit";
             }
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Returns the step this wheel event completes. Wheels that report less than one notch at a
+    /// time accumulate until a full notch.
+    /// </summary>
+    public string? OnWheel(int delta)
+    {
+        lock (_gate)
+        {
+            if (!_active)
+            {
+                return null;
+            }
+            if (Math.Sign(delta) != Math.Sign(_wheelRemainder))
+            {
+                _wheelRemainder = 0;
+            }
+            _wheelRemainder += delta;
+            if (Math.Abs(_wheelRemainder) < WheelDelta)
+            {
+                return null;
+            }
+            var action = _wheelRemainder < 0 ? "step_next" : "step_previous";
+            _wheelRemainder %= WheelDelta;
+            return action;
         }
     }
 
@@ -449,6 +499,9 @@ internal sealed class ClipboardQuickPasteSessionTracker
             _active = false;
         }
     }
+
+    private static bool IsShiftDown(Func<int, bool> isKeyDown) =>
+        isKeyDown(ClipboardDoubleTapTracker.VkLShift) || isKeyDown(ClipboardDoubleTapTracker.VkRShift);
 
     private static bool IsSameModifierKey(int queryVk, int releasingVk) =>
         queryVk == releasingVk

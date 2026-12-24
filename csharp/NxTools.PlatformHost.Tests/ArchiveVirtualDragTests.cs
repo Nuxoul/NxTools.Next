@@ -95,7 +95,7 @@ internal static class ArchiveVirtualDragTests
             foreach(var invalid in new[]{command with{Generation=2},command with{Items=command.Items!.Concat(command.Items!).ToArray()},command with{Items=command.Items!.Select(item=>item with{Size=ulong.MaxValue}).ToArray()}}) {
                 try{ArchiveVirtualDragWire.Parse(Wire(invalid));throw new InvalidOperationException("invalid formal selection admitted");}catch(InvalidDataException){}
             }
-            await using var drag=new ArchiveVirtualDragSession(entries,validSource:(_,_)=>true,prepare:_=>{sequence.Add("capture");return null;},pressed:()=>{sequence.Add("button");return true;},loop:(data,source)=>{
+            await using var drag=new ArchiveVirtualDragSession(entries,validSource:(_,_)=>true,prepare:_=>{sequence.Add("capture");return null;},pressed:()=>{if(!sequence.Contains("button"))sequence.Add("button");return true;},loop:(data,source)=>{
                 Check(Thread.CurrentThread.GetApartmentState()==ApartmentState.STA&&Environment.CurrentManagedThreadId!=caller,"dedicated STA not caller");
                 sequence.Add("ole");Interlocked.Increment(ref loops);entered.SetResult();
                 while(source.QueryContinueDrag(false,1)==0)Thread.Sleep(5);
@@ -200,7 +200,7 @@ internal static class ArchiveVirtualDragTests
                 var result=get(pointer,ref descriptor,out var medium);Check(result==0&&medium.tymed==TYMED.TYMED_HGLOBAL,"native IDataObject slot3/GetData ABI");ReleaseStgMedium(ref medium);
             }finally{Marshal.Release(pointer);}
             using var stop=new CancellationTokenSource();stop.Cancel();
-            var terminal=ArchiveVirtualDragSession.NativeLoop(data,new(stop.Token,()=>true));
+            var terminal=ArchiveVirtualDragSession.NativeLoop(data,new(stop.Token,()=>true,()=>true));
             Check(terminal.Item1==0x00040101&&terminal.Item2==0&&calls==0,"final native boundary rejects pre-cancelled OLE/no contents/no external drop");
             completion.SetResult();
         }catch(Exception failure){completion.SetException(failure);}finally{if(initialized)OleUninitialize();}});

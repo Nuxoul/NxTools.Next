@@ -2127,7 +2127,23 @@ internal static class Program
         var command = PlatformCommandParser.ParseBeginFileDrag(envelope);
         Assert(command.Path == @"C:\Downloads\artifact.zip");
         Assert(command.SourceWindowHandle == 781L);
+
+        var image = ParseClipboardDrag(new { Kind = "image", Path = @"C:\images\one.png" });
+        Assert(image.SourceWindowHandle == 781L);
+        Assert(image.Content is { Kind: "image", Path: @"C:\images\one.png" });
+        Assert(ParseClipboardDrag(new { Kind = "text", Text = "正文" }).Content.Text == "正文");
+        var rejected = false;
+        try { _ = ParseClipboardDrag(new { Kind = "files", Paths = Array.Empty<string>() }); }
+        catch (InvalidDataException) { rejected = true; }
+        Assert(rejected);
         return Task.CompletedTask;
+
+        static BeginClipboardDragCommand ParseClipboardDrag(object content) =>
+            PlatformCommandParser.ParseBeginClipboardDrag(ProtocolEnvelope.Create("platform_command", new
+            {
+                Command = "begin_clipboard_drag",
+                Data = new { SourceWindowHandle = 781L, Content = content }
+            }));
     }
 
     private static Task NativeFileDragTracksPointerState()

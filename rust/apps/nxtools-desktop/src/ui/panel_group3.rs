@@ -15,8 +15,8 @@ use super::heat_scrollbar::{
     HEAT_HOVER_HIDE_DELAY, HEAT_SCROLL_HIDE_DELAY, HeatScrollbarCallbacks, render_heat_scrollbar,
 };
 use super::materials::{
-    MaterialsCallbacks, MaterialsSubTab, ensure_twemoji_loaded, render_materials_view,
-    schedule_twemoji_rasterize,
+    MaterialsCallbacks, MaterialsSubTab, ensure_catalog_loaded, ensure_twemoji_loaded,
+    reload_gallery, render_materials_view, schedule_gallery_thumbnails, schedule_twemoji_rasterize,
 };
 use super::tab_bar::{
     ActiveQuickFilters, ClipboardQuickFilter, ClipboardViewTab, ResponsiveLayoutMode,
@@ -61,7 +61,7 @@ impl ClipboardPanel {
         self.panel_prefs.ui_prefs.list_layout = layout;
         if layout != ClipboardListLayout::Single {
             if self.active_view_tab == ClipboardViewTab::Materials {
-                self.materials.clear_twemoji_resources(None, cx);
+                self.materials.release_images(None, cx);
                 self.materials.creating_gallery_group = false;
                 self.active_view_tab = ClipboardViewTab::History;
             }
@@ -135,7 +135,7 @@ impl ClipboardPanel {
         let next = !self.panel_prefs.ui_prefs.materials_tab_enabled;
         self.panel_prefs.ui_prefs.materials_tab_enabled = next;
         if !next && self.active_view_tab == ClipboardViewTab::Materials {
-            self.materials.clear_twemoji_resources(None, cx);
+            self.materials.release_images(None, cx);
             self.materials.creating_gallery_group = false;
             self.active_view_tab = ClipboardViewTab::History;
         }
@@ -168,7 +168,7 @@ impl ClipboardPanel {
             .unwrap_or(0);
         if self.active_view_tab == ClipboardViewTab::Materials && tab != ClipboardViewTab::Materials
         {
-            self.materials.clear_twemoji_resources(Some(window), cx);
+            self.materials.release_images(Some(window), cx);
             self.materials.creating_gallery_group = false;
         }
         self.active_view_tab = tab;
@@ -191,7 +191,7 @@ impl ClipboardPanel {
                 if self.materials.sub_tab == MaterialsSubTab::Emoji {
                     ensure_twemoji_loaded(&mut self.materials, |p| &mut p.materials, cx);
                 } else if self.materials.sub_tab == MaterialsSubTab::Gallery {
-                    self.materials.reload_gallery();
+                    reload_gallery(&mut self.materials, |p| &mut p.materials, cx);
                 }
             }
         }
@@ -841,7 +841,7 @@ impl ClipboardPanel {
                 .and_then(|raw| nxtools_clipboard::parse_html_preview(&raw, 400));
             let _ = panel.update(cx, |panel, cx| {
                 panel.html_preview_pending.remove(&item_id);
-                panel.html_previews.insert(item_id, parsed);
+                Rc::make_mut(&mut panel.html_previews).insert(item_id, parsed);
                 cx.notify();
             });
         })
@@ -1015,7 +1015,7 @@ impl ClipboardPanel {
             .and_then(|group| service.import_image(&group, &path))
         {
             Ok(_) => {
-                self.materials.reload_gallery();
+                reload_gallery(&mut self.materials, |p| &mut p.materials, cx);
                 self.set_operation_status(PanelStatus::Notice("已保存到图库".into()), cx);
             }
             Err(error) => {
@@ -1043,22 +1043,25 @@ impl ClipboardPanel {
                 if panel.favorites_query_generation != generation {
                     return;
                 }
+                let summary_counts = Rc::make_mut(&mut panel.summary_counts);
+                let use_counts = Rc::make_mut(&mut panel.use_counts);
+                let item_tags = Rc::make_mut(&mut panel.item_tags);
+                let item_notes = Rc::make_mut(&mut panel.item_notes);
+                let edited_overlay_items = Rc::make_mut(&mut panel.edited_overlay_items);
                 let mut items = Vec::with_capacity(page.items.len());
                 for summary in page.items {
-                    panel
-                        .summary_counts
-                        .insert(summary.item.id, summary.text_character_count);
+                    summary_counts.insert(summary.item.id, summary.text_character_count);
                     if summary.use_count > 0 {
-                        panel.use_counts.insert(summary.item.id, summary.use_count);
+                        use_counts.insert(summary.item.id, summary.use_count);
                     }
                     if !summary.tags.is_empty() {
-                        panel.item_tags.insert(summary.item.id, summary.tags);
+                        item_tags.insert(summary.item.id, summary.tags);
                     }
                     if !summary.note.is_empty() {
-                        panel.item_notes.insert(summary.item.id, summary.note);
+                        item_notes.insert(summary.item.id, summary.note);
                     }
                     if summary.has_edited_overlay {
-                        panel.edited_overlay_items.insert(summary.item.id);
+                        edited_overlay_items.insert(summary.item.id);
                     }
                     items.push(summary.item);
                 }
@@ -1208,9 +1211,9 @@ impl ClipboardPanel {
         let panel_action = cx.entity().downgrade();
         let panel_unfav = cx.entity().downgrade();
         let panel_delete = cx.entity().downgrade();
-        let use_counts = self.use_counts.clone();
-        let item_tags = self.item_tags.clone();
-        let item_notes = self.item_notes.clone();
+        let use_counts = Rc::clone(&self.use_counts);
+        let item_tags = Rc::clone(&self.item_tags);
+        let item_notes = Rc::clone(&self.item_notes);
         let display_cfg = self.panel_prefs.ui_prefs.item_display;
         let total = self.favorites_total;
         let _ = available_image_width;
@@ -1293,12 +1296,12 @@ impl ClipboardPanel {
                     .into_any_element()
             } else {
                 list(self.favorites_list_scroll.clone(), move |index, _, _| {
-                    let Some(entry) = fav_entries.borrow().get(index).cloned() else {
+                    let Some(entry) = fav_entries.borrow().get(index).cloned().map(Rc::new) else {
                         return div().into_any_element();
                     };
-                    let paste_entry = entry.clone();
-                    let unfav_entry = entry.clone();
-                    let del_entry = entry.clone();
+                    let paste_entry = Rc::clone(&entry);
+                    let unfav_entry = Rc::clone(&entry);
+                    let del_entry = Rc::clone(&entry);
                     let panel = panel_action.clone();
                     let unfav_panel = panel_unfav.clone();
                     let del_panel = panel_delete.clone();
@@ -1406,10 +1409,9 @@ impl ClipboardPanel {
                                                         .tooltip("取消收藏")
                                                         .on_click(move |_, window, app| {
                                                             app.stop_propagation();
-                                                            let entry = unfav_entry.clone();
                                                             let _ = unfav_panel.update(app, |panel, cx| {
                                                                 panel.handle_item_action(
-                                                                    &entry,
+                                                                    &unfav_entry,
                                                                     ClipboardItemAction::ToggleFavorite,
                                                                     window,
                                                                     cx,
@@ -1425,10 +1427,9 @@ impl ClipboardPanel {
                                                         .tooltip("删除")
                                                         .on_click(move |_, window, app| {
                                                             app.stop_propagation();
-                                                            let entry = del_entry.clone();
                                                             let _ = del_panel.update(app, |panel, cx| {
                                                                 panel.handle_item_action(
-                                                                    &entry,
+                                                                    &del_entry,
                                                                     ClipboardItemAction::Delete,
                                                                     window,
                                                                     cx,
@@ -1523,19 +1524,18 @@ impl ClipboardPanel {
         let p_gpick = cx.entity().downgrade();
         let p_gdel = cx.entity().downgrade();
 
-        let (element, visible_emoji_indices) = render_materials_view(
+        let (element, visible_emoji_indices, visible_gallery_paths) = render_materials_view(
             self.theme,
             &self.materials,
             &query,
             &recent_emojis,
             &recent_symbols,
+            self.list_width,
             MaterialsCallbacks {
                 on_select_sub_tab: Rc::new(move |tab, window, app| {
                     let _ = p_sub.update(app, |panel, cx| {
-                        if panel.materials.sub_tab == MaterialsSubTab::Emoji
-                            && tab != MaterialsSubTab::Emoji
-                        {
-                            panel.materials.clear_twemoji_resources(Some(window), cx);
+                        if panel.materials.sub_tab != tab {
+                            panel.materials.release_images(Some(window), cx);
                         }
                         panel.materials.creating_gallery_group = false;
                         panel.materials.sub_tab = tab;
@@ -1548,7 +1548,7 @@ impl ClipboardPanel {
                                 );
                             }
                             MaterialsSubTab::Gallery => {
-                                panel.materials.reload_gallery();
+                                reload_gallery(&mut panel.materials, |p| &mut p.materials, cx);
                             }
                             MaterialsSubTab::Symbols => {}
                         }
@@ -1677,8 +1677,8 @@ impl ClipboardPanel {
                 }),
                 on_select_gallery_group: Rc::new(move |group_id, app| {
                     let _ = p_ggrp.update(app, |panel, cx| {
-                        panel.materials.active_gallery_group_id = Some(group_id);
-                        panel.materials.reload_active_gallery_images();
+                        panel.materials.select_gallery_group(group_id);
+                        reload_gallery(&mut panel.materials, |p| &mut p.materials, cx);
                         cx.notify();
                     });
                 }),
@@ -1712,9 +1712,10 @@ impl ClipboardPanel {
                         if let Some(service) = panel.materials.gallery_service.clone() {
                             match service.create_group(&name) {
                                 Ok(group) => {
-                                    panel.materials.active_gallery_group_id = Some(group.id);
+                                    panel.materials.select_gallery_group(group.id.clone());
+                                    panel.materials.gallery_groups.push(group);
                                     panel.materials.creating_gallery_group = false;
-                                    panel.materials.reload_gallery();
+                                    reload_gallery(&mut panel.materials, |p| &mut p.materials, cx);
                                 }
                                 Err(err) => {
                                     panel.materials.gallery_error = Some(err);
@@ -1759,7 +1760,7 @@ impl ClipboardPanel {
                             service.record_usage(&group_id, &file_name);
                         }
                         if panel.fixed_display {
-                            panel.materials.reload_active_gallery_images();
+                            reload_gallery(&mut panel.materials, |p| &mut p.materials, cx);
                             cx.notify();
                         }
                         let command_id = uuid::Uuid::new_v4();
@@ -1807,8 +1808,7 @@ impl ClipboardPanel {
                             if let Err(err) = service.delete_image(&group, &path) {
                                 panel.materials.gallery_error = Some(err);
                             } else {
-                                ImageSource::from(path).remove_asset(cx);
-                                panel.materials.reload_active_gallery_images();
+                                reload_gallery(&mut panel.materials, |p| &mut p.materials, cx);
                             }
                             cx.notify();
                         }
@@ -1817,6 +1817,17 @@ impl ClipboardPanel {
             },
         );
 
+        ensure_catalog_loaded(&mut self.materials, |p| &mut p.materials, cx);
+        if self.materials.sub_tab == MaterialsSubTab::Gallery {
+            schedule_gallery_thumbnails(
+                &mut self.materials,
+                visible_gallery_paths,
+                window.scale_factor(),
+                self.history_worker.clone(),
+                |p| &mut p.materials,
+                cx,
+            );
+        }
         if self.materials.sub_tab == MaterialsSubTab::Emoji && !visible_emoji_indices.is_empty() {
             ensure_twemoji_loaded(&mut self.materials, |p| &mut p.materials, cx);
             schedule_twemoji_rasterize(

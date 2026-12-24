@@ -463,21 +463,26 @@ internal sealed class MouseGestureHookMonitor : IDisposable
             if (now - previous >= SlowHookLogCooldownMs
                 && Interlocked.CompareExchange(ref _lastSlowHookLogTickMs, now, previous) == previous)
             {
-                _log.Write(
-                    "warning",
-                    "mouse_gestures.hook.callback_slow",
-                    decision.Event?.SessionId,
-                    new Dictionary<string, object?>
-                    {
-                        ["message"] = msg,
-                        ["phase"] = decision.Event?.Phase,
-                        ["swallowed"] = decision.Swallow,
-                        ["elapsed_ms"] = elapsedMs
-                    });
+                LogSlowCallback(msg, decision, elapsedMs);
             }
         }
         return decision;
     }
+
+    // Log serialization stays off the hook thread. The capture lives here so an ordinary mouse
+    // move allocates no closure.
+    private void LogSlowCallback(int msg, MouseGestureHookDecision decision, double elapsedMs) =>
+        _ = Task.Run(() => _log.Write(
+            "warning",
+            "mouse_gestures.hook.callback_slow",
+            decision.Event?.SessionId,
+            new Dictionary<string, object?>
+            {
+                ["message"] = msg,
+                ["phase"] = decision.Event?.Phase,
+                ["swallowed"] = decision.Swallow,
+                ["elapsed_ms"] = elapsedMs
+            }));
 
     private void ScheduleKeyboardHookSync()
     {
@@ -1130,6 +1135,8 @@ internal sealed class MouseGesturePointerContextCache
 
     public async Task RunRefreshLoopAsync(Func<bool> shouldCheckFullscreen, CancellationToken ct)
     {
+        // One pending read spans idle refreshes; canceling it every interval would throw each time.
+        Task<bool>? waitRead = null;
         while (!ct.IsCancellationRequested)
         {
             RefreshOnce(shouldCheckFullscreen());
@@ -1140,10 +1147,15 @@ internal sealed class MouseGesturePointerContextCache
             try
             {
                 using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var waitRead = _pendingPids.Reader.WaitToReadAsync(delayCts.Token).AsTask();
+                waitRead ??= _pendingPids.Reader.WaitToReadAsync(ct).AsTask();
                 var delay = Task.Delay(_refreshInterval, delayCts.Token);
                 _ = await Task.WhenAny(waitRead, delay).ConfigureAwait(false);
                 delayCts.Cancel();
+                if (waitRead.IsCompleted)
+                {
+                    _ = await waitRead.ConfigureAwait(false);
+                    waitRead = null;
+                }
             }
             catch (OperationCanceledException)
             {

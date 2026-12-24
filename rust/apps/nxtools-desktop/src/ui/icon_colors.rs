@@ -51,7 +51,7 @@ impl ClipboardPanel {
                 for (path, color) in results {
                     let path = path.to_string_lossy().into_owned();
                     if active.contains(&path) {
-                        panel.source_icon_colors.insert(path, color);
+                        Rc::make_mut(&mut panel.source_icon_colors).insert(path, color);
                     }
                 }
                 panel.prune_list_metadata();

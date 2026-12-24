@@ -34,6 +34,35 @@ internal sealed class NativeFileDragCoordinator
         Guid correlationId,
         CancellationToken cancellationToken)
     {
+        if (command.Paths is { } paths) command = command with { Paths = paths.ToArray() };
+        return StartAsync(
+            new DragSource(command.SourceWindowHandle, command.PreferMove, command.Paths?.Length ?? 1),
+            report => _operation is null
+                ? ExecuteNativeDrag(command, cancellationToken, report)
+                : _operation(command, correlationId, report),
+            correlationId,
+            cancellationToken);
+    }
+
+    public Task<WindowsCommandResult> BeginClipboardAsync(
+        BeginClipboardDragCommand command,
+        Guid correlationId,
+        CancellationToken cancellationToken) =>
+        StartAsync(
+            new DragSource(command.SourceWindowHandle, PreferMove: false, command.Content.Paths?.Length ?? 1),
+            report => NativeFileDragService.TryDragClipboard(
+                command.Content, command.SourceWindowHandle, cancellationToken, report),
+            correlationId,
+            cancellationToken);
+
+    private sealed record DragSource(long WindowHandle, bool PreferMove, int ItemCount);
+
+    private Task<WindowsCommandResult> StartAsync(
+        DragSource source,
+        Func<NativeFileDragDiagnostic, WindowsCommandResult> operation,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
         if (cancellationToken.IsCancellationRequested)
         {
             return Task.FromCanceled<WindowsCommandResult>(cancellationToken);
@@ -60,7 +89,7 @@ internal sealed class NativeFileDragCoordinator
         if (activeCorrelationId is not null)
         {
             WriteStage(
-                command,
+                source,
                 correlationId,
                 "request_rejected_active",
                 new Dictionary<string, object?>
@@ -71,14 +100,13 @@ internal sealed class NativeFileDragCoordinator
             return Task.FromResult(NativeFileDragService.DragResult("failed", 0, "A native file drag operation is already active."));
         }
 
-        if (command.Paths is { } paths) command = command with { Paths = paths.ToArray() };
         var completion = new TaskCompletionSource<WindowsCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             WindowsCommandResult? result = null;
             try
             {
-                WriteStage(command, correlationId, "worker_started", new Dictionary<string, object?>
+                WriteStage(source, correlationId, "worker_started", new Dictionary<string, object?>
                 {
                     ["managed_thread_id"] = Environment.CurrentManagedThreadId,
                     ["apartment_state"] = Thread.CurrentThread.GetApartmentState().ToString(),
@@ -86,14 +114,12 @@ internal sealed class NativeFileDragCoordinator
                 });
                 if (cancellationToken.IsCancellationRequested)
                 {
-                    WriteStage(command, correlationId, "worker_cancelled_before_operation");
+                    WriteStage(source, correlationId, "worker_cancelled_before_operation");
                     return;
                 }
                 void Report(string stage, IReadOnlyDictionary<string, object?>? fields) =>
-                    WriteStage(command, correlationId, stage, fields);
-                result = _operation is null
-                    ? ExecuteNativeDrag(command, cancellationToken, Report)
-                    : _operation(command, correlationId, Report);
+                    WriteStage(source, correlationId, stage, fields);
+                result = operation(Report);
             }
             catch (Exception exception)
             {
@@ -102,7 +128,7 @@ internal sealed class NativeFileDragCoordinator
             finally
             {
                 NativeFileDragService.ReleaseOleForCurrentThread();
-                WriteStage(command, correlationId, "worker_exited", new Dictionary<string, object?>
+                WriteStage(source, correlationId, "worker_exited", new Dictionary<string, object?>
                 {
                     ["elapsed_ms"] = Stopwatch.GetElapsedTime(startedTimestamp).TotalMilliseconds
                 });
@@ -134,7 +160,7 @@ internal sealed class NativeFileDragCoordinator
 
         WindowsCommandResult ReportFault(string stage, Exception exception)
         {
-            WriteStage(command, correlationId, stage, new Dictionary<string, object?>
+            WriteStage(source, correlationId, stage, new Dictionary<string, object?>
             {
                 ["exception_type"] = exception.GetType().FullName,
                 ["native_error_code"] = exception.HResult,
@@ -144,7 +170,7 @@ internal sealed class NativeFileDragCoordinator
     }
 
     private void WriteStage(
-        BeginFileDragCommand command,
+        DragSource source,
         Guid correlationId,
         string stage,
         IReadOnlyDictionary<string, object?>? details = null)
@@ -154,9 +180,9 @@ internal sealed class NativeFileDragCoordinator
             var fields = new Dictionary<string, object?>
             {
                 ["stage"] = stage,
-                ["source_window_handle"] = command.SourceWindowHandle,
-                ["prefer_move"] = command.PreferMove,
-                ["item_count"] = command.Paths?.Length ?? 1,
+                ["source_window_handle"] = source.WindowHandle,
+                ["prefer_move"] = source.PreferMove,
+                ["item_count"] = source.ItemCount,
             };
             if (details is not null)
             {

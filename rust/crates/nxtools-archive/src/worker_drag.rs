@@ -377,6 +377,7 @@ pub(crate) fn execute<W: Write + Send>(
                 control,
                 crate::formats::zip::ReadContext {
                     password: request.password.as_deref(),
+                    keyring: None,
                     source_lease,
                 },
                 &mut native,

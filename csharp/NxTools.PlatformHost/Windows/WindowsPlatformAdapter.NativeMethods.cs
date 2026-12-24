@@ -53,6 +53,8 @@ internal sealed partial class WindowsPlatformAdapter
         private const int DwmCloaked = 14;
         private const long WsExTopmost = 0x00000008L;
         private const long WsExNoActivate = 0x08000000L;
+        private const long WsExLayered = 0x00080000L;
+        private const uint LwaAlpha = 0x2;
         private const uint MonitorDefaultToNearest = 2;
         private const int MonitorDpiTypeEffective = 0;
         private const uint DefaultDpi = 96;
@@ -500,6 +502,42 @@ private static extern bool GetClientRect(
                 ? new WindowsCommandResult(true)
                 : new WindowsCommandResult(false, "Windows did not apply the requested no-activate state.");
         }
+        /// <summary>
+        /// Sets the opacity of the whole window. The layered style is added on the first use and
+        /// kept, so later changes do not rebuild the frame.
+        /// </summary>
+        internal static WindowsCommandResult SetWindowOpacity(IntPtr window, byte percent)
+        {
+            if (window == IntPtr.Zero || !IsWindow(window))
+            {
+                return new WindowsCommandResult(false, "The GPUI window handle is invalid.");
+            }
+            var style = GetWindowLongPtr(window, GwlExStyle).ToInt64();
+            if ((style & WsExLayered) == 0)
+            {
+                if (percent >= 100)
+                {
+                    return new WindowsCommandResult(true);
+                }
+                _ = SetWindowLongPtr(window, GwlExStyle, new IntPtr(style | WsExLayered));
+            }
+            var alpha = (byte)(Math.Min(percent, (byte)100) * 255 / 100);
+            return SetLayeredWindowAttributes(window, 0, alpha, LwaAlpha)
+                ? new WindowsCommandResult(true)
+                : new WindowsCommandResult(
+                    false,
+                    "Windows did not apply the requested window opacity.",
+                    NativeErrorCode: Marshal.GetLastWin32Error());
+        }
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetLayeredWindowAttributes(
+            IntPtr window,
+            uint colorKey,
+            byte alpha,
+            uint flags);
+
         internal static WindowsCommandResult SetWindowShadow(IntPtr window, bool enabled)
         {
             if (window == IntPtr.Zero || !IsWindow(window))

@@ -41,6 +41,7 @@ fn extensionless_unfinished_tasks_request_the_shared_generic_shell_icon(cx: &mut
             )
             .expect("enqueue extensionless fixture");
         app.refresh_snapshot(false, cx);
+        show_every_task_icon_row(app, cx);
     });
     let mut targets = Vec::new();
     while let Ok(envelope) = endpoint.try_receive_command_for_contract_test() {
@@ -240,6 +241,7 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
                 )
                 .expect("enqueue sibling icon fixture task");
             application.refresh_snapshot(false, cx);
+            application.show_task_icon_rows(vec![task_id, sibling_task_id], cx);
             (task_id, sibling_task_id)
         })
     });
@@ -307,6 +309,11 @@ fn download_task_icons_use_the_typed_shell_boundary_and_publish_by_task_id(
         "evicted icon PNG must trigger a fresh Shell icon extraction"
     );
     let _ = std::fs::remove_dir_all(directory);
+}
+
+fn show_every_task_icon_row(app: &mut DownloadApplication, cx: &mut Context<DownloadApplication>) {
+    let task_ids = app.tasks.iter().map(|task| task.task.id()).collect();
+    app.show_task_icon_rows(task_ids, cx);
 }
 
 fn completed_icon_fixture(directory: &Path, name: &str) -> DownloadEngineTask {
@@ -406,7 +413,7 @@ fn missing_completed_icon_uses_type_resource_even_without_extension(cx: &mut Tes
     let task_id = task.task.id();
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![task]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     let path_command = receive_task_icon_command(&endpoint).expect("path icon request");
     application.update(cx, |app, cx| {
@@ -459,7 +466,7 @@ fn busy_shell_icon_sta_retries_without_spending_failure_budget(cx: &mut TestAppC
     endpoint.set_connected_for_contract_test(true);
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![completed_icon_fixture(&directory, "completed.zip")]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     for _ in 0..4 {
         let command = receive_task_icon_command(&endpoint).expect("busy attempt");
@@ -502,7 +509,7 @@ fn download_task_icon_failures_back_off_and_stop_after_three_attempts(cx: &mut T
     let task_id = task.task.id();
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![task]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     let mut command = receive_task_icon_command(&endpoint).expect("initial icon request");
     for delay in [5, 10] {
@@ -555,7 +562,7 @@ fn download_task_icon_reconnect_rearms_exhausted_resources_once(cx: &mut TestApp
     let task = completed_icon_fixture(&directory, "completed.zip");
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![task]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     let mut command = receive_task_icon_command(&endpoint).expect("initial icon request");
     for delay in [5, 10] {
@@ -618,7 +625,7 @@ fn download_task_icon_retry_success_clears_failure_and_keeps_shared_resource(
     let task_id = task.task.id();
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![task]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     let initial = receive_task_icon_command(&endpoint).expect("initial icon request");
     fail_task_icon_request(&application, initial.id, cx);
@@ -661,7 +668,7 @@ fn download_task_icon_retired_retry_cannot_replay_for_a_reintroduced_resource(
     let task = completed_icon_fixture(&directory, "removed");
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![task.clone()]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     let initial = receive_task_icon_command(&endpoint).expect("initial icon request");
     fail_task_icon_request(&application, initial.id, cx);
@@ -700,7 +707,7 @@ fn download_task_icon_retry_waits_offline_and_rejects_disconnected_results(
     let task_id = task.task.id();
     application.update(cx, |app, cx| {
         app.tasks = Rc::new(vec![task]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
     });
     let initial = receive_task_icon_command(&endpoint).expect("initial icon request");
     fail_task_icon_request(&application, initial.id, cx);
@@ -768,7 +775,7 @@ fn download_task_icon_queue_rejection_clears_pending_and_retries_with_backoff(
                 .expect("fill fixture queue");
         }
         app.tasks = Rc::new(vec![task]);
-        app.request_task_icons(cx);
+        show_every_task_icon_row(app, cx);
         app.request_task_icons(cx);
         assert!(app.pending_task_icons.is_empty());
         assert!(app.pending_task_icon_resources.is_empty());
@@ -5033,6 +5040,7 @@ fn production_task_window_reuses_one_skeleton_and_generation_across_phases(
                 }
             })
         });
+        cx.run_until_parked();
         let envelope = platform_endpoint
             .try_receive_command_for_contract_test()
             .expect("Shell command");
@@ -7235,7 +7243,7 @@ fn settings_window_routes_picker_applies_and_cancels_without_cross_module_loss(
 }
 
 #[gpui_kit::test]
-fn settings_persistence_failure_rolls_back_engine_values(cx: &mut TestAppContext) {
+async fn settings_persistence_failure_rolls_back_engine_values(cx: &mut TestAppContext) {
     let directory = unique_download_settings_test_directory("rollback");
     std::fs::create_dir_all(&directory).expect("create rollback directory");
     let missing_config = directory.join("missing").join("config.json");
@@ -7264,44 +7272,46 @@ fn settings_persistence_failure_rolls_back_engine_values(cx: &mut TestAppContext
             )
         })
     });
-    let result = cx.update(|cx| {
-        application.update(cx, |application, cx| {
-            application.apply_settings(
-                DownloadSettingsDraft {
-                    baseline: None,
-                    max_concurrent_tasks_baseline: None,
-                    global_speed_limit_edited: true,
-                    default_directory: directory.clone(),
-                    chrome_web_store_extension_id: String::new(),
-                    automatic_categories_enabled: true,
-                    categories: DownloadSettings::default().categories,
-                    duplicate_strategy: DownloadDuplicateStrategySettings::AddNumbered,
-                    double_click_action: DownloadRowDoubleClickActionSettings::OpenFile,
-                    task_list_sort: None,
-                    task_list_sort_descending: None,
-                    task_list_visible_columns: None,
-                    ffmpeg_executable_path: String::new(),
-                    default_request_headers: "X-NxTools-Policy: tentative".into(),
-                    default_cookie: "tentative=1".into(),
-                    accept_invalid_certificates: true,
-                    default_connection_limit: 12,
-                    max_concurrent_tasks: 7,
-                    global_speed_limit_bytes_per_second: Some(1024 * 1024),
-                    background_speed_limit: Default::default(),
-                    show_progress_window: false,
-                    show_completion_window: false,
-                    completion_sound_enabled: true,
-                    open_directory_on_completion: false,
-                    auto_extract_archives_on_completion: false,
-                    task_removal_deletes_file: true,
-                    taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings::default(),
-                    aria2_rpc: DownloadAria2RpcSettings::default(),
-                },
-                uuid::Uuid::new_v4(),
-                cx,
-            )
+    let result = cx
+        .update(|cx| {
+            application.update(cx, |application, cx| {
+                application.apply_settings(
+                    DownloadSettingsDraft {
+                        baseline: None,
+                        max_concurrent_tasks_baseline: None,
+                        global_speed_limit_edited: true,
+                        default_directory: directory.clone(),
+                        chrome_web_store_extension_id: String::new(),
+                        automatic_categories_enabled: true,
+                        categories: DownloadSettings::default().categories,
+                        duplicate_strategy: DownloadDuplicateStrategySettings::AddNumbered,
+                        double_click_action: DownloadRowDoubleClickActionSettings::OpenFile,
+                        task_list_sort: None,
+                        task_list_sort_descending: None,
+                        task_list_visible_columns: None,
+                        ffmpeg_executable_path: String::new(),
+                        default_request_headers: "X-NxTools-Policy: tentative".into(),
+                        default_cookie: "tentative=1".into(),
+                        accept_invalid_certificates: true,
+                        default_connection_limit: 12,
+                        max_concurrent_tasks: 7,
+                        global_speed_limit_bytes_per_second: Some(1024 * 1024),
+                        background_speed_limit: Default::default(),
+                        show_progress_window: false,
+                        show_completion_window: false,
+                        completion_sound_enabled: true,
+                        open_directory_on_completion: false,
+                        auto_extract_archives_on_completion: false,
+                        task_removal_deletes_file: true,
+                        taskbar_progress_overlay: DownloadTaskbarProgressOverlaySettings::default(),
+                        aria2_rpc: DownloadAria2RpcSettings::default(),
+                    },
+                    uuid::Uuid::new_v4(),
+                    cx,
+                )
+            })
         })
-    });
+        .await;
     assert!(result.is_err());
     assert_eq!(engine_for_assertion.global_speed_limit(), None);
     let task_id = engine_for_assertion
@@ -8893,7 +8903,7 @@ fn chrome_store_configured_identity_reaches_reconnect_registration(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn chrome_store_settings_save_registration_and_failure_preserve_original_owners(
+async fn chrome_store_settings_save_registration_and_failure_preserve_original_owners(
     cx: &mut TestAppContext,
 ) {
     let (app, directory, endpoint) =
@@ -8908,6 +8918,7 @@ fn chrome_store_settings_save_registration_and_failure_preserve_original_owners(
     app.update(cx, |app, cx| {
         app.apply_settings(draft.clone(), uuid::Uuid::new_v4(), cx)
     })
+    .await
     .expect("save store identity");
     assert_eq!(
         AppConfig::load_from(&config_path)
@@ -8953,6 +8964,7 @@ fn chrome_store_settings_save_registration_and_failure_preserve_original_owners(
             uuid::Uuid::new_v4(),
             cx
         ))
+        .await
         .is_err()
     );
     assert_eq!(
@@ -8968,6 +8980,7 @@ fn chrome_store_settings_save_registration_and_failure_preserve_original_owners(
             uuid::Uuid::new_v4(),
             cx
         ))
+        .await
         .is_err()
     );
     assert_eq!(
@@ -9754,7 +9767,7 @@ fn p0_new_download_probe_inspector_displays_directory_free_space_and_insufficien
 }
 
 #[gpui_kit::test]
-fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
+async fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
     cx: &mut TestAppContext,
 ) {
     use std::io::{Read, Write};
@@ -9839,11 +9852,13 @@ fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
     assert!(enabled_draft.aria2_rpc.enabled);
     assert_eq!(enabled_draft.aria2_rpc.port, free_port);
 
-    let apply_ok = surface.update(|_, cx| {
-        application.update(cx, |app, cx| {
-            app.apply_settings(enabled_draft.clone(), uuid::Uuid::new_v4(), cx)
+    let apply_ok = surface
+        .update(|_, cx| {
+            application.update(cx, |app, cx| {
+                app.apply_settings(enabled_draft.clone(), uuid::Uuid::new_v4(), cx)
+            })
         })
-    });
+        .await;
     assert!(apply_ok.is_ok(), "apply failed: {apply_ok:?}");
     assert_eq!(
         surface.read(|cx| application.read(cx).aria2_rpc_status().clone()),
@@ -9875,11 +9890,13 @@ fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
     conflict_draft.aria2_rpc.enabled = true;
     conflict_draft.aria2_rpc.port = occupied_port;
     conflict_draft.aria2_rpc.secret = secret.clone();
-    let conflict_apply = surface.update(|_, cx| {
-        application.update(cx, |app, cx| {
-            app.apply_settings(conflict_draft, uuid::Uuid::new_v4(), cx)
+    let conflict_apply = surface
+        .update(|_, cx| {
+            application.update(cx, |app, cx| {
+                app.apply_settings(conflict_draft, uuid::Uuid::new_v4(), cx)
+            })
         })
-    });
+        .await;
     assert!(conflict_apply.is_ok());
     let conflict_status = surface.read(|cx| application.read(cx).aria2_rpc_status().clone());
     match conflict_status {
@@ -9895,11 +9912,13 @@ fn aria2_rpc_settings_lifecycle_auto_secret_port_conflict_and_narrow_layout(
     // 4. Disable aria2 RPC -> stops cleanly and releases port.
     let mut disable_draft = surface.read(|cx| application.read(cx).settings_draft());
     disable_draft.aria2_rpc.enabled = false;
-    let disable_apply = surface.update(|_, cx| {
-        application.update(cx, |app, cx| {
-            app.apply_settings(disable_draft, uuid::Uuid::new_v4(), cx)
+    let disable_apply = surface
+        .update(|_, cx| {
+            application.update(cx, |app, cx| {
+                app.apply_settings(disable_draft, uuid::Uuid::new_v4(), cx)
+            })
         })
-    });
+        .await;
     assert!(disable_apply.is_ok());
     assert_eq!(
         surface.read(|cx| application.read(cx).aria2_rpc_status().clone()),

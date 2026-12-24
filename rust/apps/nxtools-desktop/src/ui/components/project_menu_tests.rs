@@ -49,6 +49,14 @@ impl Render for Fixture {
                     .h(px(20.0)),
             )
             .when(self.shown, |content| {
+                let items = vec![
+                    MenuItem::new("disabled-root", "禁用").disabled(true),
+                    MenuItem::separator(),
+                    MenuItem::new("root-action", "操作")
+                        .icon(MaterialIcon::ContentCopy)
+                        .on_click(move |_, _, _| action_calls.set(action_calls.get() + 1)),
+                    MenuItem::new("root-category", "分类").submenu(children),
+                ];
                 content.child(context_menu(
                     "test-menu-host",
                     div()
@@ -58,14 +66,7 @@ impl Render for Fixture {
                         .h(px(28.0))
                         .child("菜单")
                         .into_any_element(),
-                    vec![
-                        MenuItem::new("disabled-root", "禁用").disabled(true),
-                        MenuItem::separator(),
-                        MenuItem::new("root-action", "操作")
-                            .icon(MaterialIcon::ContentCopy)
-                            .on_click(move |_, _, _| action_calls.set(action_calls.get() + 1)),
-                        MenuItem::new("root-category", "分类").submenu(children),
-                    ],
+                    move |_| items.clone(),
                 ))
             })
     }

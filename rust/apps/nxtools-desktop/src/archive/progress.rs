@@ -671,14 +671,16 @@ impl JobProgressView {
             let ok_owner=owner.clone();let cancel_owner=owner.clone();let ok_prompt=prompt.clone();let ok_input=input.clone();let ok_apply=apply.clone();let ok_reuse=reuse.clone();
             let button_confirm=explicit_confirm.clone();let ok_explicit=explicit_confirm.clone();let action_anchor=confirm_anchor.clone();
             let body=match prompt.kind{
-                ArchiveJobPromptKind::Password=>Form::vertical()
+                ArchiveJobPromptKind::Password=>div().flex().flex_col().gap_2()
+                    .children(prompt.member.as_ref().map(password_member))
+                    .child(Form::vertical()
                     .child(Field::new().label(if prompt.error_code.as_deref()==Some("WrongPassword"){ "密码错误，请重试" }else{"当前压缩包密码"})
                         .child(Input::new(&input).mask_toggle().aria_label("当前任务密码")))
                     .when(reusable || reuse.get(), |form| form.child(Field::new()
                         .when(!reusable, |field| field.description("本批次的密码复用已结束；取消勾选后可仅回复当前任务。"))
                         .child(
                         Checkbox::new("archive-password-batch-reuse").label("仅在本批次复用密码（仅内存）")
-                            .checked(reuse.get()).on_click({let reuse=reuse.clone();move|value,_,cx|{reuse.set(*value);cx.refresh_windows();}}))))
+                            .checked(reuse.get()).on_click({let reuse=reuse.clone();move|value,_,cx|{reuse.set(*value);cx.refresh_windows();}})))))
                     .into_any_element(),
                 ArchiveJobPromptKind::Conflict=>div().flex().flex_col().gap_2().child(if editing {"添加到压缩包时遇到同名成员。覆盖只在完整候选验证后一次提交；不会先删除原件。日期：未知。"} else {"目标已有同名文件。"}).child(prompt_identifier("archive-prompt-sizes",&format!("现有大小：{}；传入大小：{}。",number(prompt.existing_bytes),number(prompt.incoming_bytes)))).child(prompt_objects(&prompt, editing)).into_any_element(),
                 ArchiveJobPromptKind::Risk=>div().child("此文件的解压大小可能远大于压缩后大小。继续仍受当前大小限制约束；取消将停止任务。").into_any_element(),
@@ -895,6 +897,15 @@ fn prompt_identifier(id: &'static str, value: &str) -> gpui_kit::AnyElement {
         .min_w_0()
         .child(Label::new(lines).whitespace_normal())
         .into_any_element()
+}
+/// Members of one archive may use different passwords, so the prompt names the one it is about.
+pub(super) fn password_member(
+    member: &nxtools_protocol::archive_password::ArchivePasswordMember,
+) -> gpui_kit::AnyElement {
+    prompt_identifier(
+        "archive-password-member",
+        &format!("需要密码的文件：{}", member.as_str()),
+    )
 }
 fn prompt_objects(prompt: &ArchiveJobPrompt, editing: bool) -> gpui_kit::AnyElement {
     const MISSING: &str = "本次提示未提供对象标识";

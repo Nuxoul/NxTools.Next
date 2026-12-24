@@ -3,6 +3,7 @@
 //! callbacks lock shared state, never retain library buffers or unwind across C ABI.
 #![allow(unsafe_code)]
 use super::*;
+use crate::keyring::Proof;
 use std::os::windows::ffi::OsStrExt;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -268,15 +269,261 @@ fn native_error(code: i32, encrypted: bool) -> ArchiveError {
 }
 type PendingMetadata = Vec<(uuid::Uuid, crate::metadata::OutputMetadata)>;
 type Decoded = (Vec<ArchiveEntry>, u64, u64, PendingMetadata);
+
+/// One native handle over the whole archive. UnRAR keeps a single password per handle.
+#[derive(Default)]
+pub(super) struct Pass<'a> {
+    pub password: Option<&'a str>,
+    /// Read headers only, whatever the operation is.
+    pub listing: bool,
+    /// Members to decode. The others are skipped, which needs no password unless they are solid.
+    pub members: Option<&'a HashSet<u64>>,
+    /// Set once the archive is open.
+    pub solid: bool,
+    /// Completely decoded members and their sizes, in archive order.
+    pub verified: Vec<(u64, u64)>,
+}
+
+/// Read the catalog; only encrypted headers need a password for it.
+pub(super) fn list(
+    request: &WorkerRequest,
+    control: &OperationControl,
+    keyring: &Keyring,
+) -> Result<(Vec<ArchiveEntry>, bool)> {
+    let read = |password: Option<&str>| -> Result<(Vec<ArchiveEntry>, bool)> {
+        let mut pass = Pass {
+            password,
+            listing: true,
+            ..Pass::default()
+        };
+        let decoded = execute(request, control, None, None, None, &mut pass)?;
+        Ok((decoded.0, pass.solid))
+    };
+    if let Some(proof) = keyring.proof(LISTING)? {
+        return read(proof.password());
+    }
+    match read(None) {
+        Ok(listed) => {
+            keyring.record_plain(LISTING, 0)?;
+            return Ok(listed);
+        }
+        Err(ArchiveError::PasswordRequired) => {}
+        Err(error) => return Err(error),
+    }
+    let mut listed = None;
+    keyring.resolve(LISTING, None, |password| match read(password) {
+        Ok(catalog) => {
+            listed = Some(catalog);
+            Ok(0)
+        }
+        Err(error) => Err(Refusal::member(error, true)),
+    })?;
+    listed.ok_or(ArchiveError::CorruptArchive)
+}
+fn verify(
+    request: &WorkerRequest,
+    control: &OperationControl,
+    entries: &[ArchiveEntry],
+    password: Option<&str>,
+    members: Option<&HashSet<u64>>,
+) -> (Vec<(u64, u64)>, Result<u64>) {
+    let mut pass = Pass {
+        password,
+        members,
+        ..Pass::default()
+    };
+    let result = execute(request, control, None, Some(entries), None, &mut pass);
+    let bytes = pass.verified.iter().map(|(_, bytes)| *bytes).sum();
+    (pass.verified, result.map(|_| bytes))
+}
+/// Encrypted headers need their password on every handle, even one that reads only plain members.
+fn listing_proof(keyring: &Keyring) -> Result<Option<Proof>> {
+    Ok(keyring
+        .proof(LISTING)?
+        .filter(|proof| proof.password().is_some()))
+}
+/// Prove a password for every wanted member without output. A handle keeps its password until a
+/// member refuses it, so an archive with one password costs one complete pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove(
+    request: &WorkerRequest,
+    control: &OperationControl,
+    keyring: &Keyring,
+    entries: &[ArchiveEntry],
+    solid: bool,
+    authenticated: bool,
+    wanted: Option<&HashSet<u64>>,
+) -> Result<(u64, u64)> {
+    let limits = crate::worker_browser::decode_limits(request);
+    let needed: Vec<&ArchiveEntry> = entries
+        .iter()
+        .filter(|entry| wanted.is_none_or(|wanted| wanted.contains(&entry.id().ordinal)))
+        .collect();
+    if needed.is_empty() {
+        return Ok((0, 0));
+    }
+    let files = needed
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File)
+        .count() as u64;
+    if solid {
+        // One dictionary chain: every member is decoded, so one password has to fit all of them.
+        let decode = |password: Option<&str>| -> std::result::Result<u64, Refusal> {
+            let (verified, result) = verify(request, control, entries, password, None);
+            result.map_err(|error| {
+                let opened = verified.iter().any(|(ordinal, bytes)| {
+                    *bytes > 0
+                        && entries
+                            .get(*ordinal as usize)
+                            .is_some_and(|entry| entry.encrypted)
+                });
+                Refusal::member(error, authenticated || opened)
+            })
+        };
+        let bytes = match entries.iter().find(|entry| entry.encrypted) {
+            Some(entry) => {
+                keyring
+                    .resolve(entry.id().ordinal, Some(&entry.display_path), decode)?
+                    .bytes
+            }
+            None => {
+                let listing = listing_proof(keyring)?;
+                decode(listing.as_ref().and_then(Proof::password)).map_err(Refusal::error)?
+            }
+        };
+        return Ok((files, bytes));
+    }
+    let declared = needed
+        .iter()
+        .fold(0u64, |total, entry| total.saturating_add(entry.size.unwrap_or(0)));
+    if declared > limits.max_output_bytes {
+        return Err(ArchiveError::ResourceLimit);
+    }
+    let mut carried = listing_proof(keyring)?;
+    loop {
+        control.checkpoint()?;
+        let mut open = Vec::new();
+        for entry in &needed {
+            if keyring.proof(entry.id().ordinal)?.is_none() {
+                open.push(*entry);
+            }
+        }
+        let Some(first) = open.first().copied() else {
+            break;
+        };
+        if first.encrypted {
+            let only = HashSet::from([first.id().ordinal]);
+            carried = Some(keyring.resolve(
+                first.id().ordinal,
+                Some(&first.display_path),
+                |password| {
+                    verify(request, control, entries, password, Some(&only))
+                        .1
+                        .map_err(|error| Refusal::member(error, authenticated))
+                },
+            )?);
+            open.remove(0);
+        }
+        if open.is_empty() {
+            break;
+        }
+        let members: HashSet<u64> = open.iter().map(|entry| entry.id().ordinal).collect();
+        let password = carried.as_ref().and_then(Proof::password);
+        let (verified, result) = verify(request, control, entries, password, Some(&members));
+        for ((ordinal, bytes), entry) in verified.iter().zip(&open) {
+            match carried.as_ref().filter(|_| entry.encrypted) {
+                Some(proof) => keyring.record(*ordinal, proof.with_bytes(*bytes))?,
+                None => keyring.record_plain(*ordinal, *bytes)?,
+            }
+        }
+        if let Err(error) = result {
+            // An encrypted member may still open with another password; the next round asks for it.
+            if !open.get(verified.len()).is_some_and(|entry| entry.encrypted)
+                || matches!(Refusal::member(error, authenticated), Refusal::Stop(_))
+            {
+                return Err(error);
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    for entry in &needed {
+        let proof = keyring
+            .proof(entry.id().ordinal)?
+            .ok_or(ArchiveError::PasswordRequired)?;
+        bytes = bytes
+            .checked_add(proof.bytes)
+            .filter(|total| *total <= limits.max_output_bytes)
+            .ok_or(ArchiveError::ResourceLimit)?;
+    }
+    Ok((files, bytes))
+}
+/// Extraction passes with proven passwords: one per distinct password, or one over a solid chain.
+pub(super) fn passes(
+    keyring: &Keyring,
+    entries: &[ArchiveEntry],
+    solid: bool,
+    requested: impl Fn(&ArchiveEntry) -> bool,
+) -> Result<Vec<(Option<Proof>, Option<HashSet<u64>>)>> {
+    let proven = |entry: &ArchiveEntry| {
+        keyring
+            .proof(entry.id().ordinal)?
+            .ok_or(ArchiveError::PasswordRequired)
+    };
+    if solid {
+        if !entries.iter().any(&requested) {
+            return Ok(Vec::new());
+        }
+        let proof = entries
+            .iter()
+            .find(|entry| entry.encrypted)
+            .map(proven)
+            .transpose()?;
+        let proof = match proof {
+            Some(proof) => Some(proof),
+            None => listing_proof(keyring)?,
+        };
+        return Ok(vec![(proof, None)]);
+    }
+    let mut plain = HashSet::new();
+    let mut passes: Vec<(Option<Proof>, HashSet<u64>)> = Vec::new();
+    for entry in entries.iter().filter(|entry| requested(entry)) {
+        let ordinal = entry.id().ordinal;
+        if !entry.encrypted {
+            plain.insert(ordinal);
+            continue;
+        }
+        let proof = proven(entry)?;
+        let known = passes.iter_mut().find(|(known, _)| {
+            known.as_ref().and_then(Proof::password) == proof.password()
+        });
+        match known {
+            Some((_, members)) => {
+                members.insert(ordinal);
+            }
+            None => passes.push((Some(proof), HashSet::from([ordinal]))),
+        }
+    }
+    // Plain members decode under any handle.
+    match passes.first_mut() {
+        Some((_, members)) => members.extend(plain),
+        None if !plain.is_empty() => passes.push((listing_proof(keyring)?, plain)),
+        None => {}
+    }
+    Ok(passes
+        .into_iter()
+        .map(|(proof, members)| (proof, Some(members)))
+        .collect())
+}
 pub(super) fn execute(
     request: &WorkerRequest,
     control: &OperationControl,
     output: Option<&mut (dyn CodecOutput + Send)>,
     expected: Option<&[ArchiveEntry]>,
     job_plan: Option<&crate::planning::ExtractionPlan>,
+    pass: &mut Pass<'_>,
 ) -> Result<Decoded> {
     let limits = crate::worker_browser::decode_limits(request);
-    let decoding = request.operation == "test" || output.is_some();
+    let decoding = !pass.listing && (request.operation == "test" || output.is_some());
     let mut path: Vec<u16> = Path::new(&request.path).as_os_str().encode_wide().collect();
     if path.contains(&0) {
         return Err(ArchiveError::UnsafePath);
@@ -284,10 +531,7 @@ pub(super) fn execute(
     path.push(0);
     let context = Box::new(Mutex::new(CallbackState {
         control: control.clone(),
-        password: request
-            .password
-            .as_deref()
-            .map(|value| value.encode_utf16().collect()),
+        password: pass.password.map(|value| value.encode_utf16().collect()),
         volume_names: request
             .volume_paths
             .iter()
@@ -330,10 +574,11 @@ pub(super) fn execute(
         }
         return Err(native_error(
             open.open_result as i32,
-            request.password.is_some(),
+            pass.password.is_some(),
         ));
     }
     let handle = Handle(raw);
+    pass.solid = open.flags & native::ROADF_SOLID != 0;
     if open.flags & native::ROADF_VOLUME != 0 && open.flags & native::ROADF_FIRSTVOLUME == 0 {
         return Err(ArchiveError::MissingVolume);
     }
@@ -358,7 +603,7 @@ pub(super) fn execute(
             return Err(error);
         }
         if code != 0 {
-            return Err(native_error(code, request.password.is_some()));
+            return Err(native_error(code, pass.password.is_some()));
         }
         if entries.len() as u64 >= limits.max_entries {
             return Err(ArchiveError::ResourceLimit);
@@ -433,6 +678,11 @@ pub(super) fn execute(
         item.metadata = metadata;
         item.method = u16::try_from(header.method).map_err(|_| ArchiveError::UnsupportedMethod)?;
         entries.push(item);
+        let decoding = decoding
+            && (pass.solid
+                || pass
+                    .members
+                    .is_none_or(|members| members.contains(&ordinal)));
         if decoding {
             declared = declared
                 .checked_add(if size == UNKNOWN_SIZE { 0 } else { size })
@@ -494,10 +744,13 @@ pub(super) fn execute(
         if code != 0 {
             return Err(native_error(code, encrypted));
         }
-        if decoding && kind == EntryKind::File {
-            if size != UNKNOWN_SIZE && state.entry_bytes != size {
+        if decoding {
+            if kind == EntryKind::File && size != UNKNOWN_SIZE && state.entry_bytes != size {
                 return Err(ArchiveError::CorruptArchive);
             }
+            pass.verified.push((ordinal, state.entry_bytes));
+        }
+        if decoding && kind == EntryKind::File {
             let stream_commit = request.job_large_count == Some(true);
             let active_token = state.token.take();
             if state.output.is_none() || active_token.is_some() {

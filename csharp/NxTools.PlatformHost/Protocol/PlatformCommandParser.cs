@@ -95,6 +95,7 @@ internal sealed record ConfigureDesktopShellCommand(
 
 internal sealed record SetWindowTopmostCommand(long WindowHandle, bool Enabled);
 internal sealed record SetWindowNoActivateCommand(long WindowHandle, bool Enabled);
+internal sealed record SetWindowOpacityCommand(long WindowHandle, byte Percent);
 internal sealed record SetWindowShadowCommand(long WindowHandle, bool Enabled);
 internal sealed record SetWindowBoundsCommand(long WindowHandle, int X, int Y, int Width, int Height);
 internal sealed record QueryWindowGeometryCommand(long WindowHandle);
@@ -150,6 +151,12 @@ internal sealed record PickClipboardImageSavePathCommand(long SourceWindowHandle
 internal sealed record BeginWindowResizeCommand(long WindowHandle, string? Edge = null);
 internal sealed record BeginWindowMoveCommand(long WindowHandle);
 internal sealed record BeginFileDragCommand(string Path, long SourceWindowHandle, string[]? Paths = null, bool PreferMove = false);
+internal sealed record ClipboardDragContent(
+    string Kind,
+    string? Text = null,
+    string? Path = null,
+    string[]? Paths = null);
+internal sealed record BeginClipboardDragCommand(long SourceWindowHandle, ClipboardDragContent Content);
 internal sealed record NativeContextMenuItem(uint Id, string Label, bool Enabled, bool Checked, bool Separator,
     IReadOnlyList<NativeContextMenuItem> Children);
 internal sealed record ShowContextMenuCommand(long SourceWindowHandle, uint SourceProcessId, int X, int Y,
@@ -415,7 +422,13 @@ internal static class PlatformCommandParser
             "set_window_no_activate",
             "No-activate command payload was empty.");
 
-public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envelope) =>
+    public static SetWindowOpacityCommand ParseSetWindowOpacity(ProtocolEnvelope envelope) =>
+        Parse<SetWindowOpacityCommand>(
+            envelope,
+            "set_window_opacity",
+            "Window opacity command payload was empty.");
+
+    public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envelope) =>
         Parse<SetWindowShadowCommand>(
             envelope,
             "set_window_shadow",
@@ -524,6 +537,23 @@ public static SetWindowShadowCommand ParseSetWindowShadow(ProtocolEnvelope envel
                 : command.Paths is not null || !ValidPath(command.Path)))
             throw new InvalidDataException("Invalid file-drag source or path selection.");
         return command with { Path = command.Path ?? string.Empty };
+    }
+
+    public static BeginClipboardDragCommand ParseBeginClipboardDrag(ProtocolEnvelope envelope)
+    {
+        var command = Parse<BeginClipboardDragCommand>(
+            envelope, "begin_clipboard_drag", "Clipboard-drag command payload was empty.");
+        var valid = command.Content switch
+        {
+            { Kind: "text", Text.Length: > 0 } => true,
+            { Kind: "image", Path: { } path } => !string.IsNullOrWhiteSpace(path),
+            { Kind: "files", Paths: { Length: > 0 } paths } =>
+                paths.All(static path => !string.IsNullOrWhiteSpace(path)),
+            _ => false,
+        };
+        return valid && command.SourceWindowHandle > 0
+            ? command
+            : throw new InvalidDataException("Invalid clipboard-drag source or content.");
     }
 
     public static SetWindowPositionCommand ParseSetWindowPosition(ProtocolEnvelope envelope) =>

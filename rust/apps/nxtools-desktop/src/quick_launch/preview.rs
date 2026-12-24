@@ -431,6 +431,8 @@ pub(crate) struct QuickLaunchPreview {
     pub(crate) appearance_generation: u64,
     pub(crate) is_exiting: bool,
     pub(crate) motion_suppressed: bool,
+    /// The decoded form of an image payload, kept so its textures can be dropped with it.
+    decoded_image: Option<Arc<gpui_kit::RenderImage>>,
 }
 
 impl QuickLaunchPreview {
@@ -445,6 +447,7 @@ impl QuickLaunchPreview {
             appearance_generation: 1,
             is_exiting: false,
             motion_suppressed: false,
+            decoded_image: None,
         }
     }
 
@@ -493,10 +496,14 @@ impl QuickLaunchPreview {
         }
     }
 
-    pub(crate) fn release_image_asset(&self, cx: &mut Context<Self>) {
+    pub(crate) fn release_image_asset(&mut self, cx: &mut Context<Self>) {
         if let QuickLaunchPreviewBody::Image(image) = &self.payload.body {
             ImageSource::from(Arc::clone(image)).remove_asset(cx);
         }
+        crate::ui::image_release::drop_images_deferred(
+            self.decoded_image.take().into_iter().collect(),
+            cx,
+        );
     }
 }
 
@@ -511,6 +518,11 @@ impl Render for QuickLaunchPreview {
         let motion_suppressed = self.motion_suppressed || crate::ui::motion::reduced_motion(cx);
         let has_timestamps =
             self.payload.created_at.is_some() || self.payload.modified_at.is_some();
+        if self.decoded_image.is_none()
+            && let QuickLaunchPreviewBody::Image(image) = &self.payload.body
+        {
+            self.decoded_image = Arc::clone(image).get_render_image(window, cx);
+        }
         let body = match &self.payload.body {
             QuickLaunchPreviewBody::Image(image) => preview_media_surface(theme)
                 .size_full()

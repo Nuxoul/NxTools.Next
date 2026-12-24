@@ -620,11 +620,7 @@ impl OperationForm {
                                 draft.single_file_folder = false;
                                 draft.strategy = ArchiveDestination::Here;
                                 draft.conflict = ArchiveConflictPolicy::Ask;
-                                let destination = draft
-                                    .source
-                                    .parent()
-                                    .map(|path| path.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
+                                let destination = draft.here();
                                 this.destination.update(cx, |input, cx| {
                                     input.set_value(destination, window, cx)
                                 });

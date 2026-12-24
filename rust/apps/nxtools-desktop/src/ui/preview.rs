@@ -65,6 +65,8 @@ type MeasuredLayoutCallback = Box<dyn FnOnce(PreviewLayout, &mut gpui_kit::App)>
 
 pub(crate) struct ClipboardPreview {
     item: ClipboardItem,
+    /// Image file of the current target, probed once per target so animation frames stay off disk.
+    image_source: Option<PathBuf>,
     layout: PreviewLayout,
     theme: Theme,
     application: WeakEntity<ClipboardApplication>,
@@ -91,6 +93,7 @@ impl ClipboardPreview {
         Self {
             rich: rich::PreparedText::new(&item, rich::ViewingMode::Auto, window, cx),
             html_preview: None,
+            image_source: item_image_source(&item),
             item,
             layout,
             theme: Theme::zed_dark(),
@@ -128,6 +131,7 @@ impl ClipboardPreview {
     ) {
         self.rich = rich::PreparedText::new(&item, rich::ViewingMode::Auto, window, cx);
         self.html_preview = None;
+        self.image_source = item_image_source(&item);
         self.item = item;
         self.layout = layout;
         self.appearance_generation = self.appearance_generation.wrapping_add(1);
@@ -297,7 +301,8 @@ impl Render for ClipboardPreview {
                 }
             }
             ClipboardKind::Image => {
-                let source = existing_image_source(&self.item.image_path);
+                let source = self.image_source.clone();
+                let image_missing = source.is_none();
                 let image = layout.image.unwrap_or(super::preview_image::ImageViewport {
                     content_width: layout.window_width - WINDOW_HORIZONTAL_CHROME,
                     content_height: layout.body_height,
@@ -320,13 +325,17 @@ impl Render for ClipboardPreview {
                             .w(px(image.content_width))
                             .h(px(image.content_height))
                             .when_some(source, |content, source| {
-                                content
-                                    .child(img(source).size_full().object_fit(ObjectFit::Contain))
+                                content.child(
+                                    img(source)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .with_fallback(|| {
+                                            div().child("图片文件已失效").into_any_element()
+                                        }),
+                                )
                             }),
                     )
-                    .when(!Path::new(&self.item.image_path).is_file(), |viewport| {
-                        viewport.child("原图片文件已不存在")
-                    })
+                    .when(image_missing, |viewport| viewport.child("原图片文件已不存在"))
                     .into_any_element()
             }
             ClipboardKind::Files => {
@@ -393,9 +402,7 @@ impl Render for ClipboardPreview {
                 let parsed_color = text
                     .then(|| nxtools_clipboard::parse_color_literal(&self.item.text))
                     .flatten();
-                let image_ocr = self.item.kind == ClipboardKind::Image
-                    && self.ocr_available
-                    && Path::new(&self.item.image_path).is_file();
+                let image_ocr = self.ocr_available && self.image_source.is_some();
                 let ocr_application = self.application.clone();
                 let ocr_item_id = self.item.id;
                 let ocr_image_path = PathBuf::from(&self.item.image_path);
@@ -718,6 +725,13 @@ fn preview_meta(item: &ClipboardItem) -> String {
         "{source}  ·  {}  ·  {detail}",
         preview_kind_label(item.kind)
     )
+}
+
+fn item_image_source(item: &ClipboardItem) -> Option<PathBuf> {
+    if item.kind != ClipboardKind::Image {
+        return None;
+    }
+    existing_image_source(&item.image_path)
 }
 
 fn existing_image_source(path: &str) -> Option<PathBuf> {

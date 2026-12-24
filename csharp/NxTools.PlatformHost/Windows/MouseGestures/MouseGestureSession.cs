@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Threading.Channels;
 using NxTools.PlatformHost.Diagnostics;
 using NxTools.PlatformHost.Protocol;
 
@@ -9,8 +10,22 @@ namespace NxTools.PlatformHost.Windows.MouseGestures;
 /// </summary>
 internal sealed class MouseGestureSession : IAsyncDisposable
 {
+    private const int EventQueueCapacity = 256;
+    // Trail points are cosmetic; the remaining slots stay free for lifecycle events.
+    private const int TrailQueueLimit = 192;
+
     private readonly MouseGestureHookMonitor _monitor;
     private readonly IPlatformLog _log;
+    private readonly Func<ProtocolEnvelope, bool> _publishEnvelope;
+    private readonly Channel<MouseGestureEventPayload> _events =
+        Channel.CreateBounded<MouseGestureEventPayload>(
+            new BoundedChannelOptions(EventQueueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = true,
+                SingleWriter = false
+            });
+    private readonly Task _eventPump;
     private readonly Func<long, int, int, int, int, bool, WindowsCommandResult> _prepareOverlay;
     private readonly Func<long, WindowsCommandResult> _hideOverlay;
     // _stateSync protects in-memory lifecycle/generation state ONLY (nanosecond critical sections,
@@ -47,31 +62,43 @@ internal sealed class MouseGestureSession : IAsyncDisposable
         Func<long, WindowsCommandResult> hideOverlay)
     {
         _log = log;
+        _publishEnvelope = publishEnvelope;
         _prepareOverlay = prepareOverlay;
         _hideOverlay = hideOverlay;
-        _monitor = new MouseGestureHookMonitor(
-            desktopProcessId,
-            payload =>
+        _monitor = new MouseGestureHookMonitor(desktopProcessId, EnqueueEvent, log);
+        _eventPump = Task.Run(PumpEventsAsync);
+    }
+
+    // Runs inside the WH_MOUSE_LL / WH_KEYBOARD_LL callbacks: in-memory state and a non-blocking
+    // enqueue only. Serialization and logging belong to PumpEventsAsync.
+    private void EnqueueEvent(MouseGestureEventPayload payload)
+    {
+        if (Volatile.Read(ref _stopped) != 0) return;
+        ObserveGestureLifecycle(payload);
+        if (payload.Phase == "trail" && _events.Reader.Count >= TrailQueueLimit) return;
+        _ = _events.Writer.TryWrite(payload);
+    }
+
+    private async Task PumpEventsAsync()
+    {
+        await foreach (var payload in _events.Reader.ReadAllAsync())
+        {
+            // Never log high-frequency trail events.
+            if (payload.Phase is "committed" or "cancelled" or "hook_health")
             {
-                if (Volatile.Read(ref _stopped) != 0) return;
-                ObserveGestureLifecycle(payload);
-                // Never log high-frequency trail events.
-                if (payload.Phase is "committed" or "cancelled" or "hook_health")
-                {
-                    _log.Write(
-                        payload.Phase == "hook_health" ? "warning" : "info",
-                        $"mouse_gestures.gesture.{payload.Phase}",
-                        payload.SessionId,
-                        new Dictionary<string, object?>
-                        {
-                            ["pattern"] = payload.Pattern,
-                            ["reason"] = payload.Reason,
-                            ["native_error_code"] = payload.NativeErrorCode
-                        });
-                }
-                _ = publishEnvelope(MouseGestureContract.CreateEventEnvelope(payload));
-            },
-            log);
+                _log.Write(
+                    payload.Phase == "hook_health" ? "warning" : "info",
+                    $"mouse_gestures.gesture.{payload.Phase}",
+                    payload.SessionId,
+                    new Dictionary<string, object?>
+                    {
+                        ["pattern"] = payload.Pattern,
+                        ["reason"] = payload.Reason,
+                        ["native_error_code"] = payload.NativeErrorCode
+                    });
+            }
+            _ = _publishEnvelope(MouseGestureContract.CreateEventEnvelope(payload));
+        }
     }
 
     internal void ObserveGestureLifecycle(MouseGestureEventPayload payload)
@@ -482,10 +509,11 @@ internal sealed class MouseGestureSession : IAsyncDisposable
         ForceHideTrackedOverlay(Guid.Empty, "session_stopped");
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         Stop();
         _monitor.Dispose();
-        return ValueTask.CompletedTask;
+        _events.Writer.TryComplete();
+        await _eventPump;
     }
 }

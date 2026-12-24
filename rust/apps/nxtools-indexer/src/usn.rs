@@ -270,47 +270,32 @@ pub(crate) fn apply_journal_batch(
     let mut seen_directories = HashSet::new();
     let mut seen_upserts = HashSet::new();
     let mut live_work = 0_usize;
-    let mut overlay_children = overlay_children_index(&updated);
+    // Built from the live overlay by the first directory expansion; most batches have none.
+    let mut overlay_children: Option<OverlayChildren> = None;
     for record in batch.records {
         match record.kind {
             UsnRecordKind::Metadata => {
                 // A close/data/basic-info event must not turn a split rename's old name into
                 // a structural upsert, resurrect a deleted row or expand directory descendants.
-                if updated.overlay.deleted.contains(&record.file_reference) {
+                // The overlay stays shared with the previous snapshot unless a value differs.
+                let Some(mut entry) = updated.visible_entry(record.file_reference) else {
                     continue;
-                }
-                if let Some(previous) = updated.overlay.replacements.get_mut(&record.file_reference)
-                {
-                    let time = record
-                        .modified_at_unix_ms
-                        .unwrap_or(previous.modified_at_unix_ms);
-                    let size = if previous.is_directory {
-                        None
-                    } else {
-                        record.size_bytes.unwrap_or(previous.size_bytes)
-                    };
-                    if previous.modified_at_unix_ms != time || previous.size_bytes != size {
-                        let entry = Arc::make_mut(previous);
-                        entry.modified_at_unix_ms = time;
-                        entry.size_bytes = size;
-                    }
-                } else if let Some(mut previous) = updated.visible_entry(record.file_reference) {
-                    let time = record
-                        .modified_at_unix_ms
-                        .unwrap_or(previous.modified_at_unix_ms);
-                    let size = if previous.is_directory {
-                        None
-                    } else {
-                        record.size_bytes.unwrap_or(previous.size_bytes)
-                    };
-                    if previous.modified_at_unix_ms != time || previous.size_bytes != size {
-                        previous.modified_at_unix_ms = time;
-                        previous.size_bytes = size;
-                        updated
-                            .overlay
-                            .replacements
-                            .insert(record.file_reference, previous.into());
-                    }
+                };
+                let time = record
+                    .modified_at_unix_ms
+                    .unwrap_or(entry.modified_at_unix_ms);
+                let size = if entry.is_directory {
+                    None
+                } else {
+                    record.size_bytes.unwrap_or(entry.size_bytes)
+                };
+                if entry.modified_at_unix_ms != time || entry.size_bytes != size {
+                    entry.modified_at_unix_ms = time;
+                    entry.size_bytes = size;
+                    updated
+                        .overlay_mut()
+                        .replacements
+                        .insert(record.file_reference, entry.into());
                 }
             }
             // A rename's old and new records may straddle read buffers. Keeping the old row until
@@ -320,7 +305,7 @@ pub(crate) fn apply_journal_batch(
                 delete_visible_subtree(
                     &mut updated,
                     record.file_reference,
-                    &overlay_children,
+                    &mut overlay_children,
                     &mut live_work,
                 )?;
             }
@@ -354,15 +339,17 @@ pub(crate) fn apply_journal_batch(
                             .and_then(|entry| entry.modified_at_unix_ms)
                     }),
                 };
-                updated.overlay.deleted.remove(&record.file_reference);
-                updated
-                    .overlay
+                let overlay = updated.overlay_mut();
+                overlay.deleted.remove(&record.file_reference);
+                overlay
                     .replacements
                     .insert(record.file_reference, replacement.into());
-                overlay_children
-                    .entry(record.parent_reference)
-                    .or_default()
-                    .insert(record.file_reference);
+                if let Some(children) = overlay_children.as_mut() {
+                    children
+                        .entry(record.parent_reference)
+                        .or_default()
+                        .insert(record.file_reference);
+                }
                 if !was_visible {
                     updated.record_visible_insert();
                 }
@@ -388,7 +375,7 @@ pub(crate) fn apply_journal_batch(
             hide_unreachable_entry(
                 &mut updated,
                 file_reference,
-                &overlay_children,
+                &mut overlay_children,
                 &mut live_work,
             )?;
         }
@@ -397,7 +384,12 @@ pub(crate) fn apply_journal_batch(
         if updated.visible_entry(directory).is_none() {
             continue;
         }
-        refresh_descendant_paths(&mut updated, directory, &overlay_children, &mut live_work)?;
+        refresh_descendant_paths(
+            &mut updated,
+            directory,
+            &mut overlay_children,
+            &mut live_work,
+        )?;
     }
     updated.next_usn = Some(batch.next_usn);
     Ok(updated)
@@ -417,7 +409,7 @@ fn refresh_visible_path(
     let Some(path) = resolve_visible_path(snapshot, file_reference)? else {
         return Ok(false);
     };
-    let Some(entry) = snapshot.overlay.replacements.get_mut(&file_reference) else {
+    let Some(entry) = snapshot.overlay_mut().replacements.get_mut(&file_reference) else {
         return Ok(false);
     };
     Arc::make_mut(entry).path = path;
@@ -457,9 +449,10 @@ fn resolve_visible_path(
 fn refresh_descendant_paths(
     snapshot: &mut MftSnapshot,
     directory_reference: u64,
-    overlay_children: &HashMap<u64, HashSet<u64>>,
+    overlay_children: &mut Option<OverlayChildren>,
     live_work: &mut usize,
 ) -> std::result::Result<(), JournalApplyError> {
+    let overlay_children = overlay_children.get_or_insert_with(|| overlay_children_index(snapshot));
     let mut queue = VecDeque::from([directory_reference]);
     let mut visited = HashSet::from([directory_reference]);
     while let Some(parent) = queue.pop_front() {
@@ -496,7 +489,7 @@ fn refresh_descendant_paths(
             };
             replacement.path = format!("{parent_path}{separator}{}", replacement.name);
             snapshot
-                .overlay
+                .overlay_mut()
                 .replacements
                 .insert(child, replacement.into());
             if is_directory {
@@ -510,7 +503,7 @@ fn refresh_descendant_paths(
 fn delete_visible_subtree(
     snapshot: &mut MftSnapshot,
     root: u64,
-    overlay_children: &HashMap<u64, HashSet<u64>>,
+    overlay_children: &mut Option<OverlayChildren>,
     live_work: &mut usize,
 ) -> std::result::Result<(), JournalApplyError> {
     let mut queue = VecDeque::from([root]);
@@ -523,6 +516,8 @@ fn delete_visible_subtree(
             continue;
         };
         if entry.is_directory {
+            let overlay_children =
+                overlay_children.get_or_insert_with(|| overlay_children_index(snapshot));
             let children =
                 bounded_visible_child_candidates(snapshot, overlay_children, parent, *live_work)?;
             for child in children {
@@ -530,13 +525,7 @@ fn delete_visible_subtree(
                 queue.push_back(child);
             }
         }
-        snapshot.overlay.replacements.remove(&parent);
-        if snapshot.contains_base_reference(parent) {
-            snapshot.overlay.deleted.insert(parent);
-        } else {
-            snapshot.overlay.deleted.remove(&parent);
-        }
-        snapshot.record_visible_delete();
+        hide_visible_row(snapshot, parent);
     }
     Ok(())
 }
@@ -544,7 +533,7 @@ fn delete_visible_subtree(
 fn hide_unreachable_entry(
     snapshot: &mut MftSnapshot,
     file_reference: u64,
-    overlay_children: &HashMap<u64, HashSet<u64>>,
+    overlay_children: &mut Option<OverlayChildren>,
     live_work: &mut usize,
 ) -> std::result::Result<(), JournalApplyError> {
     let Some(entry) = snapshot.visible_entry(file_reference) else {
@@ -553,18 +542,26 @@ fn hide_unreachable_entry(
     if entry.is_directory && snapshot.contains_base_reference(file_reference) {
         return delete_visible_subtree(snapshot, file_reference, overlay_children, live_work);
     }
-    snapshot.overlay.replacements.remove(&file_reference);
-    if snapshot.contains_base_reference(file_reference) {
-        snapshot.overlay.deleted.insert(file_reference);
-    } else {
-        snapshot.overlay.deleted.remove(&file_reference);
-    }
-    snapshot.record_visible_delete();
+    hide_visible_row(snapshot, file_reference);
     Ok(())
 }
 
-fn overlay_children_index(snapshot: &MftSnapshot) -> HashMap<u64, HashSet<u64>> {
-    let mut children = HashMap::<u64, HashSet<u64>>::new();
+fn hide_visible_row(snapshot: &mut MftSnapshot, file_reference: u64) {
+    let in_base = snapshot.contains_base_reference(file_reference);
+    let overlay = snapshot.overlay_mut();
+    overlay.replacements.remove(&file_reference);
+    if in_base {
+        overlay.deleted.insert(file_reference);
+    } else {
+        overlay.deleted.remove(&file_reference);
+    }
+    snapshot.record_visible_delete();
+}
+
+type OverlayChildren = HashMap<u64, HashSet<u64>>;
+
+fn overlay_children_index(snapshot: &MftSnapshot) -> OverlayChildren {
+    let mut children = OverlayChildren::new();
     for identity in snapshot
         .overlay
         .replacements
@@ -581,7 +578,7 @@ fn overlay_children_index(snapshot: &MftSnapshot) -> HashMap<u64, HashSet<u64>> 
 
 fn bounded_visible_child_candidates(
     snapshot: &MftSnapshot,
-    overlay_children: &HashMap<u64, HashSet<u64>>,
+    overlay_children: &OverlayChildren,
     parent: u64,
     mutations_used: usize,
 ) -> std::result::Result<Vec<u64>, JournalApplyError> {
@@ -1116,7 +1113,7 @@ mod tests {
         let mut old = snapshot();
         let mut file = old.visible_entry(11).expect("file");
         file.modified_at_unix_ms = Some(9000);
-        old.overlay.replacements.insert(11, file.into());
+        old.overlay_mut().replacements.insert(11, file.into());
         let records = vec![UsnRecord {
             kind: UsnRecordKind::Metadata,
             modified_at_unix_ms: Some(Some(10)),
@@ -1378,7 +1375,7 @@ mod tests {
     fn an_oversized_live_overlay_requests_compaction_instead_of_growing_forever() {
         let mut crowded = snapshot();
         for offset in 0..MIN_OVERLAY_REBUILD_ENTRIES {
-            crowded.overlay.replacements.insert(
+            crowded.overlay_mut().replacements.insert(
                 1_000 + offset as u64,
                 entry(
                     1_000 + offset as u64,
@@ -1538,11 +1535,11 @@ mod tests {
     fn h2_directory_delete_counts_only_visible_children_still_under_parent() {
         let mut original = deletion_fixture();
         for reference in 20_000..24_900 {
-            original.overlay.deleted.insert(reference);
+            original.overlay_mut().deleted.insert(reference);
             original.record_visible_delete();
         }
         for reference in 24_900..24_990 {
-            original.overlay.replacements.insert(
+            original.overlay_mut().replacements.insert(
                 reference,
                 entry(reference, 5, &format!(r"C:\moved-{reference}.txt"), false).into(),
             );
@@ -1665,7 +1662,7 @@ mod idle_classification_tests {
         changed.next_usn = Some(110);
         let mut entry = changed.visible_entry(11).expect("existing row");
         entry.modified_at_unix_ms = Some(10);
-        changed.overlay.replacements.insert(11, entry.into());
+        changed.overlay_mut().replacements.insert(11, entry.into());
         assert!(matches!(
             classify_applied_update(&snapshot, changed),
             JournalPoll::Updated(_)
@@ -1711,7 +1708,7 @@ mod measurements {
                 let mut entry = snapshot.visible_entry(reference).expect("synthetic row");
                 entry.modified_at_unix_ms = Some(2);
                 snapshot
-                    .overlay
+                    .overlay_mut()
                     .replacements
                     .insert(reference, entry.into());
             }
@@ -1758,7 +1755,7 @@ mod overlay_sharing_tests {
     fn m8_snapshot_clone_shares_unchanged_overlay_rows_and_updates_are_isolated() {
         let mut snapshot = MftSnapshot::from_entries(r"C:\", Some(17), Some(100), Vec::new());
         for reference in 1_000..3_000 {
-            snapshot.overlay.replacements.insert(
+            snapshot.overlay_mut().replacements.insert(
                 reference,
                 MftEntry {
                     identity: Some(MftIdentity {
@@ -1850,7 +1847,7 @@ mod overlay_sharing_tests {
             .visible_entry(1_000)
             .expect("owned requested row");
         equivalent
-            .overlay
+            .overlay_mut()
             .replacements
             .insert(1_000, owned.clone().into());
         assert!(!Arc::ptr_eq(

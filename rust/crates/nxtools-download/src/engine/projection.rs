@@ -291,7 +291,9 @@ impl DownloadEngine {
                     has_final_artifact: state.transfer.final_committed
                         && state.transfer.final_path.is_some(),
                     scheduled: request.scheduled_at_unix_ms.is_some(),
-                    waiting_for_space_bytes: state.waiting_for_space_bytes,
+                    waiting_for_space_bytes: state
+                        .waiting_for_space
+                        .map(|wait| wait.shortfall_bytes),
                 }
             })
             .filter(|summary| {
@@ -485,7 +487,7 @@ pub(super) fn snapshot_from_state(state: &EngineTaskState) -> DownloadEngineTask
         queue_eligible: false,
         has_final_artifact: state.transfer.final_committed && state.transfer.final_path.is_some(),
         scheduled: state.task.request().scheduled_at_unix_ms.is_some(),
-        waiting_for_space_bytes: state.waiting_for_space_bytes,
+        waiting_for_space_bytes: state.waiting_for_space.map(|wait| wait.shortfall_bytes),
     }
 }
 

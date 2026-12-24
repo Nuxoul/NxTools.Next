@@ -702,6 +702,181 @@ fn download_task_icon_resource_key(task: &DownloadEngineTask) -> Option<String> 
     Some(download_task_icon_type_resource(&target).0)
 }
 
+fn execute_engine_command(
+    engine: &DownloadEngine,
+    command: DownloadCommand,
+    correlation_id: uuid::Uuid,
+) -> DownloadCommandOutcome {
+    engine
+        .handle_command(DownloadCommandEnvelope {
+            protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
+            request_id: correlation_id,
+            origin: RequestOrigin::Ui,
+            command,
+        })
+        .outcome
+}
+
+fn set_engine_queue_concurrency(
+    engine: &DownloadEngine,
+    max_concurrent_tasks: u16,
+    correlation_id: uuid::Uuid,
+) -> Result<(), String> {
+    match execute_engine_command(
+        engine,
+        DownloadCommand::Queue {
+            action: DownloadQueueAction::SetMaxConcurrent {
+                queue_id: "default".into(),
+                max_concurrent_tasks,
+            },
+        },
+        correlation_id,
+    ) {
+        DownloadCommandOutcome::QueueChanged { .. } => Ok(()),
+        DownloadCommandOutcome::Rejected { fault } => Err(fault.message),
+        _ => Err("下载引擎返回了无效的队列设置结果".into()),
+    }
+}
+
+fn set_engine_speed_limit(
+    engine: &DownloadEngine,
+    bytes_per_second: Option<u64>,
+    correlation_id: uuid::Uuid,
+) -> Result<(), String> {
+    match execute_engine_command(
+        engine,
+        DownloadCommand::SetGlobalSpeedLimit { bytes_per_second },
+        correlation_id,
+    ) {
+        DownloadCommandOutcome::Accepted { task_id: None } => Ok(()),
+        DownloadCommandOutcome::Rejected { fault } => Err(fault.message),
+        _ => Err("下载引擎返回了无效的全局限速设置结果".into()),
+    }
+}
+
+/// Diagnostic error kind and the message shown to the user.
+type DownloadSettingsFailure = (&'static str, String);
+
+/// Probes the target disk and writes SQLite and the config file, so it must run off the UI
+/// thread. A failure leaves the engine on its previous queue and speed values.
+fn persist_download_settings(
+    engine: &DownloadEngine,
+    config_path: &Path,
+    baseline: &DownloadSettings,
+    settings: DownloadSettings,
+    draft: &DownloadSettingsDraft,
+    correlation_id: uuid::Uuid,
+) -> Result<AppConfig, DownloadSettingsFailure> {
+    if !nxtools_core::is_valid_chrome_web_store_extension_id(&draft.chrome_web_store_extension_id) {
+        return Err((
+            "validation",
+            "Chrome 商店扩展 ID 必须留空或为 32 位 a–p 小写字母".into(),
+        ));
+    }
+    if let Err(reason) = draft.aria2_rpc.validate() {
+        return Err(("validation", reason));
+    }
+    if draft.default_directory.exists() && !draft.default_directory.is_dir() {
+        return Err(("validation", "默认保存位置不是文件夹".into()));
+    }
+    if let Err(error) = std::fs::create_dir_all(&draft.default_directory) {
+        return Err(("filesystem", format!("无法创建默认保存目录：{error}")));
+    }
+    let write_probe = draft
+        .default_directory
+        .join(format!(".nxtools-write-probe-{correlation_id}"));
+    if let Err(error) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&write_probe)
+    {
+        return Err(("filesystem", format!("默认保存目录不可写：{error}")));
+    }
+    let _ = std::fs::remove_file(&write_probe);
+
+    let previous_concurrency = match execute_engine_command(
+        engine,
+        DownloadCommand::Snapshot {
+            query: DownloadQuery::default(),
+        },
+        correlation_id,
+    ) {
+        DownloadCommandOutcome::Snapshot(snapshot) => snapshot
+            .queues
+            .iter()
+            .find(|queue| queue.id == "default")
+            .and_then(|queue| queue.max_concurrent_tasks)
+            .unwrap_or(3),
+        DownloadCommandOutcome::Rejected { fault } => return Err(("queue", fault.message)),
+        _ => return Err(("queue", "下载引擎返回了无效的队列状态".into())),
+    };
+    let previous_speed_limit = engine.global_speed_limit();
+    if let Err(error) = nxtools_download::DownloadHttpPolicy::from_download_settings(&settings) {
+        return Err((
+            "validation",
+            format!("请求 Header / Cookie 设置无效：{error}"),
+        ));
+    }
+    if let Err(error) =
+        nxtools_download::DownloadOrganizationPolicy::from_download_settings(&settings)
+    {
+        return Err(("validation", format!("下载分类设置无效：{error}")));
+    }
+    let change_concurrency = draft
+        .max_concurrent_tasks_baseline
+        .is_none_or(|baseline| baseline != draft.max_concurrent_tasks);
+    let change_speed_limit = draft.global_speed_limit_edited;
+    if change_concurrency
+        && let Err(error) =
+            set_engine_queue_concurrency(engine, draft.max_concurrent_tasks, correlation_id)
+    {
+        return Err(("queue", error));
+    }
+    if change_speed_limit
+        && let Err(error) = set_engine_speed_limit(
+            engine,
+            draft.global_speed_limit_bytes_per_second,
+            correlation_id,
+        )
+    {
+        if change_concurrency
+            && let Err(rollback_error) =
+                set_engine_queue_concurrency(engine, previous_concurrency, correlation_id)
+        {
+            return Err((
+                "rollback",
+                format!("{error}；同时无法回滚队列并发：{rollback_error}"),
+            ));
+        }
+        return Err(("speed_limit", error));
+    }
+
+    AppConfig::merge_download_settings(config_path, baseline, settings).map_err(|error| {
+        let mut rollback_errors = Vec::new();
+        if change_concurrency
+            && let Err(rollback_error) =
+                set_engine_queue_concurrency(engine, previous_concurrency, correlation_id)
+        {
+            rollback_errors.push(format!("队列并发：{rollback_error}"));
+        }
+        if change_speed_limit
+            && let Err(rollback_error) =
+                set_engine_speed_limit(engine, previous_speed_limit, correlation_id)
+        {
+            rollback_errors.push(format!("全局限速：{rollback_error}"));
+        }
+        let rollback = if rollback_errors.is_empty() {
+            String::new()
+        } else {
+            format!("；同时无法完整回滚 {}", rollback_errors.join("、"))
+        };
+        (
+            "persistence",
+            format!("无法保存下载设置：{error}{rollback}"),
+        )
+    })
+}
+
 struct DownloadShutdownWindow {
     window: AnyWindowHandle,
     view: Entity<DownloadShutdownCountdownView>,
@@ -728,6 +903,7 @@ pub(crate) struct DownloadApplication {
     detail_requests: detail_request::DetailRequests,
     snapshot_error: Option<String>,
     queues: Vec<DownloadQueue>,
+    default_queue_order: Vec<DownloadTaskId>,
     latest_progress: HashMap<DownloadTaskId, DownloadProgress>,
     task_icons: HashMap<DownloadTaskId, PathBuf>,
     task_icon_resource_assignments: HashMap<DownloadTaskId, String>,
@@ -735,6 +911,7 @@ pub(crate) struct DownloadApplication {
     pending_task_icons: HashMap<uuid::Uuid, PendingDownloadTaskIcon>,
     failed_task_icon_resources: HashMap<String, DownloadTaskIconFailure>,
     pending_task_icon_resources: HashMap<String, uuid::Uuid>,
+    visible_icon_tasks: Vec<DownloadTaskId>,
     awaiting_delayed_progress: HashSet<DownloadTaskId>,
     pending_controlled_progress: HashMap<DownloadTaskId, PendingControlledProgress>,
     task_window_lifecycle: DownloadWindowLifecycle,
@@ -912,6 +1089,10 @@ impl DownloadApplication {
                     (Vec::new(), Vec::new(), 0, 0)
                 }
             };
+        let default_queue_order = engine.queue_order("default").unwrap_or_else(|error| {
+            warn!(%error, "could not load the default download queue order");
+            Vec::new()
+        });
         let mut task_window_lifecycle = DownloadWindowLifecycle::default();
         let awaiting_delayed_progress = tasks
             .iter()
@@ -1014,6 +1195,7 @@ impl DownloadApplication {
             detail_requests: detail_request::DetailRequests::default(),
             snapshot_error: None,
             queues,
+            default_queue_order,
             latest_progress: HashMap::new(),
             task_icons: HashMap::new(),
             task_icon_resource_assignments: HashMap::new(),
@@ -1021,6 +1203,7 @@ impl DownloadApplication {
             pending_task_icons: HashMap::new(),
             pending_task_icon_resources: HashMap::new(),
             failed_task_icon_resources: HashMap::new(),
+            visible_icon_tasks: Vec::new(),
             awaiting_delayed_progress,
             pending_controlled_progress: HashMap::new(),
             task_window_lifecycle,
@@ -1266,11 +1449,9 @@ impl DownloadApplication {
         self.pending_taskbar_overlay_gestures.insert(command_id);
     }
 
-    pub(crate) fn default_queue_order(&self) -> Vec<DownloadTaskId> {
-        self.engine.queue_order("default").unwrap_or_else(|error| {
-            warn!(%error, "could not load the default download queue order");
-            Vec::new()
-        })
+    /// Authoritative default-queue order as of the last accepted snapshot.
+    pub(crate) fn default_queue_order(&self) -> &[DownloadTaskId] {
+        &self.default_queue_order
     }
 
     pub(crate) fn task_detail(&self, task_id: DownloadTaskId) -> Option<&DownloadTaskDetail> {
@@ -1729,14 +1910,7 @@ impl DownloadApplication {
         command: DownloadCommand,
         correlation_id: uuid::Uuid,
     ) -> DownloadCommandOutcome {
-        self.engine
-            .handle_command(DownloadCommandEnvelope {
-                protocol_version: DOWNLOAD_COMMAND_PROTOCOL_VERSION,
-                request_id: correlation_id,
-                origin: RequestOrigin::Ui,
-                command,
-            })
-            .outcome
+        execute_engine_command(&self.engine, command, correlation_id)
     }
 
     fn execute_task_action(
@@ -3448,72 +3622,17 @@ impl DownloadApplication {
         draft: DownloadSettingsDraft,
         correlation_id: uuid::Uuid,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Task<Result<(), String>> {
         let started_at = Instant::now();
         info!(
             event = "download.settings.apply_started",
             %correlation_id,
             "download settings apply started"
         );
-        let failed = |error_kind: &'static str, message: String| {
-            warn!(
-                event = "download.settings.apply_failed",
-                %correlation_id,
-                error_kind,
-                elapsed_ms = started_at.elapsed().as_millis(),
-                "download settings apply failed"
-            );
-            Err(message)
-        };
-        if !nxtools_core::is_valid_chrome_web_store_extension_id(
-            &draft.chrome_web_store_extension_id,
-        ) {
-            return failed(
-                "validation",
-                "Chrome 商店扩展 ID 必须留空或为 32 位 a–p 小写字母".into(),
-            );
-        }
-        if let Err(reason) = draft.aria2_rpc.validate() {
-            return failed("validation", reason);
-        }
         let browser_identity_changed = self.config.download.chrome_web_store_extension_id
             != draft.chrome_web_store_extension_id;
         let aria2_rpc_changed = self.config.download.aria2_rpc != draft.aria2_rpc
             || self.default_directory != draft.default_directory;
-        if draft.default_directory.exists() && !draft.default_directory.is_dir() {
-            return failed("validation", "默认保存位置不是文件夹".into());
-        }
-        if let Err(error) = std::fs::create_dir_all(&draft.default_directory) {
-            return failed("filesystem", format!("无法创建默认保存目录：{error}"));
-        }
-        let write_probe = draft
-            .default_directory
-            .join(format!(".nxtools-write-probe-{correlation_id}"));
-        if let Err(error) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&write_probe)
-        {
-            return failed("filesystem", format!("默认保存目录不可写：{error}"));
-        }
-        let _ = std::fs::remove_file(&write_probe);
-
-        let previous_concurrency = match self.execute_correlated(
-            DownloadCommand::Snapshot {
-                query: DownloadQuery::default(),
-            },
-            correlation_id,
-        ) {
-            DownloadCommandOutcome::Snapshot(snapshot) => snapshot
-                .queues
-                .iter()
-                .find(|queue| queue.id == "default")
-                .and_then(|queue| queue.max_concurrent_tasks)
-                .unwrap_or(3),
-            DownloadCommandOutcome::Rejected { fault } => return failed("queue", fault.message),
-            _ => return failed("queue", "下载引擎返回了无效的队列状态".into()),
-        };
-        let previous_speed_limit = self.engine.global_speed_limit();
         let next_download_settings = DownloadSettings {
             default_directory: draft.default_directory.to_string_lossy().into_owned(),
             chrome_web_store_extension_id: draft.chrome_web_store_extension_id.clone(),
@@ -3542,78 +3661,73 @@ impl DownloadApplication {
             background_speed_limit: draft.background_speed_limit.clone(),
             aria2_rpc: draft.aria2_rpc.clone(),
         };
-        if let Err(error) =
-            nxtools_download::DownloadHttpPolicy::from_download_settings(&next_download_settings)
-        {
-            return failed(
-                "validation",
-                format!("请求 Header / Cookie 设置无效：{error}"),
-            );
-        }
-        if let Err(error) = nxtools_download::DownloadOrganizationPolicy::from_download_settings(
-            &next_download_settings,
-        ) {
-            return failed("validation", format!("下载分类设置无效：{error}"));
-        }
-        let change_concurrency = draft
-            .max_concurrent_tasks_baseline
-            .is_none_or(|baseline| baseline != draft.max_concurrent_tasks);
-        let change_speed_limit = draft.global_speed_limit_edited;
-        if change_concurrency
-            && let Err(error) =
-                self.set_default_queue_concurrency(draft.max_concurrent_tasks, correlation_id)
-        {
-            return failed("queue", error);
-        }
-        if change_speed_limit
-            && let Err(error) = self
-                .set_global_speed_limit(draft.global_speed_limit_bytes_per_second, correlation_id)
-        {
-            if change_concurrency
-                && let Err(rollback_error) =
-                    self.set_default_queue_concurrency(previous_concurrency, correlation_id)
-            {
-                return failed(
-                    "rollback",
-                    format!("{error}；同时无法回滚队列并发：{rollback_error}"),
-                );
+        let baseline = draft
+            .baseline
+            .clone()
+            .unwrap_or_else(|| self.config.download.clone());
+        let engine = self.engine.clone();
+        let config_path = self.config_path.clone();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let persisted = background
+                .spawn(async move {
+                    persist_download_settings(
+                        &engine,
+                        &config_path,
+                        &baseline,
+                        next_download_settings,
+                        &draft,
+                        correlation_id,
+                    )
+                })
+                .await;
+            let result = match persisted {
+                Ok(config) => this
+                    .update(cx, |application, cx| {
+                        application.adopt_persisted_settings(
+                            config,
+                            browser_identity_changed,
+                            aria2_rpc_changed,
+                            correlation_id,
+                            cx,
+                        )
+                    })
+                    .unwrap_or(Ok(())),
+                Err(failure) => Err(failure),
+            };
+            match result {
+                Ok(()) => {
+                    info!(
+                        event = "download.settings.apply_succeeded",
+                        %correlation_id,
+                        elapsed_ms = started_at.elapsed().as_millis(),
+                        "download settings applied"
+                    );
+                    Ok(())
+                }
+                Err((error_kind, message)) => {
+                    warn!(
+                        event = "download.settings.apply_failed",
+                        %correlation_id,
+                        error_kind,
+                        elapsed_ms = started_at.elapsed().as_millis(),
+                        "download settings apply failed"
+                    );
+                    Err(message)
+                }
             }
-            return failed("speed_limit", error);
-        }
+        })
+    }
 
-        let baseline = draft.baseline.as_ref().unwrap_or(&self.config.download);
-        let next_config = match AppConfig::merge_download_settings(
-            &self.config_path,
-            baseline,
-            next_download_settings,
-        ) {
-            Ok(config) => config,
-            Err(error) => {
-                let mut rollback_errors = Vec::new();
-                if change_concurrency
-                    && let Err(rollback_error) =
-                        self.set_default_queue_concurrency(previous_concurrency, correlation_id)
-                {
-                    rollback_errors.push(format!("队列并发：{rollback_error}"));
-                }
-                if change_speed_limit
-                    && let Err(rollback_error) =
-                        self.set_global_speed_limit(previous_speed_limit, correlation_id)
-                {
-                    rollback_errors.push(format!("全局限速：{rollback_error}"));
-                }
-                let rollback = if rollback_errors.is_empty() {
-                    String::new()
-                } else {
-                    format!("；同时无法完整回滚 {}", rollback_errors.join("、"))
-                };
-                return failed(
-                    "persistence",
-                    format!("无法保存下载设置：{error}{rollback}"),
-                );
-            }
-        };
-        self.config = next_config;
+    fn adopt_persisted_settings(
+        &mut self,
+        config: AppConfig,
+        browser_identity_changed: bool,
+        aria2_rpc_changed: bool,
+        correlation_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DownloadSettingsFailure> {
+        self.config = config;
         if browser_identity_changed
             || !self
                 .config
@@ -3623,32 +3737,33 @@ impl DownloadApplication {
         {
             self.request_browser_registration(correlation_id, cx);
         }
-        self.apply_background_speed_policy(correlation_id)?;
+        self.apply_background_speed_policy(correlation_id)
+            .map_err(|message| ("runtime_sync", message))?;
         if let Err(error) = self
             .engine
             .update_download_http_policy(&self.config.download)
         {
-            return failed(
+            return Err((
                 "runtime_sync",
                 format!("下载设置已保存，但无法同步请求策略：{error}"),
-            );
+            ));
         }
         if let Err(error) = self
             .engine
             .update_download_organization_policy(&self.config.download)
         {
-            return failed(
+            return Err((
                 "runtime_sync",
                 format!("下载设置已保存，但无法同步分类策略：{error}"),
-            );
+            ));
         }
         let configured_ffmpeg = (!self.config.download.ffmpeg_executable_path.is_empty())
             .then(|| PathBuf::from(&self.config.download.ffmpeg_executable_path));
         if let Err(error) = self.engine.set_ffmpeg_executable_path(configured_ffmpeg) {
-            return failed(
+            return Err((
                 "runtime_sync",
                 format!("FFmpeg 路径已保存，但无法同步到下载引擎：{error}"),
-            );
+            ));
         }
         if !self.config.download.default_directory.is_empty() {
             self.default_directory = PathBuf::from(&self.config.download.default_directory);
@@ -3719,33 +3834,7 @@ impl DownloadApplication {
                 );
             }
         });
-        info!(
-            event = "download.settings.apply_succeeded",
-            %correlation_id,
-            elapsed_ms = started_at.elapsed().as_millis(),
-            "download settings applied"
-        );
         Ok(())
-    }
-
-    fn set_default_queue_concurrency(
-        &self,
-        max_concurrent_tasks: u16,
-        correlation_id: uuid::Uuid,
-    ) -> Result<(), String> {
-        match self.execute_correlated(
-            DownloadCommand::Queue {
-                action: DownloadQueueAction::SetMaxConcurrent {
-                    queue_id: "default".into(),
-                    max_concurrent_tasks,
-                },
-            },
-            correlation_id,
-        ) {
-            DownloadCommandOutcome::QueueChanged { .. } => Ok(()),
-            DownloadCommandOutcome::Rejected { fault } => Err(fault.message),
-            _ => Err("下载引擎返回了无效的队列设置结果".into()),
-        }
     }
 
     fn set_global_speed_limit(
@@ -3753,14 +3842,7 @@ impl DownloadApplication {
         bytes_per_second: Option<u64>,
         correlation_id: uuid::Uuid,
     ) -> Result<(), String> {
-        match self.execute_correlated(
-            DownloadCommand::SetGlobalSpeedLimit { bytes_per_second },
-            correlation_id,
-        ) {
-            DownloadCommandOutcome::Accepted { task_id: None } => Ok(()),
-            DownloadCommandOutcome::Rejected { fault } => Err(fault.message),
-            _ => Err("下载引擎返回了无效的全局限速设置结果".into()),
-        }
+        set_engine_speed_limit(&self.engine, bytes_per_second, correlation_id)
     }
 
     fn apply_background_speed_policy(&self, correlation_id: uuid::Uuid) -> Result<(), String> {
@@ -4270,6 +4352,35 @@ impl DownloadApplication {
         .detach();
     }
 
+    /// Reports the list rows on screen; only those rows ask the platform host for Shell icons.
+    pub(crate) fn show_task_icon_rows(
+        &mut self,
+        task_ids: Vec<DownloadTaskId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visible_icon_tasks == task_ids {
+            return;
+        }
+        self.visible_icon_tasks = task_ids;
+        self.request_visible_task_icons(cx);
+    }
+
+    fn task_icon_resource(&self, task: &DownloadEngineTask) -> Option<(String, String)> {
+        let resource_key = download_task_icon_resource_key(task)?;
+        let target = download_task_icon_target(task)?;
+        let use_file_type = resource_key.ends_with(":type:generic")
+            || (resource_key.contains(":target:")
+                && self
+                    .failed_task_icon_resources
+                    .get(&resource_key)
+                    .is_some_and(|failure| failure.attempts >= DOWNLOAD_TASK_ICON_MAX_ATTEMPTS));
+        Some(if use_file_type {
+            download_task_icon_type_resource(&target)
+        } else {
+            (resource_key, target)
+        })
+    }
+
     fn request_task_icons(&mut self, cx: &mut Context<Self>) {
         let live_task_ids = self
             .tasks
@@ -4281,45 +4392,34 @@ impl DownloadApplication {
         self.task_icon_resource_assignments
             .retain(|task_id, _| live_task_ids.contains(task_id));
 
-        let descriptors = self
-            .tasks
-            .iter()
-            .filter_map(|task| {
-                let resource_key = download_task_icon_resource_key(task)?;
-                let target = download_task_icon_target(task)?;
-                let (resource_key, target) = if resource_key.ends_with(":type:generic")
-                    || (resource_key.contains(":target:")
-                        && self
-                            .failed_task_icon_resources
-                            .get(&resource_key)
-                            .is_some_and(|failure| {
-                                failure.attempts >= DOWNLOAD_TASK_ICON_MAX_ATTEMPTS
-                            })) {
-                    download_task_icon_type_resource(&target)
-                } else {
-                    (resource_key, target)
-                };
-                Some((task.task.id(), resource_key, target))
-            })
-            .collect::<Vec<_>>();
         let live_resource_keys = self
             .tasks
             .iter()
             .filter_map(download_task_icon_resource_key)
             .chain(
-                descriptors
+                self.tasks
                     .iter()
-                    .map(|(_, resource_key, _)| resource_key.clone()),
+                    .filter_map(|task| Some(self.task_icon_resource(task)?.0)),
             )
             .collect::<HashSet<_>>();
         self.task_icon_resources
             .retain(|resource_key, _| live_resource_keys.contains(resource_key));
         self.failed_task_icon_resources
             .retain(|resource_key, _| live_resource_keys.contains(resource_key));
-        if !self.platform.is_connected() {
-            return;
-        }
+        self.request_visible_task_icons(cx);
+    }
+
+    fn request_visible_task_icons(&mut self, cx: &mut Context<Self>) {
+        let descriptors = tasks_in_request_order(&self.tasks, &self.visible_icon_tasks)
+            .into_iter()
+            .filter_map(|task| {
+                let (resource_key, target) = self.task_icon_resource(task)?;
+                Some((task.task.id(), resource_key, target))
+            })
+            .collect::<Vec<_>>();
+        let connected = self.platform.is_connected();
         let mut in_flight = self.pending_task_icons.len();
+        let mut icons_changed = false;
         for (task_id, resource_key, target) in descriptors {
             let resource_scope = if resource_key.contains(":target:") {
                 "target"
@@ -4331,15 +4431,21 @@ impl DownloadApplication {
                 .insert(task_id, resource_key.clone())
                 .is_some_and(|previous| previous != resource_key)
             {
-                self.task_icons.remove(&task_id);
+                icons_changed |= self.task_icons.remove(&task_id).is_some();
             }
             if let Some(path) = self.task_icon_resources.get(&resource_key).cloned() {
                 if shell_icon_path_is_renderable(&path) {
-                    self.task_icons.insert(task_id, path);
+                    if self.task_icons.get(&task_id) != Some(&path) {
+                        self.task_icons.insert(task_id, path);
+                        icons_changed = true;
+                    }
                     continue;
                 }
                 self.task_icon_resources.remove(&resource_key);
-                self.task_icons.remove(&task_id);
+                icons_changed |= self.task_icons.remove(&task_id).is_some();
+            }
+            if !connected {
+                continue;
             }
             if let Some(command_id) = self.pending_task_icon_resources.get(&resource_key).copied() {
                 if let Some(pending) = self.pending_task_icons.get_mut(&command_id) {
@@ -4404,6 +4510,9 @@ impl DownloadApplication {
                     );
                 }
             }
+        }
+        if icons_changed {
+            cx.notify();
         }
     }
 
@@ -4484,6 +4593,10 @@ impl DownloadApplication {
         self.publish_terminal_notifications(&tasks, cx);
         self.tasks = Rc::new(tasks);
         self.queues = snapshot.queues;
+        match self.engine.queue_order("default") {
+            Ok(order) => self.default_queue_order = order,
+            Err(error) => warn!(%error, "could not load the default download queue order"),
+        }
         self.sync_taskbar_overlay_lifecycle(cx);
         self.request_task_icons(cx);
         if refresh_task_detail {

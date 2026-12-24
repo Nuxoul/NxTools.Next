@@ -401,6 +401,16 @@ impl Egg {
             entries,
         ))
     }
+    pub(crate) fn unlock(&mut self, password: Option<&str>) {
+        self.password = password.map(|value| zeroize::Zeroizing::new(value.to_owned()));
+    }
+    /// AES and LEA members carry a payload MAC; the traditional cipher has only its CRC.
+    pub(crate) fn authenticated(&self, index: usize) -> bool {
+        self.members
+            .get(index)
+            .and_then(|member| member.encryption.as_ref())
+            .is_some_and(|header| header.tag().is_some())
+    }
     pub(crate) fn extract(&mut self, index: usize, writer: &mut impl Write) -> Result<u64> {
         let member = self.members.get(index).ok_or(ArchiveError::SourceChanged)?;
         if let Some(solid) = &mut self.solid {

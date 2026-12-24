@@ -365,6 +365,8 @@ pub enum ClipboardQuickPasteAction {
     StepPrevious,
     SwitchTab,
     Commit,
+    /// Commits with Shift held: an image is pasted as its file path.
+    CommitImagePath,
     Cancel,
 }
 
@@ -674,6 +676,7 @@ pub enum PlatformCommand {
     SetWindowTopmost(SetWindowTopmostCommand),
     SetWindowShadow(SetWindowShadowCommand),
     SetWindowNoActivate(SetWindowNoActivateCommand),
+    SetWindowOpacity(SetWindowOpacityCommand),
     SetWindowBounds(SetWindowBoundsCommand),
     SetWindowBoundsCentered(SetWindowBoundsCenteredCommand),
     PresentFixedWindowOverAnchor(PresentFixedWindowOverAnchorCommand),
@@ -696,6 +699,7 @@ pub enum PlatformCommand {
     BeginWindowResize(BeginWindowResizeCommand),
     BeginWindowMove(BeginWindowMoveCommand),
     BeginFileDrag(BeginFileDragCommand),
+    BeginClipboardDrag(BeginClipboardDragCommand),
     ShowContextMenu(ShowContextMenuCommand),
     CancelContextMenu(CancelContextMenuCommand),
     OpenShellTarget(OpenShellTargetCommand),
@@ -1186,6 +1190,13 @@ pub struct SetWindowNoActivateCommand {
     pub enabled: bool,
 }
 
+/// Whole-window opacity, including the native material behind the content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetWindowOpacityCommand {
+    pub window_handle: i64,
+    pub percent: u8,
+}
+
 /// Toggles the DWM drop shadow on one window. The 链接识别 panel turns it
 /// off: a floating hint card reads cleaner without the system shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1419,6 +1430,21 @@ pub struct BeginFileDragCommand {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prefer_move: bool,
+}
+
+/// Drags one clipboard record out of a GPUI window. The receiver always gets a copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeginClipboardDragCommand {
+    pub source_window_handle: i64,
+    pub content: ClipboardDragContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipboardDragContent {
+    Text { text: String },
+    Image { path: String },
+    Files { paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2118,6 +2144,16 @@ mod tests {
                 source_window_handle: 781,
                 paths: Vec::new(),
                 prefer_move: false,
+            }),
+            PlatformCommand::BeginClipboardDrag(BeginClipboardDragCommand {
+                source_window_handle: 781,
+                content: ClipboardDragContent::Image {
+                    path: "C:/data/one.png".into(),
+                },
+            }),
+            PlatformCommand::SetWindowOpacity(SetWindowOpacityCommand {
+                window_handle: 779,
+                percent: 25,
             }),
             PlatformCommand::OpenShellTarget(OpenShellTargetCommand {
                 target: "C:/data/one.txt".into(),

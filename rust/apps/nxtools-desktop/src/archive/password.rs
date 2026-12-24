@@ -276,6 +276,12 @@ impl ArchiveApplication {
                         } else {
                             "压缩包需要密码"
                         })
+                        .children(
+                            prompt
+                                .member
+                                .as_ref()
+                                .map(crate::archive::progress::password_member),
+                        )
                         .child(Input::new(&input).aria_label("压缩包密码"))
                         .child("密码不会写入磁盘。")
                         .footer(

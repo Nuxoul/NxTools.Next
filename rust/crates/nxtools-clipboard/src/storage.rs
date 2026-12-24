@@ -63,15 +63,24 @@ pub(crate) fn compact_database(
     history: &mut ClipboardHistory,
     backup_directory: &Path,
 ) -> Result<ClipboardDatabaseCompactionReport, ClipboardStorageError> {
-    let before_bytes = fs::metadata(history.database_path())?.len();
+    let before_bytes = checkpointed_database_bytes(history)?;
     let backup = create_database_backup(history, backup_directory)?;
     history.connection.execute_batch("VACUUM;")?;
-    let after_bytes = fs::metadata(history.database_path())?.len();
+    let after_bytes = checkpointed_database_bytes(history)?;
     Ok(ClipboardDatabaseCompactionReport {
         backup_path: backup.backup_path,
         before_bytes,
         after_bytes,
     })
+}
+
+/// Committed pages stay in the `-wal` file until a checkpoint, so the database file alone does
+/// not show its real size (or a finished VACUUM) before one.
+fn checkpointed_database_bytes(history: &ClipboardHistory) -> Result<u64, ClipboardStorageError> {
+    history
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    Ok(fs::metadata(history.database_path())?.len())
 }
 
 pub(crate) fn migrate_storage(

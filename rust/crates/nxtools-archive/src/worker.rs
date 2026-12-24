@@ -76,6 +76,12 @@ pub struct WorkerRequest {
     /// Filled ONLY from the authenticated original native source-acquire reply, never input JSON.
     #[serde(skip)]
     pub volume_paths: Vec<String>,
+    /// Every password typed during this operation; `password` alone keeps the one-secret contract.
+    #[serde(skip)]
+    pub(crate) keyring: Option<std::sync::Arc<crate::keyring::Keyring>>,
+    /// Set only on the read-only password preparation of an extraction.
+    #[serde(skip)]
+    pub(crate) prepared: Option<crate::worker_job::Preparation>,
     #[cfg(debug_assertions)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zip_risk_fixture: Option<crate::zip_risk::FixtureThresholds>,
@@ -204,6 +210,8 @@ impl WorkerRequest {
             bulk_transfer: None,
             parallel_extraction: None,
             volume_paths: Vec::new(),
+            keyring: None,
+            prepared: None,
             #[cfg(debug_assertions)]
             zip_risk_fixture: None,
         }
@@ -1590,7 +1598,8 @@ fn execute_opened_attempt<W: Write + Send>(
         engine.with_password(password)
     } else {
         engine
-    };
+    }
+    .with_keyring(request.keyring.as_deref());
     let mut open = OpenRequest::new(&request.path);
     open.encoding = request
         .encoding()
@@ -1637,6 +1646,9 @@ fn execute_opened_attempt<W: Write + Send>(
             refusal: snapshot.capabilities().modification_refusal,
         }),
     )?;
+    if let Some(keyring) = &request.keyring {
+        keyring.bind(snapshot.revision.digest)?;
+    }
     // General selection maps immutable original ordinals only after source binding above.
     if request.conflict_policy.is_some()
         && !matches!(
@@ -1743,7 +1755,8 @@ fn execute_opened_attempt<W: Write + Send>(
                 extraction.with_password(password)
             } else {
                 extraction
-            };
+            }
+            .with_keyring(request.keyring.as_deref());
             if let Some(records) = zip_plan.as_mut() {
                 if request.parallel_extraction == Some(true) {
                     native.with_parallel(|factory| {
@@ -1792,6 +1805,8 @@ fn execute_opened_attempt<W: Write + Send>(
         return Ok((outcome.files_committed, outcome.bytes_committed));
     }
     if request.operation == "test" {
+        let wanted = crate::worker_job::prepared_members(request, &snapshot)?;
+        let engine = engine.with_wanted(wanted.as_ref());
         let result = engine.execute_retained(ArchiveRequest::test(snapshot), control, &retained)?;
         return Ok((result.files_verified(), result.bytes_verified()));
     }

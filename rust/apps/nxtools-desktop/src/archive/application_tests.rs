@@ -565,6 +565,7 @@ fn password_escape_and_retired_reply_never_submit_shell(cx: &mut TestAppContext)
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     };
     owner.update(cx, |app, cx| app.password_prompt(prompt.clone(), cx));
     cx.run_until_parked();
@@ -1177,6 +1178,7 @@ fn production_password_application_original_dialog_ticket_and_deferred_grant_nev
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     };
     owner.update(&mut surface, |app, cx| {
         app.password_prompt(prompt.clone(), cx)
@@ -1313,6 +1315,7 @@ fn production_password_application_cancel_retires_prepare_before_late_success(
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     };
     owner.update(cx, |app, _| {
         app.passwords.insert(command.operation_id, prompt.clone());
@@ -1933,6 +1936,7 @@ fn preview_cancel_dismisses_only_its_password_dialog_not_a_new_overlay(cx: &mut 
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     };
     owner.update(cx, |app, cx| {
         assert!(app.preview_password_prompt(prompt.clone(), cx))
@@ -2293,6 +2297,7 @@ fn browser_tabs_background_password_waits_for_its_active_tab(cx: &mut TestAppCon
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     };
     owner.update(cx, |app, cx| app.password_prompt(prompt, cx));
     cx.run_until_parked();
@@ -2460,6 +2465,7 @@ fn browser_tabs_open_request_hides_old_password_dialog_without_losing_ticket(
         ticket_generation: 1,
         error_code: "PasswordRequired".into(),
         attempt: 1,
+        member: None,
     };
     owner.update(cx, |app, cx| app.password_prompt(prompt.clone(), cx));
     cx.run_until_parked();

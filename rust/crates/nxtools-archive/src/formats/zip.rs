@@ -6,9 +6,10 @@ use crate::{
     ArchiveCorruptSpan, ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveOutcome, ArchiveProgress,
     ArchiveSnapshot, ArchiveVerifyResult, EntryId, EntryKind, EntryWarning, NameEncoding,
     NameProvenance, OperationControl, ResourceLimits, Result, encoding,
+    keyring::{Keyring, Proof, Refusal},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
 };
@@ -472,7 +473,8 @@ pub(crate) fn test(
     snapshot: &ArchiveSnapshot,
     limits: &ResourceLimits,
     control: &OperationControl,
-    password: Option<&str>,
+    context: ReadContext<'_>,
+    wanted: Option<&HashSet<u64>>,
 ) -> Result<ArchiveOutcome> {
     let mut records = ValidatedZip::new(&mut file, &snapshot.entries, limits, control, false)?;
     let mut outcome = ArchiveOutcome {
@@ -480,20 +482,74 @@ pub(crate) fn test(
         bytes_verified: 0,
     };
     for entry in snapshot.entries.iter() {
-        let count = records.stream(
-            entry.id.ordinal,
-            limits,
-            control,
-            password,
-            &mut outcome.bytes_verified,
-            |_| Ok(()),
-        )?;
+        let ordinal = entry.id.ordinal;
+        if wanted.is_some_and(|wanted| !wanted.contains(&ordinal)) {
+            continue;
+        }
+        let total = &mut outcome.bytes_verified;
+        // A member verified by an earlier attempt is not decoded again for the next password.
+        let known = match context.keyring {
+            Some(keyring) => keyring.proof(ordinal)?,
+            None => None,
+        };
+        if let Some(proof) = known {
+            *total = total
+                .checked_add(proof.bytes)
+                .ok_or(ArchiveError::ResourceLimit)?;
+        } else if let Some(keyring) = context.keyring.filter(|_| entry.encrypted) {
+            prove(&mut records, entry, limits, control, keyring, total)?;
+        } else {
+            let bytes =
+                records.stream(ordinal, limits, control, context.password, total, |_| Ok(()))?;
+            if let Some(keyring) = context.keyring {
+                keyring.record_plain(ordinal, bytes)?;
+            }
+        }
         if entry.kind != EntryKind::Directory {
             outcome.files_verified += 1;
         }
-        let _ = count;
     }
     Ok(outcome)
+}
+
+/// Find the password of one encrypted member by decoding all of it without output.
+/// ZipCrypto checks a single byte before decoding, so only the complete CRC settles a candidate.
+fn prove(
+    records: &mut ValidatedZip<'_>,
+    entry: &ArchiveEntry,
+    limits: &ResourceLimits,
+    control: &OperationControl,
+    keyring: &Keyring,
+    total: &mut u64,
+) -> Result<Proof> {
+    let authenticated = entry
+        .zip
+        .as_ref()
+        .is_some_and(|location| location.aes.is_some());
+    keyring.resolve(entry.id.ordinal, Some(&entry.display_path), |password| {
+        let before = *total;
+        let mut produced = 0u64;
+        records
+            .stream(
+                entry.id.ordinal,
+                limits,
+                control,
+                password,
+                total,
+                |chunk| {
+                    // A wrong key can inflate garbage far beyond the declared member.
+                    produced = produced.saturating_add(chunk.len() as u64);
+                    if entry.size.is_some_and(|size| produced > size) {
+                        return Err(ArchiveError::AuthenticationOrDataError);
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| {
+                *total = before;
+                Refusal::member(error, authenticated)
+            })
+    })
 }
 
 pub(crate) fn verify(
@@ -860,6 +916,8 @@ pub(crate) fn payload_error(failure: std::io::Error) -> ArchiveError {
 #[derive(Clone, Copy)]
 pub(crate) struct ReadContext<'a> {
     pub password: Option<&'a str>,
+    /// Members may use different passwords; takes the place of `password` when present.
+    pub keyring: Option<&'a Keyring>,
     pub source_lease: Option<&'a crate::worker::NativeReadLease>,
 }
 
@@ -895,7 +953,6 @@ pub(crate) fn extract_validated(
     if !records.matches(&snapshot.entries) {
         return Err(ArchiveError::SourceChanged);
     }
-    let password = context.password;
     let protected = context
         .source_lease
         .is_some_and(|lease| lease.protects(snapshot));
@@ -921,6 +978,11 @@ pub(crate) fn extract_validated(
             return Err(ArchiveError::UnsafePath);
         }
         output.confirm_zip_entry(entry, limits)?;
+        let proof = match context.keyring.filter(|_| entry.encrypted) {
+            Some(keyring) => Some(prove(records, entry, limits, control, keyring, &mut 0)?),
+            None => None,
+        };
+        let password = proof.as_ref().map_or(context.password, Proof::password);
         let Some(token) =
             output.begin_extracted_file(&relative(planned.relative_path()), entry.size)?
         else {
@@ -980,6 +1042,17 @@ fn prepare(
             .get(usize::try_from(id.ordinal).map_err(|_| ArchiveError::ResourceLimit)?)
             .filter(|entry| entry.id == *id && entry.kind == EntryKind::Directory)
             .ok_or(ArchiveError::SourceChanged)?;
+        if let Some(keyring) = context.keyring.filter(|_| entry.encrypted) {
+            prove(
+                records,
+                entry,
+                limits,
+                control,
+                keyring,
+                &mut directory_bytes,
+            )?;
+            continue;
+        }
         records.stream(
             entry.id.ordinal,
             limits,

@@ -783,9 +783,13 @@ pub(crate) fn reconcile_download_selection<T, Id: Copy + Eq + Hash>(
     visible: &[T],
     id: impl Fn(&T) -> Id,
 ) -> Option<Id> {
-    selected.retain(|selected_id| visible.iter().any(|item| id(item) == *selected_id));
+    if primary.is_none() && selected.is_empty() {
+        return None;
+    }
+    let visible_ids = visible.iter().map(&id).collect::<HashSet<_>>();
+    selected.retain(|selected_id| visible_ids.contains(selected_id));
     let primary = primary
-        .filter(|primary_id| visible.iter().any(|item| id(item) == *primary_id))
+        .filter(|primary_id| visible_ids.contains(primary_id))
         .or_else(|| {
             visible
                 .iter()
@@ -1406,6 +1410,25 @@ impl MainWindow {
         }
     }
 
+    /// `uniform_list` measures sample rows before it renders the visible range, so the last report
+    /// of a frame is the one that reaches the icon owner once the frame is done.
+    fn report_download_icon_rows(&mut self, task_ids: &[DownloadTaskId], cx: &mut Context<Self>) {
+        if self.download_icon_rows.replace(task_ids.to_vec()).is_some() {
+            return;
+        }
+        let main_window = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let Ok((downloads, Some(task_ids))) = main_window.update(cx, |this, _| {
+                (this.downloads.clone(), this.download_icon_rows.take())
+            }) else {
+                return;
+            };
+            let _ = downloads.update(cx, |application, cx| {
+                application.show_task_icon_rows(task_ids, cx);
+            });
+        });
+    }
+
     pub(crate) fn render_downloads(
         &mut self,
         window: &mut Window,
@@ -1505,17 +1528,8 @@ impl MainWindow {
             if capabilities.can_move_queue
                 && let Some(application) = self.downloads.upgrade()
             {
-                let queue_order = {
-                    #[cfg(feature = "profiling-tracy")]
-                    let _span = tracing::info_span!(
-                        "gpui.downloads.default_queue_order_sync_sqlite",
-                        selected = selected_task_ids.len()
-                    )
-                    .entered();
-                    application.read(cx).default_queue_order()
-                };
                 let (top, up, down, bottom) = download_queue_placement_capabilities(
-                    &queue_order,
+                    application.read(cx).default_queue_order(),
                     &selected_task_ids,
                 );
                 capabilities.queue_top = top;
@@ -1630,6 +1644,10 @@ impl MainWindow {
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 #[cfg(test)]
                 projection_tests::observe_range(range.clone());
+                this.report_download_icon_rows(
+                    virtual_task_ids.get(range.clone()).unwrap_or_default(),
+                    cx,
+                );
                 let application = this.downloads.upgrade();
                 let application = application.as_ref().map(|application| application.read(cx));
                 let row_columns = this.download_columns;
@@ -2386,7 +2404,7 @@ pub(crate) fn download_task_row(
                         download_context_capabilities(application.tasks(), &ordered_task_ids);
                     if capabilities.can_move_queue {
                         let (top, up, down, bottom) = download_queue_placement_capabilities(
-                            &application.default_queue_order(),
+                            application.default_queue_order(),
                             &ordered_task_ids,
                         );
                         capabilities.queue_top = top;

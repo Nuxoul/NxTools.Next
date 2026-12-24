@@ -293,7 +293,9 @@ internal static class LocalServer
             }
             // F-AC02: a held LockServer(true) is an activation exactly like a live object.
             var held = lifetime.LiveObjects > 0 || lifetime.LiveSubObjects > 0 || lifetime.ServerLocks > 0;
-            if (held) activated = true;
+            // Idle is only ever set by a final release, so a signaled wait proves an activation
+            // that both arrived and ended inside one message drain.
+            if (held || wait == 0) activated = true;
             if (activated && wait == 0 && !held) return;
             if (!activated && DateTime.UtcNow >= deadline) return;
             if (DateTime.UtcNow >= hardStop) return; // explicit hard server lifetime policy

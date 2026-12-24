@@ -155,7 +155,8 @@ pub(crate) struct MftSnapshot {
     base: MftBase,
     owned_name_masks: Option<Arc<Vec<u64>>>,
     pub(crate) search_data: Option<Arc<crate::search_data::BaseSearchData>>,
-    pub overlay: MftOverlay,
+    // Unchanged clones share the maps; mutation goes through `overlay_mut`.
+    pub overlay: Arc<MftOverlay>,
     visible_count: usize,
     reference_index: Arc<HashMap<u64, usize>>,
     children_index: Arc<HashMap<u64, Vec<u64>>>,
@@ -201,7 +202,7 @@ impl MftSnapshot {
             base: MftBase::Owned(Arc::new(entries)),
             owned_name_masks,
             search_data,
-            overlay: MftOverlay::default(),
+            overlay: Arc::default(),
             visible_count,
             reference_index: Arc::new(reference_index),
             children_index: Arc::new(children_index),
@@ -227,7 +228,7 @@ impl MftSnapshot {
             base: MftBase::Owned(Arc::new(entries)),
             owned_name_masks: None,
             search_data: None,
-            overlay: MftOverlay::default(),
+            overlay: Arc::default(),
             visible_count,
             reference_index: Arc::new(HashMap::new()),
             children_index: Arc::new(HashMap::new()),
@@ -245,7 +246,7 @@ impl MftSnapshot {
             base: MftBase::Compacted(Arc::new(source.clone())),
             owned_name_masks: None,
             search_data: None,
-            overlay: MftOverlay::default(),
+            overlay: Arc::default(),
             visible_count: source.visible_count,
             reference_index: Arc::new(HashMap::new()),
             children_index: Arc::new(HashMap::new()),
@@ -273,7 +274,7 @@ impl MftSnapshot {
             base: MftBase::Mapped(Arc::new(mapped)),
             owned_name_masks: None,
             search_data,
-            overlay: MftOverlay::default(),
+            overlay: Arc::default(),
             visible_count,
             reference_index: Arc::new(HashMap::new()),
             children_index: Arc::new(HashMap::new()),
@@ -287,12 +288,16 @@ impl MftSnapshot {
         journal_id: Option<u64>,
         next_usn: Option<i64>,
         visible_count: usize,
-        overlay: MftOverlay,
+        overlay: Arc<MftOverlay>,
     ) {
         self.journal_id = journal_id;
         self.next_usn = next_usn;
         self.visible_count = visible_count;
         self.overlay = overlay;
+    }
+
+    pub(crate) fn overlay_mut(&mut self) -> &mut MftOverlay {
+        Arc::make_mut(&mut self.overlay)
     }
 
     fn set_cache_path(&mut self, path: PathBuf) {
@@ -360,7 +365,7 @@ impl MftSnapshot {
         }
     }
 
-    fn base_record_fields(&self, index: usize) -> Option<PersistedRecordFields> {
+    pub(crate) fn base_record_fields(&self, index: usize) -> Option<PersistedRecordFields> {
         match &self.base {
             MftBase::Owned(entries) => entries.get(index).map(|entry| PersistedRecordFields {
                 identity: entry.identity,
@@ -1333,8 +1338,8 @@ mod tests {
                 },
             ],
         );
-        snapshot.overlay.deleted.insert(11);
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().deleted.insert(11);
+        snapshot.overlay_mut().replacements.insert(
             10,
             MftEntry {
                 identity: Some(MftIdentity {
@@ -1349,7 +1354,7 @@ mod tests {
             }
             .into(),
         );
-        snapshot.overlay.replacements.insert(
+        snapshot.overlay_mut().replacements.insert(
             12,
             MftEntry {
                 identity: Some(MftIdentity {

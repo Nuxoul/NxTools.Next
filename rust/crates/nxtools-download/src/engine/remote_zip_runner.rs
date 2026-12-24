@@ -5,10 +5,7 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 use super::*;
-use crate::remote_zip::{
-    cleanup_prepared_remote_zip_files, commit_prepared_remote_zip_files,
-    sanitize_remote_zip_relative_path,
-};
+use crate::remote_zip::{commit_prepared_remote_zip_files, sanitize_remote_zip_relative_path};
 use crate::{RemoteZipDownloadRequest, RemoteZipError};
 
 pub(crate) async fn run_remote_zip_task(
@@ -91,8 +88,8 @@ pub(crate) async fn run_remote_zip_task(
         .await?
         {
             PreflightCapacityOutcome::Proceed(lease) => lease,
-            PreflightCapacityOutcome::WaitingForSpace { shortfall_bytes } => {
-                defer_task_waiting_for_space(&inner, task_id, effective_probe, shortfall_bytes)?;
+            PreflightCapacityOutcome::WaitingForSpace(wait) => {
+                defer_task_waiting_for_space(&inner, task_id, effective_probe, wait)?;
                 return Ok(());
             }
         }
@@ -190,8 +187,12 @@ pub(crate) async fn run_remote_zip_task(
         inner.emit(DownloadEvent::TaskChanged { task });
     }
 
-    if let Err(error) = commit_prepared_remote_zip_files(&outcome.files) {
-        cleanup_prepared_remote_zip_files(&outcome.files);
+    let files = outcome.files;
+    let extracted_files = files.len();
+    let published = tokio::task::spawn_blocking(move || commit_prepared_remote_zip_files(&files))
+        .await
+        .map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
+    if let Err(error) = published {
         warn!(
             event = "download.remote_zip.extract.failed",
             %correlation_id,
@@ -208,7 +209,7 @@ pub(crate) async fn run_remote_zip_task(
         event = "download.remote_zip.extract.completed",
         %correlation_id,
         ?task_id,
-        extracted_files = outcome.files.len(),
+        extracted_files,
         compressed_bytes = outcome.compressed_bytes_transferred,
         uncompressed_bytes = outcome.uncompressed_bytes_written,
         preview_bytes_fetched = preview.bytes_fetched,

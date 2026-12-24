@@ -93,6 +93,46 @@ pub(super) fn resolve_download_artifact_target(
     Err("任务还没有可用的最终文件路径。".into())
 }
 
+struct ResolvedTaskArtifact {
+    target: PathBuf,
+    used_save_directory_fallback: bool,
+    target_is_directory: bool,
+}
+
+/// Reads SQLite and probes the target disk, so it must run off the UI thread.
+fn resolve_task_artifact(
+    engine: &DownloadEngine,
+    cached_detail: Option<DownloadTaskDetail>,
+    task_id: DownloadTaskId,
+    action: ShellOpenAction,
+) -> Result<ResolvedTaskArtifact, String> {
+    let detail = match cached_detail {
+        Some(detail) => detail,
+        None => load_download_task_detail(engine, task_id)?,
+    };
+    let (target, used_save_directory_fallback) = resolve_download_artifact_target(
+        detail
+            .task
+            .final_path
+            .as_deref()
+            .filter(|path| path.exists())
+            .or_else(|| {
+                (action == ShellOpenAction::SelectInExplorer
+                    && detail.task.task.status() != DownloadStatus::Completed)
+                    .then_some(detail.task.temporary_path.as_deref())
+                    .flatten()
+            }),
+        &detail.task.task.request().save_directory,
+        action,
+    )?;
+    let target_is_directory = target.is_dir();
+    Ok(ResolvedTaskArtifact {
+        target,
+        used_save_directory_fallback,
+        target_is_directory,
+    })
+}
+
 pub(super) fn preferred_source_page_url(request: &nxtools_download::DownloadRequest) -> String {
     request
         .source_page
@@ -112,6 +152,9 @@ pub(super) fn preferred_source_page_url(request: &nxtools_download::DownloadRequ
 
 impl DownloadApplication {
     fn final_artifact_path(&self, task_id: DownloadTaskId) -> Result<PathBuf, String> {
+        if let Some(path) = self.task(task_id).and_then(|task| task.final_path.as_ref()) {
+            return Ok(path.clone());
+        }
         let detail = self
             .task_detail
             .as_ref()
@@ -192,34 +235,75 @@ impl DownloadApplication {
             );
             return;
         }
-        let correlation_id = uuid::Uuid::new_v4();
-        let started_at = Instant::now();
-
-        let detail = self
+        let pending = PendingDownloadArtifactAction {
+            correlation_id: uuid::Uuid::new_v4(),
+            task_id,
+            action,
+            window,
+            source_page: false,
+            started_at: Instant::now(),
+        };
+        // Registered before resolving so repeated clicks coalesce while a slow disk answers.
+        self.pending_artifact_actions
+            .insert(pending.correlation_id, pending);
+        let cached_detail = self
             .task_detail
             .as_ref()
             .filter(|detail| detail.task.task.id() == task_id)
-            .cloned()
-            .map(Ok)
-            .unwrap_or_else(|| load_download_task_detail(&self.engine, task_id));
-        let (target, used_save_directory_fallback) = match detail.and_then(|detail| {
-            resolve_download_artifact_target(
-                detail
-                    .task
-                    .final_path
-                    .as_deref()
-                    .filter(|path| path.exists())
-                    .or_else(|| {
-                        (action == ShellOpenAction::SelectInExplorer
-                            && detail.task.task.status() != DownloadStatus::Completed)
-                            .then_some(detail.task.temporary_path.as_deref())
-                            .flatten()
-                    }),
-                &detail.task.task.request().save_directory,
-                action,
-            )
-        }) {
-            Ok(target) => target,
+            .cloned();
+        let engine = self.engine.clone();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let resolved = background
+                .spawn(async move {
+                    resolve_task_artifact(&engine, cached_detail, task_id, action)
+                })
+                .await;
+            let _ = this.update(cx, |application, cx| {
+                application.finish_artifact_resolution(pending, resolved, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_artifact_resolution(
+        &mut self,
+        pending: PendingDownloadArtifactAction,
+        resolved: Result<ResolvedTaskArtifact, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingDownloadArtifactAction {
+            correlation_id,
+            task_id,
+            action,
+            started_at,
+            ..
+        } = pending;
+        // A PlatformHost disconnect already retired and reported the action.
+        if self
+            .pending_artifact_actions
+            .remove(&correlation_id)
+            .is_none()
+        {
+            return;
+        }
+        if self.task(task_id).is_none() {
+            info!(
+                event = "download.artifact.shell_action_retired",
+                %correlation_id,
+                task_id = %task_id.as_uuid(),
+                ?action,
+                reason = "task_removed",
+                "download artifact action retired because its task was removed"
+            );
+            return;
+        }
+        let ResolvedTaskArtifact {
+            target,
+            used_save_directory_fallback,
+            target_is_directory,
+        } = match resolved {
+            Ok(resolved) => resolved,
             Err(error) => {
                 warn!(
                     event = "download.artifact.shell_action_failed",
@@ -247,18 +331,9 @@ impl DownloadApplication {
             %correlation_id,
             task_id = %task_id.as_uuid(),
             used_save_directory_fallback,
-            target_is_directory = target.is_dir(),
+            target_is_directory,
             "download reveal target resolved"
         );
-
-        let pending = PendingDownloadArtifactAction {
-            correlation_id,
-            task_id,
-            action,
-            window,
-            source_page: false,
-            started_at,
-        };
         self.dispatch_task_shell_action(pending, path, cx);
     }
 

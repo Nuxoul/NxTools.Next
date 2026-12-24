@@ -1,12 +1,14 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using NxTools.PlatformHost.Windows.Archive;
 
 namespace NxTools.PlatformHost.Protocol;
 
 internal sealed record ArchiveBrowserPasswordPrompt(Guid OperationId, Guid SessionId, ulong Generation,
-    Guid PromptId, ulong TicketGeneration, string ErrorCode, uint Attempt)
+    Guid PromptId, ulong TicketGeneration, string ErrorCode, uint Attempt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Member = null)
 {
     internal ArchivePasswordTicket Ticket => new(OperationId, PromptId, TicketGeneration);
     internal ProtocolEnvelope Envelope() => ProtocolEnvelope.Create("platform_event", new { @event = "archive_password", data = this }, OperationId);
@@ -18,8 +20,17 @@ internal sealed record ArchiveBrowserPasswordPrompt(Guid OperationId, Guid Sessi
         if (ticket.OperationId != operation || ticket.PromptId == Guid.Empty || ticket.Generation == 0) throw new InvalidDataException();
         var code = state.GetProperty("error_code").GetString();
         if (code is not ("PasswordRequired" or "WrongPassword")) throw new InvalidDataException();
-        return new(operation, session, generation, ticket.PromptId, ticket.Generation, code, state.GetProperty("attempt").GetUInt32());
+        return new(operation, session, generation, ticket.PromptId, ticket.Generation, code, state.GetProperty("attempt").GetUInt32(), MemberOf(state));
     }
+    // Private UI name of the member waiting for its password; an encrypted listing has none.
+    internal static string? MemberOf(JsonElement state)
+    {
+        if (!state.TryGetProperty("member", out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        var member = value.GetString();
+        if (string.IsNullOrEmpty(member) || Encoding.UTF8.GetByteCount(member) > 32767 || member.Any(char.IsControl)) throw new InvalidDataException();
+        return member;
+    }
+    public override string ToString() => $"ArchiveBrowserPasswordPrompt({OperationId}, {ErrorCode}, {Attempt}, [PRIVATE])";
 }
 internal static class ArchiveBrowserPassword
 {

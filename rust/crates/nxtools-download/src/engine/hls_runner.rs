@@ -2,6 +2,7 @@
 // workers with keyed retry, encryption handling and cancel-artifact cleanup.
 use super::*;
 use crate::DownloadServerObservation;
+use crate::storage::HlsSegmentCheckpoint;
 
 struct HlsTrackTransferOutcome {
     completed_segments: usize,
@@ -182,29 +183,6 @@ async fn resolve_hls_playlist_plan(
         "HLS media playlist resolved and persisted"
     );
     Ok((playlist, server_observation, stored_plan))
-}
-
-fn save_hls_checkpoint(
-    inner: &DownloadEngineInner,
-    task_id: DownloadTaskId,
-    is_audio: bool,
-    segment_index: u32,
-    state: DownloadSegmentState,
-    downloaded_bytes: u64,
-) -> Result<(), DownloadEngineError> {
-    if is_audio {
-        inner.store.save_hls_audio_segment_checkpoint(
-            task_id,
-            segment_index,
-            state,
-            downloaded_bytes,
-        )?;
-    } else {
-        inner
-            .store
-            .save_hls_segment_checkpoint(task_id, segment_index, state, downloaded_bytes)?;
-    }
-    Ok(())
 }
 
 fn hls_init_segment_path(working_directory: &Path, is_audio: bool, map_slot: u32) -> PathBuf {
@@ -500,6 +478,14 @@ async fn transfer_hls_track(
                 })
                 .collect()
         });
+    let save_checkpoints: SaveMediaCheckpoints<HlsSegmentCheckpoint> = if is_audio {
+        SqliteDownloadStore::save_hls_audio_segment_checkpoints
+    } else {
+        SqliteDownloadStore::save_hls_segment_checkpoints
+    };
+    let mut checkpoints =
+        MediaCheckpointBatch::new(inner, task_id, durable_completed_bytes, save_checkpoints);
+    let mut reconciled = Vec::new();
     let mut completed_segments = 0_usize;
     let mut adopted_segments = 0_usize;
     let mut reset_segments = 0_usize;
@@ -528,14 +514,11 @@ async fn transfer_hls_track(
                 if checkpoint.state != DownloadSegmentState::Completed
                     || checkpoint.downloaded_bytes != metadata.len()
                 {
-                    save_hls_checkpoint(
-                        inner,
-                        task_id,
-                        is_audio,
-                        segment.index,
-                        DownloadSegmentState::Completed,
-                        metadata.len(),
-                    )?;
+                    reconciled.push(HlsSegmentCheckpoint {
+                        segment_index: segment.index,
+                        downloaded_bytes: metadata.len(),
+                        state: DownloadSegmentState::Completed,
+                    });
                     adopted_segments = adopted_segments.saturating_add(1);
                 }
                 continue;
@@ -547,16 +530,14 @@ async fn transfer_hls_track(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        save_hls_checkpoint(
-            inner,
-            task_id,
-            is_audio,
-            segment.index,
-            DownloadSegmentState::Waiting,
-            0,
-        )?;
+        reconciled.push(HlsSegmentCheckpoint {
+            segment_index: segment.index,
+            downloaded_bytes: 0,
+            state: DownloadSegmentState::Waiting,
+        });
         pending_segments.push_back(segment.clone());
     }
+    checkpoints.commit(reconciled).await?;
     if adopted_segments > 0 {
         control.statistics.invalidate();
     }
@@ -579,14 +560,13 @@ async fn transfer_hls_track(
     while transfers.len() < max_connections
         && let Some(segment) = pending_segments.pop_front()
     {
-        save_hls_checkpoint(
-            inner,
-            task_id,
-            is_audio,
-            segment.index,
-            DownloadSegmentState::Active,
-            0,
-        )?;
+        checkpoints
+            .record(HlsSegmentCheckpoint {
+                segment_index: segment.index,
+                downloaded_bytes: 0,
+                state: DownloadSegmentState::Active,
+            })
+            .await?;
         spawn_hls_segment_transfer(
             &mut transfers,
             inner,
@@ -607,103 +587,81 @@ async fn transfer_hls_track(
     let mut paused = false;
     let mut cancelled = false;
     let mut first_error = None;
-    while let Some(joined) = transfers.join_next().await {
-        let (segment, staging_path, completed_path, outcome) =
-            joined.map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
-        active_progress
-            .lock()
-            .map_err(|_| DownloadEngineError::LockPoisoned)?
-            .remove(&segment.index);
-        match outcome {
-            Ok(HlsSegmentDownloadOutcome::Completed { downloaded_bytes }) => {
-                tokio::fs::rename(&staging_path, &completed_path).await?;
-                save_hls_checkpoint(
-                    inner,
-                    task_id,
-                    is_audio,
-                    segment.index,
-                    DownloadSegmentState::Completed,
-                    downloaded_bytes,
-                )?;
-                let completed_bytes = durable_completed_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                        current.checked_add(downloaded_bytes)
+    let drained = async {
+        while let Some(joined) = checkpoints.join_next(&mut transfers).await? {
+            let (segment, staging_path, completed_path, outcome) =
+                joined.map_err(|error| DownloadEngineError::Runtime(error.to_string()))?;
+            active_progress
+                .lock()
+                .map_err(|_| DownloadEngineError::LockPoisoned)?
+                .remove(&segment.index);
+            let mut checkpoint = HlsSegmentCheckpoint {
+                segment_index: segment.index,
+                downloaded_bytes: 0,
+                state: DownloadSegmentState::Waiting,
+            };
+            match outcome {
+                Ok(HlsSegmentDownloadOutcome::Completed { downloaded_bytes }) => {
+                    tokio::fs::rename(&staging_path, &completed_path).await?;
+                    checkpoint.downloaded_bytes = downloaded_bytes;
+                    checkpoint.state = DownloadSegmentState::Completed;
+                    let completed_bytes = durable_completed_bytes
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                            current.checked_add(downloaded_bytes)
+                        })
+                        .map(|previous| previous + downloaded_bytes)
+                        .map_err(|_| HttpDownloadError::LengthOverflow)?;
+                    completed_segments = completed_segments.saturating_add(1);
+                    let mut tasks = inner.lock_tasks()?;
+                    let state = tasks
+                        .get_mut(&task_id)
+                        .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
+                    state.transfer.downloaded_bytes = completed_bytes;
+                }
+                Ok(HlsSegmentDownloadOutcome::Paused) => paused = true,
+                Ok(HlsSegmentDownloadOutcome::Cancelled) => cancelled = true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+            checkpoints.record(checkpoint).await?;
+            if !paused
+                && !cancelled
+                && first_error.is_none()
+                && let Some(next) = pending_segments.pop_front()
+            {
+                checkpoints
+                    .record(HlsSegmentCheckpoint {
+                        segment_index: next.index,
+                        downloaded_bytes: 0,
+                        state: DownloadSegmentState::Active,
                     })
-                    .map(|previous| previous + downloaded_bytes)
-                    .map_err(|_| HttpDownloadError::LengthOverflow)?;
-                completed_segments = completed_segments.saturating_add(1);
-                let mut tasks = inner.lock_tasks()?;
-                let state = tasks
-                    .get_mut(&task_id)
-                    .ok_or(DownloadEngineError::TaskNotFound(task_id))?;
-                state.transfer.downloaded_bytes = completed_bytes;
-                inner.persist(state)?;
-            }
-            Ok(HlsSegmentDownloadOutcome::Paused) => {
-                save_hls_checkpoint(
+                    .await?;
+                spawn_hls_segment_transfer(
+                    &mut transfers,
                     inner,
+                    http,
                     task_id,
-                    is_audio,
-                    segment.index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                paused = true;
-            }
-            Ok(HlsSegmentDownloadOutcome::Cancelled) => {
-                save_hls_checkpoint(
-                    inner,
-                    task_id,
-                    is_audio,
-                    segment.index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                cancelled = true;
-            }
-            Err(error) => {
-                save_hls_checkpoint(
-                    inner,
-                    task_id,
-                    is_audio,
-                    segment.index,
-                    DownloadSegmentState::Waiting,
-                    0,
-                )?;
-                first_error.get_or_insert(error);
+                    correlation_id,
+                    request,
+                    control,
+                    working_directory,
+                    track_prefix,
+                    durable_completed_bytes,
+                    &active_progress,
+                    &active_connections,
+                    &key_cache,
+                    next,
+                );
             }
         }
-        if !paused
-            && !cancelled
-            && first_error.is_none()
-            && let Some(next) = pending_segments.pop_front()
-        {
-            save_hls_checkpoint(
-                inner,
-                task_id,
-                is_audio,
-                next.index,
-                DownloadSegmentState::Active,
-                0,
-            )?;
-            spawn_hls_segment_transfer(
-                &mut transfers,
-                inner,
-                http,
-                task_id,
-                correlation_id,
-                request,
-                control,
-                working_directory,
-                track_prefix,
-                durable_completed_bytes,
-                &active_progress,
-                &active_connections,
-                &key_cache,
-                next,
-            );
-        }
+        Ok::<_, DownloadEngineError>(())
     }
+    .await;
+    // Every way out of the loop commits the checkpoints it recorded.
+    let flushed = checkpoints.flush().await;
+    drained?;
+    flushed?;
     if let Some(error) = first_error {
         return Err(error.into());
     }

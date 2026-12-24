@@ -278,6 +278,8 @@ struct BrowserSlot {
     depth: u32,
     leases: Vec<Lease>,
     preview_lease: Option<Lease>,
+    /// Folder of the outermost archive; the nested one itself lives in the temporary cache.
+    home: Option<PathBuf>,
 }
 struct BrowserHostSlot {
     id: Uuid,
@@ -324,6 +326,8 @@ pub(crate) struct ArchiveApplication {
     preview_entries: HashMap<Uuid, super::preview::PreviewRequest>,
     preview_prompts: HashMap<Uuid, entry::PreviewPrompt>,
     shells: HashMap<Uuid, (Uuid, u64, Lease)>,
+    /// Temporary sources of closed nested tabs that an unfinished job still reads.
+    job_leases: Vec<(PathBuf, Vec<Lease>)>,
     temp_directory_picker: Option<(Uuid, TempDirectoryReply)>,
     ui_state: Option<UiStateStore>,
     passwords: HashMap<Uuid, nxtools_protocol::archive_password::ArchivePasswordPrompt>,
@@ -440,6 +444,7 @@ impl ArchiveApplication {
             preview_entries: HashMap::new(),
             preview_prompts: HashMap::new(),
             shells: HashMap::new(),
+            job_leases: Vec::new(),
             temp_directory_picker: None,
             ui_state: None,
             password_dialogs: HashMap::new(),
@@ -604,6 +609,15 @@ impl ArchiveApplication {
                 UiStateLoad::Ready(_) => Some(store.current_snapshot()),
                 _ => None,
             });
+        let home = leases
+            .first()
+            .and_then(|lease| self.windows.get(&lease.session))
+            .and_then(|outer| {
+                outer
+                    .home
+                    .clone()
+                    .or_else(|| outer.path.parent().map(std::path::Path::to_path_buf))
+            });
         let id = Uuid::new_v4();
         let owner = cx.entity().downgrade();
         if self.host.is_none() {
@@ -760,6 +774,7 @@ impl ArchiveApplication {
                     depth,
                     leases,
                     preview_lease: None,
+                    home,
                 },
             );
             tracing::info!(event="archive.browser.tab_opened", correlation_id=%id, tab_count=self.windows.len(), "archive tab opened");
@@ -1118,9 +1133,7 @@ impl ArchiveApplication {
         self.cancel_browser(id, cx);
         if let Some(slot) = self.windows.remove(&id) {
             self.paths.remove(&slot.path);
-            for lease in slot.leases {
-                self.release(lease);
-            }
+            self.retire_leases(slot.path, slot.leases);
         }
         if self
             .previews
@@ -1530,6 +1543,7 @@ impl ArchiveApplication {
             self.reads.clear();
             self.entries.clear();
             self.shells.clear();
+            self.job_leases.clear();
             self.passwords.clear();
             let dialogs = self.password_dialogs.keys().copied().collect::<Vec<_>>();
             for operation in dialogs {

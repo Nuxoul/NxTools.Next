@@ -23,6 +23,7 @@ internal static class NativeFileDragService
     private const int DropEffectMove = 2;
     private const int LeftButtonMask = 0x0001;
     private const int VirtualKeyLeftButton = 0x01;
+    private const int ClipboardFormatUnicodeText = 13;
     private const int ClipboardFormatDropFiles = 15;
     private const int GlobalMemoryMoveable = 0x0002;
     private const int GlobalMemoryZeroInitialize = 0x0040;
@@ -36,6 +37,7 @@ internal static class NativeFileDragService
     private const uint GetAncestorRoot = 2;
     private const int FirstWatchdogDelayMilliseconds = 1_000;
     private const int SecondWatchdogDelayMilliseconds = 4_000;
+    private static readonly TimeSpan StagedImageRetention = TimeSpan.FromSeconds(30);
 
     private static readonly short PreferredDropEffectFormat =
         RegisterClipboardFormat("Preferred DropEffect");
@@ -66,13 +68,96 @@ internal static class NativeFileDragService
                     "The completed download file no longer exists.");
         }
 
+        return DragFromSource(fullPaths, preferMove, null, sourceWindowHandle, cancellationToken, reportDiagnostic);
+
+        WindowsCommandResult Failure(string reason, string error, int? nativeCode = null) =>
+            FailBeforeOle(reportDiagnostic, reason, error, nativeCode);
+    }
+
+    /// <summary>One extra format of a drag, rendered when the receiver first asks for it.</summary>
+    internal sealed record DragPayload(short Format, Func<byte[]> Render);
+
+    /// <summary>
+    /// Drags one clipboard record as a copy: text as Unicode text, files as a file list, an image
+    /// as a readable-named temporary file together with its bitmap formats.
+    /// </summary>
+    internal static WindowsCommandResult TryDragClipboard(
+        ClipboardDragContent content, long sourceWindowHandle,
+        CancellationToken cancellationToken, NativeFileDragDiagnostic? reportDiagnostic = null)
+    {
+        if (content.Kind == "text")
+        {
+            var bytes = Encoding.Unicode.GetBytes(content.Text + "\0");
+            return DragFromSource([], false, [new(ClipboardFormatUnicodeText, () => bytes)],
+                sourceWindowHandle, cancellationToken, reportDiagnostic);
+        }
+        if (content.Kind == "files")
+        {
+            var paths = content.Paths!.Select(Path.GetFullPath).ToArray();
+            return paths.All(Path.Exists)
+                ? DragFromSource(paths, false, null, sourceWindowHandle, cancellationToken, reportDiagnostic)
+                : FailBeforeOle(reportDiagnostic, "source_item_missing", "A file of this clipboard record no longer exists.");
+        }
+
+        var image = Path.GetFullPath(content.Path!);
+        if (!File.Exists(image))
+            return FailBeforeOle(reportDiagnostic, "source_item_missing", "The clipboard image no longer exists.");
+        var stagingRoot = Path.Combine(Path.GetTempPath(), "NxTools", "clipboard-drag");
+        DeleteExpiredStagedImages(stagingRoot);
+        var staging = Directory.CreateDirectory(Path.Combine(stagingRoot, Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var staged = Path.Combine(staging,
+                $"NxTools_{File.GetLastWriteTime(image):yyyyMMdd_HHmmss}{Path.GetExtension(image)}");
+            File.Copy(image, staged);
+            return DragFromSource([staged], false, NativeClipboardFormats.CreateImageDragPayloads(image),
+                sourceWindowHandle, cancellationToken, reportDiagnostic);
+        }
+        finally
+        {
+            // Receivers may read the file after the drop has returned.
+            _ = Task.Delay(StagedImageRetention, CancellationToken.None).ContinueWith(
+                _ => TryDeleteStagedImage(staging), TaskScheduler.Default);
+        }
+    }
+
+    private static void DeleteExpiredStagedImages(string stagingRoot)
+    {
+        if (!Directory.Exists(stagingRoot)) return;
+        foreach (var directory in Directory.EnumerateDirectories(stagingRoot))
+        {
+            if (DateTime.UtcNow - Directory.GetCreationTimeUtc(directory) > StagedImageRetention)
+                TryDeleteStagedImage(directory);
+        }
+    }
+
+    private static void TryDeleteStagedImage(string directory)
+    {
+        try { Directory.Delete(directory, recursive: true); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // A receiver still holds the file; the next image drag removes it.
+        }
+    }
+
+    private static WindowsCommandResult FailBeforeOle(
+        NativeFileDragDiagnostic? reportDiagnostic, string reason, string error, int? nativeCode = null)
+    {
+        ReportDiagnostic(reportDiagnostic, reason, new Dictionary<string, object?> { ["native_error_code"] = nativeCode });
+        return DragResult("failed", 0, error, nativeCode);
+    }
+
+    private static WindowsCommandResult DragFromSource(
+        IReadOnlyList<string> fullPaths, bool preferMove, IReadOnlyList<DragPayload>? payloads, long sourceWindowHandle,
+        CancellationToken cancellationToken, NativeFileDragDiagnostic? reportDiagnostic)
+    {
         var sourceWindow = new IntPtr(sourceWindowHandle);
         if (sourceWindow == IntPtr.Zero || !IsWindow(sourceWindow))
-            return Failure("source_window_invalid", "The file-drag source window is no longer available.");
+            return FailBeforeOle(reportDiagnostic, "source_window_invalid", "The file-drag source window is no longer available.");
         ReportDiagnostic(reportDiagnostic, "source_validated");
         var initCode = EnsureOleInitialized();
         if (initCode < 0)
-            return Failure("ole_initialization_failed", "Windows could not initialize OLE file dragging.", initCode);
+            return FailBeforeOle(reportDiagnostic, "ole_initialization_failed", "Windows could not initialize OLE file dragging.", initCode);
         if (!TryAttachSourceInputQueue(sourceWindow, reportDiagnostic, out var inputQueueLease, out var error, out var code))
             return DragResult("failed", 0, error, code);
 
@@ -80,22 +165,17 @@ internal static class NativeFileDragService
         if (cancellationToken.IsCancellationRequested) return CancelledBeforeOle(reportDiagnostic);
         ReportInputSnapshot(reportDiagnostic, "input_before_capture_release", sourceWindow);
         if (!TryReleaseSourcePointerCapture(sourceWindow, out error, out code))
-            return Failure("capture_release_failed", error!, code);
+            return FailBeforeOle(reportDiagnostic, "capture_release_failed", error!, code);
         ReportInputSnapshot(reportDiagnostic, "input_after_capture_release", sourceWindow);
-        return RunDragLoop(fullPaths, preferMove, sourceWindow, cancellationToken, reportDiagnostic);
-
-        WindowsCommandResult Failure(string reason, string error, int? nativeCode = null)
-        {
-            ReportDiagnostic(reportDiagnostic, reason, new Dictionary<string, object?> { ["native_error_code"] = nativeCode });
-            return DragResult("failed", 0, error, nativeCode);
-        }
+        return RunDragLoop(fullPaths, preferMove, sourceWindow, cancellationToken, reportDiagnostic, payloads: payloads);
     }
 
     internal delegate int OleDragLoop(ComDataObject dataObject, IDropSource dropSource, int allowedEffects, out int effect);
 
     internal static WindowsCommandResult RunDragLoop(
         IReadOnlyList<string> paths, bool preferMove, IntPtr sourceWindow, CancellationToken cancellationToken,
-        NativeFileDragDiagnostic? reportDiagnostic = null, OleDragLoop? runLoop = null, Func<short>? readLeftButton = null)
+        NativeFileDragDiagnostic? reportDiagnostic = null, OleDragLoop? runLoop = null, Func<short>? readLeftButton = null,
+        IReadOnlyList<DragPayload>? payloads = null)
     {
         readLeftButton ??= ReadLeftButton;
         if (cancellationToken.IsCancellationRequested) return CancelledBeforeOle(reportDiagnostic);
@@ -107,7 +187,7 @@ internal static class NativeFileDragService
         }
 
         var telemetry = new OleDragTelemetry(GetCurrentThreadId(), Environment.CurrentManagedThreadId);
-        var dataObject = new FileDropDataObject(paths, telemetry, reportDiagnostic, preferMove ? DropEffectMove : DropEffectCopy);
+        var dataObject = new FileDropDataObject(paths, telemetry, reportDiagnostic, preferMove ? DropEffectMove : DropEffectCopy, payloads);
         var dropSource = new FileDropSource(telemetry, reportDiagnostic, readLeftButton, cancellationToken);
         var startedTimestamp = Stopwatch.GetTimestamp();
         using var watchdogCancellation = new CancellationTokenSource();
@@ -558,20 +638,14 @@ internal static class NativeFileDragService
         return result;
     }
 
-    private static FORMATETC CreateDropFilesFormat() =>
-        new()
-        {
-            cfFormat = ClipboardFormatDropFiles,
-            ptd = IntPtr.Zero,
-            dwAspect = DVASPECT.DVASPECT_CONTENT,
-            lindex = -1,
-            tymed = TYMED.TYMED_HGLOBAL
-        };
+    private static FORMATETC CreateDropFilesFormat() => CreateMemoryFormat(ClipboardFormatDropFiles);
 
-    private static FORMATETC CreatePreferredDropEffectFormat() =>
+    private static FORMATETC CreatePreferredDropEffectFormat() => CreateMemoryFormat(PreferredDropEffectFormat);
+
+    private static FORMATETC CreateMemoryFormat(short format) =>
         new()
         {
-            cfFormat = PreferredDropEffectFormat,
+            cfFormat = format,
             ptd = IntPtr.Zero,
             dwAspect = DVASPECT.DVASPECT_CONTENT,
             lindex = -1,
@@ -649,15 +723,15 @@ internal static class NativeFileDragService
         }
     }
 
-    private static IntPtr CreateDropEffectHandle(int preferredEffect)
+    private static IntPtr CreateDropEffectHandle(int preferredEffect) =>
+        CreateMemoryHandle(BitConverter.GetBytes(preferredEffect));
+
+    private static IntPtr CreateMemoryHandle(byte[] bytes)
     {
-        var handle = GlobalAlloc(
-            GlobalMemoryMoveable | GlobalMemoryZeroInitialize,
-            (UIntPtr)sizeof(int));
+        var handle = GlobalAlloc(GlobalMemoryMoveable, (UIntPtr)bytes.Length);
         if (handle == IntPtr.Zero)
         {
-            throw new OutOfMemoryException(
-                "GlobalAlloc failed for Preferred DropEffect.");
+            throw new OutOfMemoryException("GlobalAlloc failed for a drag format.");
         }
 
         var locked = IntPtr.Zero;
@@ -666,10 +740,9 @@ internal static class NativeFileDragService
             locked = GlobalLock(handle);
             if (locked == IntPtr.Zero)
             {
-                throw new InvalidOperationException(
-                    "GlobalLock failed for Preferred DropEffect.");
+                throw new InvalidOperationException("GlobalLock failed for a drag format.");
             }
-            Marshal.WriteInt32(locked, preferredEffect);
+            Marshal.Copy(bytes, 0, locked, bytes.Length);
             return handle;
         }
         catch
@@ -690,13 +763,9 @@ internal static class NativeFileDragService
         IReadOnlyList<string> paths,
         OleDragTelemetry telemetry,
         NativeFileDragDiagnostic? reportDiagnostic,
-        int preferredEffect = DropEffectCopy) : ComDataObject
+        int preferredEffect = DropEffectCopy,
+        IReadOnlyList<DragPayload>? payloads = null) : ComDataObject
     {
-        private readonly FORMATETC[] _formats =
-        [
-            CreateDropFilesFormat(),
-            CreatePreferredDropEffectFormat()
-        ];
         private readonly HashSet<string> _reportedCalls = [];
 
         public void GetData(ref FORMATETC format, out STGMEDIUM medium)
@@ -704,7 +773,14 @@ internal static class NativeFileDragService
             Interlocked.Increment(ref telemetry.GetDataCount);
             ReportFormatOnce("data_object_get_data", ref format);
             medium = default;
-            if (IsDropFilesFormat(format))
+            if (FindPayload(format) is { } payload)
+            {
+                medium.tymed = TYMED.TYMED_HGLOBAL;
+                medium.unionmember = CreateMemoryHandle(payload.Render());
+                medium.pUnkForRelease = null;
+                return;
+            }
+            if (paths.Count > 0 && IsDropFilesFormat(format))
             {
                 medium.tymed = TYMED.TYMED_HGLOBAL;
                 medium.unionmember = CreateDropFilesHandle(paths);
@@ -728,13 +804,36 @@ internal static class NativeFileDragService
         {
             Interlocked.Increment(ref telemetry.QueryGetDataCount);
             ReportFormatOnce("data_object_query_get_data", ref format);
-            if (IsDropFilesFormat(format) ||
+            if (FindPayload(format) is not null ||
+                (paths.Count > 0 && IsDropFilesFormat(format)) ||
                 IsPreferredDropEffectFormat(format))
             {
                 return Succeeded;
             }
             return RejectUnsupportedFormat(format);
         }
+
+        private List<FORMATETC> SupportedFormats()
+        {
+            var formats = new List<FORMATETC>();
+            if (paths.Count > 0)
+            {
+                formats.Add(CreateDropFilesFormat());
+            }
+            if (payloads is not null)
+            {
+                formats.AddRange(payloads.Select(static payload => CreateMemoryFormat(payload.Format)));
+            }
+            formats.Add(CreatePreferredDropEffectFormat());
+            return formats;
+        }
+
+        private DragPayload? FindPayload(FORMATETC format) =>
+            format.dwAspect == DVASPECT.DVASPECT_CONTENT &&
+            format.lindex == -1 &&
+            (format.tymed & TYMED.TYMED_HGLOBAL) != 0
+                ? payloads?.FirstOrDefault(payload => payload.Format == format.cfFormat)
+                : null;
 
         public int GetCanonicalFormatEtc(
             ref FORMATETC formatIn,
@@ -762,7 +861,7 @@ internal static class NativeFileDragService
                 });
             if (direction == DATADIR.DATADIR_GET)
             {
-                return new FormatEnumerator(_formats);
+                return new FormatEnumerator(SupportedFormats());
             }
             ThrowCom(NotImplemented);
             return null!;

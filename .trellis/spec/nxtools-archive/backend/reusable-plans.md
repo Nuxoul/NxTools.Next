@@ -117,7 +117,7 @@ Wrong: open solely to discover encryption, discard the catalog, then open the sa
 ## Scenario: Selected extraction output prefix
 
 ### 1. Scope / Trigger
-Archive Browser drag-out uses one native locate folder, followed by the original ordinary selected Extract. Source and output namespaces remain independent. [Drop contract](../../../tasks/10-16-archive-manager/drop-selection-repair.md).
+Archive Browser drag-out uses one native locate folder, followed by the original ordinary selected Extract. Links and special entries stay in the selection and the job counts them as skipped; a selection holding nothing else is rejected. Source and output namespaces remain independent. [Drop contract](../../../tasks/10-16-archive-manager/drop-selection-repair.md).
 ### 2. Signatures
 `ArchiveJobSelection { browser, ordinals, strip_prefix: Option<String> }`; C# `ArchiveJobSelection(..., string? StripPrefix=null)`; `ExtractionPlan::strip_output_prefix(&mut self, prefix: &str)` and `directory_output_path(entry)`.
 ### 3. Contracts

@@ -305,7 +305,7 @@ impl DownloadEngine {
                 }
                 match std::fs::rename(old_temp, new_temp) {
                     Ok(()) => {
-                        let was_waiting_for_space = state.waiting_for_space_bytes.is_some();
+                        let was_waiting_for_space = state.waiting_for_space.is_some();
                         let mut committed = state.clone();
                         apply_moved_directory(&mut committed, &target_directory);
                         if let Err(error) = self.inner.persist(&mut committed) {
@@ -329,7 +329,7 @@ impl DownloadEngine {
                     Err(error) => return Err(error.into()),
                 }
             } else {
-                let was_waiting_for_space = state.waiting_for_space_bytes.is_some();
+                let was_waiting_for_space = state.waiting_for_space.is_some();
                 let mut committed = state.clone();
                 apply_moved_directory(&mut committed, &target_directory);
                 self.inner.persist(&mut committed)?;
@@ -387,7 +387,7 @@ impl DownloadEngine {
                         status,
                     });
                 }
-                let was_waiting_for_space = state.waiting_for_space_bytes.is_some();
+                let was_waiting_for_space = state.waiting_for_space.is_some();
                 let mut committed = state.clone();
                 apply_moved_directory(&mut committed, &target_directory);
                 if let Err(error) = self.inner.persist(&mut committed) {
@@ -528,7 +528,7 @@ struct MoveDirectorySummary {
 }
 
 fn apply_moved_directory(state: &mut EngineTaskState, target_directory: &Path) {
-    state.waiting_for_space_bytes = None;
+    state.waiting_for_space = None;
     state
         .task
         .set_save_directory(target_directory.to_path_buf(), true, now_unix_ms());

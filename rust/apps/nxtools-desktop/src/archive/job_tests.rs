@@ -482,6 +482,7 @@ fn phase_d_destination_official_dialog_replies_once_with_original_ticket(
         approved_limit: None,
         attempt: 1,
         display: None,
+        member: None,
     };
     let mut event = terminal(id, true);
     event.kind = ArchiveJobEventKind::Prompt;

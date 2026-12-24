@@ -262,41 +262,47 @@ impl ClipboardPanel {
         &mut self,
         page: nxtools_clipboard::ClipboardSummaryPage,
     ) -> ClipboardHistoryPage {
+        let summary_counts = Rc::make_mut(&mut self.summary_counts);
+        let search_snippets = Rc::make_mut(&mut self.search_snippets);
+        let item_tags = Rc::make_mut(&mut self.item_tags);
+        let item_notes = Rc::make_mut(&mut self.item_notes);
+        let edited_overlay_items = Rc::make_mut(&mut self.edited_overlay_items);
+        let use_counts = Rc::make_mut(&mut self.use_counts);
+        let html_format_ids = Rc::make_mut(&mut self.html_format_ids);
         let items: Vec<ClipboardItem> = page
             .items
             .into_iter()
             .map(|summary| {
-                self.summary_counts
-                    .insert(summary.item.id, summary.text_character_count);
+                summary_counts.insert(summary.item.id, summary.text_character_count);
                 if let Some(snippet) = summary.search_match {
-                    self.search_snippets.insert(summary.item.id, snippet);
+                    search_snippets.insert(summary.item.id, snippet);
                 } else {
-                    self.search_snippets.remove(&summary.item.id);
+                    search_snippets.remove(&summary.item.id);
                 }
                 if summary.tags.is_empty() {
-                    self.item_tags.remove(&summary.item.id);
+                    item_tags.remove(&summary.item.id);
                 } else {
-                    self.item_tags.insert(summary.item.id, summary.tags);
+                    item_tags.insert(summary.item.id, summary.tags);
                 }
                 if summary.note.is_empty() {
-                    self.item_notes.remove(&summary.item.id);
+                    item_notes.remove(&summary.item.id);
                 } else {
-                    self.item_notes.insert(summary.item.id, summary.note);
+                    item_notes.insert(summary.item.id, summary.note);
                 }
                 if summary.has_edited_overlay {
-                    self.edited_overlay_items.insert(summary.item.id);
+                    edited_overlay_items.insert(summary.item.id);
                 } else {
-                    self.edited_overlay_items.remove(&summary.item.id);
+                    edited_overlay_items.remove(&summary.item.id);
                 }
                 if summary.use_count > 0 {
-                    self.use_counts.insert(summary.item.id, summary.use_count);
+                    use_counts.insert(summary.item.id, summary.use_count);
                 } else {
-                    self.use_counts.remove(&summary.item.id);
+                    use_counts.remove(&summary.item.id);
                 }
                 if summary.has_html_format {
-                    self.html_format_ids.insert(summary.item.id);
+                    html_format_ids.insert(summary.item.id);
                 } else {
-                    self.html_format_ids.remove(&summary.item.id);
+                    html_format_ids.remove(&summary.item.id);
                 }
                 summary.item
             })
@@ -309,7 +315,7 @@ impl ClipboardPanel {
     }
 
     pub(crate) fn with_summary_counts(mut self, counts: HashMap<i64, usize>) -> Self {
-        self.summary_counts = counts;
+        self.summary_counts = Rc::new(counts);
         self
     }
 
@@ -317,7 +323,7 @@ impl ClipboardPanel {
         mut self,
         snippets: HashMap<i64, nxtools_clipboard::SearchSnippet>,
     ) -> Self {
-        self.search_snippets = snippets;
+        self.search_snippets = Rc::new(snippets);
         self
     }
 
@@ -327,26 +333,26 @@ impl ClipboardPanel {
         item_tags: HashMap<i64, Vec<nxtools_clipboard::ClipboardTag>>,
         item_notes: HashMap<i64, String>,
     ) -> Self {
-        self.tags = tags;
-        self.item_tags = item_tags;
-        self.item_notes = item_notes;
+        self.tags = Rc::new(tags);
+        self.item_tags = Rc::new(item_tags);
+        self.item_notes = Rc::new(item_notes);
         self
     }
 
     pub(crate) fn with_edited_overlay_items(mut self, edited: HashSet<i64>) -> Self {
-        self.edited_overlay_items = edited;
+        self.edited_overlay_items = Rc::new(edited);
         self
     }
 
     pub(crate) fn with_use_counts(mut self, counts: HashMap<i64, u32>) -> Self {
-        self.use_counts = counts;
+        self.use_counts = Rc::new(counts);
         let items = self.entries.borrow().clone();
         self.rebuild_heatmap_from_entries(&items);
         self
     }
 
     pub(crate) fn with_html_format_ids(mut self, ids: HashSet<i64>) -> Self {
-        self.html_format_ids = ids;
+        self.html_format_ids = Rc::new(ids);
         self
     }
 
@@ -397,10 +403,10 @@ impl ClipboardPanel {
                     }
                     match result {
                         Ok(item) => {
-                            let count = panel.summary_counts.remove(&item_id);
+                            let count = Rc::make_mut(&mut panel.summary_counts).remove(&item_id);
                             panel.handle_item_action(&item, action, window, cx);
                             if let Some(count) = count {
-                                panel.summary_counts.insert(item_id, count);
+                                Rc::make_mut(&mut panel.summary_counts).insert(item_id, count);
                             }
                         }
                         Err(_) => panel.set_operation_status_for(

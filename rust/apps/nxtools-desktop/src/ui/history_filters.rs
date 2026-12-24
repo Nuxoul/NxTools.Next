@@ -260,7 +260,7 @@ impl ClipboardPanel {
                     })
                     .submenu("按标签", window, cx, move |mut submenu, _, _| {
                         submenu = submenu.scrollable(true).max_h(px(176.0)).max_w(px(184.0));
-                        for tag in &tags {
+                        for tag in tags.iter() {
                             let checked = active_tag_ids.iter().any(|id| id == &tag.id);
                             submenu = submenu.item(history_menu_item(
                                 format!("{} ({})", tag.name, tag.item_count),

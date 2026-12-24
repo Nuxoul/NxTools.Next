@@ -179,6 +179,7 @@ pub(crate) struct MainWindow {
     download_sort: DownloadSortState,
     download_columns: DownloadListColumnConfig,
     download_list_scroll: UniformListScrollHandle,
+    download_icon_rows: Option<Vec<DownloadTaskId>>,
     tools_scroll: ScrollHandle,
     tool_settings_windows: HashMap<&'static str, AnyWindowHandle>,
     download_search_log_generation: u64,
@@ -269,6 +270,12 @@ impl MainWindow {
         if visible {
             cx.notify();
         }
+    }
+
+    /// Owner changes repaint only the page that shows them; every show and module switch renders
+    /// from the owners' current state.
+    fn presents(&self, module: MainModule) -> bool {
+        self.window_visible && self.shell.active_module() == module
     }
 
     pub(crate) fn new(
@@ -390,16 +397,26 @@ impl MainWindow {
         let clipboard_subscription = clipboard.upgrade().map(|application| {
             cx.observe(&application, |this, _, cx| {
                 this.clipboard_overview_dirty = true;
-                this.request_clipboard_overview(cx);
-                cx.notify();
+                // Tools renders the link-detector and currency switches owned by the clipboard.
+                if this.presents(MainModule::Clipboard) || this.presents(MainModule::Tools) {
+                    cx.notify();
+                }
             })
         });
-        let quick_launch_subscription = quick_launch
-            .upgrade()
-            .map(|application| cx.observe(&application, |_, _, cx| cx.notify()));
-        let downloads_subscription = downloads
-            .upgrade()
-            .map(|application| cx.observe(&application, |_, _, cx| cx.notify()));
+        let quick_launch_subscription = quick_launch.upgrade().map(|application| {
+            cx.observe(&application, |this, _, cx| {
+                if this.presents(MainModule::QuickFind) {
+                    cx.notify();
+                }
+            })
+        });
+        let downloads_subscription = downloads.upgrade().map(|application| {
+            cx.observe(&application, |this, _, cx| {
+                if this.presents(MainModule::Downloads) {
+                    cx.notify();
+                }
+            })
+        });
         let download_batch_selection = downloads.upgrade().map(|application| {
             cx.subscribe(
                 &application,
@@ -420,8 +437,7 @@ impl MainWindow {
                         });
                     }
                     crate::downloads::DownloadApplicationEvent::TaskProgressUpdated { .. }
-                        if this.shell.active_module() == MainModule::Downloads
-                            && this.window_visible =>
+                        if this.presents(MainModule::Downloads) =>
                     {
                         cx.notify();
                     }
@@ -593,7 +609,7 @@ impl MainWindow {
             cx.new(|cx| gpui_kit::component::setting::SettingsState::new(window, cx));
         let quick_launch_settings_state =
             cx.new(|cx| gpui_kit::component::setting::SettingsState::new(window, cx));
-        let mut main_window = Self {
+        Self {
             theme: Theme::zed_dark(),
             shell: ShellState::default(),
             clipboard,
@@ -640,6 +656,7 @@ impl MainWindow {
             download_sort: initial_download_sort,
             download_columns: initial_download_columns,
             download_list_scroll: UniformListScrollHandle::new(),
+            download_icon_rows: None,
             tools_scroll: ScrollHandle::new(),
             tool_settings_windows: HashMap::new(),
             download_search_log_generation: 0,
@@ -653,7 +670,7 @@ impl MainWindow {
             clipboard_overview: ClipboardOverview::default(),
             clipboard_overview_generation: 0,
             clipboard_overview_loading: false,
-            clipboard_overview_dirty: false,
+            clipboard_overview_dirty: true,
             capacity_editor: clipboard_page::CapacityEditor::default(),
             clipboard_group2: clipboard_page::ClipboardGroup2Editor::default(),
             custom_command_run_as_admin: initial_custom_command
@@ -674,9 +691,7 @@ impl MainWindow {
             markdown_reader_tool_focus: cx.focus_handle().tab_stop(true),
             recording_hotkey: None,
             _subscriptions: subscriptions,
-        };
-        main_window.request_clipboard_overview(cx);
-        main_window
+        }
     }
 }
 impl Render for MainWindow {
@@ -694,6 +709,12 @@ impl Render for MainWindow {
         self.theme = Theme::active(cx);
         if self.shell.active_module() != MainModule::Downloads {
             self.retire_download_detail_scope(cx);
+        }
+        if self.presents(MainModule::Clipboard)
+            && self.clipboard_overview_dirty
+            && !self.clipboard_overview_loading
+        {
+            self.request_clipboard_overview(cx);
         }
         let module = self.shell.active_module();
         let content = match module {

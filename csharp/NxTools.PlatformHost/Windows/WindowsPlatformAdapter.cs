@@ -593,6 +593,9 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
     public WindowsCommandResult SetWindowNoActivate(SetWindowNoActivateCommand command) =>
         NativeMethods.SetWindowNoActivate(new IntPtr(command.WindowHandle), command.Enabled);
 
+    public WindowsCommandResult SetWindowOpacity(SetWindowOpacityCommand command) =>
+        NativeMethods.SetWindowOpacity(new IntPtr(command.WindowHandle), command.Percent);
+
     internal static WindowsCommandResult SetNativeWindowNoActivateForTest(long windowHandle, bool enabled) =>
         NativeMethods.SetWindowNoActivate(new IntPtr(windowHandle), enabled);
 
@@ -1010,6 +1013,12 @@ internal sealed partial class WindowsPlatformAdapter : IDisposable
         Guid correlationId,
         CancellationToken cancellationToken) =>
         _fileDragCoordinator.BeginAsync(command, correlationId, cancellationToken);
+
+    public Task<WindowsCommandResult> BeginClipboardDragAsync(
+        BeginClipboardDragCommand command,
+        Guid correlationId,
+        CancellationToken cancellationToken) =>
+        _fileDragCoordinator.BeginClipboardAsync(command, correlationId, cancellationToken);
 
     internal Task<WindowsCommandResult> ProcessWindowPickAsync(ProcessWindowPickCommand command,
         uint desktopProcessId, CancellationToken cancellationToken) =>
